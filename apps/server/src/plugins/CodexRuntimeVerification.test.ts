@@ -25,7 +25,7 @@ it("cancels native verification and reaps the launched candidate", async () => {
     await fs.writeFile(binary, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
     const controller = new AbortController();
     const verification = verifyCodexRuntime({ assistantBin: binary, signal: controller.signal });
-    const rejected = expect(verification).rejects.toMatchObject({ name: "AbortError" });
+    const rejected = expect(verification).rejects.toMatchObject({ name: "CodexRuntimeVerificationError", diagnostic: { stage: "launch", code: "cancelled" }, message: expect.stringContaining("cancelled at native tab launch") });
     await expect.poll(async () => fs.readFile(pidPath, "utf8").catch(() => ""), { timeout: 5_000 }).toMatch(/^\d+$/u);
     const pid = Number(await fs.readFile(pidPath, "utf8"));
     controller.abort();

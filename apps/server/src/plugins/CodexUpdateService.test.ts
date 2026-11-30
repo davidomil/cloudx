@@ -48,6 +48,14 @@ beforeEach(() => {
         console.error('Codex native runtime verification failed: shared-state snapshot preparation failed: 8589934593 bytes; available disk space is 8589934592 bytes.');
         process.exit(1);
       }
+      if (['runtime-long-failure', 'runtime-long-cancelled'].includes(process.env.CLOUDX_TEST_FAILURE)) {
+        const fs = require('node:fs');
+        fs.writeSync(1, 'old-private-progress\\n'.repeat(40_000));
+        fs.writeSync(1, 'newest-private-progress\\n');
+        const diagnostic = { stage: 'snapshot-preparation', code: process.env.CLOUDX_TEST_FAILURE.endsWith('cancelled') ? 'cancelled' : 'failed', message: 'synthetic-private-detail' };
+        fs.writeSync(1, 'CLOUDX_CODEX_RUNTIME_ERROR=' + JSON.stringify(diagnostic) + '\\n');
+        process.exit(1);
+      }
       if (process.env.CLOUDX_TEST_FAILURE === 'runtime-progress') {
         const fs = require('node:fs');
         const copying = setInterval(() => {
@@ -266,7 +274,7 @@ describe("server-owned Codex updates", () => {
     const supervisor = launches.mock.results[verifier]!.value;
     expect(fsSync.existsSync(`/proc/${supervisor.pid}`)).toBe(true);
     await updates.dispose();
-    expect(JSON.parse(await fs.readFile(path.join(f.dataDir, "codex-update/selection-status.json"), "utf8")).update).toMatchObject({ phase: "failed", activeVersion: "1.0.0", message: expect.stringContaining("stopped") });
+    expect(JSON.parse(await fs.readFile(path.join(f.dataDir, "codex-update/selection-status.json"), "utf8")).update).toMatchObject({ phase: "failed", activeVersion: "1.0.0", message: expect.stringContaining("cancelled") });
     expect(fsSync.existsSync(`/proc/${supervisor.pid}`)).toBe(false);
     expect(fsSync.existsSync(path.join(f.prefix, ".cloudx-codex-update.lock"))).toBe(false);
     expect(fsSync.existsSync(path.join(f.prefix, ".cloudx-codex-selection.json"))).toBe(false);
@@ -748,6 +756,54 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     expect((await fs.stat(log)).size).toBeGreaterThan(0);
     expect((await fs.stat(log)).size).toBeLessThanOrEqual(256 * 1024);
     expect(await fs.readFile(status, "utf8")).not.toContain("synthetic-private");
+  });
+
+  it.each(["failure", "cancelled"])("retains the final %s diagnostic after long progress and keeps the active selection", async outcome => {
+    const f = await installation();
+    const updates = f.service();
+    await updates.start("1.0.0");
+    expect(await finished(updates)).toMatchObject({ phase: "succeeded", activeVersion: "1.0.0" });
+    const selection = path.join(f.prefix, ".cloudx-codex-selection.json");
+    const before = await fs.readFile(selection);
+    f.env.CLOUDX_TEST_FAILURE = `runtime-long-${outcome}`;
+    const retry = f.service();
+
+    await retry.start("1.1.0");
+    const failed = await finished(retry);
+
+    expect(failed).toMatchObject({ phase: "failed", activeVersion: "1.0.0", installedVersion: "1.1.0", outcome: null });
+    expect(failed.message).toContain(outcome === "cancelled" ? "cancelled at shared-state snapshot preparation" : "failed at shared-state snapshot preparation");
+    expect(failed.message).not.toMatch(/private-detail|old-private|newest-private/);
+    const log = await fs.readFile(path.join(f.dataDir, "codex-update/update.log"), "utf8");
+    expect(Buffer.byteLength(log)).toBeLessThanOrEqual(256 * 1024);
+    expect(log).toContain("newest-private-progress");
+    expect(log).toContain('"stage":"snapshot-preparation"');
+    expect(log).toContain(`"code":"${outcome === "cancelled" ? "cancelled" : "failed"}"`);
+    expect(log.trim().split("\n").at(-1)).toBe(failed.message);
+    expect(await fs.readFile(selection)).toEqual(before);
+    expect(await f.service().read()).toEqual(failed);
+  });
+
+  it.each(["shutdown", "deadline"])("keeps the reached cancellation stage and records the final result after %s", async reason => {
+    const f = await installation();
+    const message = "Codex native verification was cancelled at shared-state snapshot preparation. The active selection is unchanged.";
+    vi.spyOn(codexUpdater, "updateCodexInstallation").mockImplementation(async ({ signal, onProgress, onOutput }) => {
+      onProgress?.("verifying");
+      onOutput?.("old-private-progress\n".repeat(40_000));
+      return new Promise<never>((_, reject) => signal!.addEventListener("abort", () => reject(new codexUpdater.CodexUpdateError("cancelled", message, "1.0.0")), { once: true }));
+    });
+    const updates = f.service("data", reason === "deadline" ? { maxDurationMs: 25 } : {});
+    await updates.start("1.1.0");
+    if (reason === "shutdown") await updates.dispose();
+    const status = path.join(f.dataDir, "codex-update/selection-status.json");
+    const failed = reason === "shutdown" ? JSON.parse(await fs.readFile(status, "utf8")).update : await finished(updates);
+
+    expect(failed).toMatchObject({ phase: "failed", activeVersion: "1.0.0", outcome: null });
+    expect(failed.message).toBe(`${reason === "deadline" ? "Codex update exceeded its time limit. " : ""}${message}`);
+    const log = await fs.readFile(path.join(f.dataDir, "codex-update/update.log"), "utf8");
+    expect(Buffer.byteLength(log)).toBeLessThanOrEqual(256 * 1024);
+    expect(log.trim().split("\n").at(-1)).toBe(failed.message);
+    expect(await fs.readFile(status, "utf8")).not.toContain("old-private");
   });
 
   it.each([

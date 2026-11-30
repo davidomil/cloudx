@@ -5,7 +5,7 @@ import { createServer, type ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { PluginSession } from "@cloudx/plugin-api";
 import type { WorkspaceTab } from "@cloudx/shared";
 import { updateCodexInstallation } from "../../../../scripts/codex-updater.mjs";
@@ -15,8 +15,64 @@ import { CodexTerminalPlugin } from "./CodexTerminalPlugin.js";
 import { CodexStateSources } from "./CodexStateSources.js";
 import { CodexConversationRecovery } from "./CodexConversationRecovery.js";
 import { completedVerificationTurn, readVerificationTranscript } from "./CodexVerificationTranscript.js";
+import { verifyCodexRuntime } from "./CodexRuntimeVerification.js";
+import { CodexStateCompatibility } from "./CodexStateCompatibility.js";
+import * as storage from "../../../../scripts/managed-update-store.mjs";
 
 const nativeBinary = process.env.CLOUDX_NATIVE_CODEX;
+
+it.skipIf(!nativeBinary).each(["bytes", "inodes"])("rejects insufficient first-selection recovery %s before copying the retained profile", async resource => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-first-selection-capacity-"));
+  const home = path.join(root, "home");
+  const transcript = path.join(home, "sessions/retained.jsonl");
+  await fs.mkdir(path.dirname(transcript), { recursive: true });
+  await fs.writeFile(transcript, '{"retained":true}\n'.repeat(65536));
+  execFileSync("python3", ["-I", "-S", "-c", `import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+ db.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)')
+ db.execute('INSERT INTO threads VALUES (?, ?)', ('retained', sys.argv[2]))
+`, path.join(home, "state_5.sqlite"), transcript]);
+  const source = await fs.readFile(path.join(home, "state_5.sqlite"));
+  const capacity = vi.spyOn(storage, "filesystemCapacity").mockReturnValue({ availableBytes: resource === "bytes" ? 1_600_000 : 100_000_000, availableInodes: resource === "inodes" ? 11 : Infinity, blockSize: 4096, quotaStatus: "user checked" });
+  const preserve = vi.spyOn(CodexStateCompatibility.prototype, "preserveSnapshot");
+  const mkdir = vi.spyOn(fs, "mkdir");
+  try {
+    // The updater enables startup recovery for a legacy installation with no selection.
+    await expect(verifyCodexRuntime({ assistantBin: nativeBinary!, previousAssistantBin: path.join(root, "legacy/codex"), allowStartupRecovery: true, sharedStateHome: home, env: { PATH: process.env.PATH, HOME: root } })).rejects.toMatchObject({
+      diagnostic: { stage: "snapshot", code: resource === "bytes" ? "disk-space" : "disk-inodes" },
+    });
+    expect(capacity).toHaveBeenCalled();
+    expect(preserve).not.toHaveBeenCalled();
+    expect(mkdir.mock.calls.some(([directory]) => /\/snapshots\/\d+$/u.test(String(directory)))).toBe(false);
+    expect(await fs.readFile(path.join(home, "state_5.sqlite"))).toEqual(source);
+    expect(await fs.readFile(transcript, "utf8")).toBe('{"retained":true}\n'.repeat(65536));
+  } finally {
+    mkdir.mockRestore();
+    preserve.mockRestore();
+    capacity.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+it.skipIf(!nativeBinary)("reports cancellation at retained snapshot preparation after native acceptance", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-first-selection-cancel-"));
+  const controller = new AbortController();
+  const output: string[] = [];
+  try {
+    await expect(verifyCodexRuntime({ assistantBin: nativeBinary!, sharedStateHome: root, signal: controller.signal, env: { PATH: process.env.PATH, HOME: root },
+      onOutput: text => {
+        output.push(text);
+        if (text.startsWith("Preparing retained Codex state;")) controller.abort();
+      },
+    })).rejects.toMatchObject({
+      diagnostic: { stage: "snapshot-preparation", code: "cancelled" },
+      message: expect.stringContaining("cancelled at shared-state snapshot preparation"),
+    });
+    expect(output.join("")).toContain("Resumed Forge turn matched");
+    expect(controller.signal.aborted).toBe(true);
+    expect(await fs.readdir(root)).toEqual([]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 40_000);
 
 function completeResponse(response: ServerResponse, text: string) {
   const item = { type: "message", id: "msg_first_selection", role: "assistant", phase: "final_answer", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };

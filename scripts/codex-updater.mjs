@@ -520,7 +520,7 @@ async function verifyCodexLaunch(assistantBin, options, previousAssistantBin, al
       try { diagnostic = (runtime ? parseCodexRuntimeDiagnostic : parseCodexStateDiagnostic)(JSON.parse(records[0].slice(prefix.length))); }
       catch { /* Malformed output does not grant authority to expose private runtime errors. */ }
       if (diagnostic) {
-        if (runtime) throw new CodexUpdateError("runtime-verification", new CodexRuntimeVerificationError(diagnostic).message);
+        if (runtime) throw new CodexUpdateError(diagnostic.code === "cancelled" ? "cancelled" : "runtime-verification", new CodexRuntimeVerificationError(diagnostic).message);
         throw new CodexUpdateError(
           diagnostic.stage === "snapshot" ? "snapshot-preparation" : "state-compatibility",
           new CodexStateVerificationError(diagnostic).message,

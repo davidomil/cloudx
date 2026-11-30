@@ -270,6 +270,124 @@ finally:
     expect(result.trim()).toBe("capacity checked");
   });
 
+  it("finishes a consistent snapshot while a WAL writer commits between every backup step", async () => {
+    const f = await fixture();
+    await fs.mkdir(f.destination);
+    const helper = fileURLToPath(new URL("../../helpers/codex-state-snapshot.py", import.meta.url));
+    const result = execFileSync("python3", ["-I", "-S", "-c", `
+import json, pathlib, queue, runpy, sqlite3, sys, threading
+module = runpy.run_path(sys.argv[1])
+globals = module['snapshot'].__globals__
+home, destination = map(pathlib.Path, sys.argv[2:])
+(home / 'sessions').mkdir()
+transcript = home / 'sessions' / 'original.jsonl'
+transcript.write_text('{"retained":true}\\n')
+source = home / 'state_5.sqlite'
+with sqlite3.connect(source) as database:
+ database.execute('PRAGMA journal_mode=WAL')
+ database.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)')
+ database.execute('INSERT INTO threads VALUES (?, ?)', ('original', str(transcript)))
+ database.execute('CREATE TABLE churn (version INTEGER, payload BLOB)')
+ database.execute('INSERT INTO churn VALUES (0, zeroblob(8 * 1024 * 1024))')
+ database.commit()
+requests, writes = queue.Queue(), queue.Queue()
+def writer():
+ with sqlite3.connect(source, timeout=0.2) as database:
+  while requests.get():
+   try:
+    database.execute('UPDATE churn SET version = version + 1')
+    database.commit()
+    writes.put(None)
+   except Exception as error:
+    writes.put(error)
+thread = threading.Thread(target=writer)
+thread.start()
+progress = []
+def during_backup(copied_bytes, force=False):
+ if force:
+  return
+ assert len(progress) < 32, 'live writes restarted the backup'
+ assert not progress or copied_bytes >= progress[-1], 'backup progress regressed'
+ progress.append(copied_bytes)
+ requests.put(True)
+ error = writes.get(timeout=2)
+ assert error is None, error
+globals['report_progress'] = during_backup
+copy_transcript = globals['copy_transcript']
+def copy_after_read_release(*args):
+ # The read transaction must end before potentially large transcript copies.
+ with sqlite3.connect(source, timeout=0.2) as database:
+  assert database.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() == (0, 0, 0)
+ globals['report_progress'] = lambda *args, **kwargs: None
+ return copy_transcript(*args)
+globals['copy_transcript'] = copy_after_read_release
+try:
+ snapshot, = module['snapshot']([str(home)], str(destination))
+ assert len(progress) > 2
+ with sqlite3.connect(pathlib.Path(snapshot) / source.name) as database:
+  assert database.execute('PRAGMA quick_check').fetchall() == [('ok',)]
+  assert database.execute('SELECT version FROM churn').fetchone() == (0,)
+ assert module['verify'](snapshot, 'original') is True
+ with sqlite3.connect(source) as database:
+  assert database.execute('PRAGMA quick_check').fetchall() == [('ok',)]
+  assert database.execute('SELECT version FROM churn').fetchone() == (len(progress),)
+  assert database.execute('SELECT id, rollout_path FROM threads').fetchall() == [('original', str(transcript))]
+ assert transcript.read_text() == '{"retained":true}\\n'
+ print(json.dumps({'steps': len(progress), 'writerCommits': len(progress), 'integrity': 'ok'}))
+finally:
+ requests.put(False)
+ thread.join(timeout=2)
+ assert not thread.is_alive()
+`, helper, f.home, f.destination], { encoding: "utf8", timeout: 10_000 });
+    expect(JSON.parse(result)).toMatchObject({ steps: expect.any(Number), writerCommits: expect.any(Number), integrity: "ok" });
+  }, 15_000);
+
+  it("rejects a SQLite backup with a safe diagnostic when its deadline expires", async () => {
+    const f = await fixture();
+    await fs.mkdir(f.destination);
+    database(path.join(f.home, "state_5.sqlite"));
+    const helper = fileURLToPath(new URL("../../helpers/codex-state-snapshot.py", import.meta.url));
+    const result = execFileSync("python3", ["-I", "-S", "-c", `
+import json, runpy, sys
+module = runpy.run_path(sys.argv[1])
+module['snapshot'].__globals__['DATABASE_BACKUP_TIMEOUT_SECONDS'] = 0
+try:
+ module['snapshot']([sys.argv[2]], sys.argv[3])
+except module['SnapshotPreparationError'] as error:
+ assert error.code == 'database-timeout'
+ print(json.dumps(error.diagnostic()))
+else:
+ raise AssertionError('Backup ignored its deadline')
+`, helper, f.home, f.destination], { encoding: "utf8", timeout: 5_000 });
+    expect(JSON.parse(result)).toEqual({ stage: "snapshot", code: "database-timeout" });
+  });
+
+  it.each(["bytes", "inodes"])("admits the full first-selection recovery peak before copying any profile (%s)", async resource => {
+    const f = await fixture();
+    const launch = path.join(f.root, "data/codex-launches/other-schema");
+    await fs.mkdir(launch, { recursive: true });
+    for (const home of [f.home, launch]) {
+      await fs.mkdir(path.join(home, "sessions"));
+      const transcript = path.join(home, "sessions/retained.jsonl");
+      await fs.writeFile(transcript, "retained conversation\n".repeat(50000));
+      execFileSync("python3", ["-I", "-S", "-c", `import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+ db.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)')
+ db.execute('INSERT INTO threads VALUES (?, ?)', ('original', sys.argv[2]))
+ ${home === launch ? "db.execute('CREATE TABLE other_schema (payload TEXT)')" : "pass"}
+`, path.join(home, "state_5.sqlite"), transcript]);
+    }
+    const capacity = vi.spyOn(storage, "filesystemCapacity").mockReturnValue({ availableBytes: resource === "bytes" ? 2_700_000 : 100_000_000, availableInodes: resource === "inodes" ? 20 : Infinity, blockSize: 4096, quotaStatus: "user checked" });
+    try {
+      // This capacity holds all snapshots and a journal, but not the pristine profile.
+      expect(await f.compatibility.snapshots(f.home, path.join(f.root, "data"), f.destination)).toHaveLength(2);
+      const recovery = `${f.destination}-recovery`;
+      await expect(f.compatibility.snapshots(f.home, path.join(f.root, "data"), recovery, true)).rejects.toMatchObject({ diagnostic: { code: resource === "bytes" ? "disk-space" : "disk-inodes" } });
+      expect(await fs.readdir(recovery)).toEqual([]);
+      for (const home of [f.home, launch]) expect(await fs.readFile(path.join(home, "sessions/retained.jsonl"), "utf8")).toBe("retained conversation\n".repeat(50000));
+    } finally { capacity.mockRestore(); }
+  });
+
   it("copies retained history larger than the former 1 GiB limit without changing the source", async () => {
     const f = await fixture();
     const original = path.join(f.home, "thread_history_1.sqlite");

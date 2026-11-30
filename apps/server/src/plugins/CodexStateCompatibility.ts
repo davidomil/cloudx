@@ -15,15 +15,15 @@ const helper = fileURLToPath(new URL("../../helpers/codex-state-snapshot.py", im
 export class CodexStateCompatibility {
   constructor(private readonly env: NodeJS.ProcessEnv, private readonly signal?: AbortSignal, private readonly onOutput?: (text: string) => void) {}
 
-  async snapshots(sourceHome: string, dataDir: string | undefined, destination: string): Promise<string[]> {
+  async snapshots(sourceHome: string, dataDir: string | undefined, destination: string, preservePristine = false): Promise<string[]> {
     try {
-      return await this.prepareSnapshots(sourceHome, dataDir, destination);
+      return await this.prepareSnapshots(sourceHome, dataDir, destination, preservePristine);
     } catch (error) {
       this.rejectPreparation(error);
     }
   }
 
-  private async prepareSnapshots(sourceHome: string, dataDir: string | undefined, destination: string): Promise<string[]> {
+  private async prepareSnapshots(sourceHome: string, dataDir: string | undefined, destination: string, preservePristine: boolean): Promise<string[]> {
     const directories = new Set<string>([path.resolve(sourceHome)]);
     const sqliteOverride = this.env.CODEX_SQLITE_HOME;
     if (sqliteOverride?.trim()) {
@@ -70,7 +70,7 @@ export class CodexStateCompatibility {
       await fs.writeFile(inputFile, input, { mode: 0o600, flag: "wx", signal: this.signal });
       const capacity = filesystemCapacity(destination);
       this.onOutput?.(`Preparing retained Codex state; ${capacity.availableBytes} destination bytes available (${capacity.quotaStatus}).\n`);
-      if (await this.run(["snapshot", inputFile, destination, String(capacity.availableBytes), String(capacity.availableInodes)]) !== true) throw new Error("Invalid Codex state snapshot completion.");
+      if (await this.run(["snapshot", inputFile, destination, String(capacity.availableBytes), String(capacity.availableInodes), String(preservePristine)]) !== true) throw new Error("Invalid Codex state snapshot completion.");
       const result: unknown = JSON.parse(await fs.readFile(resultFile, "utf8"));
       if (!Array.isArray(result) || result.some(value => typeof value !== "string" || path.dirname(value) !== destination)) throw new Error("Invalid Codex state snapshot result.");
       this.onOutput?.(`Prepared ${result.length} retained Codex schema snapshots.\n`);

@@ -11,6 +11,7 @@ import sys
 import time
 
 COPY_CHUNK_BYTES = 1024 * 1024
+DATABASE_BACKUP_TIMEOUT_SECONDS = 300
 
 
 class SnapshotPreparationError(ValueError):
@@ -121,14 +122,17 @@ def plan_snapshots(directories):
     return results
 
 
-def snapshot(directories, destination, available_bytes=None, available_inodes=None):
+def snapshot(directories, destination, available_bytes=None, available_inodes=None, preserve_pristine=False):
     plans = plan_snapshots(directories)
     required_bytes = 0
     largest_database = 0
+    largest_profile_bytes = 0
+    largest_profile_inodes = 0
     required_inodes = 5  # Input, result, progress, temporary progress, and SQLite journal.
     allowed = [(Path(directory) / name).resolve() for directory in directories for name in ["sessions", "archived_sessions"]]
     block_size = os.statvfs(destination).f_frsize
     for files in plans:
+        previous_bytes, previous_inodes = required_bytes, required_inodes
         required_inodes += 2  # Schema directory and retained-identity receipt.
         required_bytes += block_size * 2  # Schema directory and retained-identity receipt.
         for file in files:
@@ -148,8 +152,14 @@ def snapshot(directories, destination, available_bytes=None, available_inodes=No
                         if original.exists():
                             required_inodes += 1
                             required_bytes += ((original.stat().st_size + block_size - 1) // block_size) * block_size
+        largest_profile_bytes = max(largest_profile_bytes, required_bytes - previous_bytes)
+        largest_profile_inodes = max(largest_profile_inodes, required_inodes - previous_inodes)
     # Rewriting rollout paths can require a rollback journal for an entire database.
     required_bytes += largest_database
+    # First-selection recovery keeps all snapshots and one pristine profile at a time.
+    if preserve_pristine:
+        required_bytes += largest_profile_bytes
+        required_inodes += largest_profile_inodes
     check_disk_space(required_bytes, destination)
     if available_bytes is not None and required_bytes > available_bytes:
         raise SnapshotPreparationError("disk-space", required_bytes, available_bytes)
@@ -163,14 +173,24 @@ def snapshot(directories, destination, available_bytes=None, available_inodes=No
         retained = {"threads": {}, "transcripts": {}}
         for file in files:
             with closing(open_state(file)) as connection, closing(sqlite3.connect(target / file.name)) as copied:
-                page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+                deadline = time.monotonic() + DATABASE_BACKUP_TIMEOUT_SECONDS
 
                 def reserve_pages(status, remaining, total):
+                    if time.monotonic() >= deadline:
+                        raise SnapshotPreparationError("database-timeout")
                     check_disk_space(remaining * page_size, target)
                     report_progress(total_bytes + (total - remaining) * page_size)
 
-                check_disk_space(connection.execute("PRAGMA page_count").fetchone()[0] * page_size, target)
-                connection.backup(copied, pages=256, progress=reserve_pages, sleep=0.01)
+                # Pin the WAL view so unrelated writes cannot restart incremental backup.
+                connection.execute("BEGIN")
+                try:
+                    connection.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+                    page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+                    check_disk_space(connection.execute("PRAGMA page_count").fetchone()[0] * page_size, target)
+                    connection.backup(copied, pages=256, progress=reserve_pages, sleep=0.01)
+                finally:
+                    # Release the source read before the potentially much larger transcript copy.
+                    connection.rollback()
                 database_bytes = (target / file.name).stat().st_size
                 total_bytes += database_bytes
                 columns = {row[1] for row in copied.execute("PRAGMA table_info(threads)")}
@@ -262,7 +282,7 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "snapshot":
             PROGRESS_FILE = Path(sys.argv[3]) / "progress.json"
-            results = snapshot(read_directories(sys.argv[2]), sys.argv[3], int(sys.argv[4]), float(sys.argv[5]))
+            results = snapshot(read_directories(sys.argv[2]), sys.argv[3], int(sys.argv[4]), float(sys.argv[5]), sys.argv[6] == "true")
             result_file = Path(sys.argv[3]) / "snapshots.json"
             with open(result_file, "x") as stream:
                 json.dump(results, stream)
