@@ -2,6 +2,7 @@ const preparationReasons = {
   "database-identity": "A retained Codex conversation identity must be a string.",
   "database-file": "A retained Codex database must be an owned regular file.",
   "database-home": "A retained Codex database home must be an owned real directory.",
+  "database-timeout": "A retained Codex database snapshot exceeded its time limit. The source read transaction was released; inspect database health and storage performance before trying again.",
   "directory-list": "Codex snapshot directory list is invalid.",
   "transcript-path": "A retained conversation path is outside the shared session store.",
   "transcript-file": "A retained conversation must be an owned regular file.",

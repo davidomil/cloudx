@@ -67,6 +67,11 @@ beforeEach(() => {
         fs.writeSync(1, 'CLOUDX_CODEX_STATE_ERROR=' + JSON.stringify({ stage: 'snapshot', code: 'disk-space', observedBytes: 8589934593, limitBytes: 8589934592 }) + '\\n');
         process.exit(1);
       }
+      if (process.env.TEST_MODE === 'runtime-cancelled') {
+        fs.writeSync(1, 'Retained-state snapshot is progressing.\\n'.repeat(20_000));
+        fs.writeSync(1, 'CLOUDX_CODEX_RUNTIME_ERROR=' + JSON.stringify({ stage: 'snapshot-preparation', code: 'cancelled', message: 'SECRET-TOKEN' }) + '\\n');
+        process.exit(1);
+      }
     `;
     return spawn(command, [...args.slice(0, verifier), "-e", source, "--", ...args.slice(verifier + 1)], options);
   });
@@ -714,6 +719,15 @@ describe("shared Codex update", () => {
     const error = await updateCodexInstallation({ ...fixture, onOutput: text => { forwardedBytes += Buffer.byteLength(text); } }).catch(error => error);
     expect(forwardedBytes).toBeGreaterThan(512 * 1024);
     expect(error).toMatchObject({ code: "snapshot-preparation", usableVersion: "1.0.0", message: expect.stringContaining("8589934593 bytes; available disk space is 8589934592 bytes") });
+    expect(readCodexSelection(fixture.prefix)).toBeNull();
+    expect(fs.existsSync(path.join(fixture.prefix, ".cloudx-codex-update.lock"))).toBe(false);
+  });
+
+  it("reports an independently cancelled verifier after long progress without activating the candidate", async () => {
+    const fixture = installation({ mode: "runtime-cancelled" });
+    const error = await updateCodexInstallation(fixture).catch(error => error);
+    expect(error).toMatchObject({ code: "cancelled", usableVersion: "1.0.0", message: expect.stringContaining("cancelled at shared-state snapshot preparation") });
+    expect(error.message).not.toContain("SECRET-TOKEN");
     expect(readCodexSelection(fixture.prefix)).toBeNull();
     expect(fs.existsSync(path.join(fixture.prefix, ".cloudx-codex-update.lock"))).toBe(false);
   });
