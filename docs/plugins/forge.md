@@ -100,6 +100,31 @@ review or uncertain native launch outcomes must be reconciled first.
 A manual repair still requires publication, review and fresh passing CI
 before merge.
 
+## Answer a worker request
+
+A worker that needs a decision shows **Waiting for your answer**. Open
+**Requests** in the Forge panel, or use the persistent **Requests** button
+in the workbench. Read the question, requested action, affected issues and
+commit. Select **Read artifact** to inspect a committed proposal.
+
+Choose an answer or enter the requested information, then select **Answer
+and continue**. An approval applies to the displayed action and scope.
+**Decline** and **Request changes** do not approve that action. Closing the
+request panel leaves the question unanswered. Do not enter secrets in an
+answer; complete credential setup in the appropriate settings instead.
+
+CloudX saves the answer before delivery. Request history survives refresh
+and restart. A known delivery failure offers **Retry continuation** for the
+same saved decision. An uncertain delivery stays visible while CloudX checks
+its matching native receipt. A changed commit, attempt or owner requires a
+new request. **Pause** and **Stop** cancel pending requests.
+
+Waiting does not use the worker's active-work timeout or CI repair budget.
+It preserves the checkout, conversation and completed batch results. A human
+answer permits the specified next step; implementation, validation, review
+and publication requirements still apply. Hardware recovery decisions use
+the same Requests surface and retain their exact recovery scope.
+
 ## Batch related issues
 
 In **Issues**, select the checkboxes beside related issues, enter a

@@ -696,6 +696,7 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
         "starting",
         "running",
         "paused",
+        "waiting_for_answer",
         "awaiting_publication",
         "awaiting_review",
         "awaiting_merge",
@@ -755,6 +756,46 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     ))
       throw new Error("A saved merge attempt requires an issue worker with a published request and commit.");
     const parsed = structuredClone(worker) as unknown as ForgeWorker;
+    if (worker.humanWait !== undefined) {
+      const wait = object(worker.humanWait);
+      if (!Number.isSafeInteger(wait.remainingMs) || Number(wait.remainingMs) < 0 ||
+          Object.keys(wait).some(key => !["since", "remainingMs"].includes(key)) ||
+          worker.status !== "waiting_for_answer" || !worker.attemptId || !worker.completion || worker.pendingPublication !== undefined)
+        throw new Error("A human wait requires its current attempt, remaining active-work budget and no publication.");
+      parsed.humanWait = { since: isoTimestamp(wait.since, "human wait start"), remainingMs: Number(wait.remainingMs) };
+    }
+    if (worker.status === "waiting_for_answer" && worker.humanWait === undefined)
+      throw new Error("A worker waiting for an answer must retain its active-work budget.");
+    if (worker.humanContinuation !== undefined) {
+      const continuation = object(worker.humanContinuation);
+      const originAttemptId = nonblankText(continuation.originAttemptId, "human request origin attempt", 36);
+      const deliveryAttemptId = continuation.deliveryAttemptId === undefined ? undefined : nonblankText(continuation.deliveryAttemptId, "human answer delivery attempt", 36);
+      const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
+      if (!Array.isArray(continuation.answers) || !continuation.answers.length || continuation.answers.length > 100)
+        throw new Error("A human continuation must identify every accepted answer.");
+      const answers = continuation.answers.map(value => {
+        const answer = object(value);
+        if (Object.keys(answer).some(key => !["requestId", "submissionId"].includes(key)))
+          throw new Error("Invalid human continuation answer identity.");
+        return { requestId: nonblankText(answer.requestId, "continued human request", 256),
+          submissionId: nonblankText(answer.submissionId, "continued human answer", 256) };
+      });
+      if (new Set(answers.map(answer => answer.requestId)).size !== answers.length ||
+          !answers.some(answer => answer.requestId === continuation.requestId && answer.submissionId === continuation.submissionId))
+        throw new Error("The human continuation must include its primary answer exactly once.");
+      if (!uuid.test(originAttemptId) || deliveryAttemptId !== undefined && !uuid.test(deliveryAttemptId) ||
+          !["preparing", "launching", "delivered"].includes(String(continuation.state)) ||
+          (continuation.state === "preparing") !== (deliveryAttemptId === undefined) ||
+          Object.keys(continuation).some(key => !["requestId", "submissionId", "answers", "originAttemptId", "deliveryAttemptId", "state"].includes(key)))
+        throw new Error("A human answer continuation must retain its exact origin and delivery attempts.");
+      parsed.humanContinuation = {
+        requestId: nonblankText(continuation.requestId, "human request identity", 256),
+        submissionId: nonblankText(continuation.submissionId, "human answer submission", 256),
+        answers,
+        originAttemptId, ...(deliveryAttemptId ? { deliveryAttemptId } : {}),
+        state: continuation.state as NonNullable<ForgeWorker["humanContinuation"]>["state"],
+      };
+    }
     if (worker.resourceCleanupNotificationDigest !== undefined &&
         (typeof worker.resourceCleanupNotificationDigest !== "string" || !/^[a-f0-9]{64}$/u.test(worker.resourceCleanupNotificationDigest)))
       throw new Error("Invalid disposable cleanup notification digest.");
@@ -826,7 +867,7 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     if (worker.status === "draft" && (!parsed.batch || [
       "repositoryPath", "worktreePath", "branch", "tabId", "attemptId", "completion", "retainedWorkspace",
       "publicationState", "publicationFailure", "publicationRecovery", "pendingPublication", "changeNumber", "changeUrl", "headSha", "mergeAttempted",
-      "mergeConflict", "ciRepair", "ciRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery",
+      "mergeConflict", "ciRepair", "ciRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "humanWait", "humanContinuation",
     ].some(key => worker[key] !== undefined) || parsed.batch.results !== undefined))
       throw new Error("A draft batch cannot own execution or publication state.");
     if (worker.completion !== undefined) {

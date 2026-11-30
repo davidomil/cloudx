@@ -1,4 +1,5 @@
 import { constants, watch, type FSWatcher } from "node:fs";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -29,16 +30,33 @@ export interface NativeFeedbackObservation extends AgentFeedbackDelivery {
   boardId: string;
   assignmentGeneration: number;
   eventIds: string[];
+  humanRequestId?: string | number;
+  responseFingerprint?: string;
 }
 export interface NativeCooperationTurn {
   tabId: string; providerId: CooperationProvider; executionId: string; providerTurnId: string;
   boardId: string | null; assignmentGeneration: number; status: "running" | "completed" | "failed" | "interrupted";
   startedAt: string; completedAt?: string;
 }
+export interface NativeHumanRequestObservation {
+  tabId: string;
+  providerId: "codex" | "claude";
+  executionId: string;
+  requestId: string | number;
+  method: string;
+  requestedAt?: string;
+  requiresSecureInput?: boolean;
+  params: Record<string, unknown>;
+  threadId?: string;
+  turnId?: string;
+  resolution: "pending" | "answered" | "cleared" | "cancelled" | "denied";
+  response?: Record<string, unknown>;
+}
 interface NativeControlLocator {
   version: 1; providerId: CooperationProvider; tabId: string; executionId: string;
   socketPath: string; status: "ready" | "closed"; boundaryEpoch?: number; deliveries: NativeFeedbackObservation[];
   currentTurn?: NativeCooperationTurn;
+  humanRequests?: NativeHumanRequestObservation[];
 }
 interface NativeObservation {
   watcher: FSWatcher;
@@ -54,6 +72,8 @@ export class NativeAgentFeedbackPort {
   private readonly boundaryListeners = new Set<(tabId: string) => void>();
   private readonly turnListeners = new Set<(turn: NativeCooperationTurn) => void>();
   private readonly turns = new Map<string, string>();
+  private readonly requestListeners = new Set<(request: NativeHumanRequestObservation) => void>();
+  private readonly humanRequests = new Map<string, string>();
   private closed = false;
 
   constructor(private readonly options: { contexts: AgentCooperationContext }) {}
@@ -71,6 +91,42 @@ export class NativeAgentFeedbackPort {
   onTurn(listener: (turn: NativeCooperationTurn) => void): () => void {
     this.turnListeners.add(listener);
     return () => this.turnListeners.delete(listener);
+  }
+
+  onHumanRequest(listener: (request: NativeHumanRequestObservation) => void): () => void {
+    this.requestListeners.add(listener);
+    return () => this.requestListeners.delete(listener);
+  }
+
+  async refresh(tabId?: string): Promise<void> {
+    if (tabId) await this.observe(tabId);
+    await Promise.all([...this.watchers].filter(([id]) => !tabId || tabId === id).map(([id, observation]) => this.enqueueObservation(id, observation)));
+  }
+
+  async answerHumanRequest(input: { tabId: string; executionId: string; requestId: string | number; submissionId: string; response: Record<string, unknown> }): Promise<AgentFeedbackDelivery> {
+    const receipt = await this.humanAnswerReceipt(input);
+    if (receipt) return receipt;
+    let locator: NativeControlLocator;
+    try { locator = await this.readCurrentLocator(input.tabId); }
+    catch { return { state: "queued", reason: "ownerContinuationRequired" }; }
+    if (locator.status !== "ready" || locator.executionId !== input.executionId) return { state: "queued", reason: "ownerContinuationRequired" };
+    const context = await this.options.contexts.prepare(input.tabId);
+    if (context.executionId !== input.executionId) return { state: "unavailable", reason: "The owning native execution changed." };
+    return requestNativeControl(locator.socketPath, { recipientTabId: input.tabId, executionId: input.executionId,
+      boardId: context.boardId, assignmentGeneration: context.assignmentGeneration, capability: context.capability,
+      eventIds: [`human:${input.submissionId}`], text: "Scoped CloudX human answer",
+      humanRequest: { requestId: input.requestId, response: input.response } });
+  }
+
+  async humanAnswerReceipt(input: { tabId: string; executionId: string; requestId: string | number; submissionId: string; response: Record<string, unknown> }): Promise<AgentFeedbackDelivery | undefined> {
+    let locator: NativeControlLocator;
+    try { locator = await this.readCurrentLocator(input.tabId); } catch { return undefined; }
+    if (locator.executionId !== input.executionId) return undefined;
+    const receipt = locator.deliveries.find(entry => entry.eventIds?.includes(`human:${input.submissionId}`));
+    if (!receipt) return undefined;
+    if (receipt.humanRequestId !== input.requestId || receipt.responseFingerprint !== createHash("sha256").update(JSON.stringify(input.response)).digest("hex"))
+      return { state: "unknown", reason: "The native answer receipt does not match this request and answer." };
+    return receipt.state === "nativeAccepted" ? receipt : { state: "unknown", reason: receipt.reason ?? "The native answer has no matching acceptance receipt yet." };
   }
 
   async deliver(envelope: AgentFeedbackEnvelope): Promise<AgentFeedbackDelivery> {
@@ -113,6 +169,7 @@ export class NativeAgentFeedbackPort {
     this.watchers.delete(tabId);
     this.boundaries.delete(tabId);
     this.turns.delete(tabId);
+    for (const key of this.humanRequests.keys()) if (key.startsWith(`[${JSON.stringify(tabId)},`)) this.humanRequests.delete(key);
     for (const key of this.observed.keys()) if (key.startsWith(`[${JSON.stringify(tabId)},`)) this.observed.delete(key);
   }
 
@@ -124,6 +181,8 @@ export class NativeAgentFeedbackPort {
     this.boundaryListeners.clear();
     this.turnListeners.clear();
     this.turns.clear();
+    this.requestListeners.clear();
+    this.humanRequests.clear();
     this.observed.clear();
     this.boundaries.clear();
   }
@@ -151,6 +210,15 @@ export class NativeAgentFeedbackPort {
     catch { return; }
     if (this.watchers.get(tabId) !== observation) return;
     if (locator.version !== 1 || locator.tabId !== tabId || !Array.isArray(locator.deliveries)) return;
+    for (const request of locator.humanRequests ?? []) {
+      if (!["codex", "claude"].includes(locator.providerId) || !["pending", "answered", "cleared", "cancelled", "denied"].includes(request.resolution) ||
+        !["string", "number"].includes(typeof request.requestId) || typeof request.method !== "string" || !request.params || typeof request.params !== "object" || request.requestedAt !== undefined && (typeof request.requestedAt !== "string" || !Number.isFinite(Date.parse(request.requestedAt)))) continue;
+      const identity = JSON.stringify([tabId, locator.executionId, request.requestId]);
+      const fingerprint = JSON.stringify(request);
+      if (this.humanRequests.get(identity) === fingerprint) continue;
+      this.humanRequests.set(identity, fingerprint);
+      for (const listener of this.requestListeners) listener({ ...request, tabId, providerId: locator.providerId, executionId: locator.executionId });
+    }
     const boundary = JSON.stringify([locator.providerId, locator.executionId, locator.boundaryEpoch ?? 0]);
     if (this.boundaries.get(tabId) !== boundary && locator.status === "ready") {
       this.boundaries.set(tabId, boundary);

@@ -1,0 +1,64 @@
+/** One scoped human decision, owned by a workflow rather than a terminal modal. */
+export interface HumanRequestOwner { kind: "forge" | "hardware"; id: string; label: string }
+export interface HumanRequestScope {
+  key: string;
+  tabId?: string;
+  executionId?: string;
+  attemptId?: string;
+  issueNumbers: number[];
+  headSha?: string;
+  action: string;
+  artifact?: { path: string; revision?: string };
+}
+export interface HumanRequestQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options?: { label: string; description?: string }[];
+  allowFreeform?: boolean;
+}
+export interface HumanRequestDelivery {
+  state: "pending" | "delivering" | "delivered" | "unknown" | "unavailable";
+  reason?: string;
+  continuationId?: string;
+}
+export interface HumanRequestAnswerInput {
+  revision: number;
+  scopeKey: string;
+  submissionId: string;
+  answers: Record<string, string>;
+  decision?: "approve" | "decline" | "request_changes";
+}
+export interface HumanRequest {
+  id: string;
+  revision: number;
+  owner: HumanRequestOwner;
+  scope: HumanRequestScope;
+  kind: "question" | "approval" | "setup" | "review";
+  title: string;
+  question: string;
+  reason: string;
+  questions: HumanRequestQuestion[];
+  status: "waiting" | "answered" | "cancelled" | "superseded";
+  createdAt: string;
+  updatedAt: string;
+  answer?: HumanRequestAnswerInput & { answeredAt: string; provenance: "cloudx" | "native" };
+  delivery: HumanRequestDelivery;
+  native?: {
+    providerId: "codex" | "claude";
+    requestId: string | number;
+    method: string;
+    params?: Record<string, unknown>;
+    requiresSecureInput?: boolean;
+    response?: Record<string, unknown>;
+    threadId?: string;
+    turnId?: string;
+    resolution: "pending" | "answered" | "cleared" | "cancelled" | "denied";
+  };
+  transitions: { at: string; action: string; attemptId?: string; executionId?: string; reason?: string }[];
+}
+export type HumanRequestCreate = Pick<HumanRequest, "owner" | "scope" | "kind" | "title" | "question" | "reason"> & {
+  id?: string;
+  questions?: HumanRequestQuestion[];
+  native?: HumanRequest["native"];
+};

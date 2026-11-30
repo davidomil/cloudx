@@ -63,6 +63,7 @@ export type ForgeWorkerStatus =
   | "starting"
   | "running"
   | "paused"
+  | "waiting_for_answer"
   | "awaiting_publication"
   | "awaiting_review"
   | "awaiting_merge"
@@ -273,6 +274,15 @@ export interface ForgeWorker {
     reason?: string;
     candidate?: { headSha: string; targetHeadSha: string; prepared?: true; reviewId?: string; checksUrl?: string };
     outcome?: "uncertain" | "merged";
+  };
+  humanWait?: { since: string; remainingMs: number };
+  humanContinuation?: {
+    requestId: string;
+    submissionId: string;
+    originAttemptId: string;
+    answers: Array<{ requestId: string; submissionId: string }>;
+    deliveryAttemptId?: string;
+    state: "preparing" | "launching" | "delivered";
   };
   pendingContinuation?: { message: string; previousError?: string; deliveryAttemptId?: string; ciRepair?: true };
   recoveryContext?: {

@@ -1,5 +1,10 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import type { ForgeWorker, ForgeWorkerHistory } from "@cloudx/shared";
+import type {
+  ForgeWorker,
+  ForgeWorkerHistory,
+  HumanRequest,
+  HumanRequestAnswerInput,
+} from "@cloudx/shared";
 import react from "@vitejs/plugin-react";
 import { createServer as createHttpServer, type Server } from "node:http";
 import path from "node:path";
@@ -1908,4 +1913,449 @@ test("Codex recovery keeps workspace scope independent from exec inclusion", asy
     action: "resume-conversation",
     sessionId: "selected-conversation",
   });
+});
+
+async function durableRequest(page: Page, hardware = false) {
+  let request: HumanRequest = {
+    id: "decision-304",
+    revision: 4,
+    owner: {
+      kind: hardware ? "hardware" : "forge",
+      id: "improvements",
+      label: hardware ? "Recovery for Node A" : "Improvements",
+    },
+    kind: hardware ? "setup" : "approval",
+    title: hardware
+      ? "Node recovery needs setup"
+      : "Approve the #304 architecture cutover",
+    question: hardware
+      ? "Which recovery action should continue?"
+      : "Approve the specified architecture cutover or revise the ADR?",
+    reason: "The next action needs an explicit scoped decision.",
+    questions: hardware
+      ? [
+          {
+            id: "recovery",
+            header: "Recovery",
+            question: "Select the action for the managed node.",
+            options: [
+              {
+                label: "Inspect without reboot",
+                description: "Read the managed-node recovery notes first.",
+              },
+              { label: "Keep waiting" },
+            ],
+            allowFreeform: true,
+          },
+        ]
+      : [],
+    scope: {
+      key: "scope-for-proposed-adr",
+      issueNumbers: hardware ? [] : [303, 304],
+      action: hardware
+        ? "Inspect the reserved node without reboot"
+        : "Replace the persistence architecture described in ADR 304",
+      headSha: "a".repeat(40),
+      artifact: hardware
+        ? undefined
+        : { path: "docs/adr/304.md", revision: "a".repeat(40) },
+      attemptId: "original-attempt",
+      executionId: "owning-execution",
+    },
+    status: "waiting",
+    delivery: { state: "pending" },
+    createdAt: "2026-11-27T21:00:00Z",
+    updatedAt: "2026-11-27T21:00:00Z",
+    transitions: [{ at: "2026-11-27T21:00:00Z", action: "created" }],
+  };
+  const submissions: HumanRequestAnswerInput[] = [];
+  const continuations: Pick<
+    HumanRequestAnswerInput,
+    "revision" | "scopeKey"
+  >[] = [];
+  const repository = {
+    provider: "github" as const,
+    apiUrl: "https://api.github.com",
+    projectPath: "cloudx/example",
+  };
+  await page.route("**/api/requests", (route) =>
+    route.fulfill({ json: { requests: [request] } }),
+  );
+  await page.route("**/api/requests/decision-304/artifact", (route) =>
+    route.fulfill({
+      json: {
+        content:
+          "# ADR 304\nReplace the persisted architecture after explicit approval.\nThe updater fix for #303 is already committed.",
+      },
+    }),
+  );
+  await page.route("**/api/requests/decision-304/answer", async (route) => {
+    const answer = route.request().postDataJSON() as HumanRequestAnswerInput;
+    submissions.push(answer);
+    if (
+      answer.scopeKey !== request.scope.key ||
+      answer.revision !== request.revision ||
+      request.answer
+    )
+      return route.fulfill({
+        status: 409,
+        json: { message: "The scoped decision is no longer current." },
+      });
+    request = {
+      ...request,
+      status: "answered",
+      answer: {
+        ...answer,
+        answeredAt: "2026-11-27T22:00:00Z",
+        provenance: "cloudx",
+      },
+      delivery: {
+        state: "pending",
+        reason: "The answer is saved. Waiting for its owning execution.",
+      },
+      transitions: [
+        ...request.transitions,
+        { at: "2026-11-27T22:00:00Z", action: "answered" },
+      ],
+    };
+    return route.fulfill({ json: { request } });
+  });
+  await page.route("**/api/requests/decision-304/continue", async (route) => {
+    const scope = route.request().postDataJSON() as Pick<
+      HumanRequestAnswerInput,
+      "revision" | "scopeKey"
+    >;
+    continuations.push(scope);
+    if (
+      scope.revision !== request.revision ||
+      scope.scopeKey !== request.scope.key ||
+      request.status !== "answered" ||
+      request.delivery.state !== "unavailable"
+    )
+      return route.fulfill({
+        status: 409,
+        json: {
+          message: "The request is not ready for explicit continuation.",
+        },
+      });
+    request = {
+      ...request,
+      delivery: {
+        state: "delivered",
+        continuationId: "recovered-continuation",
+      },
+      transitions: [
+        ...request.transitions,
+        {
+          at: "2026-11-27T22:02:00Z",
+          action: "delivered",
+          reason: "Continuation recovered with the original recorded decision.",
+        },
+      ],
+    };
+    return route.fulfill({ json: { request } });
+  });
+  await page.route("**/fixture-hooks/**", (route) => {
+    const hook = new URL(route.request().url()).pathname.split("/").pop();
+    if (hook === "forge.dashboard")
+      return route.fulfill({
+        json: {
+          configured: true,
+          repository,
+          workers: [
+            {
+              id: "improvements",
+              repository,
+              repositoryPath: "/fixture/repository",
+              baseBranch: "main",
+              templateId: "worker",
+              kind: "issue",
+              number: 303,
+              title: "Improvements",
+              status:
+                request.delivery.state === "delivered"
+                  ? "running"
+                  : "waiting_for_answer",
+              headSha: request.scope.headSha,
+              autoPost: false,
+              startedAt: request.createdAt,
+              updatedAt: request.updatedAt,
+              batch: {
+                issues: [303, 304].map((number) => ({
+                  number,
+                  title:
+                    number === 303 ? "Updater fix" : "Architecture cutover",
+                  state: "open",
+                  url: `https://example.test/issues/${number}`,
+                  labels: [],
+                  author: "developer",
+                  updatedAt: request.updatedAt,
+                })),
+                results: [
+                  {
+                    number: 303,
+                    status: "completed",
+                    changes: "Updater fix committed.",
+                    validation: "Updater regression passes.",
+                  },
+                  {
+                    number: 304,
+                    status: "unfinished",
+                    changes: "ADR proposed.",
+                    validation: "Implementation pending.",
+                    blocker: "The ADR requires a decision.",
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      });
+    if (hook === "forge.issues.list")
+      return route.fulfill({ json: { items: [] } });
+    return route.fulfill({
+      status: 400,
+      json: { message: `Unexpected hook: ${hook}` },
+    });
+  });
+  return {
+    submissions,
+    continuations,
+    unavailable() {
+      request = {
+        ...request,
+        revision: request.revision + 1,
+        delivery: {
+          state: "unavailable",
+          reason:
+            "Correct the missing setup before retrying this continuation.",
+        },
+      };
+    },
+    deliver() {
+      request = {
+        ...request,
+        delivery: {
+          state: "delivered",
+          continuationId: "matching-continuation",
+        },
+        transitions: [
+          ...request.transitions,
+          {
+            at: "2026-11-27T22:01:00Z",
+            action: "delivered",
+            reason: "The matching native receipt acknowledges the answer.",
+          },
+        ],
+      };
+    },
+  };
+}
+
+test("durable Forge approval shows the ADR and saved answer across refresh without a terminal", async ({
+  page,
+}, testInfo) => {
+  const state = await durableRequest(page);
+  await page.goto(baseUrl);
+  await expect(
+    page.getByRole("status").filter({ hasText: "Waiting for your answer" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Workers (1)", exact: true }).click();
+  await expect(
+    page.getByText("Last report: completed", { exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Last report: unfinished", { exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Continue with message", exact: true }),
+  ).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "View requests", exact: true })
+    .click();
+  const requests = page.getByRole("region", {
+    name: "Human requests",
+    exact: true,
+  });
+  await expect(requests).toContainText("#303, #304");
+  await expect(requests).toContainText(
+    "Replace the persistence architecture described in ADR 304",
+  );
+  await page
+    .getByRole("button", { name: "Read artifact", exact: true })
+    .click();
+  await expect(
+    page.getByLabel("Requested artifact", { exact: true }),
+  ).toContainText("The updater fix for #303 is already committed.");
+  await expect(page.locator(".forge-worker-overlay")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Answer and continue", exact: true }),
+  ).toBeDisabled();
+  await page
+    .getByLabel("Decision", { exact: true })
+    .selectOption("request_changes");
+  await page.screenshot({
+    path: path.join(
+      repoRoot,
+      "test-results/issue-305/screenshots",
+      `${testInfo.project.name}-scoped-approval.png`,
+    ),
+  });
+  await page
+    .getByRole("button", { name: "Answer and continue", exact: true })
+    .click();
+  await expect(requests).toContainText("Answer saved · Pending delivery");
+  expect(state.submissions).toEqual([
+    expect.objectContaining({
+      decision: "request_changes",
+      revision: 4,
+      scopeKey: "scope-for-proposed-adr",
+      answers: {},
+    }),
+  ]);
+  await page.reload();
+  await page
+    .getByRole("button", { name: "View requests", exact: true })
+    .click();
+  await expect(requests).toContainText("Recorded answer");
+  await expect(requests).toContainText("Request changes");
+  await expect(
+    requests.getByRole("button", { name: "Answer and continue", exact: true }),
+  ).toHaveCount(0);
+  state.deliver();
+  await page
+    .getByRole("button", { name: "Refresh requests", exact: true })
+    .click();
+  await expect(requests).toContainText("Answer delivered");
+  await requests.getByText("Request history", { exact: true }).click();
+  await expect(requests).toContainText(
+    "The matching native receipt acknowledges the answer.",
+  );
+  expect(state.submissions).toHaveLength(1);
+});
+
+test("durable unavailable continuation retries the saved decision after setup is corrected", async ({
+  page,
+}, testInfo) => {
+  const state = await durableRequest(page);
+  await page.goto(baseUrl);
+  await page
+    .getByRole("button", { name: "View requests", exact: true })
+    .click();
+  await page.getByLabel("Decision", { exact: true }).selectOption("decline");
+  await page
+    .getByRole("button", { name: "Answer and continue", exact: true })
+    .click();
+  const requests = page.getByRole("region", {
+    name: "Human requests",
+    exact: true,
+  });
+  await expect(requests).toContainText("Answer saved · Pending delivery");
+  state.unavailable();
+  await page
+    .getByRole("button", { name: "Refresh requests", exact: true })
+    .click();
+  await expect(requests).toContainText(
+    "Answer saved · Continuation unavailable",
+  );
+  await expect(requests).toContainText(
+    "Correct the missing setup before retrying this continuation.",
+  );
+  await expect(requests).toContainText("Decline");
+  await expect(
+    requests.getByRole("button", { name: "Answer and continue", exact: true }),
+  ).toHaveCount(0);
+  expect(state.continuations).toHaveLength(0);
+  await page
+    .getByRole("button", { name: "Retry continuation", exact: true })
+    .click();
+  await expect(requests).toContainText("Answer delivered");
+  expect(state.continuations).toEqual([
+    { revision: 5, scopeKey: "scope-for-proposed-adr" },
+  ]);
+  expect(state.submissions).toHaveLength(1);
+  await page.reload();
+  await page.getByRole("button", { name: "Requests", exact: true }).click();
+  await expect(requests).toContainText("Recorded answer");
+  await expect(
+    requests.getByRole("button", { name: "Retry continuation", exact: true }),
+  ).toHaveCount(0);
+  await requests.getByText("Request history", { exact: true }).click();
+  await expect(requests).toContainText(
+    "Continuation recovered with the original recorded decision.",
+  );
+  await page.screenshot({
+    path: path.join(
+      repoRoot,
+      "test-results/issue-305/screenshots",
+      `${testInfo.project.name}-continuation-recovery.png`,
+    ),
+  });
+});
+
+test("durable attention stays visible outside Forge and dismissal does not answer", async ({
+  page,
+}, testInfo) => {
+  const state = await durableRequest(page, true);
+  await page.goto(`${baseUrl}?requests-attention`);
+  await page
+    .getByRole("button", { name: "Requests (1 need attention)", exact: true })
+    .click();
+  for (const name of [
+    "Requests (1 need attention)",
+    "Close requests",
+    "Refresh requests",
+  ]) {
+    const bounds = await page
+      .getByRole("button", { name, exact: true })
+      .boundingBox();
+    expect(bounds!.height).toBeGreaterThanOrEqual(44);
+  }
+  await expect(
+    page.getByRole("dialog", { name: "Your attention", exact: true }),
+  ).toContainText("Hardware · Recovery for Node A");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", {
+      name: "Requests (1 need attention)",
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(state.submissions).toHaveLength(0);
+  await page.reload();
+  await page
+    .getByRole("button", { name: "Requests (1 need attention)", exact: true })
+    .click();
+  await page
+    .getByLabel("Choice for Recovery", { exact: true })
+    .selectOption("Inspect without reboot");
+  await expect(page.getByRole("dialog")).toContainText(
+    "Read the managed-node recovery notes first.",
+  );
+  await expect(page.getByRole("dialog")).toBeInViewport();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: path.join(
+      repoRoot,
+      "test-results/issue-305/screenshots",
+      `${testInfo.project.name}-persistent-attention.png`,
+    ),
+  });
+  await page
+    .getByRole("button", { name: "Answer and continue", exact: true })
+    .click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Answer saved · Pending delivery",
+  );
+  expect(state.submissions[0].answers).toEqual({
+    recovery: "Inspect without reboot",
+  });
+  await expect(
+    page.locator(".forge-worker-overlay, .terminal-panel"),
+  ).toHaveCount(0);
 });

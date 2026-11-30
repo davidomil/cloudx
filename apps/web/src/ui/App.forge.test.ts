@@ -3,7 +3,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CloudxConfigResponse, ForgeRepository, PluginDescriptor, WorkspaceTab } from "@cloudx/shared";
+import type { CloudxConfigResponse, ForgeRepository, HumanRequest, PluginDescriptor, WorkspaceTab } from "@cloudx/shared";
 import { App } from "./App.js";
 
 const roots: Root[] = [];
@@ -42,7 +42,7 @@ function deferred<T>() {
 }
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-async function fixture(updateBlocked = false, splitWindow = false, capacityRecovery = false) {
+async function fixture(updateBlocked = false, splitWindow = false, capacityRecovery = false, humanRequest?: HumanRequest) {
   let current = repository;
   let saving = false;
   let submitted: CloudxConfigResponse["values"] | undefined;
@@ -91,6 +91,7 @@ async function fixture(updateBlocked = false, splitWindow = false, capacityRecov
       "/api/automation/catalog": { nodes: [] },
       "/api/automation/groups": { groups: [] },
       "/api/notifications": { notifications: [] },
+      "/api/requests": { requests: humanRequest ? [humanRequest] : [] },
       "/api/health": { ok: true },
       "/api/forge/connections": { repository: current, roles: [{ role: "worker", state: "connected" }, { role: "reviewer", state: "connected" }] },
     };
@@ -130,6 +131,21 @@ async function changeSetting(container: Element, label: string, value: string) {
 }
 
 describe("Forge repository settings in App", () => {
+  it("keeps human requests in the topbar independently from the active Forge view", async () => {
+    const request: HumanRequest = { id: "hardware-recovery", revision: 1, owner: { kind: "hardware", id: "claim", label: "Node recovery" }, kind: "approval", title: "Approve node recovery", question: "May the managed node be restarted?", reason: "Recovery requires an explicit decision.", scope: { key: "node-scope", issueNumbers: [], action: "Restart Node A" }, questions: [], status: "waiting", delivery: { state: "pending" }, createdAt: "2026-11-27", updatedAt: "2026-11-27", transitions: [] };
+    const f = await fixture(false, false, false, request);
+    const attention = f.container.querySelector<HTMLButtonElement>('.topbar [aria-label="Requests (1 need attention)"]')!;
+    expect(attention).not.toBeNull();
+    expect(f.container.querySelector(".forge-panel")!.textContent).not.toContain("Approve node recovery");
+    const showModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value(this: HTMLDialogElement) { this.open = true; } });
+    await act(async () => attention.click());
+    expect(f.container.querySelector(".human-requests-dialog")!.textContent).toContain("Hardware · Node recovery");
+    expect(f.container.querySelector(".forge-worker-overlay")).toBeNull();
+    if (showModal) Object.defineProperty(HTMLDialogElement.prototype, "showModal", showModal);
+    else Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+  });
+
   it("shows read-only evidence without manual workspace menus in Forge, Settings or Updates", async () => {
     const testFixture = await fixture();
     await click(testFixture.container.querySelector(".forge-panel")!, "Evidence");

@@ -2,12 +2,23 @@ import { createRoot } from "react-dom/client";
 import { WorkspaceRecoveryPanel } from "../../../apps/web/src/ui/WorkspaceRecoveryPanel.js";
 
 import { ForgePanel } from "../../../apps/web/src/ui/ForgePanel.js";
+import { HumanRequestAttention } from "../../../apps/web/src/ui/HumanRequests.js";
 import { fetchJson } from "../../../apps/web/src/api.js";
 import "@xterm/xterm/css/xterm.css";
 import "../../../apps/web/src/styles.css";
 
 createRoot(document.getElementById("root")!).render(
-  new URLSearchParams(window.location.search).has("codex-recovery") ? (
+  new URLSearchParams(window.location.search).has("requests-attention") ? (
+    <>
+      <header className="topbar">
+        <div className="brand">Other workspace</div>
+        <div className="topbar-actions">
+          <HumanRequestAttention />
+        </div>
+      </header>
+      <main>Work continues here while a request waits for your answer.</main>
+    </>
+  ) : new URLSearchParams(window.location.search).has("codex-recovery") ? (
     <WorkspaceRecoveryPanel
       tab={{
         id: "codex-recovery",

@@ -3,7 +3,7 @@
 import { act, createElement, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ForgeChangeRequest, ForgeDashboard, ForgeIssueDetail, ForgeRepository, ForgeWorker, WorkspaceTab } from "@cloudx/shared";
+import type { ForgeChangeRequest, ForgeDashboard, ForgeIssueDetail, ForgeRepository, ForgeWorker, HumanRequest, WorkspaceTab } from "@cloudx/shared";
 import { MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH } from "@cloudx/shared";
 import { ForgePanel } from "./ForgePanel.js";
 
@@ -41,6 +41,7 @@ afterEach(async () => {
     else Reflect.deleteProperty(HTMLDialogElement.prototype, method);
   });
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   document.body.replaceChildren();
 });
 
@@ -184,6 +185,29 @@ function deferred<T>() {
 }
 
 describe("ForgePanel", () => {
+  it("shows scoped questions in the overview without a terminal and preserves truthful batch results", async () => {
+    const request: HumanRequest = {
+      id: "approval-304", revision: 1, owner: { kind: "forge", id: worker.id, label: "Improvements" }, kind: "approval", title: "Approve #304 cutover", question: "Approve the specified cutover?", reason: "A breaking change requires a decision.", questions: [],
+      scope: { key: "scope", issueNumbers: [304], headSha: "a".repeat(40), action: "Perform the ADR cutover", artifact: { path: "docs/304.md" } },
+      status: "waiting", delivery: { state: "pending" }, transitions: [], createdAt: "2026-11-27", updatedAt: "2026-11-27",
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ requests: [request, { ...request, id: "other", owner: { ...request.owner, id: "other-worker" } }] }))));
+    const waiting: ForgeWorker = { ...worker, status: "waiting_for_answer", batch: { issues: [{ ...issue, number: 303, state: "open" }, { ...issue, number: 304, state: "open" }], results: [{ number: 303, status: "completed", changes: "Updater fix committed.", validation: "Updater regression passes." }, { number: 304, status: "unfinished", changes: "ADR proposed.", validation: "Implementation pending.", blocker: "The ADR needs approval." }] } };
+    const panel = await renderPanel(fixture({ workers: [waiting] }));
+    expect(panel.querySelector(".forge-request-notice")!.textContent).toContain("Waiting for your answer · 1 request");
+    await click(panel, "View requests");
+    expect(panel.textContent).toContain("Approve #304 cutover");
+    expect(panel.querySelectorAll(".human-request")).toHaveLength(1);
+    expect(panel.querySelector(".forge-worker-overlay")).toBeNull();
+    await click(panel, "Workers (1)");
+    const card = panel.querySelector(".forge-worker")!;
+    expect(card.textContent).toContain("Waiting for your answer");
+    expect(card.textContent).toContain("Last report: completed");
+    expect(card.textContent).toContain("Last report: unfinished");
+    expect([...card.querySelectorAll("button")].some(item => item.textContent?.includes("Continue with message"))).toBe(false);
+    expect(button(card, "Stop").disabled).toBe(false);
+  });
+
   it("opens the exact worker tab requested by a Hardware owner link", async () => {
     const second = { ...worker, id: "work-2", tabId: "other-worker", title: "Different worker" };
     const panel = await renderPanel(fixture({ workers: [second, worker] }), { workerTabs: [workerTab], ownerRequest: { tabId: workerTab.id, requestId: "hardware-request-1" } });

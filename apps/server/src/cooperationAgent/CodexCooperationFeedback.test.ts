@@ -54,3 +54,14 @@ it("does not create a second owned worker turn and reports lost native acknowled
   f.feedback.close();
   expect(await steering).toMatchObject({ state: "unknown" });
 });
+
+it("releases a cleared native modal without treating it as an answer", async () => {
+  const f = fixture(true);
+  f.feedback.fromServer({ method: "turn/started", params: { threadId: "thread-1", turn: { id: "working-turn" } } });
+  f.feedback.fromServer({ id: "cleared-question", method: "item/tool/requestUserInput", params: {} });
+  f.feedback.fromServer({ method: "serverRequest/resolved", params: { threadId: "thread-1", requestId: "cleared-question" } });
+  const delivered = f.feedback.deliver({ ...envelope, immediate: true });
+  expect(f.sent[0]).toMatchObject({ method: "turn/steer", params: { expectedTurnId: "working-turn" } });
+  f.feedback.fromServer({ id: f.sent[0].id, result: { turnId: "working-turn" } });
+  expect(await delivered).toMatchObject({ state: "nativeAccepted" });
+});
