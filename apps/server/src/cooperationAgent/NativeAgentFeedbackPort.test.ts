@@ -158,3 +158,41 @@ it("does not revive observations when a pending read finishes after close", asyn
   await f.native.observe("tab-1");
   expect(afterClose).not.toHaveBeenCalled();
 });
+
+it("treats an unprepared retained tab as an absent channel without creating its context", async () => {
+  const f = await fixture();
+  const prepare = vi.spyOn(f.contexts, "prepare");
+  await expect(f.native.refresh("missing-worker-tab")).resolves.toBeUndefined();
+  await expect(f.native.observe("missing-worker-tab")).resolves.toBeUndefined();
+  expect(prepare).not.toHaveBeenCalled();
+  for (const suffix of ["", ".native", ".assets"])
+    await expect(fs.stat(`${f.contexts.contextPath("missing-worker-tab")}${suffix}`)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(f.turns).not.toHaveBeenCalled();
+});
+
+it("observes a channel prepared after an earlier refresh found no directory", async () => {
+  const f = await fixture();
+  await f.contexts.revoke("tab-1");
+  await expect(f.native.refresh("tab-1")).resolves.toBeUndefined();
+  await f.contexts.prepare("tab-1");
+  const requests = vi.fn();
+  f.native.onHumanRequest(requests);
+  await fs.writeFile(await f.contexts.nativeReceiptPath("tab-1"), JSON.stringify({ version: 1,
+    providerId: "codex", tabId: "tab-1", executionId: "execution-1", status: "ready", socketPath: "/tmp/not-used.sock", deliveries: [],
+    humanRequests: [{ requestId: 1, method: "item/tool/requestUserInput", resolution: "pending", params: { questions: [{ id: "scope", question: "Which scope?" }] } }] }));
+  const before = vi.mocked(watch).mock.calls.length;
+  await Promise.all([f.native.observe("tab-1"), f.native.observe("tab-1")]);
+  await f.native.refresh("tab-1");
+  expect(vi.mocked(watch)).toHaveBeenCalledTimes(before + 1);
+  expect(requests).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tabId: "tab-1", executionId: "execution-1", requestId: 1, resolution: "pending" }));
+});
+
+it.each(["EACCES", "ENOTDIR"])("preserves %s watch failures without caching an observation", async code => {
+  const f = await fixture();
+  const error = Object.assign(new Error("Native receipt watch unavailable"), { code });
+  vi.mocked(watch).mockImplementationOnce(() => { throw error; });
+  await expect(f.native.refresh("tab-1")).rejects.toBe(error);
+  const before = vi.mocked(watch).mock.calls.length;
+  await f.native.refresh("tab-1");
+  expect(vi.mocked(watch)).toHaveBeenCalledTimes(before + 1);
+});

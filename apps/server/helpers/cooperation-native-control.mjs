@@ -8,9 +8,11 @@ const MAX_REQUEST_BYTES = 128 * 1024;
 
 /** A private control endpoint owned by the already-running native provider. */
 export class CooperationNativeControl {
-  constructor(binding, deliver) {
+  constructor(binding, deliver, answerHumanRequest) {
     this.binding = binding;
     this.deliver = deliver;
+    this.answerHumanRequest = answerHumanRequest;
+    this.humanRequests = new Map();
     this.deliveries = new Map();
     this.connections = new Set();
     this.publication = Promise.resolve();
@@ -68,6 +70,11 @@ export class CooperationNativeControl {
     return this.publish();
   }
 
+  humanRequest(value) {
+    this.humanRequests.set(value.requestId, value);
+    return this.publish();
+  }
+
   turn(value) {
     this.turnObservations = this.turnObservations.catch(() => undefined).then(async () => {
       const context = await readPrivateJson(this.binding.contextPath, 16384).catch(error => {
@@ -106,7 +113,7 @@ export class CooperationNativeControl {
           version: 1, providerId: this.binding.providerId, tabId: this.binding.tabId,
           executionId: this.binding.executionId, socketPath: this.socketPath,
           status: this.closed ? "closed" : "ready", boundaryEpoch: this.boundaryEpoch, currentTurn: this.currentTurn,
-          deliveries: [...this.deliveries.values()]
+          deliveries: [...this.deliveries.values()], humanRequests: [...this.humanRequests.values()]
         });
       } catch (error) {
         if (await this.ownsCurrentContext()) throw error;
@@ -150,11 +157,12 @@ export class CooperationNativeControl {
       request.assignmentGeneration !== context.assignmentGeneration || request.boardId !== context.boardId)
       throw new Error("The blackboard assignment changed before native delivery.");
     if (!this.ownsContext(context)) throw new Error("The original native execution has been replaced.");
+    if (request.executionId && request.executionId !== this.binding.executionId) throw new Error("The human answer belongs to another native execution.");
     if (!Array.isArray(request.eventIds) || request.eventIds.length === 0 || request.eventIds.length > 100 || new Set(request.eventIds).size !== request.eventIds.length ||
       request.eventIds.some(id => typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)) ||
       typeof request.text !== "string" || request.text.length === 0 || Buffer.byteLength(request.text) > 64000)
       throw new Error("The native cooperation envelope is invalid.");
-    const fingerprint = createHash("sha256").update(JSON.stringify({ boardId: request.boardId, assignmentGeneration: request.assignmentGeneration, eventIds: request.eventIds, text: request.text })).digest("hex");
+    const fingerprint = createHash("sha256").update(JSON.stringify({ boardId: request.boardId, assignmentGeneration: request.assignmentGeneration, eventIds: request.eventIds, text: request.text, humanRequest: request.humanRequest })).digest("hex");
     const previous = request.eventIds.map(id => this.deliveries.get(id)).filter(Boolean);
     if (previous.length) {
       if (previous.length !== request.eventIds.length || previous.some(entry => entry.fingerprint !== fingerprint))
@@ -162,11 +170,12 @@ export class CooperationNativeControl {
       return previous[0].state === "submitting" ? { state: "unknown", reason: "The original native submission has no acknowledgment yet." } : previous[0];
     }
     if (this.deliveries.size + request.eventIds.length > 4096) throw new Error("The native feedback receipt limit was reached. Read retained receipts before continuing.");
-    const entry = { eventIds: request.eventIds, boardId: request.boardId, assignmentGeneration: request.assignmentGeneration, fingerprint, state: "submitting" };
+    const entry = { eventIds: request.eventIds, boardId: request.boardId, assignmentGeneration: request.assignmentGeneration, fingerprint, state: "submitting",
+      ...(request.humanRequest ? { humanRequestId: request.humanRequest.requestId, responseFingerprint: createHash("sha256").update(JSON.stringify(request.humanRequest.response)).digest("hex") } : {}) };
     for (const id of request.eventIds) this.deliveries.set(id, entry);
     await this.publish();
     let result;
-    try { result = await this.deliver(request); }
+    try { result = request.humanRequest ? await this.answerHumanRequest?.(request) ?? { state: "unavailable", reason: "This provider has no live human answer interface." } : await this.deliver(request); }
     catch (error) { result = { state: "unknown", reason: error.message }; }
     if (["queued", "unavailable"].includes(result.state)) {
       // Admission did not submit native work. A later boundary can try the

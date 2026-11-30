@@ -4,11 +4,13 @@ import path from "node:path";
 import type { ForgeWorker } from "@cloudx/shared";
 import {
   requireSafeDirectory,
+  JsonStateFile,
   writeNewTextFileNoFollow,
 } from "../jsonStateFile.js";
 import type { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { ForgeWriterLease } from "./ForgeWriterLease.js";
 import { parseWorkers } from "./ForgeWorkflowValidation.js";
+import { validateProducedWorkerReport } from "./ForgeWorkerReportProducer.js";
 
 export class ForgeWorkflowStore {
   private readonly writer = new ForgeWriterLease();
@@ -74,6 +76,20 @@ export class ForgeWorkerReports {
     await writeNewTextFileNoFollow(this.dataDir, this.ownershipPath(attemptId), JSON.stringify({
       version: 1, workerId, attemptId, reason: "Forge task context and completion report", createdAt: new Date().toISOString(),
     }), "Forge report ownership");
+  }
+  async submit(worker: ForgeWorker, candidate: unknown): Promise<void> {
+    if (!worker.attemptId) throw new Error("A current Forge attempt is required.");
+    const report = validateProducedWorkerReport(candidate, worker);
+    const content = JSON.stringify(report);
+    if (Buffer.byteLength(content) > 1_000_000) throw new Error("Completion report exceeds 1 MB.");
+    const owner = await new JsonStateFile(this.dataDir, path.relative(this.dataDir, this.ownershipPath(worker.attemptId)), "Forge report ownership").read<{ workerId: string; attemptId: string }>();
+    if (owner?.workerId !== worker.id || owner.attemptId !== worker.attemptId) throw new Error("The report owner does not match the current Forge attempt.");
+    const existing = await this.read(worker.attemptId);
+    if (existing !== undefined) {
+      if (JSON.stringify(existing) !== content) throw new Error("A different completion report already exists for this attempt. Its original file was preserved.");
+      return;
+    }
+    await new JsonStateFile(this.dataDir, path.relative(this.dataDir, this.filePath(worker.attemptId)), "Forge completion report").write(report);
   }
   async read(attemptId: string): Promise<unknown | undefined> {
     if (

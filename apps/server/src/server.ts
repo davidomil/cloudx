@@ -80,6 +80,11 @@ import { InstalledPluginInstallError, InstalledPluginService } from "./plugins/I
 import { ForgePlugin } from "./plugins/ForgePlugin.js";
 import { ForgeSettingsService } from "./forge/ForgeSettingsService.js";
 import { forgeLog } from "./forge/ForgeLog.js";
+import { HumanRequestService, nativeHumanRequestCreate } from "./requests/HumanRequestService.js";
+import { registerHumanRequestRoutes } from "./requests/HumanRequestRoutes.js";
+import { HardwareHumanRequests } from "./hardware/HardwareHumanRequests.js";
+import { registerForgeHumanRequestRoutes } from "./forge/ForgeHumanRequestRoutes.js";
+import { registerForgeWorkerReportRoutes } from "./forge/ForgeWorkerReportRoutes.js";
 import { ForgeWorkflowService } from "./forge/ForgeWorkflowService.js";
 import { ForgeRuntime } from "./forge/ForgeRuntime.js";
 import { ForgeDisposableResources } from "./forge/ForgeDisposableResources.js";
@@ -167,6 +172,9 @@ export interface AppServices {
   cooperationHost?: CooperationHost;
   cooperationFeedback?: CooperationFeedbackDelivery;
   cooperationNative?: NativeAgentFeedbackPort;
+  humanRequests?: HumanRequestService;
+  hardwareHumanRequests?: HardwareHumanRequests;
+  forgeReports?: ForgeWorkerReports;
   cooperationForge?: ForgeCooperationFeedback;
   logs?: CloudxLogService;
   agentAccounts?: AgentAccountStore;
@@ -291,11 +299,18 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   const disposePersistenceNotifications = bindPersistenceNotifications(services);
   const localWebProxy = new LocalWebProxy(services.sessions);
 
+  let humanRequestTimer: ReturnType<typeof setTimeout> | undefined;
+  let humanRequestPolling: Promise<void> | undefined;
+  let requestsStopping = false;
   let shutdownPromise: Promise<void> | undefined;
   const shutdown = (): Promise<void> => {
     if (shutdownPromise) {
       return shutdownPromise;
     }
+    requestsStopping = true;
+    clearTimeout(humanRequestTimer);
+    const hardwareRequestsClosing = services.hardwareHumanRequests?.close();
+    services.humanRequests?.close();
     services.cooperationHost?.beginShutdown();
     services.hardwareMonitor?.beginShutdown();
     services.hardware?.beginShutdown();
@@ -307,6 +322,8 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       voiceAdmissionFailure = error;
     }
     const requestOwnerShutdown = settleDisposers([
+      () => humanRequestPolling,
+      () => hardwareRequestsClosing,
       () => services.cooperationFeedback?.dispose(),
       () => services.documentationIngestQueue?.dispose(),
       () => services.codexUpdates?.dispose(),
@@ -364,6 +381,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     await services.cooperationReady;
     await services.pluginContributionsReady;
     await services.sessions.restore?.(services.pluginContributionsReady);
+    await services.humanRequests?.initialize();
     // Forge's dashboard load restores embedded sessions before cache reconciliation.
     await services.forge?.dashboard();
     await services.codexLaunchCaches?.start();
@@ -387,6 +405,22 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       await services.cooperationHost.start();
       await services.cooperationForge?.start();
       app.addHook("onListen", async () => { await services.cooperationFeedback?.start(); });
+    }
+    await services.hardwareHumanRequests?.initialize();
+    if (services.humanRequests) {
+      const pollRequests = async () => {
+        try {
+          for (const tab of services.sessions.listTabs()) if (isAgentTab(tab)) await services.humanRequests!.refreshNative(tab.id);
+          await services.humanRequests!.resumePending();
+        } catch (error) { app.log.error({ err: error }, "Human request delivery needs attention."); }
+        finally {
+          if (!requestsStopping) {
+            humanRequestTimer = setTimeout(() => { humanRequestPolling = pollRequests(); }, 2000);
+            humanRequestTimer.unref();
+          }
+        }
+      };
+      app.addHook("onListen", async () => { humanRequestPolling = pollRequests(); });
     }
     services.jiraPolling?.start?.();
     services.forge?.start?.();
@@ -471,6 +505,11 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     }
   });
 
+  if (services.humanRequests) {
+    registerHumanRequestRoutes(app, services.humanRequests, config.trustedOrigins);
+    if (services.forge) registerForgeHumanRequestRoutes(app, services.forge, services.humanRequests, config.trustedOrigins);
+  }
+  if (services.forge && services.forgeReports) registerForgeWorkerReportRoutes(app, services.forgeReports, services.forge, config.trustedOrigins);
   registerLogRoutes(app, logs);
   registerTerminalMemoryRoutes(app, services.terminalMemory ?? new TerminalMemoryService(), config.trustedOrigins);
 
@@ -1692,7 +1731,21 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   const settingsForForge: ForgeSettingsService = forgeSettings;
   const forgeResources = new ForgeDisposableResources(config.dataDir, async () => (await forge!.dashboard()).workers);
   const forgeArchives = new ForgeArchiveRetirement(config.dataDir);
+  let hardwareHumanRequests: HardwareHumanRequests;
+  const humanRequests = new HumanRequestService({
+    dataDir: config.dataDir,
+    native: cooperationNative,
+    resolveOwner: async observation => {
+      const binding = await forge?.humanRequestScope(observation.tabId, observation.executionId);
+      return binding ? nativeHumanRequestCreate(observation, binding) : undefined;
+    },
+    validateScope: request => request.owner.kind === "forge" ? forge!.validateHumanRequest(request) : hardwareHumanRequests.validateRequest(request),
+    continueRequest: request => request.owner.kind === "forge" ? forge!.continueHumanRequest(request) : hardwareHumanRequests.continueRequest(request),
+  });
+  hardwareHumanRequests = new HardwareHumanRequests(hardware, humanRequests, error => logger?.error({ err: error }, "Hardware requests could not be synchronized."));
+  const forgeReports = new ForgeWorkerReports(config.dataDir);
   forge = new ForgeWorkflowService({
+    humanRequests,
     settings: () => settingsForForge.settings(),
     refreshPublicationCredentials: (repository, signal) => settingsForForge.refreshPublicationCredentials(repository, signal),
     logger,
@@ -1700,7 +1753,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
       context ? diagnostic => forgeLog(logger, "warn", "provider_request_failed", { ...context, forgeRequest: diagnostic }) : undefined),
     runtime: forgeRuntime = new ForgeRuntime({ sessions, workspaceCommands, workspace, rulesSkills, pathPolicy, logger, dataDir: config.dataDir, hardware: { owner: tabId => hardwareContexts.owner(tabId), ended: owner => hardwareMonitor!.confirmedEnded(owner) }, cooperation: { begin: tabId => cooperationHost.beginContinuation(tabId), transfer: (oldId, newId) => cooperationHost.transferContinuation(oldId, newId), abort: tabId => cooperationHost.abortContinuation(tabId) }, gitAccess: (repository, role, signal) => settingsForForge.gitAccess(repository, role, signal), isRepositoryTrusted: repository => settingsForForge.isRepositoryTrusted(repository) }),
     store: new ForgeWorkflowStore(pluginData),
-    reports: new ForgeWorkerReports(config.dataDir),
+    reports: forgeReports,
     cleanupDisposableResources: worker => forgeResources.retire(worker),
     retireArchives: async (worker, workers) => {
       const result = await forgeArchives.retire(worker, workers, await forgeResources.records());
@@ -1782,7 +1835,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   sessions.setTriggerRegistry(triggers);
   jiraPolling = new JiraPollingService(jira, pluginData, () => triggers, logger);
   automation = createAutomationService(automationRepository, { agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, pluginData, rulesSkills, fileTransfer }, config, logger);
-  return { hardware, hardwarePasswords, hardwareContexts, hardwareMonitor, cooperation, cooperationContexts, cooperationReady, cooperationHost, cooperationFeedback, cooperationNative, cooperationForge, agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, automation, pluginData, installedPlugins, rulesSkills, fileTransfer, notifications, documentation, documentationIngestQueue, documentationEnrichment, jira, jiraPolling, forge, forgeResources, forgeConnections, pluginContributionsReady, disposeRulesSkillsUpdates, disposeAgentUsage, codexStateSources, codexUpdates, codexLaunchCaches, disposeCodexLaunchCaches };
+  return { humanRequests, hardwareHumanRequests, forgeReports, hardware, hardwarePasswords, hardwareContexts, hardwareMonitor, cooperation, cooperationContexts, cooperationReady, cooperationHost, cooperationFeedback, cooperationNative, cooperationForge, agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, automation, pluginData, installedPlugins, rulesSkills, fileTransfer, notifications, documentation, documentationIngestQueue, documentationEnrichment, jira, jiraPolling, forge, forgeResources, forgeConnections, pluginContributionsReady, disposeRulesSkillsUpdates, disposeAgentUsage, codexStateSources, codexUpdates, codexLaunchCaches, disposeCodexLaunchCaches };
 }
 
 function isStreamingHookRequest(request: FastifyRequest<{ Querystring: { stream?: string } }>): boolean {

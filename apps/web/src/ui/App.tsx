@@ -40,6 +40,7 @@ import {
 } from "../api.js";
 import { createBrowserId } from "./browserId.js";
 import { ControlButton } from "./Control.js";
+import { HumanRequestAttention } from "./HumanRequests.js";
 import { activeAutomationTriggerIds as triggerIdsFromAutomation, type TriggerEmitter } from "./automationTriggers.js";
 import { disposeFileBrowserPanelStatesExcept } from "./fileBrowserPanelState.js";
 import { disposeFileBrowserTransfersExcept } from "./fileBrowserTransfers.js";
@@ -1468,6 +1469,7 @@ export function App() {
           ) : null}
         </div>
         <div className="topbar-actions">
+          <HumanRequestAttention />
           <WindowSwitcher
             windows={windows}
             tabs={tabs}

@@ -22,6 +22,7 @@ export class CodexCooperationFeedback {
       this.options.boundary?.();
     }
     if (message.method && message.id != null) this.modals.add(message.id);
+    if (message.method === "serverRequest/resolved") this.modals.delete(message.params?.requestId);
     if (message.params?.threadId === this.options.threadId()) {
       if (message.method === "turn/started") {
         this.turnId = message.params.turn?.id;

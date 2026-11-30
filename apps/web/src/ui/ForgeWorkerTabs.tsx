@@ -18,7 +18,7 @@ export function ForgeWorkerTabs({ workers, selectedWorkerId, onSelectWorker, tab
       {workers.map(worker => <div key={worker.id} className="forge-worker-tab-wrap" {...tabHandlers?.(worker)}><button type="button" role="tab" id={`${id}-tab-${worker.id}`} aria-controls={`${id}-panel-${worker.id}`} aria-selected={selected.id === worker.id} tabIndex={selected.id === worker.id ? 0 : -1} className="forge-worker-tab" title={worker.title} onClick={() => onSelectWorker(worker.id)}>
         <strong>{worker.batch ? `Batch · ${worker.batch.issues.map(issue => `#${issue.number}`).join(", ")}` : `${worker.kind === "issue" ? "Issue" : "Review"} #${worker.number}`}</strong>
         <span>{worker.title}</span>
-        <small>{worker.status.replaceAll("_", " ")}</small>
+        <small>{forgeWorkerStatusLabel(worker)}</small>
       </button>{workerActions?.(worker)}</div>)}
     </div>
     {workers.map(worker => <div key={worker.id} id={`${id}-panel-${worker.id}`} role="tabpanel" aria-labelledby={`${id}-tab-${worker.id}`} tabIndex={0} hidden={selected.id !== worker.id} className="forge-worker-view">
@@ -35,4 +35,8 @@ function moveWorkerTabFocus(event: KeyboardEvent<HTMLDivElement>) {
   if (next === undefined) return;
   event.preventDefault();
   tabs[next].focus();
+}
+
+export function forgeWorkerStatusLabel(worker: ForgeWorker): string {
+  return worker.status === "waiting_for_answer" ? "Waiting for your answer" : worker.status.replaceAll("_", " ");
 }

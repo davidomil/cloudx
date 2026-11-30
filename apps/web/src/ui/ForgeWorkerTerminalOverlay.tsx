@@ -5,6 +5,7 @@ import { isAgentTab, type ForgeWorker, type ForgeWorkerHistory, type WorkspaceTa
 import { AgentSwitchMenu, useAgentSwitchMenu } from "./AgentSwitchMenu.js";
 import { useCooperationBoards } from "./cooperation/cooperationBoards.js";
 import { ControlButton } from "./Control.js";
+import { forgeWorkerStatusLabel } from "./ForgeWorkerTabs.js";
 
 const TerminalPanel = lazy(() => import("./TerminalPanel.js").then(module => ({ default: module.TerminalPanel })));
 const ForgeWorkerHistoryPanel = lazy(() => import("./ForgeWorkerHistoryPanel.js").then(module => ({ default: module.ForgeWorkerHistoryPanel })));
@@ -51,7 +52,7 @@ export function ForgeWorkerTerminalOverlay({ worker, ownerTabId, workerTabs, loa
     if (terminal && terminalRef.current?.contains(document.activeElement)) event.preventDefault();
   }} onClose={event => { if (!event.currentTarget.open) onClose(); }}>
     <header className="forge-worker-overlay-header" {...(terminal ? blackboardMenu.tabHandlers(terminal) : {})}>
-      <div tabIndex={terminal && (onOpenBlackboard || terminal.nativeWork) ? 0 : undefined}><h2 id={titleId}>{worker.batch ? "Batch" : `${worker.kind === "issue" ? "Issue" : "Review"} #${worker.number}`} · {ownerTabId && terminal ? terminal.title : worker.title}</h2><p>{ownerTabId ? `Reserved owner tab · ${terminal?.status ?? "unavailable"}` : worker.status.replaceAll("_", " ")}</p></div>
+      <div tabIndex={terminal && (onOpenBlackboard || terminal.nativeWork) ? 0 : undefined}><h2 id={titleId}>{worker.batch ? "Batch" : `${worker.kind === "issue" ? "Issue" : "Review"} #${worker.number}`} · {ownerTabId && terminal ? terminal.title : worker.title}</h2><p>{ownerTabId ? `Reserved owner tab · ${terminal?.status ?? "unavailable"}` : forgeWorkerStatusLabel(worker)}</p></div>
       {terminal && onOpenBlackboard ? (() => { const board = blackboards.boards.find(board => board.members.some(member => member.tabId === terminal.id)); return board ? <ControlButton size="compact" aria-label={`Open blackboard ${board.title}`} onClick={() => { dialogRef.current?.close(); onOpenBlackboard(board.boardId, board.title); }}><Monitor size={14} />{board.title}</ControlButton> : null; })() : null}
       <ControlButton size="compact" iconOnly aria-label="Close worker terminal" title="Close worker terminal" onClick={() => dialogRef.current!.close()}><X size={18} /></ControlButton>
     </header>

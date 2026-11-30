@@ -63,6 +63,7 @@ export type ForgeWorkerStatus =
   | "starting"
   | "running"
   | "paused"
+  | "waiting_for_answer"
   | "awaiting_publication"
   | "awaiting_review"
   | "awaiting_merge"
@@ -274,7 +275,22 @@ export interface ForgeWorker {
     candidate?: { headSha: string; targetHeadSha: string; prepared?: true; reviewId?: string; checksUrl?: string };
     outcome?: "uncertain" | "merged";
   };
-  pendingContinuation?: { message: string; previousError?: string; deliveryAttemptId?: string; ciRepair?: true };
+  humanWait?: { since: string; remainingMs: number };
+  humanContinuation?: {
+    requestId: string;
+    submissionId: string;
+    originAttemptId: string;
+    answers: Array<{ requestId: string; submissionId: string }>;
+    deliveryAttemptId?: string;
+    state: "preparing" | "launching" | "delivered";
+  };
+  pendingContinuation?: {
+    message: string;
+    previousError?: string;
+    deliveryAttemptId?: string;
+    ciRepair?: true;
+    humanRequests?: { requestId: string; submissionId: string; scopeKey: string }[];
+  };
   recoveryContext?: {
     operation: "branch_update";
     reason: string;

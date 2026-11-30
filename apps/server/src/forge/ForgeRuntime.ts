@@ -927,6 +927,29 @@ export class ForgeRuntime {
     await this.captureHistory(tabId);
   }
 
+  async humanRequestHead(workspace: ForgeWorkspace): Promise<string> {
+    const owned = await this.matchOwned(workspace);
+    if (!owned.prepared || owned.cleaned) throw new Error("The request checkout is no longer owned.");
+    await this.assertCheckout(owned);
+    return owned.role === "worker" ? this.requireBranchHead(owned) : this.requireCleanReviewHead(owned);
+  }
+
+  async humanRequestArtifact(workspace: ForgeWorkspace, headSha: string, artifactPath: string): Promise<string> {
+    if (!isCommitSha(headSha) || !artifactPath || artifactPath.length > 4096 || artifactPath.includes("\\") ||
+        artifactPath.split("/").some(part => !part || [".", "..", ".git"].includes(part)))
+      throw new Error("Use a committed repository-relative request artifact.");
+    const owned = await this.matchOwned(workspace);
+    await this.assertCheckout(owned);
+    const object = `${headSha}:${artifactPath}`;
+    if ((await this.runGit(owned.worktreePath, ["cat-file", "-t", object])).trim() !== "blob")
+      throw new Error("The request artifact must be a text file.");
+    const bytes = Number((await this.runGit(owned.worktreePath, ["cat-file", "-s", object])).trim());
+    if (!Number.isSafeInteger(bytes) || bytes > 100_000) throw new Error("The request artifact exceeds 100 KB.");
+    const content = await this.runGit(owned.worktreePath, ["show", object]);
+    if (content.includes("\0")) throw new Error("The request artifact must be text.");
+    return content;
+  }
+
   async readTurnCompletion(workerId: string, attemptId: string): Promise<ForgeTurnCompletion | undefined> {
     const completion = await this.turnReceipt(workerId, attemptId).read<unknown>();
     if (completion === undefined) return undefined;

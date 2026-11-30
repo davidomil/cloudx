@@ -8,16 +8,18 @@ import { openNativeWorkDetails } from "./nativeWorkDetails.js";
 import { useCooperationBoards } from "./cooperation/cooperationBoards.js";
 import { ControlButton } from "./Control.js";
 import { DirectoryOwnershipRecovery } from "./DirectoryOwnershipRecovery.js";
-import { ForgeWorkerTabs } from "./ForgeWorkerTabs.js";
+import { ForgeWorkerTabs, forgeWorkerStatusLabel } from "./ForgeWorkerTabs.js";
 import { ForgeWorkerTerminalOverlay } from "./ForgeWorkerTerminalOverlay.js";
 import { ForgeResourcesPanel } from "./ForgeResourcesPanel.js";
+import { HumanRequests } from "./HumanRequests.js";
+import { requestNeedsAttention, useHumanRequests } from "./useHumanRequests.js";
 import type { UiContributionRenderContext } from "./uiContributions.js";
 import { formatUsd, useAgentUsage, usageLine } from "./AgentUsage.js";
 
 type CallHook = NonNullable<UiContributionRenderContext["callHook"]>;
 type Request = <T>(hook: string, input?: Record<string, unknown>) => Promise<T>;
 type RunAction = (work: () => Promise<unknown>, interrupt?: boolean, workerId?: string) => Promise<boolean>;
-type View = "issues" | "changes" | "workers" | "evidence";
+type View = "issues" | "changes" | "workers" | "requests" | "evidence";
 type ReviewEdit = Pick<ForgeReviewDraft, "body" | "event" | "comments">;
 const queuePhaseLabels = { queued: "Queued", updating: "Updating branch", resolving: "Resolving conflicts", reviewing: "Reviewing changes", waiting_ci: "Waiting for CI", merging: "Merging", blocked: "Blocked" };
 const WorkerActions = createContext<{ globalBusy: boolean; pending: Set<string> }>({ globalBusy: false, pending: new Set() });
@@ -56,6 +58,7 @@ export function ForgePanel({ callHook, tab, windowId, paneId, onOpenSettings, wo
     return (await request<{ history?: ForgeWorkerHistory }>("forge.worker.history", { id })).history;
   }, [request]);
   const [view, setView] = useState<View>("issues");
+  const requestState = useHumanRequests();
   const [selectedWorkerId, setSelectedWorkerId] = useState<string>();
   const [terminalWorkerId, setTerminalWorkerId] = useState<string>();
   const [terminalOwnerTabId, setTerminalOwnerTabId] = useState<string>();
@@ -162,6 +165,9 @@ export function ForgePanel({ callHook, tab, windowId, paneId, onOpenSettings, wo
   const placement = { windowId, paneId };
   const repository = repositoryReady ? dashboard?.repository : undefined;
   const workers = dashboard?.workers ?? [];
+  const workerIds = new Set(workers.map(worker => worker.id));
+  const workerRequests = requestState.requests.filter(request => request.owner.kind === "forge" && workerIds.has(request.owner.id));
+  const waitingRequests = workerRequests.filter(requestNeedsAttention);
   const usage = useAgentUsage(callHook, showUsage && active && workers.length ? { forgeWorkerIds: workers.map(worker => worker.id) } : undefined, USAGE_REFRESH_MS);
   const terminalWorker = workers.find(worker => worker.id === terminalWorkerId);
   const changeLabel = repository?.provider === "gitlab" ? "Merge requests" : "Pull requests";
@@ -184,11 +190,13 @@ export function ForgePanel({ callHook, tab, windowId, paneId, onOpenSettings, wo
     </div> : null}
     {dashboard ? <>
       <nav className="forge-tabs" aria-label="Forge sections">
-        {(["issues", "changes", "workers", "evidence"] as const).map((item) => <ControlButton key={item} size="compact" pressed={view === item} onClick={() => setView(item)}>
-          {item === "issues" ? "Issues" : item === "changes" ? changeLabel : item === "evidence" ? "Evidence" : `Workers (${workers.length})`}
+        {(["issues", "changes", "workers", "requests", "evidence"] as const).map((item) => <ControlButton key={item} size="compact" pressed={view === item} onClick={() => setView(item)}>
+          {item === "issues" ? "Issues" : item === "changes" ? changeLabel : item === "evidence" ? "Evidence" : item === "requests" ? `Requests${waitingRequests.length ? ` (${waitingRequests.length})` : ""}` : `Workers (${workers.length})`}
           {item === "workers" && awaitingReview ? <span className="forge-badge">{awaitingReview} awaiting review</span> : null}
         </ControlButton>)}
       </nav>
+      {view !== "requests" && waitingRequests.length ? <div className="forge-request-notice" role="status"><span>{waitingRequests.filter(request => request.status === "waiting").length ? "Waiting for your answer" : "Answer saved · Pending continuation"} · {waitingRequests.length} {waitingRequests.length === 1 ? "request" : "requests"}</span><ControlButton size="compact" onClick={() => setView("requests")}>View requests</ControlButton></div> : null}
+      {view === "requests" ? <HumanRequests state={requestState} requests={workerRequests} /> : null}
       {view === "workers" ? <MergeQueues workers={workers} onSelect={setSelectedWorkerId} /> : null}
       {view === "evidence" ? <ForgeResourcesPanel revision={revision} /> : null}
       {view === "workers" ? <ForgeWorkerTabs workers={workers} selectedWorkerId={selectedWorkerId} onSelectWorker={setSelectedWorkerId} tabHandlers={worker => { const tab = workerTabs.find(tab => tab.id === worker.tabId); return tab ? blackboardMenu.tabHandlers(tab) : {}; }} workerActions={worker => { const board = blackboards.boards.find(board => board.members.some(member => member.tabId === worker.tabId)); return board && onOpenBlackboard ? <ControlButton size="compact" iconOnly aria-label={`Open blackboard ${board.title}`} title={board.title} onClick={() => onOpenBlackboard(board.boardId, board.title)}><Monitor size={14} /></ControlButton> : null; }}>
@@ -420,7 +428,7 @@ function ItemWorkerStats({ workers }: { workers: ForgeWorker[] }) {
     {currentWorkers.map(worker => {
       const postFailed = worker.status === "completed" && worker.draft?.status === "post_failed";
       return <span key={worker.id} className="forge-item-worker">
-        <span className={`forge-status forge-status-${postFailed ? "failed" : worker.status}`}>{worker.batch ? "Batch" : worker.kind === "issue" ? "Coding" : "Review"} · {postFailed ? "post failed" : worker.status.replaceAll("_", " ")}</span>
+        <span className={`forge-status forge-status-${postFailed ? "failed" : worker.status}`}>{worker.batch ? "Batch" : worker.kind === "issue" ? "Coding" : "Review"} · {postFailed ? "post failed" : forgeWorkerStatusLabel(worker)}</span>
         {worker.activity ? <span className="forge-muted">{activityText(worker.activity)}</span> : null}
         <WorkerUsageChip workerId={worker.id} />
         {worker.retainedWorkspace ? <span className="forge-muted">Retained working files</span> : null}
@@ -651,11 +659,11 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     (!worker.rebaseRecovery || worker.rebaseRecovery.phase === "reviewing") &&
     !(worker.rebaseRecovery?.headSha === worker.headSha && worker.rebaseRecovery?.targetHeadSha === conflict.targetHeadSha) &&
     reviews.every(review => review.status === "completed");
-  const canStop = ["starting", "running", "awaiting_publication", "awaiting_merge", "paused", "awaiting_review", "failed"].includes(worker.status);
+  const canStop = ["starting", "running", "waiting_for_answer", "awaiting_publication", "awaiting_merge", "paused", "awaiting_review", "failed"].includes(worker.status);
   const progress = worker.providerRetryAt || worker.modelCapacityRecovery?.retryAt ? undefined : autoReviewProgress(worker);
   const draft = archivedDraft ?? worker.draft;
   const card = <article className="forge-worker" aria-label={worker.batch ? `Batch worker ${worker.title}` : `${worker.kind} worker #${worker.number}`}>
-    <div className="forge-worker-heading"><strong>{worker.batch ? "Batch" : `${worker.kind === "issue" ? "Issue" : "Review"} #${worker.number}`} · {worker.title}</strong>{!archivedDraft ? <span className={`forge-status forge-status-${worker.status}`}>{worker.status.replaceAll("_", " ")}</span> : null}</div>
+    <div className="forge-worker-heading"><strong>{worker.batch ? "Batch" : `${worker.kind === "issue" ? "Issue" : "Review"} #${worker.number}`} · {worker.title}</strong>{!archivedDraft ? <span className={`forge-status forge-status-${worker.status}`}>{forgeWorkerStatusLabel(worker)}</span> : null}</div>
     <p className="forge-muted">{worker.repository.projectPath}{worker.branch ? ` · ${worker.branch}` : ""}</p>
     <WorkerUsageLine workerId={worker.id} />
     <BatchIssues worker={worker} />
@@ -711,7 +719,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     {!archivedDraft ? <div className="forge-actions">
       {canPause ? <ControlButton size="compact" disabled={controlling} onClick={() => void interruptWorker("pause")}><Pause size={14} /> Pause</ControlButton> : null}
       {canResume ? <ControlButton size="compact" disabled={busy} onClick={() => void runAction(() => request("forge.worker.resume", { id: worker.id, ...placement }))}><Play size={14} /> {worker.pendingPublication ? "Retry publication" : "Resume"}</ControlButton> : null}
-      {!worker.retainedWorkspace && (worker.kind === "review" || worker.status !== "completed") ? <ControlButton size="compact" disabled={busy} aria-expanded={continuing} onClick={() => continuation.setMessage(worker.id, continuing ? undefined : "")}><MessageSquare size={14} /> Continue with message</ControlButton> : null}
+      {!worker.retainedWorkspace && worker.status !== "waiting_for_answer" && (worker.kind === "review" || worker.status !== "completed") ? <ControlButton size="compact" disabled={busy} aria-expanded={continuing} onClick={() => continuation.setMessage(worker.id, continuing ? undefined : "")}><MessageSquare size={14} /> Continue with message</ControlButton> : null}
       {canSync ? <ControlButton size="compact" disabled={busy} onClick={() => void runAction(() => request("forge.worker.syncAndReview", { id: worker.id, ...placement }))}><RefreshCw size={14} /> Sync and re-review</ControlButton> : null}
       {canResolveConflicts ? <ControlButton size="compact" disabled={busy} onClick={() => void runAction(() => request("forge.worker.rebaseAndResolve", { id: worker.id, ...placement }))}><RefreshCw size={14} /> Rebase and resolve conflicts</ControlButton> : null}
       {canStop ? <ControlButton size="compact" disabled={controlling} onClick={() => void interruptWorker("stop")}><Square size={13} /> Stop</ControlButton> : null}
@@ -720,7 +728,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
       {worker.changeUrl ? <a href={worker.changeUrl} target="_blank" rel="noreferrer">Open PR/MR <ExternalLink size={12} /></a> : null}
     </div> : null}
     {!archivedDraft && pendingPublication?.headSha ? <PublicationDiagnostics publication={pendingPublication} waiting={worker.status === "awaiting_publication"} /> : null}
-    {!archivedDraft && continuing ? <form aria-label="Continue worker with a message" onSubmit={event => { event.preventDefault(); void continueWorker(); }}>
+    {!archivedDraft && continuing && worker.status !== "waiting_for_answer" ? <form aria-label="Continue worker with a message" onSubmit={event => { event.preventDefault(); void continueWorker(); }}>
       <p className="forge-muted">Continue this {worker.kind === "issue" ? "issue" : "review"} worker with additional instructions. This starts implementation work; Resume rechecks the existing loop.</p>
       {continuationBlocker ? <p role="status" className="forge-notice">{continuationBlocker}</p> : null}
       <label className="forge-field">Message to worker

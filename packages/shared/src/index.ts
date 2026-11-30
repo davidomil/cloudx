@@ -1373,3 +1373,5 @@ export * from "./terminalCapabilities.js";
 export * from "./terminalMemory.js";
 export * from "./hardware.js";
 export * from "./codexStorage.js";
+
+export * from "./humanRequests.js";

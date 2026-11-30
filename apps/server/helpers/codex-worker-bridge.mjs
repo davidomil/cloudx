@@ -16,6 +16,7 @@ import { CodexBackendDiagnostics } from "./codex-backend-diagnostics.mjs";
 import { CodexResumeTimings } from "./codex-resume-timings.mjs";
 import { CooperationNativeControl } from "./cooperation-native-control.mjs";
 import { CodexCooperationFeedback } from "./cooperation-codex-feedback.mjs";
+import { CodexHumanRequests } from "./codex-human-requests.mjs";
 
 const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 const MAX_AUXILIARY_THREADS = 32;
@@ -210,6 +211,15 @@ export async function runWorkerBridge(launch) {
   }, selection) : undefined;
   let controlForward;
   let cooperationControl;
+  const humanRequests = launch.cooperation ? new CodexHumanRequests({
+    connected: () => Boolean(controlForward) && phase === "conversation",
+    send: message => {
+      if (!controlForward) throw new Error("The original native human request connection has closed.");
+      cooperation?.fromClient(message);
+      controlForward(`${JSON.stringify(message)}\n`);
+    },
+    observe: value => cooperationControl?.humanRequest(value).catch(error => recordDiagnostic(`CloudX human request: ${error.message}\n`))
+  }) : undefined;
   const cooperation = launch.cooperation ? new CodexCooperationFeedback({
     owned: Boolean(launch.binding),
     threadId: () => selection?.selectedThreadId ?? turn?.turn?.threadId ?? launch.binding?.expectedThreadId,
@@ -229,7 +239,7 @@ export async function runWorkerBridge(launch) {
   }) : undefined;
   if (cooperation) cooperationControl = await new CooperationNativeControl({
     ...launch.cooperation, providerId: "codex"
-  }, envelope => cooperation.deliver(envelope)).start();
+  }, envelope => cooperation.deliver(envelope), envelope => humanRequests.answer(envelope)).start();
   if (!turn && !selection) throw new Error("A native bridge execution binding is required.");
   let finishing = false;
   let failure;
@@ -287,6 +297,7 @@ export async function runWorkerBridge(launch) {
       if (finishing || retiring) return;
       try {
         const message = JSON.parse(data.toString());
+        if (humanRequests?.fromClient(message) === false) return;
         cooperation?.fromClient(message);
         const fork = forks?.fromClient(message);
         if (fork?.error) { socket.send(JSON.stringify({ id: message.id, error: fork.error })); return; }
@@ -310,6 +321,7 @@ export async function runWorkerBridge(launch) {
     socket.on("close", () => {
       controlForward = undefined;
       cooperation?.close();
+      humanRequests?.close();
       timings.disconnected();
       workspace?.listings.clear();
       if (retiring) return;
@@ -405,6 +417,7 @@ export async function runWorkerBridge(launch) {
         turn?.fromServer(message);
         activity?.fromServer(message);
         commands?.fromServer(message);
+        humanRequests?.fromServer(message);
         return cooperation?.fromServer(message);
       }).catch(fail);
       for (const line of queued) forward(line);

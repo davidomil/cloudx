@@ -6051,3 +6051,36 @@ describe("terminal Forge native history eligibility", () => {
     await expect(runtime.retireNativeHistory(f.workspace.id)).rejects.toThrow("live or recovering");
   });
 });
+
+
+describe("Forge request scope and committed artifacts", () => {
+  it("reads the exact committed artifact while preserving later working edits", async () => {
+    const workspace = await prepare("request-artifact");
+    expect(await runtime.humanRequestHead(workspace)).toBe(headSha);
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Later working content");
+    expect(await runtime.humanRequestArtifact(workspace, headSha, "README.md")).toBe("Initial content");
+    expect(await fs.readFile(path.join(workspace.worktreePath, "README.md"), "utf8")).toBe("Later working content");
+  });
+
+  it("rejects branch ownership changes even when HEAD is unchanged", async () => {
+    const workspace = await prepare("request-branch");
+    await git(workspace.worktreePath, "switch", "-c", "unrelated-branch");
+    await expect(runtime.humanRequestHead(workspace)).rejects.toThrow();
+  });
+
+  it.each(["../secret", "/etc/passwd", ".git/config", "docs/../secret", "docs\\secret"])("rejects artifact path %s", async artifact => {
+    const workspace = await prepare("request-path");
+    await expect(runtime.humanRequestArtifact(workspace, headSha, artifact)).rejects.toThrow("repository-relative");
+  });
+
+  it("rejects oversized and binary committed artifacts", async () => {
+    const workspace = await prepare("request-content");
+    await fs.writeFile(path.join(workspace.worktreePath, "large.txt"), "x".repeat(100001));
+    await fs.writeFile(path.join(workspace.worktreePath, "binary.dat"), Buffer.from([0, 1]));
+    await git(workspace.worktreePath, "add", "large.txt", "binary.dat");
+    await git(workspace.worktreePath, "commit", "-m", "TEST: artifact limits");
+    const commit = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    await expect(runtime.humanRequestArtifact(workspace, commit, "large.txt")).rejects.toThrow("100 KB");
+    await expect(runtime.humanRequestArtifact(workspace, commit, "binary.dat")).rejects.toThrow("must be text");
+  });
+});

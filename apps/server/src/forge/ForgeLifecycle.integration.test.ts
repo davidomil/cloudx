@@ -2428,7 +2428,7 @@ class LifecycleFixture {
     const receipt = JSON.parse(await fs.readFile(receiptPath, "utf8")) as AssistantReceipt;
     receipt.tabContextPath = this.sessions.getTab(worker.tabId!).contextPath!;
     expect(this.sessions.getTab(worker.tabId!).pluginMetadata?.["rules-skills"]?.selectedTemplateId).toBe(receipt.templateId);
-    expect(receipt.args.filter((argument) => argument.includes("Write only valid JSON"))).toHaveLength(1);
+    expect(receipt.args.filter((argument) => argument.includes("forge-report.mjs"))).toHaveLength(1);
     expect(receipt.trustedProjectPath).toBe(await fs.realpath(worker.worktreePath!));
     expect(receipt.sessionId).toMatch(/^[a-f0-9-]{36}$/);
     expect(receipt.resumedSessionId).toBe(receipt.sessionId);
@@ -2874,7 +2874,7 @@ function request(method, params) {
   });
 }
 await request("initialize", { clientInfo: { name: "fixture-tui", version: "1" } });
-const reportPath = JSON.parse(prompt.split("Write only valid JSON to ")[1].split(" by writing ")[0]);
+const reportPath = JSON.parse(prompt.split("before atomically saving ")[1].split(". Correct validation errors")[0]);
 const contextPath = JSON.parse(prompt.split("Read the complete current task and feedback from ")[1].split(" before beginning.")[0]);
 const context = JSON.parse(fs.readFileSync(contextPath, "utf8"));
 if (process.env.FORGE_FIXTURE_LARGE_OUTPUT === "true") {
