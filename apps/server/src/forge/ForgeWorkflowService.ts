@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, forgeWorkerContinuationBlocker, hasUnconfirmedPublication, isForgeTurnCompletion, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerIssueNumbers, validateForgeDiagnosticSnapshotInput } from "@cloudx/shared";
+import { FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, isForgeTurnCompletion, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerIssueNumbers, validateForgeDiagnosticSnapshotInput } from "@cloudx/shared";
 import type {
   ClaudeLaunchMode,
   CodexReasoningEffort,
@@ -918,7 +918,10 @@ export class ForgeWorkflowService {
         throw new Error("Answer the pending CloudX request before resuming this worker.");
       const parent = this.autoReviewParent(worker);
       const issue = parent ?? worker;
-      if (await this.reconcileContinuationDelivery(issue)) await this.persist();
+      if (await this.reconcileContinuationDelivery(issue)) {
+        await this.persist();
+        if (issue.status === "running") return structuredClone(issue);
+      }
       issue.placement = placement;
       this.cancelProviderRecovery(issue);
       const capacityWorker = worker.modelCapacityRecovery ? worker :
@@ -1042,6 +1045,29 @@ export class ForgeWorkflowService {
   continueWorker(id: string, input: string, placement: ForgePlacement, options: { ciRepair?: true } = {}): Promise<ForgeWorker> {
     return this.workerAction(id, "Continuing worker", () => this.continueWorkerTurn(this.requireWorker(id), input, placement, options));
   }
+  cancelContinuation(id: string): Promise<ForgeWorker> {
+    return this.workerAction(id, "Cancelling saved continuation", async () => {
+      const worker = this.requireWorker(id);
+      const blocker = forgeWorkerContinuationCancellationBlocker(worker);
+      if (blocker) throw new Error(blocker);
+      const pending = worker.pendingContinuation!;
+      const history = worker.cancelledContinuations;
+      worker.cancelledContinuations = [...(history ?? []), structuredClone({
+        cancelledAt: new Date().toISOString(), continuation: pending,
+        ...(worker.ciRepair ? { ciRepair: worker.ciRepair } : {}),
+        ...(worker.error ? { error: worker.error } : {}),
+        ...(worker.attemptId ? { attemptId: worker.attemptId } : {}),
+      })];
+      worker.pendingContinuation = undefined;
+      try { await this.persist(); }
+      catch (error) {
+        worker.pendingContinuation = pending;
+        worker.cancelledContinuations = history;
+        throw error;
+      }
+      return structuredClone(worker);
+    });
+  }
   private async continueWorkerTurn(worker: ForgeWorker, input: string, placement: ForgePlacement, options: { ciRepair?: true; humanRequestDispatch?: true } = {}): Promise<ForgeWorker> {
     if (this.disposed) throw new Error("Forge Workers is shutting down.");
     if (typeof input !== "string" || !input.trim() || input.length > MAX_FORGE_CONTINUATION_MESSAGE_LENGTH)
@@ -1076,9 +1102,13 @@ export class ForgeWorkflowService {
     if (await this.reconcileContinuationDelivery(worker)) {
       await this.persist();
       if (savedMessage === input.trim()) return structuredClone(worker);
+      const blocker = forgeWorkerContinuationBlocker(worker, this.workers);
+      if (blocker) throw new Error(blocker);
     }
+    if (worker.pendingContinuation?.deliveryAttemptId)
+      throw new Error("The saved continuation launch outcome is uncertain. Reconcile the matching native turn identity before continuing; Forge will not launch a duplicate turn.");
     if (worker.pendingContinuation && worker.pendingContinuation.message !== input.trim())
-      throw new Error("A recovery message is already saved for the next worker turn. Resume to deliver that message before sending a different one.");
+      throw new Error("A recovery message is already saved for the next worker turn. Resume to deliver it, or explicitly cancel the undelivered saved continuation before sending a different message.");
     if (worker.mergeAttempted || worker.pendingPublication || ["creating", "uncertain"].includes(worker.publicationState ?? "")) {
       worker.pendingContinuation ??= { message: input.trim(), ...(worker.error ? { previousError: worker.error } : {}) };
       await this.persist();
@@ -1865,6 +1895,7 @@ export class ForgeWorkflowService {
     worker.completion!.turn ??= turn;
     this.acknowledgeCiRepairLaunch(worker, turn.attemptId);
     worker.pendingContinuation = undefined;
+    if (turn.status === "running") worker.status = "running";
     return true;
   }
   private acknowledgeCiRepairLaunch(worker: ForgeWorker, attemptId: string): void {
@@ -3629,7 +3660,6 @@ export class ForgeWorkflowService {
     worker.attemptId = randomUUID();
     if (ciRepair) ciRepair.attemptId = worker.attemptId;
     worker.placement = placement;
-    if (context.manualContinuation && worker.pendingContinuation && !manualCiRepair) worker.pendingContinuation.deliveryAttemptId = worker.attemptId;
     worker.completion = {
       attemptId: worker.attemptId,
       deadlineAt: new Date(Date.now() + settings.maxRunMinutes * 60_000).toISOString(),
@@ -3718,26 +3748,31 @@ export class ForgeWorkflowService {
       `Repository: ${JSON.stringify(worker.repository)}. Target branch: ${worker.baseBranch}.`,
       `Read the complete current task and feedback from ${JSON.stringify(contextPath)} before beginning.`,
     ].join("\n\n");
-    if (manualCiRepair) {
+    await this.requireAcceptedContinuationRequests(worker);
+    if (context.manualContinuation && worker.pendingContinuation) {
       signal?.throwIfAborted();
-      manualCiRepair.phase = "launching";
-      worker.pendingContinuation!.deliveryAttemptId = worker.attemptId;
+      if (manualCiRepair) manualCiRepair.phase = "launching";
+      worker.pendingContinuation.deliveryAttemptId = worker.attemptId;
+      const humanContinuation = worker.pendingContinuation.humanRequests && worker.humanContinuation?.state === "preparing"
+        ? worker.humanContinuation : undefined;
+      if (humanContinuation) {
+        humanContinuation.deliveryAttemptId = worker.attemptId;
+        humanContinuation.state = "launching";
+      }
       try {
         await this.persist();
         signal?.throwIfAborted();
       }
       catch (error) {
-        manualCiRepair.phase = "blocked";
-        worker.pendingContinuation!.deliveryAttemptId = undefined;
+        if (manualCiRepair) manualCiRepair.phase = "blocked";
+        worker.pendingContinuation.deliveryAttemptId = undefined;
+        if (humanContinuation) {
+          humanContinuation.deliveryAttemptId = undefined;
+          humanContinuation.state = "preparing";
+        }
         throw error;
       }
     }
-    await this.requireAcceptedContinuationRequests(worker);
-    if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
-      worker.humanContinuation.deliveryAttemptId = worker.attemptId;
-      worker.humanContinuation.state = "launching";
-    }
-    if (worker.humanContinuation?.state === "launching") await this.persist();
     worker.tabId = await this.waitForWorkerIO(worker, "Starting worker terminal", () => this.deps.runtime.launch(
       {
         id: worker.id,

@@ -5,6 +5,7 @@ export const FORGE_PLUGIN_ID = "forge";
 export const FORGE_WORKER_METADATA_KEY = "forge-workers";
 export const MAX_FORGE_REVIEW_HISTORY = 1000;
 export const MAX_FORGE_CONTINUATION_MESSAGE_LENGTH = 20_000;
+export const MAX_FORGE_CANCELLED_CONTINUATIONS = 1000;
 export const MAX_FORGE_BATCH_ISSUES = 50;
 export const MAX_FORGE_CI_REPAIR_ATTEMPTS = 2;
 export const MAX_FORGE_CI_RECOVERY_ATTEMPTS = 2;
@@ -291,6 +292,13 @@ export interface ForgeWorker {
     ciRepair?: true;
     humanRequests?: { requestId: string; submissionId: string; scopeKey: string }[];
   };
+  cancelledContinuations?: Array<{
+    cancelledAt: string;
+    continuation: NonNullable<ForgeWorker["pendingContinuation"]>;
+    ciRepair?: ForgeCiRepair;
+    error?: string;
+    attemptId?: string;
+  }>;
   recoveryContext?: {
     operation: "branch_update";
     reason: string;
@@ -381,6 +389,19 @@ export function forgeWorkerContinuationBlocker(worker: ForgeWorker, workers: rea
       (candidate.status !== "completed" || uncertainReview(candidate))))
       return "Finish the other review and reconcile its submission before continuing.";
   }
+}
+
+export function forgeWorkerContinuationCancellationBlocker(worker: ForgeWorker): string | undefined {
+  if (worker.activity) return `${worker.activity.phase}. Wait for this action to finish before cancelling the saved continuation.`;
+  if (!worker.pendingContinuation) return "This worker has no saved continuation to cancel.";
+  if (worker.pendingContinuation.humanRequests || worker.humanContinuation)
+    return "Use the scoped human request controls to cancel its saved answer continuation.";
+  if (worker.pendingContinuation.deliveryAttemptId || worker.ciRepair?.phase === "launching")
+    return "The saved continuation may have reached the native turn. Reconcile its matching native identity before cancelling or starting another turn.";
+  if (!["paused", "stopped", "failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
+    return "Pause this worker and reconcile its native turn before cancelling the saved continuation.";
+  if ((worker.cancelledContinuations?.length ?? 0) >= MAX_FORGE_CANCELLED_CONTINUATIONS)
+    return "The cancelled continuation history limit has been reached. Inspect this worker before cancelling another message.";
 }
 
 function continuationStateBlocker(worker: ForgeWorker): string | undefined {

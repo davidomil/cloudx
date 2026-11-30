@@ -166,13 +166,19 @@ class CiLogClassifier {
   classification: CiJob["classification"] = "unknown";
   readonly blockers: BlockerEvidence = new Map();
   failureEvidence = "";
+  private readonly comparison = new CiAssertionComparison((classification, evidence) => this.record(classification, evidence));
   private run?: { output: Map<string, BlockerEvidence>; failedTests: Set<string>; reporting: boolean; consoleTest?: string };
   private browser?: {
     failures: Map<number, { codeCause: boolean; attachmentBlockers: BlockerEvidence }>;
     current?: number; attachment?: { ancillaryLog: boolean }; malformed: boolean;
   };
 
-  add(line: string, clean: string): void {
+  add(line: string, clean: string, raw = clean): void {
+    if (!this.browser?.attachment && this.comparison.add(line, raw, clean)) {
+      this.record("code");
+      this.retainFailure(clean);
+      return;
+    }
     if (!this.browser?.attachment && /^Running \d+ tests? using \d+ workers?(?:, shard \d+ of \d+)?$/.test(line)) {
       this.finishRun();
       this.browser = { failures: new Map(), malformed: false };
@@ -238,9 +244,7 @@ class CiLogClassifier {
       if (summary) this.finishRun(Number(summary[1]) > 0 && Number(summary[1]) === this.run?.failedTests.size);
       return;
     }
-    const match = operationalCiBlockers[classification].exec(clean);
-    const context = match ? clean.slice(Math.max(0, match.index - 300), match.index + 700).trim() : "[REDACTED blocker text]";
-    const evidence = `[${classification}] ${context}\n`;
+    const evidence = blockerEvidence(classification, clean);
     if (this.browser?.attachment?.ancillaryLog && this.browser.current !== undefined && !jobControl && !/^##\[(?:error|warning)\]/.test(line)) {
       const blockers = this.browser.failures.get(this.browser.current)!.attachmentBlockers;
       if (!blockers.has(classification)) blockers.set(classification, evidence);
@@ -253,6 +257,7 @@ class CiLogClassifier {
   }
 
   finishRun(complete = false): void {
+    this.comparison.finish();
     this.finishBrowserReport();
     if (!this.run) return;
     for (const [test, output] of this.run.output) {
@@ -286,6 +291,82 @@ class CiLogClassifier {
   }
 }
 
+class CiAssertionComparison {
+  private assertion = false;
+  private comparing = false;
+  private quote = "";
+  private depth = 0;
+  private rootClosed = false;
+  private readonly incomplete: BlockerEvidence = new Map();
+
+  constructor(private readonly record: (classification: OperationalClassification, evidence: string) => void) {}
+
+  add(line: string, raw: string, clean: string): boolean {
+    if (!this.quote && renderedCiAssertion.test(line)) {
+      this.finish();
+      this.assertion = true;
+      return false;
+    }
+    if (!this.assertion) return false;
+    if (!this.quote && /^(?:FAIL\s|RUN\s|Running \d+ tests?|Test Files\s|Tests\s|❯|at\s|\d+\) |(?:stdout|stderr) \||##\[(?:end)?group\]|section_(?:start|end):)/.test(line)) {
+      this.finish();
+      return false;
+    }
+    const content = ciLogContent(raw).trimEnd();
+    const value = content.replace(/^\s*[-+]\s?/, "").trim();
+    const heading = /^(?:Expected|Received)(?: (?:string|pattern|substring))?(?::|$)/.test(value);
+    if (heading) { this.comparing = true; this.rootClosed = false; }
+    if (!this.comparing || !line) return false;
+    const changedRow = /^\s*[-+](?:\s|$)/.test(content);
+    if (this.rootClosed && !heading && !changedRow) {
+      this.finish();
+      return false;
+    }
+    const diffRow = changedRow || /^\s+(?:["']|[{\[\]}]\s*,?$)/.test(content);
+    // Actions can strip the diff prefix of a printed annotation. The closing
+    // string delimiter still identifies this line as part of the comparison.
+    const quotedAnnotation = this.depth > 0 && /^##\[(?:error|warning)\].*",$/.test(value);
+    if (!heading && !diffRow && !this.quote && !quotedAnnotation) {
+      this.finish();
+      return false;
+    }
+    if (quotedAnnotation && !this.quote) return true;
+    let escaped = false;
+    for (const character of value) {
+      if (!escaped) {
+        if (this.quote) { if (character === this.quote) this.quote = ""; }
+        else if (character === '"' || character === "'") this.quote = character;
+        else if (character === "{" || character === "[") { this.depth++; this.rootClosed = false; }
+        else if ((character === "}" || character === "]") && this.depth > 0 && --this.depth === 0) this.rootClosed = true;
+      }
+      escaped = !escaped && character === "\\";
+    }
+    if (!this.quote && this.depth === 0 && (!heading && diffRow || heading && /:\s*\S/.test(value))) this.rootClosed = true;
+    if (this.quote) {
+      const classification = classifyCiLine(line);
+      if (classification !== "code" && classification !== "unknown" && !this.incomplete.has(classification))
+        this.incomplete.set(classification, blockerEvidence(classification, clean));
+    } else this.incomplete.clear();
+    return true;
+  }
+
+  finish(): void {
+    for (const [classification, evidence] of this.incomplete) this.record(classification, evidence);
+    this.incomplete.clear();
+    this.assertion = false;
+    this.comparing = false;
+    this.quote = "";
+    this.depth = 0;
+    this.rootClosed = false;
+  }
+}
+
+function blockerEvidence(classification: OperationalClassification, clean: string): string {
+  const match = operationalCiBlockers[classification].exec(clean);
+  const context = match ? clean.slice(Math.max(0, match.index - 300), match.index + 700).trim() : "[REDACTED blocker text]";
+  return `[${classification}] ${context}\n`;
+}
+
 function ciLogLine(raw: string): string {
   const badge = /\x1b\[30m\x1b\[(?:4[0-7]|10[0-7])m ([^\x1b\r\n]+) \x1b\[49m\x1b\[39m/.exec(raw);
   if (badge && /^(?:FAIL|(?:stdout|stderr) \|)$/.test(ciLogText(raw.slice(0, badge.index))))
@@ -294,7 +375,11 @@ function ciLogLine(raw: string): string {
 }
 
 function ciLogText(raw: string): string {
-  return raw.replace(/(?:\x1b|\^\[)\[[0-?]*[ -/]*[@-~]/g, "").replace(/^\d{4}-\d\d-\d\dT[^ ]+ /, "").trim().replace(/^[·✓×↓x*\s-]+/, "");
+  return ciLogContent(raw).trim().replace(/^[·✓×↓x*\s-]+/, "");
+}
+
+function ciLogContent(raw: string): string {
+  return raw.replace(/(?:\x1b|\^\[)\[[0-?]*[ -/]*[@-~]/g, "").replace(/^\d{4}-\d\d-\d\dT[^ ]+ /, "");
 }
 
 function testOutputMatchesFailure(output: string, failure: string): boolean {
@@ -352,7 +437,7 @@ class CiLogExcerpts {
   add(raw: string): void {
     const line = ciLogLine(raw);
     const clean = this.redact(raw);
-    this.classifier.add(line, clean);
+    this.classifier.add(line, clean, raw);
     this.checkout(line, clean);
     if (/^(?:##\[error\]|Error:)?\s*(?:Unable to (?:download|upload) artifact\(s\):\s*)?Failed to (?:GetSignedArtifactURL|ListArtifacts|CreateArtifact|FinalizeArtifact): Unable to make request: (?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENETUNREACH)\b/.test(line)) {
       this.evidence.artifactTransportFailure = true;

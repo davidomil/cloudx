@@ -4,6 +4,7 @@ import { ForgeCredentials } from "./ForgeCredentials.js";
 import { ForgeHttpClient } from "./ForgeHttpClient.js";
 import { classifyCiLog, classifyDiagnostic, maxCiLogBytes, maxCiLogScanBytes, readCiLog } from "./ciEvidence.js";
 import { playwrightAssertions, playwrightFailureReport } from "./playwrightFailure.fixture.js";
+import { fixtureSetupTimeout, timestampCiLog, vitestExpectedObject } from "./vitestAssertion.fixture.js";
 
 it("retains artifact transport signatures without granting retry trust to arbitrary job output", async () => {
   const failure = "Error: Failed to ListArtifacts: Unable to make request: ECONNRESET\n";
@@ -367,6 +368,70 @@ async function diagnoseStream(log: string, chunkSize = 17) {
   expect(classifyCiLog(log)).toBe(evidence.classification);
   return { evidence, diagnostic };
 }
+
+describe("multiline assertion comparison provenance", () => {
+  it.each([1, 7, 1024])("keeps the captured expected-object annotation actionable across %i-byte chunks", async chunkSize => {
+    const log = checkout() + noise + timestampCiLog(vitestExpectedObject) + noise;
+    const { evidence, diagnostic } = await diagnoseStream(log, chunkSize);
+    expect(evidence.classification).toBe("code");
+    expect(diagnostic.state).toBe("actionable");
+    expect(evidence.checkout.shas).toEqual([source]);
+    expect(evidence.log).toContain("full stream scanned");
+    expect(evidence.log).toContain("AssertionError");
+    expect(evidence.log).not.toContain("[Operational blocker evidence]");
+    expect(evidence.log.length).toBeLessThanOrEqual(32_000);
+  });
+
+  it("preserves the bounded original expected object and its timestamp", async () => {
+    const log = timestampCiLog(vitestExpectedObject);
+    const { evidence } = await diagnoseStream(checkout() + log);
+    expect(evidence.log).toContain(`2026-11-30T05:19:26.4284314Z ${fixtureSetupTimeout}\",`);
+    expect(evidence.log).toContain('"jobId": "521"');
+  });
+
+  it.each([fixtureSetupTimeout, "fatal: authentication failed", "approval required", "no space left on device"])("keeps wrapped quoted comparison content as data: %s", async blocker => {
+    const comparison = vitestExpectedObject.replace(`${fixtureSetupTimeout}\",`, `-       "log": "first fixture line\n${blocker}\nlast fixture line\",`);
+    expect((await diagnoseStream(checkout() + timestampCiLog(comparison), 7)).diagnostic.state).toBe("actionable");
+  });
+
+  it("keeps reporter-shaped fixture log lines inside their quoted comparison", async () => {
+    const attached = `-       "log": "first fixture line\nAssertionError: fixture value\nRUN v4.1.11 /fixture\nFAIL fake.test.ts > fixture\nTests 1 failed\n${fixtureSetupTimeout}\nlast fixture line\",`;
+    const comparison = vitestExpectedObject.replace(`${fixtureSetupTimeout}\",`, attached);
+    expect((await diagnoseStream(checkout() + timestampCiLog(comparison), 1)).diagnostic.state).toBe("actionable");
+  });
+
+  it.each([fixtureSetupTimeout, "fatal: authentication failed", "approval required", "no space left on device"])("does not hide an independent blocker beside the comparison: %s", async blocker => {
+    for (const log of [blocker + "\n" + vitestExpectedObject,
+      vitestExpectedObject.replace('  {', `${blocker}\n  {`),
+      vitestExpectedObject + blocker]) {
+      expect((await diagnoseStream(checkout() + timestampCiLog(log), 7)).diagnostic.state).toBe("blocked");
+    }
+  });
+
+  it("retains uncertain operational evidence when a quoted comparison is never closed", async () => {
+    const incomplete = vitestExpectedObject.slice(0, vitestExpectedObject.indexOf(fixtureSetupTimeout)) +
+      `-       "log": "first fixture line\n${fixtureSetupTimeout}\n`;
+    expect((await diagnoseStream(checkout() + timestampCiLog(incomplete))).evidence.classification).toBe("infrastructure");
+  });
+
+  it.each([
+    ["credentials", "##[error]fatal: Authentication failed for 'https://github.com/owner/repo/'"],
+    ["infrastructure", '  {"level":50,"msg":"no space left on device"}'],
+  ])("ends object comparison context before an independent %s control", async (classification, blocker) => {
+    const log = vitestExpectedObject.replace("\n\x1b[36m", `\n${blocker}\n\x1b[36m`);
+    expect((await diagnoseStream(checkout() + timestampCiLog(log))).evidence.classification).toBe(classification);
+  });
+
+  it.each(['- "runner offline"\n+ "runner online"', 'Expected: "runner offline"\nReceived: "runner online"'])("ends a scalar comparison before a separate structured error: %s", async comparison => {
+    const log = `AssertionError: expected fixture value\n- Expected\n+ Received\n${comparison}\n  {"level":50,"msg":"no space left on device"}\n`;
+    expect((await diagnoseStream(checkout() + timestampCiLog(log))).evidence.classification).toBe("infrastructure");
+  });
+
+  it("keeps an independent structured error blocking when it interrupts an open object comparison", async () => {
+    const log = vitestExpectedObject.replace('    "jobs": [', '    {"level":50,"msg":"no space left on device"}\n    "jobs": [');
+    expect((await diagnoseStream(checkout() + timestampCiLog(log))).evidence.classification).toBe("infrastructure");
+  });
+});
 
 describe("failure-scoped CI evidence", () => {
   it.each(["early", "middle", "late"])("keeps %s passing-fixture output from blocking the failed streaming test", async position => {

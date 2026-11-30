@@ -98,6 +98,10 @@ async function workers(
   }> = [];
   const historyRequests: string[] = [];
   const resumes: Array<{ input: Record<string, unknown>; tabId: string }> = [];
+  const cancellations: Array<{
+    input: Record<string, unknown>;
+    tabId: string;
+  }> = [];
   let held!: Route;
   let requested!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -144,6 +148,24 @@ async function workers(
         const worker = entries.find((entry) => entry.id === body.input.id);
         return route.fulfill({ json: { worker } });
       }
+      case "forge.worker.cancelContinuation": {
+        cancellations.push(body);
+        const worker = entries.find((entry) => entry.id === body.input.id);
+        if (!worker?.pendingContinuation)
+          throw new Error(`No saved continuation for ${body.input.id}`);
+        worker.cancelledContinuations = [
+          ...(worker.cancelledContinuations ?? []),
+          {
+            cancelledAt: "2026-11-30T09:00:00.000Z",
+            continuation: worker.pendingContinuation,
+            ciRepair: worker.ciRepair,
+            error: worker.error,
+            attemptId: worker.attemptId,
+          },
+        ];
+        delete worker.pendingContinuation;
+        return route.fulfill({ json: { worker } });
+      }
       case "forge.worker.continue": {
         continuations.push(body);
         if (options.holdFirstContinuation && continuations.length === 1) {
@@ -171,6 +193,7 @@ async function workers(
   return {
     entries,
     resumes,
+    cancellations,
     continuations,
     historyRequests,
     pending,
@@ -228,6 +251,98 @@ function exhaustedRepair(): Partial<ForgeWorker> {
     },
   };
 }
+
+test("cancels an undelivered saved repair and preserves history before an ordinary continuation", async ({
+  page,
+}, testInfo) => {
+  const savedMessage =
+    "Repair the pinned CI failure.\nPreserve the diagnostic evidence.";
+  const fixture = await workers(page, {
+    issueWorker: {
+      ...exhaustedRepair(),
+      attemptId: "previous-attempt",
+      pendingContinuation: {
+        message: savedMessage,
+        ciRepair: true,
+        previousError: "The previous test run failed.",
+      },
+    },
+  });
+  const worker = page.getByRole("article", { name: "issue worker #7" });
+  const saved = worker.getByRole("region", {
+    name: "Saved continuation",
+    exact: true,
+  });
+  await expect(
+    saved.getByRole("textbox", { name: "Saved message" }),
+  ).toHaveValue(savedMessage);
+  const cancel = saved.getByRole("button", {
+    name: "Cancel saved continuation",
+    exact: true,
+  });
+  await expect(cancel).toBeEnabled();
+  await cancel.click();
+  await expect(saved).toHaveCount(0);
+  expect(fixture.cancellations).toEqual([
+    { input: { id: "issue-worker" }, tabId: "forge-tab" },
+  ]);
+  expect(fixture.continuations).toEqual([]);
+  expect(fixture.resumes).toEqual([]);
+  await worker
+    .getByText("Cancelled continuations (1)", { exact: true })
+    .click();
+  const history = worker.getByLabel("Cancelled continuations", { exact: true });
+  await expect(
+    history.getByRole("textbox", { name: "Cancelled message" }),
+  ).toBeVisible();
+  await expect(
+    history.getByRole("textbox", { name: "Cancelled message" }),
+  ).toHaveValue(savedMessage);
+  await expect(history).toContainText("The previous test run failed.");
+  await expect(history).toContainText(
+    "The automatic CI repair budget is exhausted.",
+  );
+  await expect(history).toContainText(
+    "CI repair · blocked · 2/2 automatic attempts used",
+  );
+  await expect(history).toContainText(
+    "coverage-4 failed in WorkspaceCleanupService.test.ts",
+  );
+  await expect(history).toContainText("Run 303, attempt 3 · Job 404");
+  const screenshot = testInfo.outputPath("cancelled-continuation-history.png");
+  await worker.screenshot({ path: screenshot });
+  await testInfo.attach("cancelled-continuation-history", {
+    path: screenshot,
+    contentType: "image/png",
+  });
+  await worker
+    .getByRole("button", { name: "Continue with message", exact: true })
+    .click();
+  const form = worker.getByRole("form", {
+    name: "Continue worker with a message",
+  });
+  const message = "Address the ordinary review feedback in the owned checkout.";
+  await form.getByRole("textbox", { name: "Message to worker" }).fill(message);
+  await form
+    .getByRole("button", { name: "Send and continue", exact: true })
+    .click();
+  await expect(form).toHaveCount(0);
+  expect(fixture.continuations).toEqual([
+    {
+      input: {
+        id: "issue-worker",
+        message,
+        windowId: "window-1",
+        paneId: "pane-2",
+      },
+      tabId: "forge-tab",
+    },
+  ]);
+  expect(fixture.entries[0].ciRepair?.attempts).toBe(2);
+  await expect(
+    history.getByRole("textbox", { name: "Cancelled message" }),
+  ).toHaveValue(savedMessage);
+});
 
 test("shows the third-head producer failure after two automatic repairs and deliberately continues with evidence", async ({
   page,
