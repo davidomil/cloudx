@@ -155,9 +155,15 @@ export class NativeAgentFeedbackPort {
     const current = this.watchers.get(tabId);
     if (current) return current.pending;
     const contextPath = this.options.contexts.contextPath(tabId);
-    const watcher = watch(`${contextPath}.native`, (_event, name) => {
-      if (name?.toString().endsWith(".json")) void this.enqueueObservation(tabId, observation);
-    });
+    let watcher: FSWatcher;
+    try {
+      watcher = watch(`${contextPath}.native`, (_event, name) => {
+        if (name?.toString().endsWith(".json")) void this.enqueueObservation(tabId, observation);
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
     const observation = { watcher, pending: Promise.resolve() };
     watcher.on("error", () => { if (this.watchers.get(tabId) === observation) this.forget(tabId); });
     this.watchers.set(tabId, observation);
