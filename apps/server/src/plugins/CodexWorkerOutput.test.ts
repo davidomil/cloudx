@@ -201,3 +201,19 @@ it("cleans up a synchronous send failure", async () => {
   await expect(forwardNativeOutput(Readable.from([Buffer.from("{}\n")]), socket, () => {})).rejects.toThrow("send failed");
   expect(socket.listenerCount("close")).toBe(0);
 });
+
+it("routes staged successor metadata after picker close without writing to the closed picker", async () => {
+  const picker = new VisibleClient();
+  picker.close();
+  let staged = true;
+  const observed: unknown[] = [];
+  const input = Readable.from([
+    Buffer.from('{"id":"private-metadata","result":{}}\n'),
+    Buffer.from('invalid late retired output\n')
+  ]);
+  await forwardNativeOutput(input, picker, (message: unknown) => { observed.push(message); staged = false; }, {
+    observeWhileDisconnected: () => staged
+  });
+  expect(observed).toEqual([{ id: "private-metadata", result: {} }]);
+  expect(picker.received).toEqual([]);
+});

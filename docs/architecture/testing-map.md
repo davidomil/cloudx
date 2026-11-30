@@ -126,12 +126,20 @@ docker run --rm \
 ## Native Codex contract
 
 The required native CI matrix runs the installer-pinned Codex 0.172.0,
-Codex 0.156.1, Codex 0.166.0 and Codex 0.172.0 through the production tab launcher, generated overlay,
+Codex 0.156.1, Codex 0.157.1, Codex 0.160.0, Codex 0.166.0 and Codex 0.172.0 through the production tab launcher, generated overlay,
 bridge and PTY. Its `installer` lane reads the installer's `CODEX_CLI_VERSION`,
 installs that exact npm release and checks the executable against the same
 version. The tests
 use an isolated home and a synthetic local provider; they do not use
 personal credentials or an external model service.
+
+The startup picker regression retains All-picker and exact-ID controls. Its
+workspace cases use `all: false` and production-created workspace provenance.
+A backend stdin proxy holds a real reconciliation or transcript-preview request
+while other requests continue. Selection must confirm the exact conversation
+and execution before that held work is forwarded. Resume, new conversation and
+cancellation cases verify that picker backend processes are reaped and no extra
+model request is sent.
 
 Build the server with `npm run typecheck`, then run
 `CLOUDX_NATIVE_CODEX=/absolute/path/to/codex CLOUDX_NATIVE_CODEX_VERSION=0.172.0 npm run test:codex-recovery`.

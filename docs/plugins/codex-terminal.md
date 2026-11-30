@@ -65,6 +65,10 @@ conversations without CloudX ownership records remain accessible through
 All directories or exact-ID resume. Selecting an exact conversation
 preserves its authoritative native binding and original ownership.
 
+You can select a displayed conversation while older history or a preview
+is still loading. CloudX cancels picker-only work during this handoff.
+The selected conversation is confirmed before recovery becomes available.
+
 Recovery keeps the request attached to its original workspace while it
 is in flight, even if the active workspace changes. The recovery panel
 exposes scope and exec inclusion separately.

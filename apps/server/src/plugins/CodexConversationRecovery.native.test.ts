@@ -362,11 +362,25 @@ it.skipIf(!codexBinary).each([false, true])("verifies the updater's production t
   }
 }, 35_000);
 
-it.skipIf(!codexBinary).each(["resume", "fork", "new", "cancel"])("hands the native startup %s picker to one selected conversation before a prompt", async action => {
+it.skipIf(!codexBinary).each([
+  { action: "resume", scope: "all", pending: undefined },
+  { action: "fork", scope: "all", pending: undefined },
+  { action: "new", scope: "all", pending: undefined },
+  { action: "cancel", scope: "all", pending: undefined },
+  { action: "resume", scope: "workspace", pending: "reconciliation" },
+  { action: "new", scope: "workspace", pending: "reconciliation" },
+  { action: "cancel", scope: "workspace", pending: "reconciliation" },
+  { action: "resume", scope: "all", pending: "preview" },
+  { action: "cancel", scope: "all", pending: "preview" },
+  { action: "resume", scope: "session", pending: undefined }
+])("hands native startup $action ($scope, pending $pending) to one selected conversation before a prompt", async ({ action, scope, pending }) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-native-picker-"));
   const home = path.join(root, "home");
   const data = path.join(root, "data");
   const trace = path.join(root, "processes.jsonl");
+  const pendingPath = path.join(root, "pending.json");
+  const forwardedPath = path.join(root, "forwarded");
+  const delayPath = path.join(root, "delay");
   const wrapper = path.join(root, "codex");
   const sources = new CodexStateSources(data, { CODEX_HOME: home });
   const tab: WorkspaceTab = { id: "picker", pluginId: "codex-terminal", title: "Picker", cwd: root, status: "failed", createdAt: "", updatedAt: "", indicator: { color: "red", label: "Exited", updatedAt: "" } };
@@ -396,20 +410,66 @@ it.skipIf(!codexBinary).each(["resume", "fork", "new", "cancel"])("hands the nat
   const controls = { closeTab: () => undefined, setTabIndicator: () => undefined };
   const launch = async (resume?: Record<string, unknown>) => {
     output = "";
-    terminal = await production[resume ? "recoverSession" : "createSession"]({ tab, cwd: root, initialInput: resume ? { resume } : undefined, controls });
+    terminal = await production[resume ? "recoverSession" : "createSession"]({ tab, cwd: root, workspaceId: "native-picker-workspace",
+      initialInput: resume ? { resume } : undefined, controls });
     terminal.onData!(chunk => {
       output = (output + chunk).slice(-65_536);
       if (chunk.includes("\u001b[6n")) terminal!.write!("\u001b[1;1R");
     });
     return terminal.restoreInput!()!.codexExecutionId;
   };
-  const pids = async () => (await fs.readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line) as { pid: number; backend: boolean });
+  const pids = async () => (await fs.readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line) as { pid: number; backend: boolean; proxyPid?: number });
   const visible = () => stripVTControlCharacters(output).replace(/\s+/gu, "");
   try {
     await fs.mkdir(home, { mode: 0o700 });
-    // The executable records process identity before exec; only the fork case
-    // changes the native picker verb, while retaining production plugin/PTY setup.
-    await fs.writeFile(wrapper, `#!/usr/bin/env python3\nimport os,sys,json\na=sys.argv[1:]\nwith open(${JSON.stringify(trace)}, 'a') as f: f.write(json.dumps({'pid':os.getpid(),'backend':'app-server' in a})+'\\n')\nif ${action === "fork" ? "True" : "False"} and 'resume' in a: a[a.index('resume')]='fork'\nos.execv(${JSON.stringify(codexBinary)}, [${JSON.stringify(codexBinary)}]+a)\n`, { mode: 0o755 });
+    // Only the stdin proxy delays a real native request. Selection, provenance,
+    // process ownership and the provider stay on the production launch path.
+    await fs.writeFile(wrapper, `#!/usr/bin/env python3
+import os,sys,json,signal,subprocess,threading
+a=sys.argv[1:]
+backend='app-server' in a
+if ${action === "fork" ? "True" : "False"} and 'resume' in a: a[a.index('resume')]='fork'
+delay=open(${JSON.stringify(delayPath)}).read() if backend and os.path.exists(${JSON.stringify(delayPath)}) else ''
+if not delay:
+    with open(${JSON.stringify(trace)}, 'a') as f: f.write(json.dumps({'pid':os.getpid(),'backend':backend})+'\\n')
+    os.execv(${JSON.stringify(codexBinary)}, [${JSON.stringify(codexBinary)}]+a)
+native=subprocess.Popen([${JSON.stringify(codexBinary)}]+a,stdin=subprocess.PIPE)
+with open(${JSON.stringify(trace)}, 'a') as f: f.write(json.dumps({'pid':native.pid,'backend':True,'proxyPid':os.getpid()})+'\\n')
+write_lock=threading.Lock()
+delayed=None
+def forward(line):
+    with write_lock:
+        native.stdin.write(line.encode())
+        native.stdin.flush()
+def release(line,request_id):
+    with open(${JSON.stringify(forwardedPath)},'w') as f: f.write(str(request_id))
+    forward(line)
+def stop(sig,frame):
+    native.send_signal(sig)
+    raise SystemExit(128+sig)
+signal.signal(signal.SIGTERM,stop)
+signal.signal(signal.SIGINT,stop)
+try:
+    for line in sys.stdin:
+        message=json.loads(line)
+        hold=(delay=='reconciliation' and message.get('method')=='thread/list' and message.get('params',{}).get('useStateDbOnly') is False) or (delay=='preview' and message.get('method')=='thread/read')
+        if hold and not os.path.exists(${JSON.stringify(pendingPath)}):
+            with open(${JSON.stringify(`${pendingPath}.tmp`)},'x') as f: f.write(json.dumps(message))
+            os.rename(${JSON.stringify(`${pendingPath}.tmp`)},${JSON.stringify(pendingPath)})
+            delayed=threading.Timer(5,release,args=(line,message['id']))
+            delayed.daemon=True
+            delayed.start()
+        else: forward(line)
+finally:
+    if delayed:
+        delayed.cancel()
+        delayed.join()
+    native.stdin.close()
+    try: native.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        native.kill()
+        native.wait()
+`, { mode: 0o755 });
     await fs.writeFile(path.join(home, "config.toml"), [
       `# CloudX launch preferences: ${JSON.stringify({ yoloMode: true, defaultSkills: { imagegen: false } })}`,
       'model = "cloudx-native"', 'model_provider = "cloudx-native"', 'check_for_update_on_startup = false',
@@ -428,25 +488,45 @@ it.skipIf(!codexBinary).each(["resume", "fork", "new", "cancel"])("hands the nat
     await terminal!.terminate!();
     terminal = undefined;
     await recovery.requireTranscript(savedId, home);
+    expect(JSON.parse(await fs.readFile(path.join(data, "codex-workspaces", `${savedId}.json`), "utf8")))
+      .toMatchObject({ sessionId: savedId, workspaceId: "native-picker-workspace", cwd: root, owned: false });
     const beforePicker = (await pids()).length;
     const beforeRequests = requests;
-    const executionId = await launch({ mode: "picker", all: true });
-    await expect.poll(visible, { timeout: 10_000 }).toContain(action === "fork" ? "Forkaprevioussession" : "Resumeaprevioussession");
-    await expect.poll(visible, { timeout: 10_000 }).toContain("Savethepickerrecoveryconversation.");
-    expect(recovery.read()).toBeUndefined();
-    const pickerBackend = (await pids()).slice(beforePicker).find(process => process.backend)!.pid;
-    terminal!.write!(action === "cancel" ? "\u0003" : action === "new" ? "\u001b" : "\r");
+    if (pending) await fs.writeFile(delayPath, pending);
+    const executionId = await launch(scope === "session" ? { mode: "session", sessionId: savedId } : { mode: "picker", all: scope === "all" });
+    let pickerBackend: Awaited<ReturnType<typeof pids>>[number] | undefined;
+    if (scope !== "session") {
+      await expect.poll(visible, { timeout: 10_000 }).toContain(action === "fork" ? "Forkaprevioussession" : "Resumeaprevioussession");
+      await expect.poll(visible, { timeout: 10_000 }).toContain("Savethepickerrecoveryconversation.");
+      expect(recovery.read()).toBeUndefined();
+      pickerBackend = (await pids()).slice(beforePicker).find(process => process.backend)!;
+      if (pending === "preview") terminal!.write!("\u0005");
+      if (pending) {
+        await expect.poll(async () => {
+          try { return JSON.parse(await fs.readFile(pendingPath, "utf8")); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+        }, { timeout: 10_000 }).toMatchObject(pending === "reconciliation"
+          ? { method: "thread/list", params: { cwd: root, useStateDbOnly: false } }
+          : { method: "thread/read", params: { threadId: savedId } });
+        await expect(fs.access(forwardedPath)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      terminal!.write!(action === "cancel" ? "\u0003" : action === "new" ? "\u001b" : "\r");
+    }
     if (action === "cancel") {
       await expect.poll(() => terminal!.hasExited!(), { timeout: 10_000 }).toBe(true);
       expect(recovery.read()).toBeUndefined();
     } else {
       await expect.poll(() => recovery.read()?.selection?.executionId === executionId ? recovery.read() : output, { timeout: 10_000 }).toMatchObject({ selection: { tabId: tab.id, executionId } });
+      if (pending) await expect(fs.access(forwardedPath)).rejects.toMatchObject({ code: "ENOENT" });
       const selected = recovery.read()!.sessionId;
       expect(selected === savedId).toBe(action === "resume");
       expect(terminal!.hasExited!()).toBe(false);
       await expect.poll(() => terminal!.restoreInput!()).toMatchObject({ resume: { mode: "session", sessionId: selected } });
-      await expect(fs.access(`/proc/${pickerBackend}`)).rejects.toMatchObject({ code: "ENOENT" });
-      expect((await pids()).slice(beforePicker).filter(process => process.backend)).toHaveLength(2);
+      if (pickerBackend) {
+        await expect(fs.access(`/proc/${pickerBackend.pid}`)).rejects.toMatchObject({ code: "ENOENT" });
+        if (pickerBackend.proxyPid) await expect(fs.access(`/proc/${pickerBackend.proxyPid}`)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      expect((await pids()).slice(beforePicker).filter(process => process.backend)).toHaveLength(scope === "session" ? 1 : 2);
       const freshReader = new CodexConversationRecovery(sources.viewPath(tab.id));
       expect(freshReader.readForExecution(tab.id, executionId)).toMatchObject({ sessionId: selected });
       await terminal!.handleAction("wait_until_ready", { timeoutMs: 10_000 });
@@ -457,7 +537,10 @@ it.skipIf(!codexBinary).each(["resume", "fork", "new", "cancel"])("hands the nat
     expect(output).not.toMatch(/401 Unauthorized|CloudX native worker bridge:/u);
     await terminal!.terminate!();
     terminal = undefined;
-    for (const { pid } of await pids()) await expect(fs.access(`/proc/${pid}`)).rejects.toMatchObject({ code: "ENOENT" });
+    for (const { pid, proxyPid } of await pids()) {
+      await expect(fs.access(`/proc/${pid}`)).rejects.toMatchObject({ code: "ENOENT" });
+      if (proxyPid) await expect(fs.access(`/proc/${proxyPid}`)).rejects.toMatchObject({ code: "ENOENT" });
+    }
   } finally {
     await terminal?.terminate?.();
     provider.closeAllConnections();

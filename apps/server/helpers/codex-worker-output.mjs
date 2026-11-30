@@ -60,10 +60,10 @@ export async function* readNativeMessages(input, { maxMessageBytes = MAX_NATIVE_
 
 /** One in-flight message backpressures stdout until the visible client drains it. */
 export async function forwardNativeOutput(input, socket, observe, options = {}) {
-  const isConnected = () => socket.readyState === WebSocket.OPEN;
+  const isConnected = () => socket.readyState === WebSocket.OPEN || Boolean(options.observeWhileDisconnected?.());
   for await (const message of readNativeMessages(input, { ...options, isConnected })) {
     if (!isConnected()) continue;
-    if (observe(message) === false) continue;
+    if (observe(message) === false || socket.readyState !== WebSocket.OPEN) continue;
     const encoded = JSON.stringify(message);
     if (Buffer.byteLength(encoded) > (options.maxMessageBytes ?? MAX_NATIVE_OUTPUT_BYTES))
       throw outputSizeError(options.maxMessageBytes ?? MAX_NATIVE_OUTPUT_BYTES);
