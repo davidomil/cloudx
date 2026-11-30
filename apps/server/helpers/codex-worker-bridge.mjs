@@ -5,11 +5,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { WebSocketServer, WebSocket } from "ws";
+import { CodexPickerHandoff } from "./codex-picker-handoff.mjs";
 import { CodexConversationSelection } from "./codex-conversation-selection.mjs";
 import { CodexConversationForks } from "./codex-conversation-forks.mjs";
 import { CodexWorkspaceScope } from "./codex-workspace-scope.mjs";
 import { CodexRemotePermissions } from "./codex-remote-permissions.mjs";
-import { forwardNativeOutput } from "./codex-worker-output.mjs";
+import { forwardNativeOutput, MAX_NATIVE_OUTPUT_BYTES } from "./codex-worker-output.mjs";
 import { CodexCommandDetailsCapture, saveCommandDetails } from "./codex-command-details.mjs";
 import { CodexNativeWorkObservation } from "./codex-native-work.mjs";
 import { CodexBackendDiagnostics } from "./codex-backend-diagnostics.mjs";
@@ -178,9 +179,16 @@ export async function runWorkerBridge(launch) {
   let phase = launch.startupPicker ? "picker" : "conversation";
   let retiredBackend = Promise.resolve();
   let handoffTimer;
+  let handoffStep;
+  let pickerConnection;
+  let successor;
+  const pickerHandoff = launch.startupPicker ? new CodexPickerHandoff() : undefined;
+  const canStageSuccessor = () => phase === "picker" && !successor && pickerHandoff?.canStage &&
+    !selection?.selectedThreadId && !selection?.pending.size && !turn;
   const server = new WebSocketServer({
     host: "127.0.0.1", port: 0, maxPayload: MAX_INPUT_BYTES,
-    verifyClient: ({ req }) => !frontend && phase !== "finishing" && !req.headers.origin && req.headers.authorization === `Bearer ${token}`
+    verifyClient: ({ req }) => phase !== "finishing" && !failure && !req.headers.origin &&
+      req.headers.authorization === `Bearer ${token}` && (!frontend || canStageSuccessor())
   });
   await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
   const turn = launch.binding ? new CodexWorkerTurn(launch.binding,
@@ -261,13 +269,19 @@ export async function runWorkerBridge(launch) {
     setTimeout(() => fail(new Error("Native visible client disconnected without exiting.")), 5_000);
   };
   server.on("error", fail);
-  server.on("connection", socket => {
+  const armHandoffDeadline = () => {
+    clearTimeout(handoffTimer);
+    handoffTimer = setTimeout(() => fail(new Error(`Native picker handoff did not finish (${handoffStep}) within 5 seconds. Inspect private backend diagnostics.`)), 5_000);
+  };
+  const connectFrontend = (socket, promotion) => {
     if (frontend || phase === "finishing") { socket.close(); return; }
     frontend = socket;
     const picker = phase === "picker";
     if (phase === "handoff") phase = "conversation";
     let native;
     let retiring = false;
+    let bootstrapping = Boolean(promotion);
+    const bootstrapId = `cloudx-picker-initialize:${randomBytes(16).toString("hex")}`;
     let queuedBytes = 0;
     const queued = [];
     const forward = line => {
@@ -283,10 +297,11 @@ export async function runWorkerBridge(launch) {
       if (["EPIPE", "ECONNRESET"].includes(error.code) && socket.readyState === WebSocket.CLOSING) return;
       fail(error);
     });
-    socket.on("message", data => {
+    const fromClient = data => {
       if (finishing || retiring) return;
       try {
         const message = JSON.parse(data.toString());
+        if (picker) pickerHandoff.observeClient(message);
         cooperation?.fromClient(message);
         const fork = forks?.fromClient(message);
         if (fork?.error) { socket.send(JSON.stringify({ id: message.id, error: fork.error })); return; }
@@ -299,39 +314,57 @@ export async function runWorkerBridge(launch) {
         activity?.fromClient(message);
         commands?.fromClient(message);
         const line = `${JSON.stringify(message)}\n`;
-        if (native) forward(line);
+        if (native && !bootstrapping) forward(line);
         else {
           queuedBytes += Buffer.byteLength(line);
           if (queuedBytes > MAX_INPUT_BYTES) throw new Error("Native picker handoff input exceeds the size limit.");
           queued.push(line);
         }
       } catch (error) { fail(error); }
-    });
+    };
+    socket.on("message", fromClient);
+    const retirePicker = cancel => {
+      if (retiring) return retiredBackend;
+      retiring = true;
+      controlForward = undefined;
+      cooperation?.close();
+      timings.disconnected();
+      workspace?.pending.clear();
+      workspace?.listings.clear();
+      phase = "handoff";
+      frontend = undefined;
+      // No conversation or turn has been admitted on a startup picker. Stop
+      // its read-only work instead of waiting for an unrelated list or preview.
+      retiredBackend = native ? new Promise(resolve => {
+        native.once("close", resolve);
+        native.stdin.end();
+        if (cancel) native.kill("SIGTERM");
+      }) : Promise.resolve();
+      socket.close();
+      return retiredBackend;
+    };
+    if (picker) pickerConnection = { socket, forward, retire: retirePicker };
     socket.on("close", () => {
+      // A retired socket cannot clear the successor's control or state.
+      if (retiring) return;
+      if (picker && successor) return;
       controlForward = undefined;
       cooperation?.close();
       timings.disconnected();
       workspace?.listings.clear();
-      if (retiring) return;
       try {
         if (picker && !selection?.selectedThreadId && !selection?.pending.size && !turn?.request) {
-          workspace?.pending.clear();
-          phase = "handoff";
-          frontend = undefined;
-          retiring = true;
-          // The picker owns this initialized stdio connection. Its successor
-          // needs a fresh initialization, after the old backend has been reaped.
-          retiredBackend = native ? new Promise(resolve => {
-            native.once("close", resolve);
-            native.stdin.end();
-          }) : Promise.resolve();
-          handoffTimer = setTimeout(() => fail(new Error("Native picker did not hand off to a conversation or exit within 5 seconds.")), 5_000);
+          retirePicker(false);
+          handoffStep = "waiting for a conversation or visible exit";
+          armHandoffDeadline();
         } else awaitVisibleExit();
       } catch (error) { fail(error); }
     });
+    if (promotion) fromClient(Buffer.from(JSON.stringify(promotion.message)));
     void retiredBackend.then(() => {
       if (finishing || socket.readyState !== WebSocket.OPEN) return;
-      clearTimeout(handoffTimer);
+      if (!promotion) clearTimeout(handoffTimer);
+      else handoffStep = "initializing the conversation backend";
       // The remote TUI has initialized its local state before connecting. Start
       // the backend here so their first SQLite migrations cannot race.
       native = spawn(launch.command, launch.serverArgs, { stdio: ["pipe", "pipe", "pipe"] });
@@ -393,23 +426,96 @@ export async function runWorkerBridge(launch) {
       };
       void forwardNativeOutput(native.stdout, socket, message => {
         if (retiring) return false;
+        if (bootstrapping) {
+          if (!message.method && message.id === bootstrapId) {
+            if (message.error) throw new Error("Native picker successor backend initialization failed.");
+            forward(`${JSON.stringify({ method: "initialized" })}\n`);
+            bootstrapping = false;
+            handoffStep = "confirming the selected conversation";
+            for (const line of queued) forward(line);
+            queued.length = 0;
+            queuedBytes = 0;
+          }
+          return false;
+        }
+        const confirmed = promotion?.candidate.assertSelectionResponse(message);
         const fork = forks?.fromServer(message);
         if (fork === false) return false;
         if (fork) { void handOffFork(fork).catch(fail); return false; }
         const delivered = workspace?.fromServer(message, next => forward(`${JSON.stringify(next)}\n`)) !== false;
         timings.fromServer(message, delivered);
         if (!delivered) return false;
+        if (picker && pickerHandoff.observeServer(message) === false) return false;
         permissions?.fromServer(message);
         selection?.fromServer(message);
         workHealth?.fromServer(message);
         turn?.fromServer(message);
         activity?.fromServer(message);
         commands?.fromServer(message);
+        if (confirmed) {
+          clearTimeout(handoffTimer);
+          promotion.candidate.close();
+          recordDiagnostic("CloudX picker handoff: selected conversation confirmed for this execution.\n");
+        }
         return cooperation?.fromServer(message);
-      }).catch(fail);
-      for (const line of queued) forward(line);
-      queued.length = 0;
+      }, { observeWhileDisconnected: () => picker && !retiring && Boolean(successor) }).catch(fail);
+      if (promotion) forward(`${JSON.stringify({ ...promotion.initialize, id: bootstrapId })}\n`);
+      else {
+        for (const line of queued) forward(line);
+        queued.length = 0;
+        queuedBytes = 0;
+      }
     }).catch(fail);
+  };
+  server.on("connection", socket => {
+    if (!frontend) { connectFrontend(socket); return; }
+    if (!canStageSuccessor()) { socket.close(); return; }
+    const picker = pickerConnection;
+    const candidate = pickerHandoff.stage(message => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      const encoded = JSON.stringify(message);
+      if (socket.bufferedAmount + Buffer.byteLength(encoded) > MAX_NATIVE_OUTPUT_BYTES) {
+        abandon("successor metadata output exceeded the native output limit.");
+        return;
+      }
+      socket.send(encoded, error => {
+        if (error) abandon("successor metadata could not be delivered.");
+      });
+    }, message => picker.forward(`${JSON.stringify(message)}\n`));
+    successor = { socket, candidate };
+    recordDiagnostic("CloudX picker handoff: authenticated successor staged; picker remains authoritative.\n");
+    const abandon = reason => {
+      if (successor?.socket !== socket) return;
+      clearTimeout(deadline);
+      successor = undefined;
+      candidate.close();
+      recordDiagnostic(`CloudX picker handoff: ${reason}\n`);
+      socket.terminate();
+      if (picker.socket.readyState === WebSocket.CLOSED) {
+        picker.retire(false);
+        handoffStep = "waiting for visible exit after abandoned successor";
+        armHandoffDeadline();
+      }
+    };
+    const deadline = setTimeout(() => abandon("successor initialization timed out."), 5_000);
+    socket.on("error", () => abandon("successor transport failed before selection."));
+    socket.on("close", () => abandon("successor closed before selection."));
+    const stageMessage = data => {
+      if (successor?.socket !== socket) return;
+      try {
+        const promotion = candidate.fromClient(JSON.parse(data.toString()));
+        if (!promotion) return;
+        clearTimeout(deadline);
+        successor = undefined;
+        socket.off("message", stageMessage);
+        handoffStep = "retiring the picker backend";
+        armHandoffDeadline();
+        picker.retire(true);
+        recordDiagnostic("CloudX picker handoff: explicit selection accepted; retiring picker backend.\n");
+        connectFrontend(socket, { ...promotion, candidate });
+      } catch (error) { abandon(error.message); }
+    };
+    socket.on("message", stageMessage);
   });
   const startTui = args => {
     const child = spawn(launch.command, [
