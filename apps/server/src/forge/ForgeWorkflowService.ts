@@ -288,7 +288,6 @@ interface WorkerContext {
   issues?: ForgeIssueDetail[];
   batch?: ForgeIssueBatch & { name: string };
   manualContinuation?: ManualContinuation;
-  humanRequest?: HumanRequest;
   localReview?: { workerId: string; draft: ForgeReviewDraft; revision: ForgeReviewRevision };
 }
 
@@ -882,6 +881,10 @@ export class ForgeWorkflowService {
             "This worker cannot be paused or stopped in its current state.",
           );
         await this.deps.humanRequests?.cancelOwner("forge", worker.id);
+        if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
+          worker.pendingContinuation = undefined;
+          worker.humanContinuation = undefined;
+        }
         worker.humanWait = undefined;
         await this.quiesce(worker, { closeTab: false, retainReport: true });
         this.cancelProviderRecovery(worker);
@@ -903,7 +906,14 @@ export class ForgeWorkflowService {
   resume(id: string, placement: ForgePlacement): Promise<ForgeWorker> {
     return this.workerAction(id, "Resuming worker", async () => {
       const worker = this.requireWorker(id);
-      if (worker.status === "waiting_for_answer") throw new Error("Answer the pending CloudX request before resuming this worker.");
+      const savedHumanContinuation = this.controlGroup(id).find(member => member.pendingContinuation?.humanRequests);
+      if (savedHumanContinuation) {
+        await this.requireAcceptedContinuationRequests(savedHumanContinuation);
+        throw new Error("Use Retry continuation on the saved human request so its delivery and matching receipt are recorded together.");
+      }
+      if (this.controlGroup(id).some(member => member.status === "waiting_for_answer" ||
+          this.deps.humanRequests?.pendingForOwner("forge", member.id).some(request => request.status === "waiting" && !request.recovery)))
+        throw new Error("Answer the pending CloudX request before resuming this worker.");
       const parent = this.autoReviewParent(worker);
       const issue = parent ?? worker;
       if (await this.reconcileContinuationDelivery(issue)) await this.persist();
@@ -1030,10 +1040,13 @@ export class ForgeWorkflowService {
   continueWorker(id: string, input: string, placement: ForgePlacement, options: { ciRepair?: true } = {}): Promise<ForgeWorker> {
     return this.workerAction(id, "Continuing worker", () => this.continueWorkerTurn(this.requireWorker(id), input, placement, options));
   }
-  private async continueWorkerTurn(worker: ForgeWorker, input: string, placement: ForgePlacement, options: { ciRepair?: true; humanRequest?: HumanRequest } = {}): Promise<ForgeWorker> {
+  private async continueWorkerTurn(worker: ForgeWorker, input: string, placement: ForgePlacement, options: { ciRepair?: true; humanRequestDispatch?: true } = {}): Promise<ForgeWorker> {
     if (this.disposed) throw new Error("Forge Workers is shutting down.");
     if (typeof input !== "string" || !input.trim() || input.length > MAX_FORGE_CONTINUATION_MESSAGE_LENGTH)
       throw new Error(`A continuation message must contain 1 to ${MAX_FORGE_CONTINUATION_MESSAGE_LENGTH} characters.`);
+    await this.requireAcceptedContinuationRequests(worker);
+    if (worker.pendingContinuation?.humanRequests && !options.humanRequestDispatch)
+      throw new Error("Use Retry continuation on the saved human request so its delivery and matching receipt are recorded together.");
     const manualCiRepair = options.ciRepair === true || worker.pendingContinuation?.ciRepair === true;
     if (worker.ciRepair?.phase === "launching") {
       const deliveredMessage = worker.pendingContinuation?.message;
@@ -1045,7 +1058,7 @@ export class ForgeWorkflowService {
         throw new Error("The CI repair launch outcome is uncertain. Reconcile the matching native turn identity before continuing; Forge will not launch a duplicate repair.");
       }
     }
-    if (this.deps.humanRequests?.pendingForOwner("forge", worker.id).some(request => request.status === "waiting"))
+    if (this.deps.humanRequests?.pendingForOwner("forge", worker.id).some(request => request.status === "waiting" && !request.recovery))
       throw new Error("Answer the pending CloudX request before continuing this worker.");
     const blocker = forgeWorkerContinuationBlocker(worker, this.workers);
     if (blocker) throw new Error(blocker);
@@ -1203,10 +1216,10 @@ export class ForgeWorkflowService {
       }
       await this.persist();
       if (worker.kind === "issue" && (worker.rebaseRecovery?.phase === "resolving" || change?.hasConflicts)) {
-        if (options.humanRequest) throw new Error("The worker now needs conflict recovery. Review the new scope before continuing this decision.");
+        if (worker.pendingContinuation?.humanRequests) throw new Error("The worker now needs conflict recovery. Review the new scope before continuing this decision.");
         await this.startRebaseRecovery(worker, placement);
       }
-      else await this.launch(worker, placement, { item, change, issue, ...(localReview ? { localReview } : {}), ...(options.humanRequest ? { humanRequest: options.humanRequest } : {}) });
+      else await this.launch(worker, placement, { item, change, issue, ...(localReview ? { localReview } : {}) });
       return structuredClone(worker);
     } catch (error) {
       await this.fail(worker, error, { retryProvider: false });
@@ -1666,9 +1679,9 @@ export class ForgeWorkflowService {
         !sameRepository(worker.repository, this.deps.settings().repository)) return false;
     const currentRequest = this.deps.humanRequests?.pendingForOwner("forge", worker.id).find(item => item.id === request.id);
     if (this.deps.humanRequests && (!currentRequest || currentRequest.scope.key !== request.scope.key ||
-        request.answer && currentRequest.answer?.submissionId !== request.answer.submissionId)) return false;
+        (request.answer || request.recovery) && (currentRequest.answer?.submissionId ?? currentRequest.recovery?.submissionId) !== (request.answer?.submissionId ?? request.recovery?.submissionId))) return false;
     const continuation = worker.humanContinuation;
-    if (continuation?.answers.some(answer => answer.requestId === request.id && answer.submissionId === request.answer?.submissionId) &&
+    if (continuation?.answers.some(answer => answer.requestId === request.id && answer.submissionId === (request.answer?.submissionId ?? request.recovery?.submissionId)) &&
         continuation.originAttemptId === request.scope.attemptId) {
       if (continuation.deliveryAttemptId === worker.attemptId && continuation.deliveryAttemptId) return true;
       if (continuation.state === "preparing" && !continuation.deliveryAttemptId &&
@@ -1691,12 +1704,37 @@ export class ForgeWorkflowService {
     return this.deps.runtime.humanRequestArtifact(workerWorkspace(worker), request.scope.headSha, request.scope.artifact.path);
   }
 
+  private async requireAcceptedContinuationRequests(worker: ForgeWorker): Promise<void> {
+    const references = worker.pendingContinuation?.humanRequests;
+    if (!references) {
+      if (worker.pendingContinuation && worker.humanContinuation?.state === "preparing")
+        throw new Error("The saved human continuation has no scoped request identities. Review the request before continuing.");
+      return;
+    }
+    const continuation = worker.humanContinuation;
+    if (!continuation || continuation.state !== "preparing")
+      throw new Error("The human continuation launch outcome requires its matching receipt before another launch.");
+    const pending = this.deps.humanRequests?.pendingForOwner("forge", worker.id) ?? [];
+    for (const reference of references) {
+      const current = pending.find(request => request.id === reference.requestId);
+      const submissionId = current?.answer?.submissionId ?? current?.recovery?.submissionId;
+      if (!current || current.scope.key !== reference.scopeKey || submissionId !== reference.submissionId ||
+          continuation.originAttemptId !== current.scope.attemptId ||
+          !continuation.answers.some(answer => answer.requestId === current.id && answer.submissionId === submissionId) ||
+          !await this.validateHumanRequest(current))
+        throw new Error("The accepted request changed before the successor launch. Review its current status, answer and scope before continuing.");
+    }
+    if (references.length !== continuation.answers.length)
+      throw new Error("The saved human continuation does not identify every accepted request.");
+  }
+
   continueHumanRequest(request: HumanRequest): Promise<HumanRequestDelivery> {
     return this.workerAction(request.owner.id, "Delivering user answer", async () => {
       const worker = this.requireWorker(request.owner.id);
-      if (!request.answer || !await this.validateHumanRequest(request)) throw new Error("The worker request scope changed before continuation.");
+      const submissionId = request.answer?.submissionId ?? request.recovery?.submissionId;
+      if (!submissionId || !await this.validateHumanRequest(request)) throw new Error("The worker request scope changed before continuation.");
       const prior = worker.humanContinuation;
-      if (prior?.answers.some(answer => answer.requestId === request.id && answer.submissionId === request.answer!.submissionId) && prior.deliveryAttemptId) {
+      if (prior?.answers.some(answer => answer.requestId === request.id && answer.submissionId === submissionId) && prior.deliveryAttemptId) {
         const receipt = await this.deps.runtime.readTurnCompletion(worker.id, prior.deliveryAttemptId);
         if (isForgeTurnCompletion(receipt) && receipt.workerId === worker.id && receipt.attemptId === prior.deliveryAttemptId) {
           prior.state = "delivered";
@@ -1712,20 +1750,25 @@ export class ForgeWorkflowService {
         if (await this.validateHumanRequest(candidate)) pending.push(candidate);
         else await this.deps.humanRequests?.supersede(candidate.id, "The worker scope changed before answer continuation.");
       }
-      if (pending.some(item => item.status === "waiting"))
+      if (pending.some(item => item.status === "waiting" && !item.recovery))
         return { state: "pending", reason: "Answer the other requests for this worker before continuing." };
       if (!worker.placement) throw new Error("This worker has no continuation placement.");
-      if (!prior?.answers.some(answer => answer.requestId === request.id && answer.submissionId === request.answer!.submissionId))
-        worker.humanContinuation = { requestId: request.id, submissionId: request.answer.submissionId,
-        originAttemptId: request.scope.attemptId!, answers: pending.filter(item => item.answer).map(item => ({ requestId: item.id, submissionId: item.answer!.submissionId })), state: "preparing" };
+      if (!prior?.answers.some(answer => answer.requestId === request.id && answer.submissionId === submissionId))
+        worker.humanContinuation = { requestId: request.id, submissionId,
+        originAttemptId: request.scope.attemptId!, answers: pending.filter(item => item.answer || item.recovery).map(item => ({ requestId: item.id, submissionId: (item.answer?.submissionId ?? item.recovery!.submissionId) })), state: "preparing" };
       // The request and accepted answer remain durable before this checkpoint starts the existing continuation path.
       worker.status = "paused";
       worker.humanWait = undefined;
       await this.persist();
       const continuationMessage = JSON.stringify({ humanRequestAnswer: { requestId: request.id, scope: request.scope,
-        answer: request.answer, otherAnswers: pending.filter(item => item.id !== request.id && item.answer).map(item => ({ requestId: item.id, scope: item.scope, answer: item.answer })) },
-        instruction: "Apply only this scoped decision. Decline or request changes does not approve the requested action. Retain batch results and complete the original implementation and validation requirements." });
-      try { await this.continueWorkerTurn(worker, worker.pendingContinuation?.message ?? continuationMessage, worker.placement, { humanRequest: request }); }
+        ...(request.answer ? { answer: request.answer } : { recovery: request.recovery, question: request.question, secureQuestions: request.native?.params?.questions }),
+        otherAnswers: pending.filter(item => item.id !== request.id && (item.answer || item.recovery)).map(item => ({ requestId: item.id, scope: item.scope,
+          ...(item.answer ? { answer: item.answer } : { recovery: item.recovery, question: item.question, secureQuestions: item.native?.params?.questions }) })) },
+        instruction: "Apply only these scoped decisions. A reissue_secure_input recovery grants no approval and supplies no secret: reissue the original secure question through native secure input. Never request or store its secret in CloudX. Decline or request changes does not approve the requested action. Retain batch results and complete the original implementation and validation requirements." });
+      worker.pendingContinuation ??= { message: continuationMessage, humanRequests: pending.filter(item => item.answer || item.recovery).map(item => ({
+        requestId: item.id, submissionId: item.answer?.submissionId ?? item.recovery!.submissionId, scopeKey: item.scope.key })) };
+      await this.persist();
+      try { await this.continueWorkerTurn(worker, worker.pendingContinuation?.message ?? continuationMessage, worker.placement, { humanRequestDispatch: true }); }
       catch (error) {
         return { state: worker.humanContinuation?.deliveryAttemptId ? "unknown" : "unavailable", reason: message(error) };
       }
@@ -1744,6 +1787,9 @@ export class ForgeWorkflowService {
   }
 
   private async waitForHumanAnswer(worker: ForgeWorker): Promise<boolean> {
+    const reviewer = worker.autoReview?.enabled ? this.workers.find(candidate =>
+      candidate.id === worker.autoReview!.reviewWorkerId && this.isLinkedReviewer(worker, candidate)) : undefined;
+    if (reviewer && await this.waitForHumanAnswer(reviewer)) return true;
     if (!this.deps.humanRequests || !["starting", "running", "waiting_for_answer"].includes(worker.status)) return false;
     await this.deps.humanRequests.refreshNative(worker.tabId);
     const pending = this.deps.humanRequests.pendingForOwner("forge", worker.id);
@@ -2048,12 +2094,17 @@ export class ForgeWorkflowService {
   private autoReviewer(worker: ForgeWorker): ForgeWorker | undefined {
     if (!worker.autoReview?.reviewWorkerId) return;
     const review = this.requireWorker(worker.autoReview.reviewWorkerId);
-    if (review.kind !== "review" || review.issueWorkerId !== worker.id ||
-      !sameRepository(review.repository, worker.repository) || review.number !== worker.changeNumber || review.changeNumber !== worker.changeNumber)
+    if (!this.isLinkedReviewer(worker, review))
       throw new Error("The linked reviewer does not belong to this issue loop.");
     return review;
   }
+  private isLinkedReviewer(worker: ForgeWorker, review: ForgeWorker): boolean {
+    return review.kind === "review" && review.issueWorkerId === worker.id && sameRepository(review.repository, worker.repository) &&
+      review.number === worker.changeNumber && review.changeNumber === worker.changeNumber;
+  }
   private async resumeAutoReview(worker: ForgeWorker, placement: ForgePlacement, recovery?: ProviderRecovery): Promise<ForgeWorker> {
+    if (await this.waitForHumanAnswer(worker))
+      throw new Error("Answer the pending CloudX request before resuming this issue loop.");
     if (!["paused", "stopped", "failed", "cleanup_failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
       throw new Error("This issue loop is not waiting to resume.");
     const controller = new AbortController();
@@ -2339,13 +2390,13 @@ export class ForgeWorkflowService {
     this.deps.notify("Auto review needs attention", `${worker.title}: ${reason}`);
   }
   private async advanceAutoReview(worker: ForgeWorker): Promise<void> {
-    if (worker.status === "waiting_for_answer") return;
+    if (await this.waitForHumanAnswer(worker)) return;
     const loop = worker.autoReview!;
+    const review = this.autoReviewer(worker);
     if (worker.ciRepair?.phase === "publishing" && worker.pendingPublication) {
       await this.issueReady(worker);
       return;
     }
-    const review = this.autoReviewer(worker);
     if (review?.modelCapacityRecovery?.retryAt) return;
     if (worker.mergeAttempted && !await this.reconcileRejectedMerge(worker)) {
       await this.waitForMergeRequirements(worker, await this.providerFor(worker).getChangeRequest(worker.changeNumber!));
@@ -3640,15 +3691,8 @@ export class ForgeWorkflowService {
         throw error;
       }
     }
-    if (context.humanRequest) {
-      const request = context.humanRequest;
-      const current = this.deps.humanRequests?.pendingForOwner("forge", worker.id).find(item => item.id === request.id);
-      if (!current?.answer || current.answer.submissionId !== request.answer?.submissionId ||
-          !this.deps.runtime.humanRequestHead || await this.deps.runtime.humanRequestHead(workerWorkspace(worker)) !== request.scope.headSha ||
-          JSON.stringify(forgeWorkerIssueNumbers(this.issueOwner(worker) ?? worker)) !== JSON.stringify(request.scope.issueNumbers))
-        throw new Error("The accepted request changed before the successor launch. The saved answer and checkout remain available for review.");
-    }
-    if (worker.humanContinuation?.state === "preparing") {
+    await this.requireAcceptedContinuationRequests(worker);
+    if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
       worker.humanContinuation.deliveryAttemptId = worker.attemptId;
       worker.humanContinuation.state = "launching";
     }
@@ -4257,6 +4301,8 @@ export class ForgeWorkflowService {
         const waitingIssueLoops = new Set(this.workers.filter(worker => worker.autoReview?.enabled &&
           ["awaiting_review", "awaiting_merge"].includes(worker.status)).map(worker => worker.id));
         for (const worker of this.workers) {
+          if (worker.autoReview?.enabled && ["awaiting_review", "awaiting_merge"].includes(worker.status) &&
+              await this.waitForHumanAnswer(worker)) continue;
           if (worker.humanContinuation?.state === "preparing") {
             worker.status = "paused";
             continue;

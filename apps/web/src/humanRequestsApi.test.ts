@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { answerHumanRequest, getHumanRequestArtifact, getHumanRequests, retryHumanRequestContinuation } from "./humanRequestsApi.js";
+import { answerHumanRequest, getHumanRequestArtifact, getHumanRequests, recoverHumanRequestSecurePrompt, retryHumanRequestContinuation } from "./humanRequestsApi.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -34,4 +34,13 @@ it("retries continuation with the current scope while preserving the accepted an
   vi.stubGlobal("fetch", fetch);
   await expect(retryHumanRequestContinuation("request/id", scope)).resolves.toEqual(request);
   expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/requests/request%2Fid/continue", { method: "POST", body: JSON.stringify(scope), headers: { "content-type": "application/json" } });
+});
+
+it("recovers a cleared secure prompt with only nonsecret scope and identity", async () => {
+  const scope = { revision: 9, scopeKey: "secure-setup", submissionId: "recover-once" };
+  const request = { id: "request/id", status: "waiting", recovery: { kind: "reissue_secure_input", submissionId: scope.submissionId }, delivery: { state: "pending" } };
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ request })));
+  vi.stubGlobal("fetch", fetch);
+  await expect(recoverHumanRequestSecurePrompt("request/id", scope)).resolves.toEqual(request);
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/requests/request%2Fid/recover", { method: "POST", body: JSON.stringify(scope), headers: { "content-type": "application/json" } });
 });

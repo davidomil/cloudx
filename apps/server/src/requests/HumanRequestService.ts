@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { HumanRequest, HumanRequestAnswerInput, HumanRequestCreate, HumanRequestDelivery, HumanRequestScope } from "@cloudx/shared";
+import type { HumanRequest, HumanRequestAnswerInput, HumanRequestCreate, HumanRequestDelivery, HumanRequestRecoveryInput, HumanRequestScope } from "@cloudx/shared";
 import type { NativeAgentFeedbackPort, NativeHumanRequestObservation } from "../cooperationAgent/NativeAgentFeedbackPort.js";
 
 interface Options {
@@ -105,15 +105,48 @@ export class HumanRequestService {
   }
 
   async resumePending(): Promise<void> {
-    for (const request of this.list()) if (request.status === "answered" && request.answer?.provenance === "cloudx" && !["delivered", "unavailable"].includes(request.delivery.state)) await this.dispatch(request.id);
+    for (const request of this.list()) if (dispatchSubmission(request) && !["delivered", "unavailable"].includes(request.delivery.state)) await this.dispatch(request.id);
+  }
+
+  async recoverSecureInput(id: string, input: HumanRequestRecoveryInput): Promise<HumanRequest> {
+    if (!record(input) || !Number.isSafeInteger(input.revision) || !bounded(input.scopeKey, 4096) || !validSubmissionId(input.submissionId) ||
+        Object.keys(input).some(key => !["revision", "scopeKey", "submissionId"].includes(key)))
+      invalid("The request revision, scope and recovery submission are required. Recovery does not accept answers or secrets.");
+    const snapshot = structuredClone(this.find(id));
+    const valid = !this.options.validateScope || await this.options.validateScope(snapshot);
+    const accepted = await this.exclusive(async () => {
+      const request = this.find(id);
+      if (request.recovery) {
+        if (request.recovery.submissionId !== input.submissionId || request.scope.key !== input.scopeKey)
+          conflict("This request already has a different accepted recovery.");
+        return false;
+      }
+      if (request.owner.kind !== "forge" || request.status !== "waiting" || request.answer || !requiresSecureInput(request.native) ||
+          request.native?.resolution !== "cleared" || request.revision !== input.revision || request.scope.key !== input.scopeKey)
+        conflict("Only the current cleared secure prompt can be recovered through its owning workflow.");
+      if (!valid) {
+        request.status = "superseded";
+        this.transition(request, "superseded", "The owning execution or secure prompt scope changed before recovery.");
+        await this.save();
+        conflict("The secure prompt no longer belongs to the current execution and scope.");
+      }
+      request.recovery = { kind: "reissue_secure_input", submissionId: input.submissionId, requestedAt: new Date().toISOString() };
+      request.delivery = { state: "pending" };
+      this.transition(request, "secure_recovery_requested", "Reissue the secure prompt through the owning workflow. No secret answer or approval was supplied.");
+      await this.save();
+      return true;
+    });
+    if (accepted) await this.dispatch(id);
+    return structuredClone(this.find(id));
   }
 
   async retryDelivery(id: string, input: { revision: number; scopeKey: string }): Promise<HumanRequest> {
-    if (!record(input) || !Number.isSafeInteger(input.revision) || !bounded(input.scopeKey, 4096)) invalid("The request revision and scope are required.");
+    if (!record(input) || !Number.isSafeInteger(input.revision) || !bounded(input.scopeKey, 4096) || Object.keys(input).some(key => !["revision", "scopeKey"].includes(key)))
+      invalid("Only the request revision and scope are accepted for continuation.");
     await this.exclusive(async () => {
       const request = this.find(id);
-      if (request.status !== "answered" || !request.answer || request.delivery.state !== "unavailable" || request.revision !== input.revision || request.scope.key !== input.scopeKey)
-        conflict("Only a current answered request with a known delivery failure can continue.");
+      if (!dispatchSubmission(request) || request.delivery.state !== "unavailable" || request.revision !== input.revision || request.scope.key !== input.scopeKey)
+        conflict("Only a current saved answer or recovery with a known delivery failure can continue.");
       request.delivery = { state: "pending" };
       this.transition(request, "delivery_retry_requested");
       await this.save();
@@ -177,13 +210,17 @@ export class HumanRequestService {
         await this.save();
       }
       if (request.native?.resolution === value.resolution) return;
+      // A resolution notification alone is not evidence that a human approved anything.
+      const answer: HumanRequest["answer"] = value.response && !request.answer && !request.recovery && ["answered", "denied"].includes(value.resolution)
+        ? { revision: request.revision, scopeKey: request.scope.key, submissionId: `native:${id}`,
+          answers: value.resolution === "denied" ? Object.fromEntries(request.questions.map(question => [question.id, "Native request declined or cancelled"])) : nativeAnswers(value, request.questions),
+          ...(value.resolution === "answered" && request.kind === "approval" ? { decision: "approve" as const } : ["decline", "cancel"].includes(String(value.response.decision)) || value.resolution === "denied" ? { decision: "decline" as const } : {}),
+          answeredAt: new Date().toISOString(), provenance: "native" } : undefined;
+      if (answer) validateAnswer(answer, request);
       if (request.native) { request.native.resolution = value.resolution; if (value.response) request.native.response = structuredClone(value.response); }
       if (value.resolution === "cancelled" && !request.answer) request.status = "cancelled";
-      // A resolution notification alone is not evidence that a human approved anything.
-      if (value.response && !request.answer && ["answered", "denied"].includes(value.resolution)) {
-        request.answer = { revision: request.revision, scopeKey: request.scope.key, submissionId: `native:${id}`, answers: value.resolution === "denied" ? Object.fromEntries(request.questions.map(question => [question.id, "Native request declined or cancelled"])) : nativeAnswers(value),
-          ...(value.resolution === "answered" && request.kind === "approval" ? { decision: "approve" as const } : ["decline", "cancel"].includes(String(value.response.decision)) || value.resolution === "denied" ? { decision: "decline" as const } : {}),
-          answeredAt: new Date().toISOString(), provenance: "native" };
+      if (answer) {
+        request.answer = answer;
         request.status = "answered";
         request.delivery = { state: "delivered" };
       }
@@ -202,11 +239,12 @@ export class HumanRequestService {
 
   private async dispatchOnce(id: string): Promise<void> {
     let snapshot = structuredClone(this.find(id));
-    if (!snapshot.answer || snapshot.status !== "answered" || snapshot.delivery.state === "delivered") return;
+    const submissionId = dispatchSubmission(snapshot);
+    if (!submissionId || snapshot.delivery.state === "delivered") return;
     const valid = !this.options.validateScope || await this.options.validateScope(snapshot);
     const admitted = await this.exclusive(async () => {
       const request = this.find(id);
-      if (request.status !== "answered" || request.delivery.state === "delivered" || request.answer?.submissionId !== snapshot.answer?.submissionId) return false;
+      if (request.delivery.state === "delivered" || dispatchSubmission(request) !== submissionId) return false;
       if (!valid || request.scope.key !== snapshot.scope.key) {
         request.status = "superseded";
         this.transition(request, "superseded", "The owning execution or requested scope changed before delivery.");
@@ -218,10 +256,10 @@ export class HumanRequestService {
       snapshot = structuredClone(request);
       return true;
     });
-    if (!admitted || !snapshot.answer) return;
+    if (!admitted) return;
     let delivery: HumanRequestDelivery;
     try {
-      if (snapshot.native && this.options.native && snapshot.scope.tabId && snapshot.scope.executionId) {
+      if (!snapshot.recovery && snapshot.answer && snapshot.native && this.options.native && snapshot.scope.tabId && snapshot.scope.executionId) {
         const input = { tabId: snapshot.scope.tabId, executionId: snapshot.scope.executionId, requestId: snapshot.native.requestId,
           submissionId: snapshot.answer.submissionId, response: nativeResponse(snapshot) };
         const retained = await this.options.native.humanAnswerReceipt(input);
@@ -233,9 +271,10 @@ export class HumanRequestService {
     } catch (error) { delivery = { state: "unknown", reason: error instanceof Error ? error.message : "The owning workflow did not acknowledge delivery." }; }
     await this.exclusive(async () => {
       const request = this.find(id);
-      if (request.status !== "answered" || request.answer?.submissionId !== snapshot.answer?.submissionId) return;
+      if (dispatchSubmission(request) !== submissionId) return;
       request.delivery = delivery;
-      this.transition(request, `delivery_${delivery.state}`, delivery.reason);
+      if (snapshot.recovery && delivery.state === "delivered") request.status = "superseded";
+      this.transition(request, snapshot.recovery ? `secure_recovery_${delivery.state}` : `delivery_${delivery.state}`, delivery.reason);
       await this.save();
     });
   }
@@ -313,6 +352,17 @@ function validateStored(value: HumanRequest): void {
     validateAnswer(value.answer, value);
     if (!["cloudx", "native"].includes(value.answer.provenance) || !bounded(value.answer.answeredAt, 128)) throw new Error("The persisted human answer is invalid.");
   }
+  if (value.recovery !== undefined && (!record(value.recovery) || value.recovery.kind !== "reissue_secure_input" ||
+      !validSubmissionId(value.recovery.submissionId) || !bounded(value.recovery.requestedAt, 128) || !Number.isFinite(Date.parse(value.recovery.requestedAt)) ||
+      Object.keys(value.recovery).some(key => !["kind", "submissionId", "requestedAt"].includes(key)) ||
+      value.owner.kind !== "forge" || !requiresSecureInput(value.native) || value.answer || value.status === "answered"))
+    throw new Error("The persisted secure prompt recovery is invalid.");
+}
+
+function validSubmissionId(value: unknown): value is string { return bounded(value, 96) && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value); }
+function dispatchSubmission(request: HumanRequest): string | undefined {
+  return request.status === "answered" && request.answer?.provenance === "cloudx" ? request.answer.submissionId
+    : request.status === "waiting" && request.recovery ? request.recovery.submissionId : undefined;
 }
 
 function validateAnswer(value: HumanRequestAnswerInput, request: HumanRequest): void {
@@ -324,10 +374,16 @@ function validateAnswer(value: HumanRequestAnswerInput, request: HumanRequest): 
   if (!value.decision && !Object.keys(value.answers).length) invalid("An answer is required.");
 }
 function answerContent(value: HumanRequestAnswerInput): unknown { return { scopeKey: value.scopeKey, decision: value.decision, answers: Object.fromEntries(Object.entries(value.answers).sort(([a], [b]) => a.localeCompare(b))) }; }
-function nativeAnswers(value: NativeHumanRequestObservation): Record<string, string> {
-  if (!record(value.response?.answers)) return {};
-  return Object.fromEntries(Object.entries(value.response.answers).filter(([, answer]) => record(answer) && Array.isArray(answer.answers)).map(([id, answer]) => [id, (answer as { answers: string[] }).answers.join("\n")]));
+function nativeAnswers(value: NativeHumanRequestObservation, questions: HumanRequest["questions"]): Record<string, string> {
+  const answers = record(value.response?.answers) ? value.response.answers : {};
+  return Object.fromEntries(questions.map(question => {
+    const response = answers[question.id];
+    if (response !== undefined && (!record(response) || !Array.isArray(response.answers) || response.answers.some(answer => typeof answer !== "string"))) invalid("The native human answer is invalid.");
+    const text = record(response) ? (response.answers as string[]).join("\n") : "";
+    return [question.id, text.trim() ? text : "[Not answered in native client]"];
+  }));
 }
+
 function nativeResponse(request: HumanRequest): Record<string, unknown> {
   const answer = request.answer!;
   if (request.native?.method === "item/tool/requestUserInput") return { answers: Object.fromEntries(Object.entries(answer.answers).map(([id, value]) => [id, { answers: [value] }])) };

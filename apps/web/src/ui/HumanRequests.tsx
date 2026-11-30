@@ -1,13 +1,14 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { MessageSquare, RefreshCw, X } from "lucide-react";
 import type { HumanRequest, HumanRequestAnswerInput, HumanRequestQuestion } from "@cloudx/shared";
-import { answerHumanRequest, getHumanRequestArtifact, retryHumanRequestContinuation } from "../humanRequestsApi.js";
+import { answerHumanRequest, getHumanRequestArtifact, recoverHumanRequestSecurePrompt, retryHumanRequestContinuation } from "../humanRequestsApi.js";
 import { ControlButton } from "./Control.js";
 import { humanRequestsChanged, requestNeedsAttention, useHumanRequests } from "./useHumanRequests.js";
 
 type RequestsState = ReturnType<typeof useHumanRequests>;
 const decisions = { approve: "Approve", decline: "Decline", request_changes: "Request changes" } as const;
 const deliveryLabels = { pending: "Answer saved · Pending delivery", delivering: "Answer saved · Continuing", delivered: "Answer delivered", unknown: "Answer saved · Delivery needs reconciliation", unavailable: "Answer saved · Continuation unavailable" };
+const recoveryLabels = { pending: "Secure prompt recovery saved · Pending continuation", delivering: "Reissuing secure prompt", delivered: "Secure prompt reissued", unknown: "Secure prompt recovery saved · Delivery needs reconciliation", unavailable: "Secure prompt recovery saved · Continuation unavailable" };
 
 export function HumanRequests({ state, requests = state.requests }: { state: RequestsState; requests?: HumanRequest[] }) {
   const ordered = [...requests].sort((a, b) => Number(requestNeedsAttention(b)) - Number(requestNeedsAttention(a)) || b.updatedAt.localeCompare(a.updatedAt));
@@ -49,11 +50,14 @@ export function HumanRequestCard({ request }: { request: HumanRequest }) {
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
   const submission = useRef<{ body: string; id: string }>(undefined);
+  const recoverySubmission = useRef<string>(undefined);
   const headingId = useId();
   useEffect(() => setCurrent(request), [request]);
   const approval = current.kind === "approval";
   const questions = current.questions;
   const valid = (!approval || decision !== undefined) && questions.every(question => answers[question.id]?.trim());
+  const canRecoverSecurePrompt = current.status === "waiting" && current.native?.requiresSecureInput && current.native.resolution === "cleared" && !current.recovery;
+  const canRetryContinuation = (current.status === "answered" || current.status === "waiting" && current.recovery) && current.delivery.state === "unavailable";
   function setAnswer(id: string, value: string) {
     setAnswers(current => {
       const next = { ...current };
@@ -83,7 +87,7 @@ export function HumanRequestCard({ request }: { request: HumanRequest }) {
     }
   }
   async function retryContinuation() {
-    if (submitting.current || current.status !== "answered" || current.delivery.state !== "unavailable") return;
+    if (submitting.current || !canRetryContinuation) return;
     submitting.current = true;
     setBusy(true);
     setError(undefined);
@@ -97,8 +101,24 @@ export function HumanRequestCard({ request }: { request: HumanRequest }) {
       humanRequestsChanged();
     }
   }
+  async function recoverSecurePrompt() {
+    if (submitting.current || !canRecoverSecurePrompt) return;
+    submitting.current = true;
+    setBusy(true);
+    setError(undefined);
+    recoverySubmission.current ??= crypto.randomUUID();
+    try {
+      setCurrent(await recoverHumanRequestSecurePrompt(current.id, { revision: current.revision, scopeKey: current.scope.key, submissionId: recoverySubmission.current }));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+      humanRequestsChanged();
+    }
+  }
   return <article className="human-request" aria-labelledby={headingId}>
-    <div className="human-request-heading"><h4 id={headingId}>{current.title}</h4><strong role="status">{current.status === "waiting" ? "Waiting for your answer" : current.status === "answered" ? deliveryLabels[current.delivery.state] : current.status === "cancelled" ? "Cancelled" : "Superseded"}</strong></div>
+    <div className="human-request-heading"><h4 id={headingId}>{current.title}</h4><strong role="status">{current.status === "waiting" ? current.recovery ? recoveryLabels[current.delivery.state] : "Waiting for your answer" : current.status === "answered" ? deliveryLabels[current.delivery.state] : current.status === "cancelled" ? "Cancelled" : "Superseded"}</strong></div>
     <p className="human-request-owner">{current.owner.kind === "forge" ? "Forge" : "Hardware"} · {current.owner.label}</p>
     <p className="human-request-question">{current.question}</p>
     <p><strong>Reason:</strong> {current.reason}</p>
@@ -109,7 +129,10 @@ export function HumanRequestCard({ request }: { request: HumanRequest }) {
       {current.scope.artifact ? <div><dt>Artifact</dt><dd><code>{current.scope.artifact.path}</code>{current.scope.artifact.revision ? <> · revision <code>{current.scope.artifact.revision}</code></> : null}</dd></div> : null}
     </dl>
     {current.scope.artifact ? <RequestArtifact requestId={current.id} /> : null}
-    {current.status === "waiting" && current.native?.requiresSecureInput ? <p role="status">Complete this request in the native secure input. CloudX records only that it was answered.</p> : null}
+    {current.status === "waiting" && current.native?.requiresSecureInput ? <>
+      {current.recovery ? <p>Recovery is saved. The owning workflow will issue a new secure prompt. Enter the secret only in the native secure input.</p> : canRecoverSecurePrompt ? <p>The previous secure prompt closed. Recover it to continue in the native secure input. CloudX does not collect the secret.</p> : <p role="status">Complete this request in the native secure input. CloudX records only that it was answered.</p>}
+      {canRecoverSecurePrompt ? <ControlButton size="compact" disabled={busy} onClick={() => void recoverSecurePrompt()}>{busy ? "Recovering secure prompt…" : "Recover secure prompt"}</ControlButton> : null}
+    </> : null}
     {current.status === "waiting" && !current.native?.requiresSecureInput ? <form onSubmit={event => { event.preventDefault(); void submit(); }}>
       <fieldset disabled={busy}>
         {approval ? <label className="human-request-field">Decision<select aria-label="Decision" value={decision ?? ""} required onChange={event => setDecision(event.target.value as HumanRequestAnswerInput["decision"])}><option value="" disabled>Choose a decision</option>{Object.entries(decisions).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label> : null}
@@ -122,7 +145,7 @@ export function HumanRequestCard({ request }: { request: HumanRequest }) {
     {error ? <p role="alert" className="human-request-notice">{error}</p> : null}
     {current.answer ? <div className="human-request-answer"><strong>Recorded answer</strong>{current.answer.decision ? <p>{decisions[current.answer.decision]}</p> : null}{Object.entries(current.answer.answers).map(([id, answer]) => <p key={id}><strong>{current.questions.find(question => question.id === id)?.header ?? id}:</strong> {answer}</p>)}<p>{current.answer.provenance === "cloudx" ? "Answered in CloudX" : "Answered in the native client"} · <time dateTime={current.answer.answeredAt}>{current.answer.answeredAt}</time></p></div> : null}
     {current.delivery.reason ? <p role="status">{current.delivery.reason}</p> : null}
-    {current.status === "answered" && current.delivery.state === "unavailable" ? <ControlButton size="compact" disabled={busy} onClick={() => void retryContinuation()}>{busy ? "Retrying continuation…" : "Retry continuation"}</ControlButton> : null}
+    {canRetryContinuation ? <ControlButton size="compact" disabled={busy} onClick={() => void retryContinuation()}>{busy ? "Retrying continuation…" : "Retry continuation"}</ControlButton> : null}
     <details className="human-request-history"><summary>Request history</summary><p>Request <code>{current.id}</code> · revision {current.revision}</p>{current.scope.attemptId ? <p>Originating attempt: <code>{current.scope.attemptId}</code></p> : null}{current.scope.executionId ? <p>Execution: <code>{current.scope.executionId}</code></p> : null}{current.native ? <p>Native request: {current.native.resolution}</p> : null}<ol>{current.transitions.map((transition, index) => <li key={index}><time dateTime={transition.at}>{transition.at}</time> · {transition.action}{transition.reason ? ` · ${transition.reason}` : ""}</li>)}</ol></details>
   </article>;
 }

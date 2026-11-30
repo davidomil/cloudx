@@ -45,6 +45,11 @@ async function change(input: HTMLSelectElement | HTMLTextAreaElement, value: str
 function accepted(answer: HumanRequestAnswerInput, state: HumanRequest["delivery"]["state"] = "pending"): HumanRequest {
   return { ...request, status: "answered", answer: { ...answer, answeredAt: "2026-11-27T22:00:00Z", provenance: "cloudx" }, delivery: { state }, transitions: [...request.transitions, { at: "2026-11-27T22:00:00Z", action: "answered" }] };
 }
+function secureRequest(resolution: NonNullable<HumanRequest["native"]>["resolution"] = "cleared"): HumanRequest {
+  return { ...request, kind: "question", title: "Secure setup", question: "Enter the scoped credential in native secure input.",
+    questions: [{ id: "token", header: "Credential", question: "Enter the access token in native secure input." }],
+    native: { providerId: "codex", requestId: 2, method: "item/tool/requestUserInput", resolution, requiresSecureInput: true } };
+}
 
 describe("scoped CloudX requests", () => {
   it("shows outstanding requests before completed history", async () => {
@@ -122,6 +127,66 @@ describe("scoped CloudX requests", () => {
     expect(panel.textContent).toContain("Complete this request in the native secure input. CloudX records only that it was answered.");
     expect(panel.querySelector("form, textarea, input, select")).toBeNull();
     expect(button(panel, "Answer and continue")).toBeUndefined();
+  });
+
+  it("recovers a cleared secure prompt once without answering it or collecting the secret", async () => {
+    let complete!: (response: Response) => void;
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Promise<Response>(resolve => { complete = resolve; }));
+    vi.stubGlobal("fetch", fetch);
+    const cleared = secureRequest();
+    const panel = await render(createElement(HumanRequestCard, { request: cleared }));
+    expect(panel.textContent).toContain("The previous secure prompt closed.");
+    expect(panel.textContent).toContain(cleared.scope.action);
+    expect(panel.querySelector("form, textarea, input, select")).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    await click(panel, "Recover secure prompt");
+    expect(button(panel, "Recovering secure prompt…").disabled).toBe(true);
+    await click(panel, "Recovering secure prompt…");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+    expect(body).toEqual({ revision: 3, scopeKey: "scope-at-head", submissionId: expect.any(String) });
+    expect(fetch.mock.calls[0][0]).toBe("/api/requests/adr-request/recover");
+    await act(async () => complete(reply({ request: { ...cleared, revision: 4, recovery: { kind: "reissue_secure_input", submissionId: body.submissionId, requestedAt: "2026-11-30T07:00:00Z" } } })));
+    expect(panel.textContent).toContain("Secure prompt recovery saved · Pending continuation");
+    expect(panel.textContent).not.toContain("Recorded answer");
+    expect(panel.querySelector("form, textarea, input, select")).toBeNull();
+    expect(button(panel, "Recover secure prompt")).toBeUndefined();
+  });
+
+  it.each(["pending", "answered", "cancelled", "denied"] as const)("does not recover a secure callback whose native resolution is %s", async resolution => {
+    const panel = await render(createElement(HumanRequestCard, { request: secureRequest(resolution) }));
+    expect(button(panel, "Recover secure prompt")).toBeUndefined();
+    expect(panel.querySelector("form, textarea, input, select")).toBeNull();
+  });
+
+  it("reuses the nonsecret recovery identity after a failed submission and leaves uncertain delivery to reconciliation", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)); bodies.push(body);
+      return bodies.length === 1 ? reply({ message: "The server connection was interrupted." }, 503) : reply({ request: { ...secureRequest(), revision: 4, recovery: { kind: "reissue_secure_input", submissionId: body.submissionId, requestedAt: "2026-11-30T07:00:00Z" }, delivery: { state: "unknown", reason: "Checking the successor continuation receipt." } } });
+    }));
+    const panel = await render(createElement(HumanRequestCard, { request: secureRequest() }));
+    await click(panel, "Recover secure prompt");
+    expect(panel.querySelector('[role="alert"]')!.textContent).toContain("connection was interrupted");
+    expect(bodies).toHaveLength(1);
+    await click(panel, "Recover secure prompt");
+    expect(bodies[1]).toEqual(bodies[0]);
+    expect(panel.textContent).toContain("Secure prompt recovery saved · Delivery needs reconciliation");
+    expect(button(panel, "Retry continuation")).toBeUndefined();
+    expect(button(panel, "Recover secure prompt")).toBeUndefined();
+  });
+
+  it("retries only a recorded secure recovery whose continuation is known to be unavailable", async () => {
+    const recovered = { ...secureRequest(), revision: 8, recovery: { kind: "reissue_secure_input" as const, submissionId: "recovery", requestedAt: "2026-11-30T07:00:00Z" }, delivery: { state: "unavailable" as const } };
+    const fetch = vi.fn(async () => reply({ request: { ...recovered, status: "superseded", delivery: { state: "delivered" } } }));
+    vi.stubGlobal("fetch", fetch);
+    const panel = await render(createElement(HumanRequestCard, { request: recovered }));
+    expect(panel.textContent).toContain("Secure prompt recovery saved · Continuation unavailable");
+    expect(button(panel, "Recover secure prompt")).toBeUndefined();
+    await click(panel, "Retry continuation");
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/requests/adr-request/continue", { method: "POST", body: JSON.stringify({ revision: 8, scopeKey: "scope-at-head" }), headers: { "content-type": "application/json" } });
+    expect(panel.textContent).not.toContain("Recorded answer");
+    expect(button(panel, "Retry continuation")).toBeUndefined();
   });
 
   it("reads the requested artifact as text without opening a terminal", async () => {

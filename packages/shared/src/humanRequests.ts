@@ -29,6 +29,11 @@ export interface HumanRequestAnswerInput {
   answers: Record<string, string>;
   decision?: "approve" | "decline" | "request_changes";
 }
+export interface HumanRequestRecoveryInput {
+  revision: number;
+  scopeKey: string;
+  submissionId: string;
+}
 export interface HumanRequest {
   id: string;
   revision: number;
@@ -43,6 +48,7 @@ export interface HumanRequest {
   createdAt: string;
   updatedAt: string;
   answer?: HumanRequestAnswerInput & { answeredAt: string; provenance: "cloudx" | "native" };
+  recovery?: { kind: "reissue_secure_input"; submissionId: string; requestedAt: string };
   delivery: HumanRequestDelivery;
   native?: {
     providerId: "codex" | "claude";

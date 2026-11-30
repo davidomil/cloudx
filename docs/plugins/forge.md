@@ -113,6 +113,12 @@ and continue**. An approval applies to the displayed action and scope.
 request panel leaves the question unanswered. Do not enter secrets in an
 answer; complete credential setup in the appropriate settings instead.
 
+Native secure questions keep their input in the native provider. If that
+prompt closes before you answer, select **Recover secure prompt**. CloudX
+saves a recovery request and continues the owning worker to issue a new
+secure prompt. Enter the secret only in that native prompt. Recovery does
+not supply an answer or approve an action.
+
 CloudX saves the answer before delivery. Request history survives refresh
 and restart. A known delivery failure offers **Retry continuation** for the
 same saved decision. An uncertain delivery stays visible while CloudX checks

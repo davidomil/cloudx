@@ -284,7 +284,13 @@ export interface ForgeWorker {
     deliveryAttemptId?: string;
     state: "preparing" | "launching" | "delivered";
   };
-  pendingContinuation?: { message: string; previousError?: string; deliveryAttemptId?: string; ciRepair?: true };
+  pendingContinuation?: {
+    message: string;
+    previousError?: string;
+    deliveryAttemptId?: string;
+    ciRepair?: true;
+    humanRequests?: { requestId: string; submissionId: string; scopeKey: string }[];
+  };
   recoveryContext?: {
     operation: "branch_update";
     reason: string;

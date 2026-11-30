@@ -4,6 +4,7 @@ import type {
   ForgeWorkerHistory,
   HumanRequest,
   HumanRequestAnswerInput,
+  HumanRequestRecoveryInput,
 } from "@cloudx/shared";
 import react from "@vitejs/plugin-react";
 import { createServer as createHttpServer, type Server } from "node:http";
@@ -2358,4 +2359,204 @@ test("durable attention stays visible outside Forge and dismissal does not answe
   await expect(
     page.locator(".forge-worker-overlay, .terminal-panel"),
   ).toHaveCount(0);
+});
+
+test("durable cleared secure prompt recovery reissues native input without storing an answer", async ({
+  page,
+}, testInfo) => {
+  let request: HumanRequest = {
+    id: "secure-cleared",
+    revision: 5,
+    owner: { kind: "forge", id: "improvements", label: "Improvements" },
+    kind: "question",
+    title: "Repository credential setup",
+    question: "Enter the scoped repository token in native secure input.",
+    reason: "The owning execution needs repository access before continuing.",
+    questions: [
+      {
+        id: "token",
+        header: "Credential",
+        question: "Enter the access token in native secure input.",
+      },
+    ],
+    scope: {
+      key: "secure-scope-at-head",
+      issueNumbers: [303, 304],
+      headSha: "a".repeat(40),
+      action: "Configure repository access for this batch",
+      attemptId: "original-attempt",
+      executionId: "original-execution",
+    },
+    status: "waiting",
+    delivery: { state: "pending" },
+    native: {
+      providerId: "codex",
+      requestId: 2,
+      method: "item/tool/requestUserInput",
+      resolution: "cleared",
+      requiresSecureInput: true,
+    },
+    createdAt: "2026-11-30T05:00:00Z",
+    updatedAt: "2026-11-30T05:00:00Z",
+    transitions: [
+      {
+        at: "2026-11-30T05:00:00Z",
+        action: "native_cleared",
+        reason: "The previous secure callback closed without an answer.",
+      },
+    ],
+  };
+  const history: HumanRequest[] = [];
+  const recoveries: HumanRequestRecoveryInput[] = [];
+  await page.route("**/api/requests", (route) =>
+    route.fulfill({ json: { requests: [request, ...history] } }),
+  );
+  await page.route("**/api/requests/secure-cleared/recover", (route) => {
+    const recovery = route
+      .request()
+      .postDataJSON() as HumanRequestRecoveryInput;
+    recoveries.push(recovery);
+    if (
+      recovery.revision !== request.revision ||
+      recovery.scopeKey !== request.scope.key ||
+      request.recovery
+    )
+      return route.fulfill({
+        status: 409,
+        json: { message: "The secure recovery scope changed." },
+      });
+    request = {
+      ...request,
+      revision: 6,
+      recovery: {
+        kind: "reissue_secure_input",
+        submissionId: recovery.submissionId,
+        requestedAt: "2026-11-30T05:01:00Z",
+      },
+      transitions: [
+        ...request.transitions,
+        { at: "2026-11-30T05:01:00Z", action: "recovery_requested" },
+      ],
+    };
+    return route.fulfill({ json: { request } });
+  });
+  await page.goto(`${baseUrl}?requests-attention`);
+  await page.reload();
+  await page
+    .getByRole("button", { name: "Requests (1 need attention)", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "Your attention",
+    exact: true,
+  });
+  await expect(dialog).toContainText("The previous secure prompt closed.");
+  await expect(dialog).toContainText(
+    "Configure repository access for this batch",
+  );
+  await expect(dialog).toContainText("#303, #304");
+  await expect(dialog.locator("form, textarea, input, select")).toHaveCount(0);
+  const recoveryButton = dialog.getByRole("button", {
+    name: "Recover secure prompt",
+    exact: true,
+  });
+  expect((await recoveryButton.boundingBox())!.height).toBeGreaterThanOrEqual(
+    44,
+  );
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: path.join(
+      repoRoot,
+      "test-results/issue-305/review-secure-prompt",
+      `${testInfo.project.name}-cleared.png`,
+    ),
+  });
+  await recoveryButton.click();
+  await expect(dialog).toContainText(
+    "Secure prompt recovery saved · Pending continuation",
+  );
+  expect(recoveries).toEqual([
+    {
+      revision: 5,
+      scopeKey: "secure-scope-at-head",
+      submissionId: expect.any(String),
+    },
+  ]);
+  await expect(
+    dialog.getByRole("button", { name: "Recover secure prompt", exact: true }),
+  ).toHaveCount(0);
+  await expect(dialog).not.toContainText("Recorded answer");
+  await page.reload();
+  await page
+    .getByRole("button", { name: "Requests (1 need attention)", exact: true })
+    .click();
+  await expect(dialog).toContainText(
+    "Secure prompt recovery saved · Pending continuation",
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Recover secure prompt", exact: true }),
+  ).toHaveCount(0);
+  history.push({
+    ...request,
+    revision: 7,
+    status: "superseded",
+    delivery: { state: "delivered", continuationId: "secure-successor" },
+    transitions: [
+      ...request.transitions,
+      {
+        at: "2026-11-30T05:02:00Z",
+        action: "recovery_delivered",
+        reason:
+          "The owning successor reissues secure input without a recorded answer.",
+      },
+    ],
+  });
+  request = {
+    ...request,
+    id: "secure-successor",
+    revision: 1,
+    title: "Reissued repository credential setup",
+    recovery: undefined,
+    scope: {
+      ...request.scope,
+      attemptId: "successor-attempt",
+      executionId: "successor-execution",
+    },
+    native: { ...request.native!, requestId: 3, resolution: "pending" },
+    updatedAt: "2026-11-30T05:02:00Z",
+    transitions: [{ at: "2026-11-30T05:02:00Z", action: "requested" }],
+  };
+  await dialog
+    .getByRole("button", { name: "Refresh requests", exact: true })
+    .click();
+  await expect(dialog).toContainText("Reissued repository credential setup");
+  await expect(dialog).toContainText(
+    "Complete this request in the native secure input. CloudX records only that it was answered.",
+  );
+  await expect(dialog.locator("form, textarea, input, select")).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "Recover secure prompt", exact: true }),
+  ).toHaveCount(0);
+  const previous = dialog.locator(".human-request").filter({
+    has: page.getByRole("heading", {
+      name: "Repository credential setup",
+      exact: true,
+    }),
+  });
+  await previous.getByText("Request history", { exact: true }).click();
+  await expect(previous).toContainText(
+    "The owning successor reissues secure input without a recorded answer.",
+  );
+  await expect(previous).toContainText("Superseded");
+  expect(recoveries).toHaveLength(1);
+  await page.screenshot({
+    path: path.join(
+      repoRoot,
+      "test-results/issue-305/review-secure-prompt",
+      `${testInfo.project.name}-reissued.png`,
+    ),
+  });
 });

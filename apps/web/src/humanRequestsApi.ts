@@ -1,4 +1,4 @@
-import type { HumanRequest, HumanRequestAnswerInput } from "@cloudx/shared";
+import type { HumanRequest, HumanRequestAnswerInput, HumanRequestRecoveryInput } from "@cloudx/shared";
 import { fetchJson } from "./api.js";
 
 export async function getHumanRequests(signal?: AbortSignal): Promise<HumanRequest[]> {
@@ -19,6 +19,12 @@ export async function getHumanRequestArtifact(id: string, signal?: AbortSignal):
 
 export async function retryHumanRequestContinuation(id: string, scope: Pick<HumanRequestAnswerInput, "revision" | "scopeKey">): Promise<HumanRequest> {
   return (await fetchJson<{ request: HumanRequest }>(`/api/requests/${encodeURIComponent(id)}/continue`, {
+    method: "POST", body: JSON.stringify(scope),
+  })).request;
+}
+
+export async function recoverHumanRequestSecurePrompt(id: string, scope: HumanRequestRecoveryInput): Promise<HumanRequest> {
+  return (await fetchJson<{ request: HumanRequest }>(`/api/requests/${encodeURIComponent(id)}/recover`, {
     method: "POST", body: JSON.stringify(scope),
   })).request;
 }

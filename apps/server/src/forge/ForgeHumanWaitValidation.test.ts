@@ -41,3 +41,11 @@ it("preserves the accepted answer checkpoint and exact successor attempt", () =>
     { answers: undefined }, { answers: [] }, { answers: [answers[1]] }, { answers: [answers[0], answers[0]] }, { answers: [{ requestId: "request-304", submissionId: "" }] }])
     expect(() => parseWorkers([{ ...preparing, humanContinuation: { ...humanContinuation, ...patch } }])).toThrow();
 });
+
+it("retains every request scope with a saved human continuation", () => {
+  const humanRequests = [{ requestId: "request-304", submissionId: "answer-304", scopeKey: "scoped-cutover" }];
+  const saved = { ...worker, humanWait: undefined, status: "paused", pendingContinuation: { message: "Scoped decision", humanRequests } };
+  expect(parseWorkers([saved])[0].pendingContinuation?.humanRequests).toEqual(humanRequests);
+  for (const value of [[], [humanRequests[0], humanRequests[0]], [{ ...humanRequests[0], scopeKey: "" }], [{ ...humanRequests[0], submissionId: "" }], [{ ...humanRequests[0], requestId: "" }], [{ ...humanRequests[0], decision: "approve" }]])
+    expect(() => parseWorkers([{ ...saved, pendingContinuation: { ...saved.pendingContinuation, humanRequests: value } }])).toThrow();
+});
