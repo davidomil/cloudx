@@ -115,7 +115,7 @@ it.skipIf(!nativeBinary)("new tabs and Forge workers use the selected installati
     const originalWorker = await start("original-worker", true);
     const originalConfig = await fs.readFile(path.join(home, "config.toml"), "utf8");
     let compatibilityOutput = "";
-    await verifyCodexRuntime({ assistantBin: releases[1]!.assistantBin, previousAssistantBin: releases[0]!.assistantBin, env, sharedStateHome: home, dataDir: data,
+    await verifyCodexRuntime({ assistantBin: releases[1]!.assistantBin, previousAssistantBin: releases[0]!.assistantBin, allowStartupRecovery: true, env, sharedStateHome: home, dataDir: data,
       onOutput: text => { compatibilityOutput += text; } });
     expect(compatibilityOutput).toMatch(/Native compatibility verified against [1-9]\d* distinct retained SQLite schemas/u);
     expect(await fs.readFile(path.join(home, "config.toml"), "utf8")).toBe(originalConfig);

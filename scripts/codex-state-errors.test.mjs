@@ -41,8 +41,18 @@ it("reports the required and available destination inode counts", () => {
   expect(new CodexStateVerificationError(diagnostic).message).toContain("requires 100 destination inodes; 0 inodes are available");
 });
 
+it("reports a database snapshot deadline without exposing private source details", () => {
+  const diagnostic = parseCodexStateDiagnostic({ stage: "snapshot", code: "database-timeout", path: "/private/state.sqlite", message: "private-secret" });
+  expect(diagnostic).toEqual({ stage: "snapshot", code: "database-timeout" });
+  const error = new CodexStateVerificationError(diagnostic);
+  expect(error.message).toContain("snapshot exceeded its time limit");
+  expect(error.message).toContain("active selection is unchanged");
+  expect(error.message).not.toContain("private");
+});
+
 it.each([
   { stage: "snapshot", code: "disk-space", observedBytes: 65536, limitBytes: 50000 },
+  { stage: "snapshot", code: "database-timeout" },
   { stage: "verify", code: "candidate-state" },
 ])("serializes the safe diagnostic through the actual verifier CLI ($stage)", async diagnostic => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-state-verifier-cli-"));

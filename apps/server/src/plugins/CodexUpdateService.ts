@@ -141,6 +141,28 @@ export class CodexUpdateService {
     const signal = AbortSignal.any([controller.signal, this.shutdown.signal]);
     let log: number | undefined;
     let logBytes = 0;
+    const logTail = Buffer.alloc(MAX_LOG_BYTES);
+    const appendLog = (output: string) => {
+      const bytes = Buffer.from(output).subarray(-MAX_LOG_BYTES);
+      if (!bytes.length) return;
+      let position = logBytes;
+      if (logBytes + bytes.length > MAX_LOG_BYTES) {
+        // Retain recent progress and leave room so small updates do not rewrite the entire log.
+        const retainedBytes = Math.min(logBytes, MAX_LOG_BYTES / 2, MAX_LOG_BYTES - bytes.length);
+        logTail.copy(logTail, 0, logBytes - retainedBytes, logBytes);
+        logBytes = retainedBytes;
+        position = 0;
+      }
+      bytes.copy(logTail, logBytes);
+      logBytes += bytes.length;
+      const pending = position === 0 ? logTail.subarray(0, logBytes) : bytes;
+      for (let offset = 0; offset < pending.length;) {
+        const written = fs.writeSync(log!, pending, offset, pending.length - offset, position + offset);
+        if (!written) throw new Error("Codex update log write made no progress.");
+        offset += written;
+      }
+      if (position === 0) fs.ftruncateSync(log!, logBytes);
+    };
     let result: Awaited<ReturnType<typeof updateCodexInstallation>> | undefined;
     try {
       log = fs.openSync(path.join(this.directory, "update.log"), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW, 0o600);
@@ -153,10 +175,7 @@ export class CodexUpdateService {
         signal,
         onProgress: phase => this.save({ ...this.state, phase, message: progressMessage(phase) }),
         onInstalled: installedVersion => this.save({ ...this.state, installedVersion }),
-        onOutput: output => {
-          const bytes = Buffer.from(output).subarray(0, MAX_LOG_BYTES - logBytes);
-          if (bytes.length) logBytes += fs.writeSync(log!, bytes);
-        },
+        onOutput: appendLog,
       });
       this.verificationBlocked = false;
       this.save({ ...this.state, phase: "succeeded", installedVersion: result.installedVersion, activeVersion: result.activeVersion, previousVersion: result.previousVersion, outcome: result.outcome,
@@ -164,15 +183,19 @@ export class CodexUpdateService {
         finishedAt: new Date().toISOString() });
     } catch (error) {
       const known = error instanceof CodexUpdateError;
+      const timedOut = controller.signal.aborted && !this.shutdown.signal.aborted;
       if (known && error.code === "cleanup-incomplete") this.verificationBlocked = true;
       const failed: CodexUpdateStatus = { ...this.state, phase: "failed", outcome: null,
         ...(result ? { installedVersion: result.installedVersion, previousVersion: result.previousVersion } : {}),
         activeVersion: result?.activeVersion ?? (this.verificationBlocked ? null : known ? error.usableVersion ?? this.state.activeVersion : this.state.activeVersion),
         message: result ? `Codex ${result.activeVersion} is selected, but its operation result could not be saved. Check CloudX data directory permissions.`
           : this.verificationBlocked && known ? error.message
+          : known ? `${timedOut && error.code === "cancelled" ? "Codex update exceeded its time limit. " : ""}${error.message}`
           : signal.aborted ? "Codex update stopped or exceeded its time limit. Check the installed version and private update log before trying again."
-          : known ? error.message : "Codex update could not complete. Check permissions and the private codex-update/update.log file before trying again.",
+          : "Codex update could not complete. Check permissions and the private codex-update/update.log file before trying again.",
         finishedAt: new Date().toISOString() };
+      try { if (log !== undefined) appendLog(`\n${failed.message}\n`); }
+      catch { /* Retain the operation failure when its private log cannot be written. */ }
       try { this.save(failed); }
       catch { this.state = { ...failed, message: `${failed.message} The result could not be saved; check CloudX data directory permissions.` }; }
     } finally {

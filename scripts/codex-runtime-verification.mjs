@@ -31,9 +31,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     await verifyCodexRuntime(options);
   } catch (error) {
-    console.error("Codex native runtime verification failed:", error);
-    if (error instanceof CodexStateVerificationError) console.error(`${CODEX_STATE_ERROR_PREFIX}${JSON.stringify(error.diagnostic)}`);
-    if (error instanceof CodexRuntimeVerificationError) console.error(`${CODEX_RUNTIME_ERROR_PREFIX}${JSON.stringify(error.diagnostic)}`);
+    const failure = controller.signal.aborted && !(error instanceof CodexRuntimeVerificationError)
+      ? new CodexRuntimeVerificationError({ stage: "verification", code: "cancelled" }, { cause: error }) : error;
+    console.error("Codex native runtime verification failed:", failure);
+    if (failure instanceof CodexStateVerificationError) console.error(`${CODEX_STATE_ERROR_PREFIX}${JSON.stringify(failure.diagnostic)}`);
+    if (failure instanceof CodexRuntimeVerificationError) console.error(`${CODEX_RUNTIME_ERROR_PREFIX}${JSON.stringify(failure.diagnostic)}`);
     process.exitCode = 1;
   }
 }

@@ -17,6 +17,7 @@ import { CodexStateCompatibility } from "./CodexStateCompatibility.js";
 import { assertNoRunningCodexSessions } from "./CodexRunningSessions.js";
 import { completedVerificationTurn, readVerificationTranscript, type VerificationTranscriptEvent } from "./CodexVerificationTranscript.js";
 import { CodexRuntimeVerificationError, type CodexRuntimeDiagnostic } from "../../../../scripts/codex-runtime-errors.mjs";
+import { CodexStateVerificationError } from "../../../../scripts/codex-state-errors.mjs";
 
 export interface CodexRuntimeVerificationOptions {
   assistantBin: string;
@@ -48,13 +49,16 @@ export async function verifyCodexRuntime(options: CodexRuntimeVerificationOption
   await verifyIsolatedCodexRuntime(options);
   if (!options.sharedStateHome) return;
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-codex-state-verification-"));
+  let phase: CodexRuntimeDiagnostic["stage"] = "snapshot-preparation";
   try {
     const compatibility = new CodexStateCompatibility(options.env ?? process.env, options.signal, options.onOutput);
-    const snapshots = await compatibility.snapshots(options.sharedStateHome, options.dataDir, path.join(directory, "snapshots"));
+    const preservePristine = Boolean(options.allowStartupRecovery && options.previousAssistantBin && options.previousAssistantBin !== options.assistantBin);
+    const snapshots = await compatibility.snapshots(options.sharedStateHome, options.dataDir, path.join(directory, "snapshots"), preservePristine);
     let recoveredOriginal = false;
     for (const sqliteHome of snapshots) {
       let preserveOriginal = Boolean(options.previousAssistantBin && options.previousAssistantBin !== options.assistantBin);
       if (preserveOriginal && options.allowStartupRecovery) {
+        phase = "state-baseline";
         const pristine = path.join(directory, "pristine");
         await compatibility.preserveSnapshot(sqliteHome, pristine);
         try {
@@ -72,9 +76,11 @@ export async function verifyCodexRuntime(options: CodexRuntimeVerificationOption
           await fs.rename(pristine, sqliteHome);
         }
       }
+      phase = "state-candidate";
       const sessionId = await verifyIsolatedCodexRuntime(options, sqliteHome);
       await compatibility.verifyConversation(sqliteHome, sessionId);
       if (preserveOriginal) {
+        phase = "state-previous";
         const previousSessionId = await verifyIsolatedCodexRuntime({ ...options, assistantBin: options.previousAssistantBin! }, sqliteHome);
         await compatibility.verifyConversation(sqliteHome, previousSessionId);
         await compatibility.verifyConversation(sqliteHome, sessionId);
@@ -82,6 +88,11 @@ export async function verifyCodexRuntime(options: CodexRuntimeVerificationOption
     }
     if (recoveredOriginal) await assertNoRunningCodexSessions(options.previousAssistantBin!, options.signal);
     options.onOutput?.(`Native compatibility verified against ${snapshots.length} distinct retained SQLite schemas using isolated copies.\n`);
+  } catch (error) {
+    if (error instanceof CodexRuntimeVerificationError) throw error;
+    if (options.signal?.aborted || error instanceof Error && error.name === "AbortError") throw new CodexRuntimeVerificationError({ stage: phase, code: "cancelled" }, { cause: error });
+    if (error instanceof CodexStateVerificationError) throw error;
+    throw new CodexRuntimeVerificationError({ stage: phase, code: "failed" }, { cause: error });
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -244,8 +255,8 @@ async function verifyIsolatedCodexRuntime({ assistantBin, env = process.env, sig
     } catch {
       onOutput?.("Private native verification diagnostics could not be saved.\n");
     }
-    if (signal?.aborted || error instanceof CodexRuntimeVerificationError) throw error;
-    throw new CodexRuntimeVerificationError({ stage: phase, code: "failed" }, { cause: error });
+    if (error instanceof CodexRuntimeVerificationError) throw error;
+    throw new CodexRuntimeVerificationError({ stage: phase, code: signal?.aborted || error instanceof Error && error.name === "AbortError" ? "cancelled" : "failed" }, { cause: error });
   } finally {
     try {
       await session?.terminate?.();

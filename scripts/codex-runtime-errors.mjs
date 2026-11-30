@@ -1,4 +1,5 @@
 const stages = {
+  verification: ["verification", "Check the private update log before selecting this release again."],
   load: ["verifier loading", "Build the CloudX server with npm run build -w @cloudx/server before verifying this release."],
   launch: ["native tab launch and conversation selection", "Check the Codex executable, native terminal prerequisites and conversation selection support for this release."],
   "interactive-readiness": ["interactive readiness", "The selected native tab did not become ready. Check native startup and terminal support for this release."],
@@ -8,6 +9,10 @@ const stages = {
   "forge-turn": ["Forge turn completion", "The resumed synthetic turn or its native completion receipt did not complete correctly. Check native Forge turn support for this release."],
   "forge-evidence": ["Forge turn evidence", "The completed resumed turn did not preserve the required native launch evidence. Check CloudX support for this release's transcript format."],
   "forge-finish": ["Forge turn shutdown", "The completed native Forge turn did not shut down correctly. Check native completion and shutdown support for this release."],
+  "snapshot-preparation": ["shared-state snapshot preparation", "The isolated retained-state copy could not be prepared. Check storage, database health and filesystem permissions."],
+  "state-baseline": ["original native retained-state baseline", "The original Codex could not complete its retained-state baseline check."],
+  "state-candidate": ["requested native retained-state verification", "The requested Codex could not complete its retained-state compatibility check."],
+  "state-previous": ["previous native retained-state verification", "The previous Codex could not verify the requested release's retained-state changes."],
 };
 
 const evidenceReasons = {
@@ -24,7 +29,8 @@ export function parseCodexRuntimeDiagnostic(value) {
   if (!value || typeof value !== "object" || typeof value.stage !== "string" || typeof value.code !== "string" || !Object.hasOwn(stages, value.stage)) return undefined;
   const evidenceStage = ["interactive-evidence", "forge-evidence"].includes(value.stage);
   const turnStage = ["interactive-turn", "forge-turn"].includes(value.stage);
-  if (value.code !== "failed" && !(evidenceStage && Object.hasOwn(evidenceReasons, value.code)) && !(turnStage && ["transcript", "conversation"].includes(value.code))) return undefined;
+  if (value.stage === "verification" && value.code !== "cancelled") return undefined;
+  if (!["failed", "cancelled"].includes(value.code) && !(evidenceStage && Object.hasOwn(evidenceReasons, value.code)) && !(turnStage && ["transcript", "conversation"].includes(value.code))) return undefined;
   return { stage: value.stage, code: value.code };
 }
 
@@ -33,7 +39,10 @@ export class CodexRuntimeVerificationError extends Error {
     const safe = parseCodexRuntimeDiagnostic(diagnostic);
     if (!safe) throw new Error("Invalid Codex runtime diagnostic.");
     const [stage, advice] = stages[safe.stage];
-    super(`Codex native verification failed at ${stage}: ${safe.code === "failed" ? advice : evidenceReasons[safe.code]} The active selection is unchanged. Check the private update log for native details.`, options);
+    const result = safe.code === "cancelled"
+      ? `Codex native verification was cancelled${safe.stage === "verification" ? "" : ` at ${stage}`}.`
+      : `Codex native verification failed at ${stage}: ${safe.code === "failed" ? advice : evidenceReasons[safe.code]}`;
+    super(`${result} The active selection is unchanged. Check the private update log for native details.`, options);
     this.name = "CodexRuntimeVerificationError";
     this.diagnostic = safe;
   }

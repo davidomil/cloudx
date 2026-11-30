@@ -241,9 +241,18 @@ When a verified active selection exists, CloudX also runs that
 executable against the snapshots after any candidate migrations.
 
 Shared-state verification uses snapshots taken at that moment; it does
-not predict subsequent changes from other Codex processes. It stops if
-snapshots exceed 1 GiB or 16 distinct schemas, or if state ownership,
-database health or compatibility cannot be established. A nonblank
+not predict subsequent changes from other Codex processes. Each SQLite
+backup pins a consistent read view and has a five-minute deadline. WAL
+writers can continue during the backup. The source read transaction ends
+before transcript copying starts.
+
+Before copying retained profiles, CloudX checks destination bytes and
+inodes for all snapshots and the largest database rewrite journal.
+First-selection startup recovery also reserves the largest complete
+pristine profile, including transcripts. This profile preserves the
+original state while the previous executable runs its baseline check.
+Verification stops if storage, state ownership, database health or
+compatibility cannot be established. A nonblank
 `CODEX_SQLITE_HOME` must be absolute for version selection.
 
 The exact selection survives browser reloads, service restarts, ordinary
@@ -272,7 +281,9 @@ reaps installer descendants before releasing it.
 Errors identify registry/network, installation, verification and
 permission failures. Raw output stays in the private
 `codex-update/update.log` under the CloudX data directory, limited to
-256 KiB. Execution is bounded, stops on server shutdown and reports
+256 KiB of recent output so long progress does not hide final diagnostics.
+Verifier diagnostics name the reached stage or report cancellation. Execution is
+bounded, stops on server shutdown and reports
 interrupted jobs after restart.
 
 If process cleanup cannot be confirmed, the update retains its lock and
