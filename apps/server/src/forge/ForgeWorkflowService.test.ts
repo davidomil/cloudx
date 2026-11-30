@@ -10573,6 +10573,119 @@ describe("Forge scoped human waits", () => {
     expect(f.runtime.publishBranch).not.toHaveBeenCalled();
   });
 
+  async function pauseConsumedSecureRecovery(control: "pause" | "stop", { restart = false, withApproval = false } = {}) {
+    const f = await setup();
+    const approval = withApproval ? await f.service.requestHumanInput(f.worker.id, f.worker.attemptId!, f.candidate) : undefined;
+    const binding = await f.service.humanRequestScope(f.worker.tabId!);
+    const request = await f.requests.create({ ...binding!, id: "consumed-secure-prompt", kind: "question", title: "Secure setup",
+      question: "Supply the setup credential in native input.", reason: "The original secure input closed.",
+      questions: [{ id: "credential", header: "Setup", question: "Supply the credential." }],
+      native: { providerId: "codex", requestId: 78, method: "item/tool/requestUserInput", requiresSecureInput: true, resolution: "cleared" } });
+    await f.service.poll();
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    if (approval) await f.requests.answer(approval.id, { revision: approval.revision, scopeKey: approval.scope.key,
+      submissionId: "bundled-approval", answers: {}, decision: "approve" });
+    const input = { revision: request.revision, scopeKey: request.scope.key, submissionId: "consumed-recovery" };
+    await f.requests.recoverSecureInput(request.id, input);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    const receipt: ForgeTurnCompletion = { workerId: f.worker.id, attemptId: f.stored()[0]!.attemptId!,
+      threadId: "secure-conversation", turnId: "reissued-secure-prompt", executionId: "secure-successor", status: "interrupted" };
+    f.runtime.readTurnCompletion.mockResolvedValue({ ...receipt, status: "running" });
+    await f.requests.resumePending();
+    expect(f.requests.list().find(item => item.id === request.id)).toMatchObject({ status: "superseded",
+      recovery: { kind: "reissue_secure_input" }, delivery: { state: "delivered", continuationId: receipt.attemptId } });
+    const successor = structuredClone(f.stored()[0]!);
+    expect(successor.pendingContinuation?.humanRequests).toHaveLength(withApproval ? 2 : 1);
+    await f.service[control](f.worker.id);
+    let service = f.service, requests = f.requests;
+    if (restart) {
+      await service.dispose(); requests.close();
+      requests = new HumanRequestService({ dataDir: f.directory,
+        validateScope: item => service.validateHumanRequest(item), continueRequest: item => service.continueHumanRequest(item) });
+      await requests.initialize();
+      service = new ForgeWorkflowService({ ...f.deps, humanRequests: requests });
+      onTestFinished(async () => { requests.close(); await service.dispose(); });
+      await service.dashboard();
+    }
+    return { ...f, service, requests, request, input, receipt, successor };
+  }
+
+  it.each([
+    ["pause", false], ["stop", false], ["pause", true], ["stop", true],
+  ] as const)("retires consumed secure recovery after %s without replay (restart: %s)", async (control, restart) => {
+    const f = await pauseConsumedSecureRecovery(control, { restart });
+    const history = f.requests.list();
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    f.runtime.readTurnCompletion.mockImplementation(async (_id, attempt) => attempt === f.successor.attemptId ? f.receipt : undefined);
+    await f.requests.resumePending();
+    await f.service.poll();
+    expect(f.stored()[0]!.status).toBe(control === "pause" ? "paused" : "stopped");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    await f.service.resume(f.worker.id, placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject({ preserveConversation: true, worktreePath: f.worker.worktreePath });
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("manualContinuation");
+    expect(f.stored()[0]).toMatchObject({ status: "running", batch: f.successor.batch });
+    expect(f.stored()[0]!.pendingContinuation).toBeUndefined();
+    expect(f.stored()[0]!.humanContinuation).toBeUndefined();
+    await f.requests.recoverSecureInput(f.request.id, f.input);
+    await f.requests.resumePending();
+    expect(f.requests.list()).toEqual(history);
+    expect(f.requests.list()[0]!.answer).toBeUndefined();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.runtime.prepareWorkspace).toHaveBeenCalledTimes(1);
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing recovery", "pending", "unknown", "unavailable", "missing continuation", "other continuation"] as const)(
+    "retains superseded secure recovery without consumed delivery evidence: %s", async mismatch => {
+      const f = await pauseConsumedSecureRecovery("pause", { restart: true });
+      f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+      const history = f.requests.list();
+      const request = history[0]!;
+      if (mismatch === "missing recovery") request.recovery = undefined;
+      if (["pending", "unknown", "unavailable"].includes(mismatch)) request.delivery.state = mismatch as "pending" | "unknown" | "unavailable";
+      if (mismatch === "missing continuation") request.delivery.continuationId = undefined;
+      if (mismatch === "other continuation") request.delivery.continuationId = "unrelated-successor";
+      vi.spyOn(f.requests, "list").mockReturnValue(history);
+      await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+      expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+      expect(f.stored()[0]!.humanContinuation).toEqual(f.successor.humanContinuation);
+      expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    });
+
+  it("keeps unrelated superseded approvals blocked despite a matching terminal receipt", async () => {
+    const f = await cancelUnconfirmedAnswer("stop", { restart: true });
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    const request = f.requests.list()[0]!;
+    request.status = "superseded";
+    request.delivery = { state: "delivered", continuationId: f.successor.attemptId };
+    vi.spyOn(f.requests, "list").mockReturnValue([request]);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retires a bundle of cancelled approval and consumed secure recovery only when every delivery matches", async () => {
+    const f = await pauseConsumedSecureRecovery("stop", { restart: true, withApproval: true });
+    f.runtime.readTurnCompletion.mockImplementation(async (_id, attempt) => attempt === f.successor.attemptId ? f.receipt : undefined);
+    const history = f.requests.list();
+    expect(history.map(request => request.status)).toEqual(["cancelled", "superseded"]);
+    const changed = structuredClone(history);
+    changed[1]!.delivery.continuationId = "another-successor";
+    const list = vi.spyOn(f.requests, "list").mockReturnValue(changed);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    list.mockRestore();
+    await f.service.resume(f.worker.id, placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("manualContinuation");
+    expect(f.requests.list()).toEqual(history);
+    expect(f.stored()[0]!.humanContinuation).toBeUndefined();
+  });
+
   it("holds an uncertain successor until its exact native receipt exists instead of launching twice", async () => {
     const f = await setup();
     const request = await f.service.requestHumanInput(f.worker.id, f.worker.attemptId!, f.candidate);

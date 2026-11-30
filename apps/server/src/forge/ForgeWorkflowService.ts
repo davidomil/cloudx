@@ -907,7 +907,7 @@ export class ForgeWorkflowService {
   resume(id: string, placement: ForgePlacement): Promise<ForgeWorker> {
     return this.workerAction(id, "Resuming worker", async () => {
       const worker = this.requireWorker(id);
-      for (const member of this.controlGroup(id)) await this.retireCancelledHumanContinuation(member);
+      for (const member of this.controlGroup(id)) await this.retireStoppedHumanContinuation(member);
       const savedHumanContinuation = this.controlGroup(id).find(member => member.pendingContinuation?.humanRequests);
       if (savedHumanContinuation) {
         await this.requireAcceptedContinuationRequests(savedHumanContinuation);
@@ -1816,7 +1816,7 @@ export class ForgeWorkflowService {
     return false;
   }
 
-  private async retireCancelledHumanContinuation(worker: ForgeWorker): Promise<void> {
+  private async retireStoppedHumanContinuation(worker: ForgeWorker): Promise<void> {
     const pending = worker.pendingContinuation;
     const continuation = worker.humanContinuation;
     const references = pending?.humanRequests;
@@ -1824,14 +1824,16 @@ export class ForgeWorkflowService {
         continuation.deliveryAttemptId !== pending.deliveryAttemptId || references.length !== continuation.answers.length) return;
     const history = this.deps.humanRequests?.list() ?? [];
     if (!references.every(reference => history.some(request => request.id === reference.requestId &&
-        request.owner.kind === "forge" && request.owner.id === worker.id && request.status === "cancelled" &&
+        request.owner.kind === "forge" && request.owner.id === worker.id &&
+        (request.status === "cancelled" || request.status === "superseded" && request.recovery?.kind === "reissue_secure_input" &&
+          !request.answer && request.delivery.state === "delivered" && request.delivery.continuationId === continuation.deliveryAttemptId) &&
         request.scope.key === reference.scopeKey && request.scope.attemptId === continuation.originAttemptId &&
         (request.answer?.submissionId ?? request.recovery?.submissionId) === reference.submissionId &&
         continuation.answers.some(answer => answer.requestId === reference.requestId && answer.submissionId === reference.submissionId)))) return;
     const turn = await this.continuationDeliveryReceipt(worker);
     if (!turn || turn.status === "running") return;
     if (!sameRepository(worker.repository, this.deps.settings().repository) || !this.deps.runtime.humanRequestHead)
-      throw new Error("Confirm the original repository and checkout ownership before retiring the cancelled continuation.");
+      throw new Error("Confirm the original repository and checkout ownership before retiring the stopped continuation.");
     await this.recoverResources(worker);
     await this.deps.runtime.humanRequestHead(workerWorkspace(worker));
     const previousTurn = worker.completion!.turn;
