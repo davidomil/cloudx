@@ -215,6 +215,7 @@ interface Runtime {
 }
 export interface ForgeWorkflowDependencies {
   humanRequests?: {
+    list(): HumanRequest[];
     refreshNative(tabId?: string): Promise<void>;
     create(input: HumanRequestCreate): Promise<HumanRequest>;
     pendingForOwner(kind: "forge", id: string): HumanRequest[];
@@ -906,6 +907,7 @@ export class ForgeWorkflowService {
   resume(id: string, placement: ForgePlacement): Promise<ForgeWorker> {
     return this.workerAction(id, "Resuming worker", async () => {
       const worker = this.requireWorker(id);
+      for (const member of this.controlGroup(id)) await this.retireCancelledHumanContinuation(member);
       const savedHumanContinuation = this.controlGroup(id).find(member => member.pendingContinuation?.humanRequests);
       if (savedHumanContinuation) {
         await this.requireAcceptedContinuationRequests(savedHumanContinuation);
@@ -1814,15 +1816,52 @@ export class ForgeWorkflowService {
     return false;
   }
 
-  private async reconcileContinuationDelivery(worker: ForgeWorker): Promise<boolean> {
+  private async retireCancelledHumanContinuation(worker: ForgeWorker): Promise<void> {
+    const pending = worker.pendingContinuation;
+    const continuation = worker.humanContinuation;
+    const references = pending?.humanRequests;
+    if (!["paused", "stopped"].includes(worker.status) || !references || !continuation || continuation.state === "preparing" ||
+        continuation.deliveryAttemptId !== pending.deliveryAttemptId || references.length !== continuation.answers.length) return;
+    const history = this.deps.humanRequests?.list() ?? [];
+    if (!references.every(reference => history.some(request => request.id === reference.requestId &&
+        request.owner.kind === "forge" && request.owner.id === worker.id && request.status === "cancelled" &&
+        request.scope.key === reference.scopeKey && request.scope.attemptId === continuation.originAttemptId &&
+        (request.answer?.submissionId ?? request.recovery?.submissionId) === reference.submissionId &&
+        continuation.answers.some(answer => answer.requestId === reference.requestId && answer.submissionId === reference.submissionId)))) return;
+    const turn = await this.continuationDeliveryReceipt(worker);
+    if (!turn || turn.status === "running") return;
+    if (!sameRepository(worker.repository, this.deps.settings().repository) || !this.deps.runtime.humanRequestHead)
+      throw new Error("Confirm the original repository and checkout ownership before retiring the cancelled continuation.");
+    await this.recoverResources(worker);
+    await this.deps.runtime.humanRequestHead(workerWorkspace(worker));
+    const previousTurn = worker.completion!.turn;
+    worker.completion!.turn = turn;
+    worker.pendingContinuation = undefined;
+    worker.humanContinuation = undefined;
+    try { await this.persist(); }
+    catch (error) {
+      worker.completion!.turn = previousTurn;
+      worker.pendingContinuation = pending;
+      worker.humanContinuation = continuation;
+      throw error;
+    }
+  }
+
+  private async continuationDeliveryReceipt(worker: ForgeWorker): Promise<ForgeTurnCompletion | undefined> {
     const attemptId = worker.pendingContinuation?.deliveryAttemptId;
-    if (!attemptId || worker.attemptId !== attemptId || worker.completion?.attemptId !== attemptId) return false;
+    if (!attemptId || worker.attemptId !== attemptId || worker.completion?.attemptId !== attemptId) return undefined;
     const turn = await this.deps.runtime.readTurnCompletion(worker.id, attemptId);
     const previous = worker.completion.turn;
     if (!isForgeTurnCompletion(turn) || turn.workerId !== worker.id || turn.attemptId !== attemptId ||
-        previous && (previous.threadId !== turn.threadId || previous.turnId !== turn.turnId)) return false;
-    worker.completion.turn ??= turn;
-    this.acknowledgeCiRepairLaunch(worker, attemptId);
+        previous && (previous.threadId !== turn.threadId || previous.turnId !== turn.turnId || previous.executionId !== turn.executionId)) return undefined;
+    return turn;
+  }
+
+  private async reconcileContinuationDelivery(worker: ForgeWorker): Promise<boolean> {
+    const turn = await this.continuationDeliveryReceipt(worker);
+    if (!turn) return false;
+    worker.completion!.turn ??= turn;
+    this.acknowledgeCiRepairLaunch(worker, turn.attemptId);
     worker.pendingContinuation = undefined;
     return true;
   }

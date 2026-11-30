@@ -10336,6 +10336,204 @@ describe("Forge scoped human waits", () => {
     }
   });
 
+  async function cancelUnconfirmedAnswer(control: "pause" | "stop", { restart = false, multiple = false, acknowledgeBeforeCancel = false } = {}) {
+    const f = await setup();
+    const request = await f.service.requestHumanInput(f.worker.id, f.worker.attemptId!, f.candidate);
+    const second = multiple ? await f.service.requestHumanInput(f.worker.id, f.worker.attemptId!,
+      { ...f.candidate, id: "second-decision", artifact: undefined }) : undefined;
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    await f.requests.answer(request.id, { revision: request.revision, scopeKey: request.scope.key,
+      submissionId: "cancelled-successor", answers: {}, decision: "approve" });
+    if (second) await f.requests.answer(second.id, { revision: second.revision, scopeKey: second.scope.key,
+      submissionId: "second-submission", answers: {}, decision: "request_changes" });
+    await f.requests.resumePending();
+    expect(f.stored()[0]!.humanContinuation!.state).toBe("launching");
+    expect(f.requests.list()[0]!.delivery.state).toBe("unknown");
+    const receipt: ForgeTurnCompletion = { workerId: f.worker.id, attemptId: f.stored()[0]!.attemptId!,
+      threadId: "retained-conversation", turnId: "cancelled-turn", executionId: "cancelled-execution", status: "interrupted" };
+    if (acknowledgeBeforeCancel) {
+      f.runtime.readTurnCompletion.mockResolvedValue({ ...receipt, status: "running" });
+      await f.requests.resumePending();
+      expect(f.stored()[0]!.humanContinuation!.state).toBe("delivered");
+    }
+    const successor = structuredClone(f.stored()[0]!);
+    await f.service[control](f.worker.id);
+    let service = f.service, requests = f.requests;
+    if (restart) {
+      await service.dispose(); requests.close();
+      requests = new HumanRequestService({ dataDir: f.directory,
+        validateScope: item => service.validateHumanRequest(item), continueRequest: item => service.continueHumanRequest(item) });
+      await requests.initialize();
+      service = new ForgeWorkflowService({ ...f.deps, humanRequests: requests });
+      onTestFinished(async () => { requests.close(); await service.dispose(); });
+      await service.dashboard();
+    }
+    return { ...f, service, requests, successor, receipt };
+  }
+
+  it.each([
+    ["pause", false], ["stop", false], ["pause", true], ["stop", true],
+  ] as const)("resumes the original task after %s and a late cancelled successor receipt (restart: %s)", async (control, restart) => {
+    const f = await cancelUnconfirmedAnswer(control, { restart });
+    const cancelled = f.requests.list()[0]!;
+    expect(cancelled.status).toBe("cancelled");
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    f.runtime.readTurnCompletion.mockImplementation(async (_id, attempt) => attempt === f.successor.attemptId ? f.receipt : undefined);
+    await f.requests.resumePending();
+    await f.service.poll();
+    expect(f.stored()[0]!.status).toBe(control === "pause" ? "paused" : "stopped");
+    expect(f.stored()[0]!.pendingContinuation?.humanRequests).toHaveLength(1);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+
+    f.head.value = "b".repeat(40);
+    await f.service.resume(f.worker.id, placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject({ preserveConversation: true, worktreePath: f.worker.worktreePath });
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("manualContinuation");
+    expect(f.stored()[0]).toMatchObject({ status: "running", batch: { results: f.candidate.issueResults } });
+    expect(f.stored()[0]!.pendingContinuation).toBeUndefined();
+    expect(f.stored()[0]!.humanContinuation).toBeUndefined();
+    expect(f.requests.list()[0]).toEqual(cancelled);
+    expect(f.runtime.prepareWorkspace).toHaveBeenCalledTimes(1);
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("not waiting to resume");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["pause", "stop"] as const)("retires an acknowledged successor cancelled by %s before polling consumes its message", async control => {
+    const f = await cancelUnconfirmedAnswer(control, { restart: true, acknowledgeBeforeCancel: true });
+    const cancelled = f.requests.list()[0]!;
+    expect(cancelled).toMatchObject({ status: "cancelled", delivery: { state: "delivered" } });
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    await f.service.resume(f.worker.id, placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("manualContinuation");
+    expect(f.requests.list()[0]).toEqual(cancelled);
+    expect(f.stored()[0]!.humanContinuation).toBeUndefined();
+    expect(f.stored()[0]!.pendingContinuation).toBeUndefined();
+  });
+
+  it.each(["missing", "other worker", "other attempt", "running"] as const)("retains a cancelled successor with a %s receipt", async mismatch => {
+    const f = await cancelUnconfirmedAnswer("pause", { restart: true });
+    const receipt = mismatch === "missing" ? undefined : { ...f.receipt,
+      ...(mismatch === "other worker" ? { workerId: "other-worker" } : {}),
+      ...(mismatch === "other attempt" ? { attemptId: "other-attempt" } : {}),
+      ...(mismatch === "running" ? { status: "running" as const } : {}) };
+    f.runtime.readTurnCompletion.mockResolvedValue(receipt);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.stored()[0]!.humanContinuation).toEqual(f.successor.humanContinuation);
+    expect(f.requests.list()[0]!.status).toBe("cancelled");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains a cancelled successor when checkout ownership cannot be confirmed", async () => {
+    const f = await cancelUnconfirmedAnswer("stop", { restart: true });
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    f.runtime.recover.mockResolvedValueOnce({ tabIds: [], workspace: { id: f.worker.id,
+      worktreePath: "/different-checkout", repositoryPath: f.worker.repositoryPath!, branch: f.worker.branch! } });
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("workspace identity differs");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.stored()[0]!.humanContinuation).toEqual(f.successor.humanContinuation);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["owner", "scope", "submission", "origin", "status", "missing"] as const)("retains a cancelled successor with changed request history: %s", async mismatch => {
+    const f = await cancelUnconfirmedAnswer("stop", { restart: true });
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    const request = f.requests.list()[0]!;
+    if (mismatch === "owner") request.owner.id = "another-worker";
+    if (mismatch === "scope") request.scope.key = "another-scope";
+    if (mismatch === "submission") request.answer!.submissionId = "another-submission";
+    if (mismatch === "origin") request.scope.attemptId = "another-origin";
+    if (mismatch === "status") request.status = "answered";
+    vi.spyOn(f.requests, "list").mockReturnValue(mismatch === "missing" ? [] : [request]);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.stored()[0]!.humanContinuation).toEqual(f.successor.humanContinuation);
+    expect(f.runtime.recover).toHaveBeenCalledTimes(1);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["threadId", "turnId", "executionId"] as const)("retains a cancelled successor when its saved %s differs from the late receipt", async field => {
+    const f = await cancelUnconfirmedAnswer("pause");
+    await f.service.dispose();
+    const saved = structuredClone(f.stored());
+    saved[0]!.completion!.turn = { ...f.receipt, status: "running", [field]: "different-identity" };
+    f.deps.store.read = async () => saved;
+    const restarted = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => restarted.dispose());
+    await restarted.dashboard();
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    await expect(restarted.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.stored()[0]!.humanContinuation).toEqual(f.successor.humanContinuation);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("requires the entire saved request bundle to remain cancelled before retirement", async () => {
+    const f = await cancelUnconfirmedAnswer("pause", { restart: true, multiple: true });
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    const history = f.requests.list();
+    expect(history.map(request => request.status)).toEqual(["cancelled", "cancelled"]);
+    history[1]!.status = "answered";
+    const list = vi.spyOn(f.requests, "list").mockReturnValue(history);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("matching receipt");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    list.mockRestore();
+    await f.service.resume(f.worker.id, placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("manualContinuation");
+    expect(f.requests.list().map(request => request.status)).toEqual(["cancelled", "cancelled"]);
+  });
+
+  it("retains a cancelled successor when its recovered terminal cannot close", async () => {
+    const f = await cancelUnconfirmedAnswer("stop");
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    f.runtime.recover.mockResolvedValueOnce({ tabIds: [f.successor.tabId!] });
+    f.runtime.close.mockRejectedValueOnce(new Error("Execution ownership is uncertain"));
+    vi.mocked(f.deps.runtime.humanRequestHead!).mockClear();
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("Execution ownership is uncertain");
+    expect(f.deps.runtime.humanRequestHead).not.toHaveBeenCalled();
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.stored()[0]!.humanContinuation).toEqual(f.successor.humanContinuation);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains a cancelled successor when the owned checkout cannot be read", async () => {
+    const f = await cancelUnconfirmedAnswer("pause");
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    vi.mocked(f.deps.runtime.humanRequestHead!).mockRejectedValueOnce(new Error("Checkout ownership changed"));
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("Checkout ownership changed");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.stored()[0]!.humanContinuation).toEqual(f.successor.humanContinuation);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the cancelled message blocked until its retirement is durably saved", async () => {
+    const f = await cancelUnconfirmedAnswer("pause");
+    f.runtime.readTurnCompletion.mockResolvedValue(f.receipt);
+    const write = f.deps.store.write;
+    f.deps.store.write = vi.fn(async workers => {
+      if (!workers[0]!.pendingContinuation) throw new Error("Retirement write failed");
+      await write(workers);
+    });
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("Retirement write failed");
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("Retirement write failed");
+    expect(f.stored()[0]!.pendingContinuation).toEqual(f.successor.pendingContinuation);
+    expect(f.stored()[0]!.humanContinuation).toEqual(f.successor.humanContinuation);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    f.deps.store.write = write;
+    await f.service.resume(f.worker.id, placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("manualContinuation");
+  });
+
   it("recovers cleared secure input through one scoped Forge successor after restart", async () => {
     const f = await setup();
     const binding = await f.service.humanRequestScope(f.worker.tabId!);
