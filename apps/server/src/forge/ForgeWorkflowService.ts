@@ -4368,6 +4368,19 @@ export class ForgeWorkflowService {
       catch (error) { forgeLog(this.deps.logger, "warn", "worker_state_listener_failed", forgeErrorFields(error)); }
     }
   }
+  private async migrateSavedContinuationIds(workers: ForgeWorker[]): Promise<void> {
+    let migrated = false;
+    for (const worker of workers) {
+      const continuation = worker.pendingContinuation;
+      const turn = worker.completion?.turn;
+      if (!continuation || continuation.id || continuation.deliveryAttemptId || continuation.humanRequests || worker.humanContinuation ||
+          worker.ciRepair?.phase === "launching" || !["paused", "stopped", "failed", "awaiting_review", "awaiting_merge"].includes(worker.status) ||
+          turn?.status === "running" || worker.attemptId && (!turn || turn.attemptId !== worker.attemptId)) continue;
+      continuation.id = randomUUID();
+      migrated = true;
+    }
+    if (migrated) await this.deps.store.write(workers);
+  }
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {
     const queuedAt = Date.now();
     return this.queue.run(async () => {
@@ -4375,7 +4388,9 @@ export class ForgeWorkflowService {
       this.operationTimes.set(owner, { queuedAt, startedAt: Date.now() });
       await this.deps.store.claimWriter?.();
       if (!this.loaded) {
-        this.workers = await this.deps.store.read();
+        const workers = await this.deps.store.read();
+        await this.migrateSavedContinuationIds(workers);
+        this.workers = workers;
         const waitingIssueLoops = new Set(this.workers.filter(worker => worker.autoReview?.enabled &&
           ["awaiting_review", "awaiting_merge"].includes(worker.status)).map(worker => worker.id));
         for (const worker of this.workers) {

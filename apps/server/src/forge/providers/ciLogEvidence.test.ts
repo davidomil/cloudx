@@ -395,7 +395,7 @@ describe("multiline assertion comparison provenance", () => {
   });
 
   it("keeps reporter-shaped fixture log lines inside their quoted comparison", async () => {
-    const attached = `-       "log": "first fixture line\nAssertionError: fixture value\nRUN v4.1.11 /fixture\nFAIL fake.test.ts > fixture\nTests 1 failed\n${fixtureSetupTimeout}\nlast fixture line\",`;
+    const attached = `-       "log": "first fixture line\nAssertionError: fixture value\nExpected: can't connect\nReceived: runner offline\nRUN v4.1.11 /fixture\nFAIL fake.test.ts > fixture\nTests 1 failed\n${fixtureSetupTimeout}\nlast fixture line\",`;
     const comparison = vitestExpectedObject.replace(`${fixtureSetupTimeout}\",`, attached);
     expect((await diagnoseStream(checkout() + timestampCiLog(comparison), 1)).diagnostic.state).toBe("actionable");
   });

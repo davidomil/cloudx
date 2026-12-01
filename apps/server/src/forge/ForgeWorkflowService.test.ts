@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { text as streamText } from "node:stream/consumers";
-import { MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY } from "@cloudx/shared";
+import { forgeWorkerContinuationCancellationBlocker, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY } from "@cloudx/shared";
 import type { ForgeCiDiagnostic, ForgeIssueCompletionReport, ForgeIssueDetail, ForgeChangeRequest, ForgeReviewPublication, ForgeReviewRevision, ForgeReviewScope, ForgeReviewSubmission, ForgeTurnCompletion, ForgeWorker, ForgeWorkerHistory } from "@cloudx/shared";
 import {
   ForgeWorkflowService,
@@ -181,6 +181,116 @@ function fixture(issueNumber = 1) {
   };
 }
 const placement = { windowId: "window", paneId: "pane" };
+
+describe("Saved continuation identity migration", () => {
+  async function savedContinuation(patch: (worker: ForgeWorker) => ForgeWorker = worker => worker) {
+    const f = fixture();
+    const now = new Date().toISOString();
+    const worker = patch({ id: randomUUID(), kind: "issue", number: 1, title: "Retain the owned checkout",
+      repository: f.deps.settings().repository, baseBranch: "main", templateId: "worker", status: "paused", autoPost: false,
+      startedAt: now, updatedAt: now, changeNumber: f.change.number, headSha: f.change.headSha,
+      repositoryPath: "/repo/work", worktreePath: "/repo/work", branch: f.change.headBranch,
+      error: "Missing process-ownership evidence remains unresolved.", pendingContinuation: { message: "Preserve my saved instructions." } });
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-continuation-migration-"));
+    const store = new ForgeWorkflowStore(new PluginDataStore(directory));
+    await store.write([worker]);
+    const service = new ForgeWorkflowService({ ...f.deps, store });
+    onTestFinished(async () => {
+      await service.dispose();
+      await store.releaseWriter();
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+    return { ...f, worker, store, service };
+  }
+
+  it("exposes no selection identity until its migration write succeeds, including a queued dashboard request", async () => {
+    const f = await savedContinuation();
+    const saving = deferred<void>();
+    const release = deferred<void>();
+    vi.spyOn(f.store, "write").mockImplementationOnce(async () => {
+      saving.resolve();
+      await release.promise;
+      throw new Error("Selection identity write failed.");
+    });
+    const snapshots: ForgeWorker[][] = [];
+    f.service.onStateChange(workers => snapshots.push(workers));
+    const first = expect(f.service.dashboard()).rejects.toThrow("Selection identity write failed");
+    await saving.promise;
+    const queued = f.service.dashboard();
+    expect((await f.store.read())[0].pendingContinuation).toEqual(f.worker.pendingContinuation);
+    expect(snapshots).toEqual([]);
+    release.resolve();
+    await first;
+    const migrated = (await queued).workers[0];
+    const stored = (await f.store.read())[0];
+    expect(migrated.pendingContinuation?.id).toEqual(expect.any(String));
+    expect(migrated.pendingContinuation).toEqual(stored.pendingContinuation);
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0][0].pendingContinuation).toEqual(stored.pendingContinuation);
+    expect(stored.error).toBe(f.worker.error);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    expect(f.runtime.recover).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["delivery checkpoint", (worker: ForgeWorker) => ({ ...worker,
+      pendingContinuation: { ...worker.pendingContinuation!, deliveryAttemptId: randomUUID() } })],
+    ["scoped human request", (worker: ForgeWorker) => ({ ...worker, pendingContinuation: { ...worker.pendingContinuation!,
+      humanRequests: [{ requestId: "request", submissionId: "answer", scopeKey: "scope" }] } })],
+    ["prepared human answer", (worker: ForgeWorker) => ({ ...worker,
+      humanContinuation: { requestId: "request", submissionId: "answer", originAttemptId: randomUUID(),
+        answers: [{ requestId: "request", submissionId: "answer" }], state: "preparing" as const } })],
+    ["unidentified prior launch", (worker: ForgeWorker) => {
+      const attemptId = randomUUID();
+      return { ...worker, status: "failed" as const, attemptId, completion: { attemptId, deadlineAt: worker.updatedAt } };
+    }],
+    ["active launch", (worker: ForgeWorker) => {
+      const attemptId = randomUUID();
+      return { ...worker, status: "starting" as const, attemptId, completion: { attemptId, deadlineAt: worker.updatedAt } };
+    }],
+    ["running native receipt", (worker: ForgeWorker) => {
+      const attemptId = randomUUID();
+      return { ...worker, attemptId, completion: { attemptId, deadlineAt: worker.updatedAt,
+        turn: { workerId: worker.id, attemptId, threadId: "owned-thread", turnId: "owned-turn", status: "running" as const } } };
+    }],
+    ["uncertain CI launch", (worker: ForgeWorker) => ({ ...worker, ciRepair: {
+      phase: "launching" as const, manual: true as const, attempts: 0, attemptedHeads: [], diagnostic: {
+        repository: worker.repository, changeNumber: worker.changeNumber!, sourceHeadSha: worker.headSha!, targetHeadSha: "b".repeat(40),
+        testedSha: "c".repeat(40), failureKey: "pinned-run", state: "actionable" as const, jobs: [{ runId: "42", runAttempt: 1,
+          jobId: "9", name: "Tests", url: "https://ci.test/job/9", conclusion: "failure", testedSha: "c".repeat(40),
+          classification: "code" as const, log: "AssertionError: expected true, received false" }] } } })],
+  ] as const)("does not migrate a request with a %s", async (_reason, patch) => {
+    const f = await savedContinuation(patch);
+    const migrated = (await f.service.dashboard()).workers[0];
+    expect(migrated.pendingContinuation).toEqual(f.worker.pendingContinuation);
+    expect((await f.store.read())[0].pendingContinuation).toEqual(f.worker.pendingContinuation);
+    expect(migrated.cancelledContinuations).toBeUndefined();
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it("retains an existing stable selection without an additional migration write", async () => {
+    const f = await savedContinuation(worker => ({ ...worker,
+      pendingContinuation: { ...worker.pendingContinuation!, id: randomUUID() } }));
+    const writes = vi.spyOn(f.store, "write");
+    expect((await f.service.dashboard()).workers[0].pendingContinuation).toEqual(f.worker.pendingContinuation);
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["completed", "interrupted", "failed"] as const)("migrates an undelivered request after its matching prior native turn %s", async status => {
+    const f = await savedContinuation(worker => {
+      const attemptId = randomUUID();
+      return { ...worker, attemptId, completion: { attemptId, deadlineAt: worker.updatedAt,
+        turn: { workerId: worker.id, attemptId, threadId: "owned-thread", turnId: "prior-turn", status } } };
+    });
+    const migrated = (await f.service.dashboard()).workers[0];
+    expect(migrated.pendingContinuation).toEqual({ ...f.worker.pendingContinuation, id: expect.any(String) });
+    expect(migrated.completion).toEqual(f.worker.completion);
+    expect(migrated.error).toEqual(f.worker.error);
+    expect((await f.store.read())[0].pendingContinuation).toEqual(migrated.pendingContinuation);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    expect(f.runtime.recover).not.toHaveBeenCalled();
+  });
+});
 
 describe("Forge archive lifecycle integration", () => {
   it("records report ownership and retires archives only after issue closure and successful checkout cleanup", async () => {
@@ -6293,6 +6403,79 @@ describe("Forge issue auto review", () => {
     expect(f.runtime.launch).toHaveBeenCalledTimes(7);
     expect(f.reports.prepare).toHaveBeenLastCalledWith(continued.attemptId, expect.objectContaining({
       manualContinuation: { message, previousError: original.error } }));
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 2])("migrates a base-format undelivered repair before exposing cancellation and delivers one ordinary owned turn with %s spent repairs", async attempts => {
+    const f = attempts ? await exhaustedCiBudget() : await approvedIssue();
+    const diagnostic = failedCi(f, { state: "blocked", reason: "CI job coverage-4 has infrastructure failure evidence." });
+    if (!attempts) await f.poll();
+    await expect(f.service.continueWorker(f.issue.id, "Repair CI and preserve the existing diagnostics.", placement, { ciRepair: true }))
+      .rejects.toThrow(diagnostic.reason!);
+    await f.service.dispose();
+    const saved = structuredClone(f.stored());
+    const legacy = saved.find(worker => worker.id === f.issue.id)!;
+    delete legacy.pendingContinuation!.id;
+    legacy.cancelledContinuations = [{ cancelledAt: legacy.startedAt,
+      continuation: { message: "Earlier saved request without a selection ID." }, ciRepair: structuredClone(legacy.ciRepair) },
+    { cancelledAt: legacy.startedAt, continuation: { id: randomUUID(), message: "Earlier selected request." }, error: "Retained earlier diagnosis." }];
+    const history = structuredClone(legacy.cancelledContinuations);
+    expect(legacy.attemptId).toBeUndefined();
+    expect(legacy.tabId).toBeUndefined();
+    expect(legacy.completion?.turn?.status).toBe("completed");
+    expect(forgeWorkerContinuationCancellationBlocker(legacy)).toMatch(/no selection identity/);
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-continuation-upgrade-"));
+    const store = new ForgeWorkflowStore(new PluginDataStore(directory));
+    await store.write(saved);
+    let workflow = new ForgeWorkflowService({ ...f.deps, store });
+    const nextStore = new ForgeWorkflowStore(new PluginDataStore(directory));
+    onTestFinished(async () => {
+      await workflow.dispose();
+      await store.releaseWriter();
+      await nextStore.releaseWriter();
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+    const launches = f.runtime.launch.mock.calls.length;
+    const migrated = (await workflow.dashboard()).workers.find(worker => worker.id === legacy.id)!;
+    const selectedId = migrated.pendingContinuation!.id!;
+    expect(selectedId).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu);
+    expect(migrated.pendingContinuation).toEqual({ ...legacy.pendingContinuation, id: selectedId });
+    expect(migrated.cancelledContinuations).toEqual(history);
+    expect(migrated.ciRepair).toEqual(legacy.ciRepair);
+    expect(forgeWorkerContinuationCancellationBlocker(migrated)).toBeUndefined();
+    expect((await store.read()).find(worker => worker.id === legacy.id)?.pendingContinuation?.id).toBe(selectedId);
+    const restarted = new ForgeWorkflowService({ ...f.deps, store: nextStore });
+    await expect(restarted.dashboard()).rejects.toThrow("Another CloudX service owns");
+    await workflow.dispose();
+    workflow = restarted;
+    const restored = (await workflow.dashboard()).workers.find(worker => worker.id === legacy.id)!;
+    expect(restored.pendingContinuation).toEqual(migrated.pendingContinuation);
+    expect(restored.cancelledContinuations).toEqual(history);
+    await expect(workflow.cancelContinuation(legacy.id, randomUUID())).rejects.toThrow(/stale|already cancelled/);
+    const cancelled = await workflow.cancelContinuation(legacy.id, selectedId);
+    expect(cancelled.pendingContinuation).toBeUndefined();
+    expect(cancelled.ciRepair).toEqual(legacy.ciRepair);
+    expect(cancelled.cancelledContinuations).toEqual([...history, { cancelledAt: expect.any(String),
+      continuation: migrated.pendingContinuation, ciRepair: legacy.ciRepair, error: legacy.error }]);
+    await expect(workflow.cancelContinuation(legacy.id, selectedId)).rejects.toThrow(/stale|already cancelled/);
+    f.provider.getCiFailure.mockClear();
+    const replacement = "Address the ordinary review findings in this owned checkout.";
+    const continued = await workflow.continueWorker(legacy.id, replacement, placement);
+    expect(continued).toMatchObject({ status: "running", worktreePath: legacy.worktreePath, branch: legacy.branch,
+      changeNumber: legacy.changeNumber, ciRepair: legacy.ciRepair, cancelledContinuations: cancelled.cancelledContinuations });
+    expect(continued.pendingContinuation).toBeUndefined();
+    expect(continued.completion?.turn).toMatchObject({ workerId: legacy.id, attemptId: continued.attemptId,
+      threadId: legacy.completion!.turn!.threadId, status: "running" });
+    expect(f.reports.prepare).toHaveBeenLastCalledWith(continued.attemptId, expect.objectContaining({
+      manualContinuation: { message: replacement, previousError: legacy.error } }));
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("ciRepair");
+    expect(f.runtime.launch).toHaveBeenLastCalledWith(expect.objectContaining({ id: legacy.id,
+      attemptId: continued.attemptId, worktreePath: legacy.worktreePath, preserveConversation: true }), expect.any(AbortSignal));
+    await expect(workflow.continueWorker(legacy.id, replacement, placement)).rejects.toThrow(/Pause/);
+    await workflow.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(launches + 1);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.change.checks?.state).toBe("failed");
     expect(f.provider.merge).not.toHaveBeenCalled();
   });
 

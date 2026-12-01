@@ -47,7 +47,7 @@ export function classifyCiLog(log: string): CiJob["classification"] {
 }
 
 function classifyCiLine(log: string): CiJob["classification"] {
-  const assertion = renderedCiAssertion.test(log) || /^(?:##\[(?:error|warning)\]\s*)?Assertion failed\b|"type"\s*:\s*"AssertionError"|\bexpected\b.*\b(?:received|actual|equal)\b|^FAIL\s+.+\.(?:test|spec)\./i.test(log);
+  const assertion = renderedCiAssertion.test(log) || /^→ expected\b.*\bto be\b/i.test(log) || /^(?:##\[(?:error|warning)\]\s*)?Assertion failed\b|"type"\s*:\s*"AssertionError"|\bexpected\b.*\b(?:received|actual|equal)\b|^FAIL\s+.+\.(?:test|spec)\./i.test(log);
   if (!assertion)
     for (const classification of ["credentials", "policy", "infrastructure"] as const)
       if (operationalCiBlockers[classification].test(log)) return classification;
@@ -294,6 +294,7 @@ class CiLogClassifier {
 class CiAssertionComparison {
   private assertion = false;
   private comparing = false;
+  private valueKind?: "scalar" | "serialized";
   private quote = "";
   private depth = 0;
   private rootClosed = false;
@@ -305,6 +306,7 @@ class CiAssertionComparison {
     if (!this.quote && renderedCiAssertion.test(line)) {
       this.finish();
       this.assertion = true;
+      if (/^(?:##\[(?:error|warning)\]\s*)?AssertionError:\s*expected\s+["'`]/i.test(line)) this.valueKind = "scalar";
       return false;
     }
     if (!this.assertion) return false;
@@ -314,15 +316,20 @@ class CiAssertionComparison {
     }
     const content = ciLogContent(raw).trimEnd();
     const value = content.replace(/^\s*[-+]\s?/, "").trim();
-    const heading = /^(?:Expected|Received)(?: (?:string|pattern|substring))?(?::|$)/.test(value);
+    const heading = !this.quote && /^(?:Expected|Received)(?: (?:string|pattern|substring))?(?::|$)/.test(value);
     if (heading) { this.comparing = true; this.rootClosed = false; }
     if (!this.comparing || !line) return false;
+    const data = heading ? value.includes(":") ? value.slice(value.indexOf(":") + 1).trimStart() : "" : value;
+    const root = /^(?:(?:Map|Set|Error)\s+)?[{\[]$/.test(data);
     const changedRow = /^\s*[-+](?:\s|$)/.test(content);
     if (this.rootClosed && !heading && !changedRow) {
       this.finish();
       return false;
     }
-    const diffRow = changedRow || /^\s+(?:["']|[{\[\]}]\s*,?$)/.test(content);
+    const scalarRow = /^ {2}(?!\s*[{\[])\s*\S/.test(content);
+    if (!heading && !this.valueKind && (root || changedRow || scalarRow)) this.valueKind = root ? "serialized" : "scalar";
+    const diffRow = changedRow || root && /^\s/.test(content) || /^\s+(?:["']|[{\[\]}]\s*,?$)/.test(content) ||
+      this.valueKind === "scalar" && scalarRow;
     // Actions can strip the diff prefix of a printed annotation. The closing
     // string delimiter still identifies this line as part of the comparison.
     const quotedAnnotation = this.depth > 0 && /^##\[(?:error|warning)\].*",$/.test(value);
@@ -331,8 +338,10 @@ class CiAssertionComparison {
       return false;
     }
     if (quotedAnnotation && !this.quote) return true;
+    if (heading && data) this.valueKind = root || /^["']/.test(data) ? "serialized" : "scalar";
+    if (this.valueKind === "scalar") return true;
     let escaped = false;
-    for (const character of value) {
+    for (const character of data) {
       if (!escaped) {
         if (this.quote) { if (character === this.quote) this.quote = ""; }
         else if (character === '"' || character === "'") this.quote = character;
@@ -355,6 +364,7 @@ class CiAssertionComparison {
     this.incomplete.clear();
     this.assertion = false;
     this.comparing = false;
+    this.valueKind = undefined;
     this.quote = "";
     this.depth = 0;
     this.rootClosed = false;
