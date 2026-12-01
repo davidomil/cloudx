@@ -286,6 +286,7 @@ export interface ForgeWorker {
     state: "preparing" | "launching" | "delivered";
   };
   pendingContinuation?: {
+    id?: string;
     message: string;
     previousError?: string;
     deliveryAttemptId?: string;
@@ -398,6 +399,8 @@ export function forgeWorkerContinuationCancellationBlocker(worker: ForgeWorker):
     return "Use the scoped human request controls to cancel its saved answer continuation.";
   if (worker.pendingContinuation.deliveryAttemptId || worker.ciRepair?.phase === "launching")
     return "The saved continuation may have reached the native turn. Reconcile its matching native identity before cancelling or starting another turn.";
+  if (!worker.pendingContinuation.id)
+    return "This saved continuation has no selection identity. It cannot be cancelled.";
   if (!["paused", "stopped", "failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
     return "Pause this worker and reconcile its native turn before cancelling the saved continuation.";
   if ((worker.cancelledContinuations?.length ?? 0) >= MAX_FORGE_CANCELLED_CONTINUATIONS)

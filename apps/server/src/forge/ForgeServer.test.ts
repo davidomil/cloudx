@@ -14,6 +14,67 @@ import { ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 import { ForgeRuntime } from "./ForgeRuntime.js";
 
 describe("Forge in the composed CloudX server", () => {
+  it.each([false, true])("rejects stale HTTP cancellation after a new intent is saved with the same text %s", async sameMessage => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-cancel-selection-http-"));
+    const config = loadConfig({
+      CLOUDX_DATA_DIR: path.join(root, "data"), CLOUDX_ALLOWED_ROOTS: root, CLOUDX_LOG_LEVEL: "silent",
+      CLOUDX_APP_SERVER_ENABLED: "false", CLOUDX_AUTOMATION_START_DISABLED: "true", CLOUDX_WEB_DIST_DIR: path.join(root, "web"),
+    });
+    const selected = { id: "11111111-1111-4111-8111-111111111111", message: "Repair the pinned CI failure." };
+    const replacement = { id: "22222222-2222-4222-8222-222222222222", message: sameMessage ? selected.message : "Address the current review findings." };
+    const worker: ForgeWorker = {
+      id: "33333333-3333-4333-8333-333333333333", kind: "issue", number: 7, title: "Repair deployment", status: "paused",
+      repository: { provider: "github", apiUrl: "https://api.github.com", projectPath: "fixture/project" },
+      repositoryPath: root, baseBranch: "main", templateId: "worker", autoPost: false,
+      pendingContinuation: selected, error: "CI admission was blocked.",
+      startedAt: "2026-09-15T12:00:00.000Z", updatedAt: "2026-09-15T12:00:00.000Z",
+    };
+    const launch = vi.spyOn(ForgeRuntime.prototype, "launch");
+    const fetcher = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider access."));
+    let app: Awaited<ReturnType<typeof buildServer>> | undefined;
+    try {
+      const services = buildServices(config);
+      await services.pluginContributionsReady;
+      const store = new ForgeWorkflowStore(services.pluginData!);
+      await store.write([worker]);
+      app = await buildServer(config, services);
+      const request = { method: "POST" as const, url: "/api/hooks/forge.worker.cancelContinuation", headers: { host: "127.0.0.1:3001" } };
+      const input = { id: worker.id, continuationId: selected.id };
+      const cancelled = await app.inject({ ...request, payload: { input } });
+      expect(cancelled.statusCode).toBe(200);
+      expect(cancelled.json().result.worker.cancelledContinuations[0].continuation).toEqual(selected);
+      await app.close();
+      app = undefined;
+      const saved = (await store.read())[0];
+      await store.write([{ ...saved, pendingContinuation: replacement }]);
+      const restarted = buildServices(config);
+      await restarted.pluginContributionsReady;
+      app = await buildServer(config, restarted);
+      const before = await store.read();
+      const write = vi.spyOn(ForgeWorkflowStore.prototype, "write");
+      try {
+        for (const stale of [input, input, { id: worker.id }, { id: worker.id, continuationId: "invalid" }]) {
+          const rejected = await app.inject({ ...request, payload: { input: stale } });
+          expect(rejected.statusCode).toBeGreaterThanOrEqual(400);
+          expect(rejected.json().message).toMatch(/stale|invalid input/);
+          expect(await store.read()).toEqual(before);
+        }
+        expect(write).not.toHaveBeenCalled();
+      } finally { write.mockRestore(); }
+      const current = await app.inject({ ...request, payload: { input: { id: worker.id, continuationId: replacement.id } } });
+      expect(current.statusCode).toBe(200);
+      expect(current.json().result.worker.cancelledContinuations.map((entry: { continuation: { id: string } }) => entry.continuation.id))
+        .toEqual([selected.id, replacement.id]);
+      expect(launch).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      await app?.close();
+      launch.mockRestore();
+      fetcher.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("returns the blocked worker and ownership recovery action for repeated Resume requests", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-resume-ownership-http-"));
     const config = loadConfig({

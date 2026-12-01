@@ -873,7 +873,7 @@ describe("ForgePanel", () => {
 
   it("cancels the saved request without continuing and keeps its message, errors and CI repair evidence in history", async () => {
     const selected: ForgeWorker = { ...exhaustedWorker(), attemptId: "previous-attempt", error: "Current repair diagnosis is blocked.",
-      pendingContinuation: { message: "Repair the pinned CI failure.", ciRepair: true, previousError: "The previous test run failed." } };
+      pendingContinuation: { id: "11111111-1111-4111-8111-111111111111", message: "Repair the pinned CI failure.", ciRepair: true, previousError: "The previous test run failed." } };
     const f = fixture({ workers: [selected] }, hook => {
       if (hook !== "forge.worker.cancelContinuation") return;
       const cancelled: ForgeWorker = { ...selected, pendingContinuation: undefined, cancelledContinuations: [{
@@ -891,7 +891,7 @@ describe("ForgePanel", () => {
     expect(button(saved, "Cancel saved continuation").disabled).toBe(false);
     await click(saved, "Cancel saved continuation");
     expect(f.calls.filter(call => ["forge.worker.cancelContinuation", "forge.worker.continue", "forge.worker.resume"].includes(call.hook))).toEqual([
-      { hook: "forge.worker.cancelContinuation", input: { id: selected.id }, tabId: tab.id },
+      { hook: "forge.worker.cancelContinuation", input: { id: selected.id, continuationId: selected.pendingContinuation!.id }, tabId: tab.id },
     ]);
     expect(panel.querySelector('[aria-label="Saved continuation"]')).toBeNull();
     const history = panel.querySelector<HTMLDetailsElement>('[aria-label="Cancelled continuations"]')!;
@@ -915,13 +915,14 @@ describe("ForgePanel", () => {
   });
 
   it.each([
-    { pendingContinuation: { message: "Saved instructions.", deliveryAttemptId: "uncertain-launch" } },
+    { pendingContinuation: { id: "11111111-1111-4111-8111-111111111111", message: "Saved instructions.", deliveryAttemptId: "uncertain-launch" } },
+    { pendingContinuation: { message: "Saved instructions without an identity." } },
     { status: "starting" },
     { status: "running" },
     { ciRepair: { phase: "launching", attempts: 1, attemptedHeads: [change.headSha] } },
     { pendingContinuation: { message: "Saved answer.", humanRequests: [{ requestId: "question", submissionId: "answer", scopeKey: "scope" }] } },
   ] satisfies Partial<ForgeWorker>[])("shows why a saved continuation cannot safely be cancelled %#", async overrides => {
-    const selected: ForgeWorker = { ...worker, status: "paused", pendingContinuation: { message: "Saved instructions." }, ...overrides };
+    const selected: ForgeWorker = { ...worker, status: "paused", pendingContinuation: { id: "11111111-1111-4111-8111-111111111111", message: "Saved instructions." }, ...overrides };
     const f = fixture({ workers: [selected] });
     const panel = await renderPanel(f);
     await click(panel, "Workers (1)");
@@ -934,9 +935,34 @@ describe("ForgePanel", () => {
     expect(f.calls.some(call => ["forge.worker.cancelContinuation", "forge.worker.continue"].includes(call.hook))).toBe(false);
   });
 
+  it.each([false, true])("sends the displayed selection when another client saves a new intent with the same text %s", async sameMessage => {
+    const selected = { id: "11111111-1111-4111-8111-111111111111", message: "Keep these instructions." };
+    const replacement = { id: "22222222-2222-4222-8222-222222222222", message: sameMessage ? selected.message : "New instructions." };
+    let current = selected;
+    const f = fixture({ workers: [{ ...worker, status: "paused", pendingContinuation: selected }] }, (hook, input) => {
+      if (hook !== "forge.worker.cancelContinuation") return;
+      expect(input).toEqual({ id: worker.id, continuationId: selected.id });
+      if (input.continuationId !== current.id) throw new Error("The selected saved continuation is stale. Refresh Forge.");
+      throw new Error("The stale selection was not rejected.");
+    });
+    const panel = await renderPanel(f);
+    await click(panel, "Workers (1)");
+    current = replacement;
+    f.dashboard.workers = [{ ...worker, status: "paused", pendingContinuation: replacement,
+      cancelledContinuations: [{ cancelledAt: "2026-11-30T09:00:00.000Z", continuation: selected }] }];
+    await click(panel, "Cancel saved continuation");
+    expect(panel.querySelector('[role="alert"]')?.textContent).toContain("The selected saved continuation is stale.");
+    expect(current).toEqual(replacement);
+    expect(f.dashboard.workers[0].cancelledContinuations).toHaveLength(1);
+    expect(f.calls.filter(call => call.hook === "forge.worker.cancelContinuation")).toEqual([
+      { hook: "forge.worker.cancelContinuation", input: { id: worker.id, continuationId: selected.id }, tabId: tab.id },
+    ]);
+  });
+
   it("keeps a saved continuation after cancellation fails and prevents duplicate cancellation requests", async () => {
     const pending = deferred<unknown>();
-    const f = fixture({ workers: [{ ...worker, status: "paused", pendingContinuation: { message: "Keep these instructions." } }] },
+    const continuationId = "11111111-1111-4111-8111-111111111111";
+    const f = fixture({ workers: [{ ...worker, status: "paused", pendingContinuation: { id: continuationId, message: "Keep these instructions." } }] },
       hook => hook === "forge.worker.cancelContinuation" ? pending.promise : undefined);
     const panel = await renderPanel(f);
     await click(panel, "Workers (1)");
@@ -948,7 +974,7 @@ describe("ForgePanel", () => {
     expect(panel.querySelector<HTMLTextAreaElement>('[aria-label="Saved continuation"] textarea')?.value).toBe("Keep these instructions.");
     expect(button(panel, "Cancel saved continuation").disabled).toBe(false);
     expect(f.calls.filter(call => call.hook === "forge.worker.cancelContinuation")).toEqual([
-      { hook: "forge.worker.cancelContinuation", input: { id: worker.id }, tabId: tab.id },
+      { hook: "forge.worker.cancelContinuation", input: { id: worker.id, continuationId }, tabId: tab.id },
     ]);
     expect(f.calls.some(call => call.hook === "forge.worker.continue")).toBe(false);
   });

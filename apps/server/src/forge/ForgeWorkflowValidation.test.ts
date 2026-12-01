@@ -58,6 +58,29 @@ describe("Cancelled continuation history", () => {
   ])("rejects malformed or potentially delivered cancellation history %#", cancelledContinuations => {
     expect(() => parseWorkers([{ ...worker, changeNumber: 12, cancelledContinuations }])).toThrow();
   });
+
+  it("preserves stable identities for current and cancelled intents across repeated parsing", () => {
+    const saved = { ...worker, pendingContinuation: { id: reviewWorkerId, message: "Repair current CI." },
+      cancelledContinuations: [{ ...cancelled, ciRepair: undefined, continuation: { ...cancelled.continuation, id: worker.id } }] };
+    const parsed = parseWorkers([saved]);
+    expect(parsed).toEqual([saved]);
+    expect(parseWorkers(parsed)).toEqual(parsed);
+  });
+
+  it.each([null, "", "invalid", 7, `${reviewWorkerId}\n`])("rejects a malformed saved intent identity %j", id => {
+    const continuation = { id, message: "Repair current CI." };
+    expect(() => parseWorkers([{ ...worker, pendingContinuation: continuation }])).toThrow(/continuation identity/);
+    expect(() => parseWorkers([{ ...worker, cancelledContinuations: [{ ...cancelled, ciRepair: undefined, continuation }] }]))
+      .toThrow(/continuation identity/);
+  });
+
+  it.each([false, true])("rejects reuse of a cancelled intent identity by another saved intent %s", pending => {
+    const archived = { ...cancelled, ciRepair: undefined, continuation: { ...cancelled.continuation, id: reviewWorkerId } };
+    expect(() => parseWorkers([{ ...worker,
+      cancelledContinuations: pending ? [archived] : [archived, archived],
+      ...(pending ? { pendingContinuation: { id: reviewWorkerId, message: "New instructions." } } : {}),
+    }])).toThrow(/continuation identities.*unique/);
+  });
 });
 
 describe("Persisted CI repair evidence", () => {

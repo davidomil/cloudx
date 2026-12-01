@@ -238,10 +238,10 @@ export class ForgePlugin implements WorkspacePlugin {
         "worker.cancelContinuation",
         "Cancel undelivered saved continuation",
         "write",
-        { id },
-        ["id"],
+        { id, continuationId: draftId },
+        ["id", "continuationId"],
         async (input) => ({
-          worker: await this.service().workflow.cancelContinuation(String(input.id)),
+          worker: await this.service().workflow.cancelContinuation(String(input.id), String(input.continuationId)),
         }),
       ),
       hook(

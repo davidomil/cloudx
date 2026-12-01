@@ -614,7 +614,7 @@ function CiRepairStatus({ worker, onContinue, disabled, blocker }: {
   </section>;
 }
 
-function SavedContinuations({ worker, disabled, onCancel }: { worker: ForgeWorker; disabled: boolean; onCancel: () => void }) {
+function SavedContinuations({ worker, disabled, onCancel }: { worker: ForgeWorker; disabled: boolean; onCancel: (continuationId: string) => void }) {
   const pending = worker.pendingContinuation;
   const blocker = forgeWorkerContinuationCancellationBlocker(worker);
   return <>
@@ -622,7 +622,7 @@ function SavedContinuations({ worker, disabled, onCancel }: { worker: ForgeWorke
       <p><strong>Saved continuation</strong>{pending.ciRepair ? " · CI repair" : ""}</p>
       <label className="forge-field">Saved message<textarea readOnly rows={4} value={pending.message} /></label>
       <p className="forge-muted">Cancel this saved request before sending different instructions. Cancellation preserves its message and CI repair history.</p>
-      <ControlButton size="compact" disabled={disabled || !!blocker} title={blocker} onClick={onCancel}>Cancel saved continuation</ControlButton>
+      <ControlButton size="compact" disabled={disabled || !!blocker} title={blocker} onClick={() => pending.id && onCancel(pending.id)}>Cancel saved continuation</ControlButton>
       {blocker ? <p role="status" className="forge-notice">{blocker}</p> : null}
     </section> : null}
     {worker.cancelledContinuations?.length ? <details aria-label="Cancelled continuations">
@@ -703,7 +703,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     {!archivedDraft && !worker.activity && busy ? <p role="status" className="forge-muted">Worker action pending. Waiting for Forge to report its phase.</p> : null}
     {!archivedDraft && worker.error && worker.status !== "awaiting_publication" ? <p role="alert" className="forge-notice">{worker.error}</p> : null}
     {!archivedDraft && worker.completion?.continuationRequired ? <p role="status" className="forge-notice">{worker.completion.continuationRequired} Use Continue with message to finish the implementation and submit a new handoff.</p> : null}
-    {!archivedDraft ? <SavedContinuations worker={worker} disabled={busy || controlling} onCancel={() => void runAction(() => request("forge.worker.cancelContinuation", { id: worker.id }))} /> : null}
+    {!archivedDraft ? <SavedContinuations worker={worker} disabled={busy || controlling} onCancel={continuationId => void runAction(() => request("forge.worker.cancelContinuation", { id: worker.id, continuationId }))} /> : null}
     {!archivedDraft && retainedFiles ? <section aria-label="Retained working files">
       <p>{worker.retainedWorkspace ? "Forge kept the checkout and its uncommitted files at" : "Working files remain at"} <code>{retainedFiles.worktreePath}</code>.</p>
       {worker.retainedWorkspace?.reason ? <p role="status">{worker.retainedWorkspace.reason}</p> : null}

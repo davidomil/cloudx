@@ -496,6 +496,9 @@ function parseCiRecovery(value: unknown, worker: ForgeWorker): NonNullable<Forge
 
 function parseContinuation(value: unknown): NonNullable<ForgeWorker["pendingContinuation"]> {
   const continuation = object(value);
+  const id = continuation.id === undefined ? undefined : text(continuation.id, "saved continuation identity", 36);
+  if (id !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(id))
+    throw new Error("Invalid saved continuation identity.");
   if (continuation.ciRepair !== undefined && continuation.ciRepair !== true)
     throw new Error("Invalid CI repair continuation intent.");
   let humanRequests: NonNullable<ForgeWorker["pendingContinuation"]>["humanRequests"];
@@ -514,6 +517,7 @@ function parseContinuation(value: unknown): NonNullable<ForgeWorker["pendingCont
       throw new Error("A saved human continuation must identify each request once.");
   }
   return {
+    ...(id === undefined ? {} : { id }),
     message: nonblankText(continuation.message, "pending recovery message", 20_000),
     ...(humanRequests ? { humanRequests } : {}),
     ...(continuation.ciRepair === true ? { ciRepair: true as const } : {}),
@@ -856,6 +860,10 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
         };
       });
     }
+    const continuationIds = [parsed.pendingContinuation, ...(parsed.cancelledContinuations ?? []).map(cancelled => cancelled.continuation)]
+      .flatMap(continuation => continuation?.id ? [continuation.id.toLowerCase()] : []);
+    if (new Set(continuationIds).size !== continuationIds.length)
+      throw new Error("Saved continuation identities must be unique.");
     if (worker.recoveryContext !== undefined) {
       const recovery = object(worker.recoveryContext);
       const update = object(recovery.baseUpdate);

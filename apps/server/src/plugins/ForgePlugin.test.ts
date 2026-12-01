@@ -69,15 +69,18 @@ async function fixture() {
 describe("Forge plugin boundary", () => {
   it.each(["ui", "http"] as const)("cancels only the explicitly selected saved continuation through %s", async kind => {
     const { hooks, workflow } = await fixture();
-    await expect(hooks.call("forge.worker.cancelContinuation", { id: "worker" }, { caller: { kind } }))
+    const continuationId = "11111111-1111-4111-8111-111111111111";
+    await expect(hooks.call("forge.worker.cancelContinuation", { id: "worker", continuationId }, { caller: { kind } }))
       .resolves.toEqual({ worker: { id: "worker" } });
-    expect(workflow.cancelContinuation).toHaveBeenCalledExactlyOnceWith("worker");
+    expect(workflow.cancelContinuation).toHaveBeenCalledExactlyOnceWith("worker", continuationId);
     expect(workflow.continueWorker).not.toHaveBeenCalled();
   });
 
   it("rejects malformed cancellation and automation callers before touching a saved continuation", async () => {
     const { hooks, workflow } = await fixture();
-    for (const input of [{}, { id: "" }, { id: 1 }, { id: "worker", force: true }, { id: "worker", message: "replacement" }])
+    for (const input of [{}, { id: "" }, { id: 1 }, { id: "worker" }, { id: "worker", continuationId: "" },
+      { id: "worker", continuationId: 1 }, { id: "worker", continuationId: "invalid" },
+      { id: "worker", force: true }, { id: "worker", message: "replacement" }])
       await expect(hooks.call("forge.worker.cancelContinuation", input, { caller: { kind: "ui" } })).rejects.toThrow(/invalid input/);
     await expect(hooks.call("forge.worker.cancelContinuation", { id: "worker" }, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
     expect(workflow.cancelContinuation).not.toHaveBeenCalled();

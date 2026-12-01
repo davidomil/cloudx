@@ -1045,9 +1045,11 @@ export class ForgeWorkflowService {
   continueWorker(id: string, input: string, placement: ForgePlacement, options: { ciRepair?: true } = {}): Promise<ForgeWorker> {
     return this.workerAction(id, "Continuing worker", () => this.continueWorkerTurn(this.requireWorker(id), input, placement, options));
   }
-  cancelContinuation(id: string): Promise<ForgeWorker> {
+  cancelContinuation(id: string, continuationId: string): Promise<ForgeWorker> {
     return this.workerAction(id, "Cancelling saved continuation", async () => {
       const worker = this.requireWorker(id);
+      if (!continuationId || worker.pendingContinuation?.id !== continuationId)
+        throw new Error("The selected saved continuation is stale or already cancelled. Refresh Forge.");
       const blocker = forgeWorkerContinuationCancellationBlocker(worker);
       if (blocker) throw new Error(blocker);
       const pending = worker.pendingContinuation!;
@@ -1110,7 +1112,7 @@ export class ForgeWorkflowService {
     if (worker.pendingContinuation && worker.pendingContinuation.message !== input.trim())
       throw new Error("A recovery message is already saved for the next worker turn. Resume to deliver it, or explicitly cancel the undelivered saved continuation before sending a different message.");
     if (worker.mergeAttempted || worker.pendingPublication || ["creating", "uncertain"].includes(worker.publicationState ?? "")) {
-      worker.pendingContinuation ??= { message: input.trim(), ...(worker.error ? { previousError: worker.error } : {}) };
+      worker.pendingContinuation ??= { id: randomUUID(), message: input.trim(), ...(worker.error ? { previousError: worker.error } : {}) };
       await this.persist();
     }
     if (worker.mergeAttempted) {
@@ -1155,7 +1157,7 @@ export class ForgeWorkflowService {
       for (const member of members) this.operations.delete(member.id);
       throw error;
     }
-    worker.pendingContinuation ??= { message: input.trim(), ...(worker.error ? { previousError: worker.error } : {}) };
+    worker.pendingContinuation ??= { id: randomUUID(), message: input.trim(), ...(worker.error ? { previousError: worker.error } : {}) };
     if (manualCiRepair) worker.pendingContinuation.ciRepair = true;
     for (const member of members) {
       this.cancelProviderRecovery(member);
@@ -1797,7 +1799,7 @@ export class ForgeWorkflowService {
         otherAnswers: pending.filter(item => item.id !== request.id && (item.answer || item.recovery)).map(item => ({ requestId: item.id, scope: item.scope,
           ...(item.answer ? { answer: item.answer } : { recovery: item.recovery, question: item.question, secureQuestions: item.native?.params?.questions }) })) },
         instruction: "Apply only these scoped decisions. A reissue_secure_input recovery grants no approval and supplies no secret: reissue the original secure question through native secure input. Never request or store its secret in CloudX. Decline or request changes does not approve the requested action. Retain batch results and complete the original implementation and validation requirements." });
-      worker.pendingContinuation ??= { message: continuationMessage, humanRequests: pending.filter(item => item.answer || item.recovery).map(item => ({
+      worker.pendingContinuation ??= { id: randomUUID(), message: continuationMessage, humanRequests: pending.filter(item => item.answer || item.recovery).map(item => ({
         requestId: item.id, submissionId: item.answer?.submissionId ?? item.recovery!.submissionId, scopeKey: item.scope.key })) };
       await this.persist();
       try { await this.continueWorkerTurn(worker, worker.pendingContinuation?.message ?? continuationMessage, worker.placement, { humanRequestDispatch: true }); }

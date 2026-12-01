@@ -6305,18 +6305,18 @@ describe("Forge issue auto review", () => {
     const message = "Repair CI and preserve the existing diagnostics.";
     await expect(f.service.continueWorker(f.issue.id, message, placement, { ciRepair: true })).rejects.toThrow(diagnostic.reason!);
     const blocked = structuredClone(f.currentIssue());
-    expect(blocked.pendingContinuation).toEqual({ message, previousError: original.error, ciRepair: true });
+    expect(blocked.pendingContinuation).toEqual({ id: expect.any(String), message, previousError: original.error, ciRepair: true });
     expect(blocked.ciRepair).toMatchObject({ phase: "blocked", attempts, attemptedHeads: original.ciRepair!.attemptedHeads, diagnostic });
     expect(f.runtime.launch).toHaveBeenCalledTimes(launches);
     await expect(f.service.continueWorker(f.issue.id, "Address the current review findings.", placement)).rejects.toThrow(/already saved/);
-    const cancelled = await f.service.cancelContinuation(f.issue.id);
+    const cancelled = await f.service.cancelContinuation(f.issue.id, blocked.pendingContinuation!.id!);
     expect(cancelled.pendingContinuation).toBeUndefined();
     expect(cancelled.ciRepair).toEqual(blocked.ciRepair);
     expect(cancelled.error).toEqual(blocked.error);
     expect(cancelled.cancelledContinuations).toEqual([{ cancelledAt: expect.any(String),
       continuation: blocked.pendingContinuation, ciRepair: blocked.ciRepair, error: blocked.error,
       ...(blocked.attemptId ? { attemptId: blocked.attemptId } : {}) }]);
-    await expect(f.service.cancelContinuation(f.issue.id)).rejects.toThrow(/no saved continuation/);
+    await expect(f.service.cancelContinuation(f.issue.id, blocked.pendingContinuation!.id!)).rejects.toThrow(/stale|already cancelled/);
     await f.deps.store.write(parseWorkers(f.stored()));
     const restarted = new ForgeWorkflowService(f.deps);
     f.provider.getCiFailure.mockClear();
@@ -6341,6 +6341,51 @@ describe("Forge issue auto review", () => {
     expect(f.runtime.launch).toHaveBeenCalledTimes(launches + 1);
   });
 
+  it.each((["service", "ui", "http"] as const).flatMap(caller => [false, true].map(sameMessage => ({ caller, sameMessage }))))(
+    "rejects cancelled selections through $caller after saving a new intent with the same text $sameMessage", async ({ caller, sameMessage }) => {
+    const f = await exhaustedCiBudget();
+    const diagnostic = failedCi(f, { state: "blocked", reason: "Runner setup timed out." });
+    const hooks = new HookRegistry();
+    new ForgePlugin(() => ({ workflow: f.service, settings: {} as ForgeSettingsService })).hooks.forEach(hook => hooks.register(hook));
+    const cancel = async (continuationId: string) => caller === "service"
+      ? f.service.cancelContinuation(f.issue.id, continuationId)
+      : (await hooks.call("forge.worker.cancelContinuation", { id: f.issue.id, continuationId }, { caller: { kind: caller } })).worker as ForgeWorker;
+    const message = "Repair current CI.";
+    await expect(f.service.continueWorker(f.issue.id, message, placement, { ciRepair: true })).rejects.toThrow(diagnostic.reason!);
+    const selected = structuredClone(f.currentIssue().pendingContinuation!);
+    expect(selected).toHaveProperty("id", expect.any(String));
+    const selectedId = selected.id!;
+    await cancel(selectedId);
+    const cancelled = structuredClone(f.currentIssue());
+    const writes = vi.spyOn(f.deps.store, "write");
+    await expect(cancel(selectedId)).rejects.toThrow(/stale|already cancelled/);
+    expect(f.currentIssue()).toEqual(cancelled);
+    expect(writes).not.toHaveBeenCalled();
+    await expect(f.service.continueWorker(f.issue.id, sameMessage ? message : "Repair only the pinned failure.", placement, { ciRepair: true }))
+      .rejects.toThrow(diagnostic.reason!);
+    const replacement = structuredClone(f.currentIssue());
+    const replacementId = replacement.pendingContinuation!.id!;
+    expect(replacementId).toEqual(expect.any(String));
+    expect(replacementId).not.toBe(selectedId);
+    await expect(f.service.continueWorker(f.issue.id, replacement.pendingContinuation!.message, placement, { ciRepair: true }))
+      .rejects.toThrow(diagnostic.reason!);
+    expect(f.currentIssue().pendingContinuation!.id).toBe(replacementId);
+    const restarted = new ForgeWorkflowService(f.deps);
+    const dashboard = await restarted.dashboard();
+    expect(dashboard.workers.find(worker => worker.id === f.issue.id)?.pendingContinuation).toEqual(replacement.pendingContinuation);
+    const restored = structuredClone(f.currentIssue());
+    writes.mockClear();
+    await expect(cancel(selectedId)).rejects.toThrow(/stale|already cancelled/);
+    await expect(restarted.cancelContinuation(f.issue.id, selectedId)).rejects.toThrow(/stale|already cancelled/);
+    expect(f.currentIssue()).toEqual(restored);
+    expect((await restarted.dashboard()).workers.find(worker => worker.id === f.issue.id)?.cancelledContinuations)
+      .toEqual(replacement.cancelledContinuations);
+    expect(writes).not.toHaveBeenCalled();
+    expect((await restarted.cancelContinuation(f.issue.id, replacementId)).cancelledContinuations).toHaveLength(2);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(6);
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
   it("keeps the saved message and accounting when cancellation cannot be persisted", async () => {
     const f = await exhaustedCiBudget();
     const diagnostic = failedCi(f, { state: "blocked", reason: "Runner setup timed out." });
@@ -6352,26 +6397,65 @@ describe("Forge issue auto review", () => {
         throw new Error("Cancellation history write failed.");
       await write(workers);
     };
-    await expect(f.service.cancelContinuation(f.issue.id)).rejects.toThrow("Cancellation history write failed");
+    await expect(f.service.cancelContinuation(f.issue.id, blocked.pendingContinuation!.id!)).rejects.toThrow("Cancellation history write failed");
     expect((await f.service.dashboard()).workers.find(worker => worker.id === f.issue.id))
       .toMatchObject({ pendingContinuation: blocked.pendingContinuation, ciRepair: blocked.ciRepair });
     expect(f.currentIssue().cancelledContinuations).toBeUndefined();
     f.deps.store.write = write;
-    expect((await f.service.cancelContinuation(f.issue.id)).cancelledContinuations).toHaveLength(1);
+    const cancelled = await f.service.cancelContinuation(f.issue.id, blocked.pendingContinuation!.id!);
+    expect(cancelled.cancelledContinuations).toHaveLength(1);
+    expect(cancelled.cancelledContinuations![0].continuation.id).toBe(blocked.pendingContinuation!.id);
     expect(f.runtime.launch).toHaveBeenCalledTimes(6);
   });
 
   it("refuses generic cancellation of a scoped human answer continuation", async () => {
     const f = await approvedIssue();
     await f.service.pause(f.issue.id);
-    const pendingContinuation = { message: "Deliver the accepted answer.", humanRequests: [
+    const pendingContinuation = { id: randomUUID(), message: "Deliver the accepted answer.", humanRequests: [
       { requestId: "request", submissionId: "answer", scopeKey: "scope" } ] };
     await f.deps.store.write(f.stored().map(worker => worker.id === f.issue.id ? { ...worker, pendingContinuation } : worker));
     const restarted = new ForgeWorkflowService(f.deps);
-    await expect(restarted.cancelContinuation(f.issue.id)).rejects.toThrow(/scoped human request controls/);
+    await expect(restarted.cancelContinuation(f.issue.id, pendingContinuation.id)).rejects.toThrow(/scoped human request controls/);
     expect(f.currentIssue().pendingContinuation).toEqual(pendingContinuation);
     expect(f.currentIssue().cancelledContinuations).toBeUndefined();
     expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("rejects concurrent duplicate cancellation while the selected intent write fails %s", async writeFails => {
+    const f = await exhaustedCiBudget();
+    const diagnostic = failedCi(f, { state: "blocked", reason: "Runner setup timed out." });
+    await expect(f.service.continueWorker(f.issue.id, "Repair current CI.", placement, { ciRepair: true })).rejects.toThrow(diagnostic.reason!);
+    const selected = structuredClone(f.currentIssue().pendingContinuation!);
+    const saving = deferred<void>();
+    const release = deferred<void>();
+    const write = f.deps.store.write;
+    f.deps.store.write = vi.fn(async (workers: ForgeWorker[]) => {
+      if (workers.find(worker => worker.id === f.issue.id)?.cancelledContinuations?.length) {
+        saving.resolve();
+        await release.promise;
+        if (writeFails) throw new Error("Cancellation history write failed.");
+      }
+      await write(workers);
+    });
+    const cancelling = f.service.cancelContinuation(f.issue.id, selected.id!);
+    const outcome = writeFails ? expect(cancelling).rejects.toThrow("Cancellation history write failed")
+      : expect(cancelling).resolves.toMatchObject({ cancelledContinuations: [{ continuation: selected }] });
+    await saving.promise;
+    await expect(f.service.cancelContinuation(f.issue.id, selected.id!)).rejects.toThrow(/already pending|in progress/);
+    release.resolve();
+    await outcome;
+    expect(f.deps.store.write).toHaveBeenCalledTimes(1);
+    if (writeFails) {
+      const dashboard = await f.service.dashboard();
+      const restored = dashboard.workers.find(worker => worker.id === f.issue.id)!;
+      expect(restored.pendingContinuation).toEqual(selected);
+      expect(restored.cancelledContinuations).toBeUndefined();
+      f.deps.store.write = write;
+      expect((await f.service.cancelContinuation(f.issue.id, selected.id!)).cancelledContinuations![0].continuation).toEqual(selected);
+    }
+    await expect(f.service.cancelContinuation(f.issue.id, selected.id!)).rejects.toThrow(/stale|already cancelled/);
+    expect(f.currentIssue().cancelledContinuations).toHaveLength(1);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(6);
   });
 
   it("keeps a rejected native delivery uncertain after restart instead of repeating it", async () => {
@@ -6383,7 +6467,7 @@ describe("Forge issue auto review", () => {
     expect(failed).toMatchObject({ ciRepair: { phase: "launching", attempts: 2, attemptId: failed.attemptId },
       pendingContinuation: { deliveryAttemptId: failed.attemptId, ciRepair: true } });
     const restarted = new ForgeWorkflowService(f.deps);
-    await expect(restarted.cancelContinuation(f.issue.id)).rejects.toThrow(/matching native identity/);
+    await expect(restarted.cancelContinuation(f.issue.id, failed.pendingContinuation!.id!)).rejects.toThrow(/matching native identity/);
     await expect(restarted.resume(f.issue.id, placement)).rejects.toThrow(/uncertain/);
     await expect(restarted.continueWorker(f.issue.id, "Repair current CI.", placement, { ciRepair: true })).rejects.toThrow(/uncertain/);
     expect(f.runtime.launch).toHaveBeenCalledTimes(7);
@@ -7550,7 +7634,7 @@ describe("Forge issue auto review", () => {
     f.runtime.readTurnCompletion.mockImplementation((workerId, attemptId) => attemptId === failedAttempt
       ? Promise.resolve(undefined) : readCompletion(workerId, attemptId));
     const restarted = new ForgeWorkflowService(f.deps);
-    await expect(restarted.cancelContinuation(f.issue.id)).rejects.toThrow(/matching native identity/);
+    await expect(restarted.cancelContinuation(f.issue.id, f.currentIssue().pendingContinuation!.id!)).rejects.toThrow(/matching native identity/);
     await expect(restarted.resume(f.issue.id, placement)).rejects.toThrow(/matching native turn identity/);
     await expect(restarted.continueWorker(f.issue.id, message, placement)).rejects.toThrow(/matching native turn identity/);
     await expect(restarted.continueWorker(f.issue.id, "Replace the uncertain message.", placement)).rejects.toThrow(/matching native turn identity/);
