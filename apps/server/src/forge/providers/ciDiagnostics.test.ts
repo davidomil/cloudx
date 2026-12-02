@@ -1084,11 +1084,11 @@ describe("GitHub independently failed aggregate jobs", () => {
       return original.fetcher(url, init);
     } });
     const diagnostic = await fixture.provider.getCiFailure(change);
-    expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.any(String), testedSha: tested, sourceHeadSha: source, targetHeadSha: target,
+    expect(diagnostic).toMatchObject({ state: failure === "missing dependency" ? "obsolete" : "blocked", reason: expect.any(String), testedSha: tested, sourceHeadSha: source, targetHeadSha: target,
       jobs: [{ jobId: "512", runId: "100", runAttempt: 2, classification: "infrastructure", testedSha: tested,
         failedStep: { name: artifactStep.name, number: 5 }, log: expect.stringContaining(artifactError.trim()) }] });
     expect(diagnostic.jobs.every(job => job.retryableFailure === undefined)).toBe(true);
-    expect(diagnostic.reason).toContain(failure.endsWith("dependency") ? "unambiguous" : failure === "required checks" ? "could not verify required CI evidence" : "unavailable");
+    expect(diagnostic.reason).toContain(failure === "missing dependency" ? "job or workflow identity changed" : failure === "duplicate dependency" ? "unambiguous" : failure === "required checks" ? "could not verify required CI evidence" : "unavailable");
   });
 
   it.each(["step", "sibling"])("invalidates changed %s evidence before returning retry eligibility", async movement => {

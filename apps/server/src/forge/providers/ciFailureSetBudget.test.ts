@@ -30,6 +30,7 @@ interface Options {
   beforeLog?: (id: number) => void;
   aggregateRoots?: number;
   includeDirectChecks?: boolean;
+  stepLog?: string;
 }
 
 function failureSet(scope: Scope, count: number, options: Options = {}) {
@@ -94,6 +95,7 @@ function failureSet(scope: Scope, count: number, options: Options = {}) {
     if (url.pathname.endsWith("/repository/merge_base")) return Response.json({ id: target });
     if (url.pathname.endsWith("/pipelines/100")) return Response.json({ ...pipeline, ...options.run?.(++runsRead) });
     if (url.pathname.endsWith("/pipelines/100/jobs")) return Response.json(options.jobs?.(jobs, ++jobsRead) ?? jobs);
+    if (/\/jobs\/\d+\/steps\/\d+\/logs$/.test(url.pathname) && options.stepLog !== undefined) return new Response(options.stepLog);
     const log = /\/jobs\/(\d+)\/(?:logs|trace)$/.exec(url.pathname);
     if (log) {
       const id = Number(log[1]);
@@ -271,5 +273,82 @@ describe("GitHub shared aggregate boundaries", () => {
     expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "blocked", jobs: [],
       reason: expect.stringContaining("Too many required CI failures") });
     expect(fixture.logIds).toEqual([]);
+  });
+});
+
+
+describe("GitHub artifact-step complete-set verification", () => {
+  const artifactAction = "actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0";
+  const artifactError = "##[error]Unable to download artifact(s): Failed to GetSignedArtifactURL: Unable to make request: ECONNRESET\nError: Failed to ListArtifacts: Unable to make request: ECONNRESET\n";
+  const failedStep = { number: 1, name: `Run ${artifactAction}`, status: "completed", conclusion: "failure" };
+
+  function artifactRoots(movement?: { fromRead: number; patch: Job; duplicate?: true }) {
+    const successful = Array.from({ length: 14 }, (_, index) => ({
+      id: 1_001 + index, name: `Successful producer ${index + 1}`, run_id: 100, run_attempt: 2,
+      status: "completed", conclusion: "success", head_sha: source,
+      check_run_url: `https://api.github.com/repos/owner/repo/check-runs/${1_401 + index}`,
+      html_url: `https://github.com/owner/repo/actions/runs/100/job/${1_001 + index}`,
+    }));
+    const workflow = "jobs:\n" + successful.map((producer, index) =>
+      `  artifact_${index + 1}:\n    name: Required leaf ${index + 1}\n    needs: producer_${index + 1}\n    steps:\n      - uses: ${artifactAction}\n` +
+      `  producer_${index + 1}:\n    name: ${producer.name}\n`).join("");
+    const dependencySnapshots: Job[] = [];
+    const fixture = failureSet("GitHub direct", 14, {
+      log: () => artifactError, stepLog: artifactError, workflow: () => workflow,
+      jobs: (jobs, read) => {
+        const dependencies = successful.map(producer => producer.id === 1_001 && movement && read >= movement.fromRead
+          ? { ...producer, ...movement.patch } : producer);
+        if (movement?.duplicate && read >= movement.fromRead) dependencies.push({ ...successful[0], id: 2_001 });
+        dependencySnapshots.push(dependencies[0]);
+        return [...jobs.map(job => ({ ...job, steps: [failedStep] })), ...dependencies];
+      },
+    });
+    return { ...fixture, dependencySnapshots };
+  }
+
+  it("retains retry proof for fourteen unchanged artifact roots and their successful dependencies", async () => {
+    const fixture = artifactRoots();
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic.state).toBe("blocked");
+    expect(diagnostic.jobs).toHaveLength(14);
+    expect(diagnostic.jobs.every(job => job.retryableFailure === "artifact_transport")).toBe(true);
+    expect(fixture.logIds).toHaveLength(14);
+    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).includes("/steps/1/logs"))).toHaveLength(14);
+  });
+
+  it("invalidates a dependency failure during the first artifact root's per-root verification", async () => {
+    const fixture = artifactRoots({ fromRead: 2, patch: { conclusion: "failure" } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect({ state: diagnostic.state, retryable: diagnostic.jobs.filter(job => job.retryableFailure).length })
+      .toEqual({ state: "obsolete", retryable: 0 });
+    expect(fixture.logIds).toEqual([501]);
+  });
+
+  it("rechecks the final artifact proof when a later duplicate leaves all observed identities unchanged", async () => {
+    const fixture = artifactRoots({ fromRead: 3, patch: {}, duplicate: true });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(fixture.logIds).toHaveLength(14);
+    expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.stringContaining("unambiguous") });
+    expect(diagnostic.jobs.every(job => job.retryableFailure === undefined)).toBe(true);
+  });
+
+  it.each([
+    { name: "conclusion", patch: { conclusion: "failure" } },
+    { name: "status", patch: { status: "in_progress", conclusion: null } },
+    { name: "job ID", patch: { id: 2_001 } },
+    { name: "source", patch: { head_sha: stale } },
+    { name: "run", patch: { run_id: 101 } },
+    { name: "attempt", patch: { run_attempt: 3 } },
+  ])("invalidates the first artifact root's dependency $name changed during later roots", async ({ patch }) => {
+    const fixture = artifactRoots({ fromRead: 3, patch });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(fixture.dependencySnapshots.slice(0, 2)).toEqual([
+      expect.objectContaining({ id: 1_001, status: "completed", conclusion: "success", head_sha: source, run_id: 100, run_attempt: 2 }),
+      expect.objectContaining({ id: 1_001, status: "completed", conclusion: "success", head_sha: source, run_id: 100, run_attempt: 2 }),
+    ]);
+    expect(fixture.dependencySnapshots.at(-1)).toMatchObject(patch);
+    expect(fixture.logIds).toHaveLength(14);
+    expect({ state: diagnostic.state, retryable: diagnostic.jobs.filter(job => job.retryableFailure).length })
+      .toEqual({ state: "obsolete", retryable: 0 });
   });
 });

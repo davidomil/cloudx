@@ -36,6 +36,7 @@ export class GitHubCiDiagnostics {
       run: Record<string, unknown>;
       identities: Map<number, string>;
       gates: Array<{ workflow: GitHubWorkflowDependencies; id: number; dependencies: string[] }>;
+      artifactSteps: Array<{ workflow: GitHubWorkflowDependencies; id: number; failedStep: NonNullable<CiJob["failedStep"]> }>;
     }>();
     try {
       if (!change.targetHeadSha) throw new ForgeProviderError("CI repair requires a current target head.");
@@ -64,7 +65,7 @@ export class GitHubCiDiagnostics {
           throw new ForgeProviderError("The CI run does not confirm a terminal failure.");
         let snapshot = runEvidence.get(failure.runId);
         if (!snapshot) {
-          snapshot = { failure, run, identities: new Map(), gates: [] };
+          snapshot = { failure, run, identities: new Map(), gates: [], artifactSteps: [] };
           runEvidence.set(failure.runId, snapshot);
         }
         const jobs = await this.jobs(failure);
@@ -75,6 +76,12 @@ export class GitHubCiDiagnostics {
         if (job.name !== failure.name) throw new ForgeProviderError("The required check and workflow job names differ.");
         const identities = new Map<number, string>();
         const dependencyIdentities = new Map<number, string>();
+        const observeDependency = (dependency: Record<string, unknown>): void => {
+          if (ciId(dependency.run_id) !== failure.runId || ciSha(dependency.head_sha) !== change.headSha ||
+              dependency.run_attempt !== undefined && ciId(dependency.run_attempt) !== failure.runAttempt)
+            throw new ForgeProviderError("A CI dependency does not match this run attempt and source.");
+          dependencyIdentities.set(ciId(dependency.id), this.jobIdentity(dependency));
+        };
         const active = new Set<number>();
         const completed = new Set<number>();
         const resolvedGates = new Set<number>();
@@ -147,7 +154,7 @@ export class GitHubCiDiagnostics {
             }
             if (collected.artifactTransportFailure && failedStep && evidence.classification !== "code") {
               if (!await loadWorkflow(testedSha)) return false;
-              if (workflow!.pinnedArtifactStep(producer, failedStep, jobs)) {
+              if (workflow!.pinnedArtifactStep(producer, failedStep, jobs, observeDependency)) {
                 const step = await this.http.ciLogEvidence(`${this.path}/actions/jobs/${jobId}/steps/${failedStep.number}/logs`, logBudget);
                 if (step.artifactTransportFailure && !["code", "credentials", "policy"].includes(step.classification)) {
                   evidence.classification = "infrastructure";
@@ -170,12 +177,7 @@ export class GitHubCiDiagnostics {
               return true;
             }
             if (!await loadWorkflow(testedSha)) return false;
-            const dependencies = workflow!.failedDependencies(producer, jobs, dependency => {
-              if (ciId(dependency.run_id) !== failure.runId || ciSha(dependency.head_sha) !== change.headSha ||
-                  dependency.run_attempt !== undefined && ciId(dependency.run_attempt) !== failure.runAttempt)
-                throw new ForgeProviderError("An aggregate dependency does not match this run attempt and source.");
-              dependencyIdentities.set(ciId(dependency.id), this.jobIdentity(dependency));
-            });
+            const dependencies = workflow!.failedDependencies(producer, jobs, observeDependency);
             resolvedGates.add(jobId);
             if (!dependencies.length) {
               evidence.testedSha ??= workflowSha;
@@ -219,6 +221,7 @@ export class GitHubCiDiagnostics {
               diagnostic.state = "obsolete"; diagnostic.reason = "Artifact action dependencies changed while reading failure evidence.";
               return finishCiDiagnostic(diagnostic);
             }
+            snapshot.artifactSteps.push({ workflow, id, failedStep });
           }
           for (const id of resolvedGates) {
             const previous = jobs.find(job => ciId(job.id) === id)!;
@@ -244,7 +247,7 @@ export class GitHubCiDiagnostics {
         if (!await this.testedCurrentCommit(runTestedSha!, change, diagnostic)) return finishCiDiagnostic(diagnostic);
       }
       // Earlier roots must still match after the last leaf was scanned.
-      for (const { failure, run, identities, gates } of runEvidence.values()) {
+      for (const { failure, run, identities, gates, artifactSteps } of runEvidence.values()) {
         const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         const currentJobs = await this.jobs(failure);
         if (!this.currentRun(current, failure, change) || current.status !== "completed" || current.conclusion !== run.conclusion ||
@@ -255,6 +258,9 @@ export class GitHubCiDiagnostics {
             }) || gates.some(({ workflow, id, dependencies }) => {
               const selected = currentJobs.find(job => ciId(job.id) === id)!;
               return JSON.stringify(workflow.failedDependencies(selected, currentJobs).map(job => this.jobIdentity(job)).sort()) !== JSON.stringify(dependencies);
+            }) || artifactSteps.some(({ workflow, id, failedStep }) => {
+              const selected = currentJobs.find(job => ciId(job.id) === id)!;
+              return !workflow.pinnedArtifactStep(selected, failedStep, currentJobs);
             })) {
           diagnostic.state = "obsolete"; diagnostic.reason = "CI run or dependency identities changed before the complete failure set was verified.";
           return finishCiDiagnostic(diagnostic);

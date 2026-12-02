@@ -7506,17 +7506,83 @@ describe("Forge issue auto review", () => {
     return { ...evidence, log, rerunFailedCi };
   }
 
+  function realArtifactFailureSet(f: Awaited<ReturnType<typeof approvedIssue>>, dependencyChanged: boolean) {
+    const log = "Error: Failed to ListArtifacts: Unable to make request: ECONNRESET\n";
+    const evidence = realCiDiagnostics(f, "github", log, "Artifact verifier", true);
+    const { rerunFailedCi } = ciRecoveryProvider(f);
+    const originalFetch = evidence.fetcher.getMockImplementation()!;
+    const roots = Array.from({ length: 14 }, (_, index) => ({ ...evidence.job,
+      id: 9 + index, name: `Artifact verifier ${index + 1}`, run_attempt: 1,
+      check_run_url: `https://api.github.com/repos/a/b/check-runs/${9 + index}`,
+      html_url: `https://github.com/a/b/actions/runs/42/job/${9 + index}`,
+      steps: [{ name: "Download artifacts", number: 2, status: "completed", conclusion: "failure" }],
+    }));
+    const prerequisites = roots.map((root, index) => ({ ...root, id: 100 + index, name: `Verifier producer ${index + 1}`,
+      check_run_url: `https://api.github.com/repos/a/b/check-runs/${100 + index}`,
+      html_url: `https://github.com/a/b/actions/runs/42/job/${100 + index}`, conclusion: "success", steps: [],
+    }));
+    evidence.checks.splice(0, evidence.checks.length, ...roots.map(root => ({ ...evidence.checks[0], databaseId: root.id, name: root.name })));
+    const workflow = Buffer.from("jobs:\n" + roots.map((root, index) => [
+      `  verifier_${index}:`, `    name: ${root.name}`, `    needs: producer_${index}`, "    steps:",
+      "      - name: Download artifacts", `        uses: actions/download-artifact@${"a".repeat(40)}`,
+      `  producer_${index}:`, `    name: ${prerequisites[index].name}`, "",
+    ].join("\n")).join("\n"));
+    let jobReads = 0;
+    evidence.fetcher.mockImplementation(async input => {
+      const url = new URL(String(input));
+      if (url.pathname === "/repos/a/b/actions/runs/42/attempts/1/jobs") {
+        const changed = ++jobReads > 2 && dependencyChanged;
+        return Response.json({ jobs: [...roots, ...prerequisites.map((job, index) => changed && !index ? { ...job, conclusion: "failure" } : job)] });
+      }
+      if (url.pathname === "/repos/a/b/contents/.github/workflows/ci.yml") return Response.json({
+        type: "file", path: ".github/workflows/ci.yml", encoding: "base64", size: workflow.length,
+        content: workflow.toString("base64"), sha: createHash("sha1").update(`blob ${workflow.length}\0`).update(workflow).digest("hex"),
+      });
+      if (/\/jobs\/\d+\/steps\/2\/logs$/.test(url.pathname)) return new Response(log);
+      if (/\/jobs\/\d+\/logs$/.test(url.pathname)) return new Response(
+        `Syncing repository: a/b\n[command]/usr/bin/git log -1 --format=%H\n${evidence.testedMerge}\n${log}`);
+      return originalFetch(input);
+    });
+    return { ...evidence, rerunFailedCi, inventoryReads: () => jobReads };
+  }
+
+  it.each([false, true])("revalidates every artifact prerequisite before recovery of fourteen roots (dependency changed: %s)", async dependencyChanged => {
+    const f = await approvedIssue();
+    const evidence = realArtifactFailureSet(f, dependencyChanged);
+    await f.poll();
+    const diagnostic: ForgeCiDiagnostic = await f.provider.getCiFailure.mock.results[0].value;
+    expect(diagnostic).toMatchObject({ sourceHeadSha: evidence.sourceHead, targetHeadSha: evidence.targetHead, testedSha: evidence.testedMerge });
+    expect(diagnostic.jobs).toHaveLength(14);
+    expect({ state: diagnostic.state, retryableJobs: diagnostic.jobs.filter(job => job.retryableFailure).length,
+      recoveryDispatches: evidence.rerunFailedCi.mock.calls.length }).toEqual({
+      state: dependencyChanged ? "obsolete" : "blocked", retryableJobs: dependencyChanged ? 0 : 14, recoveryDispatches: dependencyChanged ? 0 : 1,
+    });
+    if (dependencyChanged) {
+      expect(evidence.inventoryReads()).toBeGreaterThanOrEqual(29);
+      expect(diagnostic.reason).toMatch(/dependenc|complete failure set/i);
+      expect(f.currentIssue().ciRecovery).toBeUndefined();
+      expect(f.currentIssue().ciRepair).toMatchObject({ attempts: 0, attemptedHeads: [], diagnostic: { state: "obsolete" } });
+      expect(evidence.rerunFailedCi).not.toHaveBeenCalled();
+    } else {
+      expect(evidence.rerunFailedCi).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ headSha: evidence.sourceHead }), "42", 1, evidence.testedMerge);
+      expect(f.currentIssue().ciRecovery).toMatchObject({ actions: [{ phase: "waiting", diagnostic }] });
+    }
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
   it.each([
-    { failure: "missing_dependency", reason: /unambiguous aggregate job dependencies/i },
+    { failure: "missing_dependency", reason: /job or workflow identity changed/i },
     { failure: "duplicate_dependency", reason: /unambiguous aggregate job dependencies/i },
     { failure: "required_check_error", reason: /could not verify required CI evidence/i },
     { failure: "required_check_api_error", reason: /503|unavailable/i },
   ] as const)("rejects transport recovery when final collector evidence has $failure", async ({ failure, reason }) => {
     const f = await approvedIssue();
     const evidence = realArtifactFailure(f, failure);
-    await f.poll(); await f.poll();
-    expect(f.currentIssue()).toMatchObject({ status: "paused", error: expect.stringMatching(reason),
-      ciRepair: { attempts: 0, attemptedHeads: [], diagnostic: { state: "blocked", reason: expect.stringMatching(reason),
+    await f.poll();
+    expect(f.currentIssue()).toMatchObject({ status: failure === "missing_dependency" ? "awaiting_merge" : "paused", error: expect.stringMatching(reason),
+      ciRepair: { attempts: 0, attemptedHeads: [], diagnostic: { state: failure === "missing_dependency" ? "obsolete" : "blocked", reason: expect.stringMatching(reason),
         sourceHeadSha: evidence.sourceHead, targetHeadSha: evidence.targetHead, testedSha: evidence.testedMerge,
         jobs: [{ jobId: "9", runId: "42", runAttempt: 1, testedSha: evidence.testedMerge, classification: "infrastructure",
           failedStep: { name: "Download artifacts", number: 2 }, log: expect.stringContaining(evidence.log.trim()) }] } } });

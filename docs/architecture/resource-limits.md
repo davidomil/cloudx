@@ -206,8 +206,10 @@ be actionable. The pass does not persist partial progress or own retries.
 The collector can use one temporary gate slot while it resolves shared leaves.
 An oversized retained set becomes blocked with no partial jobs offered for
 repair. Its failure key still includes the observed job identities. A final
-per-run snapshot checks all collected producers and aggregate dependencies after
-the last leaf was read. The required failure set is then checked again.
+per-run snapshot checks all collected producers, aggregate dependencies and
+artifact-step proofs after the last leaf was read. Artifact proofs retain the
+identities of successful prerequisites as well. The required failure set is
+then checked again, before any artifact retry authority is assigned.
 
 Full-stream classification, redaction, repository and tested-revision proof,
 producer validation, skipped-job rules and operational holds remain required.
