@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type RefObject } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type RefObject } from "react";
 import { AlertTriangle, Bell, BellRing, Bot, CheckCheck, ChevronDown, Columns2, GitBranch, LayoutTemplate, Maximize2, Mic, MicOff, Minimize2, Monitor, MoreHorizontal, PanelTopOpen, Pencil, Play, Plus, RefreshCw, Rows3, Save, Search, Settings, SquarePlus, Trash2, Wifi, WifiOff, Wrench, X } from "lucide-react";
 
 import { AGENT_ACCOUNT_HOOKS, AGENT_ACCOUNTS_PLUGIN_ID, AGENT_TERMINAL_PLUGIN_ID, AGENT_USAGE_PLUGIN_ID, isAgentProviderId, type AgentAccountsState, type AgentProviderId, type AgentSelection, DEFAULT_WORKSPACE_MAX_PANES, isAgentTab, type AgentUsageReadResult, RULES_SKILLS_PLUGIN_ID, UI_RENDERER_ICON_BUTTON, UI_RENDERER_STATUS_DOT, readWorkspaceUiInstruction, type AutomationRunSummary, type CloudxConfigResponse, type CloudxConfigValues, type CloudxNotification, type CloudxRule, type CodexSessionResumeMode, type ConfigValue, type CreateTabRequest, type PersonalityTemplate, type PluginDescriptor, type PluginId, type RulesSkillsGitState, type RulesSkillsStore, type StatePersistenceStatus, type TabLayoutState, type UiContributionDescriptor, type UiContributionSlot, type VoiceExecutionResult, type WorkspaceLayoutTemplate, type WorkspaceStateResponse, type WorkspaceTab, type WorkspaceTabsUpdate, type WorkspaceUiInstruction, type WorkspaceWindow } from "@cloudx/shared";
@@ -440,7 +440,7 @@ export function App() {
   usePortraitOrientationLock();
   useMobileZoomSuppression();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!config) {
       return;
     }
@@ -448,7 +448,7 @@ export function App() {
     applyTerminalColorTheme(readTerminalColorTheme());
   }, [config?.values.global.themeId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.style.setProperty("--ui-scale", uiScaleFactor(uiScale));
     applyTerminalUiScale(uiScale);
   }, [uiScale]);
@@ -1501,7 +1501,7 @@ export function App() {
                   onDismiss={dismissNotification}
                   onDismissAll={dismissAllNotifications}
                 />
-                <ControlButton className="icon-button" iconOnly onClick={() => {
+                <ControlButton className="icon-button" iconOnly disabled={!config} onClick={() => {
                   mobileActionsRef.current?.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')?.focus();
                   setSettingsOpen(true);
                   setMobileActionsOpen(false);
@@ -1537,7 +1537,7 @@ export function App() {
               onDismiss={dismissNotification}
               onDismissAll={dismissAllNotifications}
             />
-            <ControlButton className="icon-button" iconOnly onClick={() => setSettingsOpen(true)} title="Settings">
+            <ControlButton className="icon-button" iconOnly disabled={!config} onClick={() => setSettingsOpen(true)} title="Settings">
               <Settings size={17} />
             </ControlButton>
             <ControlButton className="icon-button" iconOnly onClick={() => split("row")} disabled={!canSplitWorkspace} title={splitDisabledReason ?? "Split columns"} aria-label="Split columns">
