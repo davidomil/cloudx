@@ -22,6 +22,7 @@ describe("Forge execution recovery evidence", () => {
   });
 
   it.each([
+    { owner: undefined }, { owner: { workerId: "other", attemptId: "attempt", tabId: "tab" } },
     { executionId: randomUUID() }, { bootId: randomUUID() }, { pidNamespace: "pid:[1]" },
     { pid: 2_147_483_647 }, { started: "0" }, { exitCode: "0" }, { exitCode: -1 }, { exitCode: 256 }, { signal: 0 }, { signal: 65 },
   ])("rejects unrelated or invalid completion: %j", async invalid => {
@@ -38,6 +39,14 @@ describe("Forge execution recovery evidence", () => {
       await expect(recovery.assertEnded(execution)).rejects.toThrow("descendants may still be running");
     await receipt("ready", { pid: 2_147_483_647 });
     await expect(recovery.assertEnded(execution)).rejects.toThrow("descendants may still be running");
+  });
+
+  it("accepts an explicitly recorded binding that never left its dispatch callback", async () => {
+    const { recovery, execution } = await fixture();
+    await fs.rm(path.join(execution.directory, "ready.json"));
+    await expect(recovery.assertEnded(execution)).rejects.toThrow("launch receipt is missing");
+    await expect(recovery.assertEnded({ ...execution, notDispatched: true })).resolves.toBeUndefined();
+    await expect(recovery.assertEnded({ ...execution, notDispatched: "yes" } as never)).rejects.toThrow("record is invalid");
   });
 
   it("accepts a confirmed host reboot without receipts", async () => {
@@ -91,11 +100,11 @@ async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-forge-execution-"));
   roots.push(root);
   const recovery = new ForgeExecutionRecovery(root);
-  const execution = await recovery.prepare();
+  const execution = await recovery.prepare({ workerId: "worker", attemptId: "attempt", tabId: "tab" });
   const stat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
   const started = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
   const receipt = (name: string, fields: Record<string, unknown> = {}) => fs.writeFile(path.join(execution.directory, `${name}.json`), JSON.stringify({
-    executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, pid: process.pid, started, ...fields,
+    executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner, pid: process.pid, started, ...fields,
   }));
   await receipt("ready");
   return { recovery, execution, receipt };

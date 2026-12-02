@@ -176,14 +176,17 @@ export type PluginRuleContribution = Omit<CloudxRule, "scope"> & {
 };
 
 export interface PluginSessionLaunchOptions {
+  prepareLaunch?: (tabId: string) => Promise<void>;
   authorizeProjectTrust?: () => Promise<string>;
   prepareAgentSession?: (launch: PreparedAgentLaunch) => Promise<string>;
+  prepareExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
   prepareTerminalExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
   agentTurn?: { workerId: string; attemptId: string; receiptPath: string };
   ownerPluginId?: PluginId;
 }
 
 export interface TerminalExecutionBinding {
+  owner?: { workerId: string; attemptId: string; tabId: string };
   executionId: string;
   directory: string;
   bootId: string;
@@ -191,6 +194,7 @@ export interface TerminalExecutionBinding {
 }
 
 export interface PreparedAgentLaunch {
+  prepareExecution?: () => Promise<TerminalExecutionBinding>;
   tabId: string;
   cwd: string;
   command: string;

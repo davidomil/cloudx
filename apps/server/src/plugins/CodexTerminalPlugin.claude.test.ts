@@ -15,8 +15,10 @@ import { ClaudeSettingsService } from "../agents/claude/ClaudeSettingsService.js
 import { AgentLaunchRecords } from "../agents/AgentLaunchRecords.js";
 import { ClaudeConversationPolicies } from "../agents/claude/ClaudeConversationPolicies.js";
 import { runAgentCli } from "../agents/agentCli.js";
-import { PluginSessionNotStartedError } from "@cloudx/plugin-api";
+import { PluginSessionNotStartedError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
 import { hardwareLaunchEnv } from "../hardware/AgentHardwareContext.js";
+import { ForgeExecutionRecovery } from "../forge/ForgeExecution.js";
+import { verifyClaudeNativeAccount } from "../agents/claude/ClaudeNativeSettings.js";
 
 vi.mock("../agents/claude/ClaudeNativeSettings.js", () => ({ verifyClaudeNativeAccount: vi.fn(async () => undefined) }));
 
@@ -118,6 +120,44 @@ async function setup() {
 }
 
 describe("CodexTerminalPlugin on Claude", () => {
+  it("owns native account, Git and provider preparation before dispatching Claude", async () => {
+    const f = await setup();
+    const recovery = new ForgeExecutionRecovery(f.dataDir);
+    const executions: Awaited<ReturnType<ForgeExecutionRecovery["prepare"]>>[] = [];
+    let terminalPrepared = false;
+    vi.mocked(verifyClaudeNativeAccount).mockImplementationOnce(async (input, _policy, run) => {
+      await run!(input.command, ["--version"], { env: input.env });
+    });
+    try {
+      await f.plugin.createSession({
+        tab: f.tab, cwd: f.cwd, controls: f.controls, initialInput: { agent: { providerId: "claude" } },
+        prepareExecution: async () => {
+          expect(terminalPrepared).toBe(false);
+          expect(f.factory.launches).toHaveLength(0);
+          const execution = await recovery.prepare();
+          executions.push(execution);
+          return execution;
+        },
+        prepareTerminalExecution: async () => { terminalPrepared = true; return recovery.prepare(); },
+      });
+      expect(executions).toHaveLength(4);
+      expect(f.factory.launches).toHaveLength(1);
+      for (const execution of executions) await recovery.assertEnded(execution);
+    } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+  });
+
+  it("preserves uncertain native preparation ownership before Claude starts", async () => {
+    const f = await setup();
+    const failure = new PluginSessionOwnershipError("Native preparation ownership is unresolved.");
+    try {
+      await expect(f.plugin.createSession({
+        tab: f.tab, cwd: f.cwd, controls: f.controls, initialInput: { agent: { providerId: "claude" } },
+        prepareExecution: async () => { throw failure; },
+      })).rejects.toBe(failure);
+      expect(f.factory.launches).toHaveLength(0);
+    } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+  });
+
   it("launches Claude with an exact execution Hardware context enforced after account and shell setup", async () => {
     const { plugin, factory, tab, cwd, controls, root } = await setup();
     const runtimeContext = { pluginRuntime: { hardware: { directory: path.join(root, "hardware-agent"), helperPath: path.join(root, "hardware-helper.mjs") } } };
@@ -225,6 +265,26 @@ describe("CodexTerminalPlugin on Claude", () => {
     expect(factory.lastCommandLine).not.toContain("Never submit this work");
     expect(factory.last.process.written).toBe("");
     expect(factory.last.process.terminated).toBe(true);
+  });
+
+  it("retains the native startup failure when its later termination also fails", async () => {
+    const f = await setup();
+    await f.claudeSettings.acceptBypass();
+    f.factory.deliverReceipt = false;
+    const cleanup = new Error("Supervisor completion storage is unavailable.");
+    const terminate = vi.spyOn(FakeTerminalProcess.prototype, "terminate").mockRejectedValueOnce(cleanup);
+    try {
+      const failure = await f.plugin.createSession({
+        tab: { ...f.tab, ownerPluginId: "forge" }, cwd: f.cwd, controls: f.controls,
+        agentTurn: { workerId: "issue-1", attemptId: "attempt-1", receiptPath: path.join(f.dataDir, "attempt-1.json") },
+        initialInput: { agent: { providerId: "claude" }, prompt: "Never submit this work" },
+      }).catch(error => error);
+      expect(failure).toBeInstanceOf(PluginSessionOwnershipError);
+      expect(failure.cause).toBeInstanceOf(AggregateError);
+      expect(failure.cause.errors[0].message).toContain("No worker prompt was submitted");
+      expect(failure.cause.errors[1]).toBe(cleanup);
+      expect(f.factory.last.process.written).toBe("");
+    } finally { terminate.mockRestore(); await fs.rm(f.root, { recursive: true, force: true }); }
   });
 
   it("reports native API-key confirmation separately from missing hook tracking without exposing the key or submitting Forge work", async () => {

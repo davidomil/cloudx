@@ -22,6 +22,7 @@ import { ForgeDisposableResources, ForgeEvidenceCompletenessError, type Containe
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { ForgeBranchConflictError, ForgeHandoffError } from "./ForgeRuntime.js";
+import { ForgeExecutionOwnershipError, ForgeLaunchCleanupError } from "./ForgeExecution.js";
 import { GitHubProvider } from "./providers/GitHubProvider.js";
 import { GitLabProvider } from "./providers/GitLabProvider.js";
 import { ForgeHttpClient } from "./providers/ForgeHttpClient.js";
@@ -1748,7 +1749,7 @@ describe("Manual worker continuation", () => {
     const worker = await f.service.startIssue(f.deps.settings().repository, 1, placement);
     await f.service.continueWorker(worker.id, "  The model configuration is corrected. Continue the fix.  ", placement);
     expect(f.reports.prepare).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ manualContinuation: {
-      message: "The model configuration is corrected. Continue the fix.", previousError: "The configured model could not start.",
+      message: "The model configuration is corrected. Continue the fix.", previousError: "Worker launch failed. Inspect the retained launch diagnostic, then Resume.",
     } }));
     expect(f.stored()[0]).toMatchObject({ status: "running", error: undefined });
   });
@@ -2086,7 +2087,7 @@ describe("Manual worker continuation", () => {
     const f = await pausedIssue();
     f.runtime.launch.mockRejectedValueOnce(new Error("The selected model is unavailable."));
     await expect(f.service.continueWorker(f.worker.id, "Continue with the missing case.", placement)).rejects.toThrow("selected model is unavailable");
-    expect(f.stored()[0]).toMatchObject({ status: "failed", worktreePath: f.worker.worktreePath, error: "The selected model is unavailable.", attemptId: expect.any(String) });
+    expect(f.stored()[0]).toMatchObject({ status: "failed", worktreePath: f.worker.worktreePath, error: "Worker launch failed. Inspect the retained launch diagnostic, then Resume.", attemptId: expect.any(String) });
     expect(f.runtime.cleanup).not.toHaveBeenCalled();
     expect(f.runtime.publishBranch).not.toHaveBeenCalled();
   });
@@ -10178,6 +10179,64 @@ describe("Forge issue auto review", () => {
 
 describe("Forge worker diagnostics", () => {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it("retains a launch cleanup failure separately even when subsequent reconciliation succeeds", async () => {
+    const f = fixture();
+    const primary = Object.assign(new TypeError("private launch"), { code: "EIO" });
+    const cleanup = Object.assign(new Error("private cleanup"), { code: "ENOSPC" });
+    f.runtime.launch.mockRejectedValueOnce(new ForgeLaunchCleanupError(primary, cleanup, "Launch cleanup failed"));
+    const worker = await f.service.startReview(f.deps.settings().repository, 7, false, placement);
+    expect(worker.status).toBe("failed");
+    expect(worker.executionFailures).toMatchObject({
+      launch: { causes: [{ type: "TypeError", code: "EIO" }] },
+      cleanup: { causes: [{ type: "Error", code: "ENOSPC" }] },
+    });
+    expect(JSON.stringify(worker)).not.toContain("private ");
+    expect(f.runtime.recover).toHaveBeenCalled();
+  });
+
+  it("persists the launch failure before cleanup and retains both safe causes through restart", async () => {
+    const f = fixture();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-launch-diagnostic-"));
+    const data = new PluginDataStore(directory);
+    const store = new ForgeWorkflowStore(data);
+    const service = new ForgeWorkflowService({ ...f.deps, store });
+    let restarted: ForgeWorkflowService | undefined;
+    onTestFinished(async () => {
+      await service.dispose();
+      await restarted?.dispose();
+      await store.releaseWriter();
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+    const launchCause = Object.assign(new TypeError("private-cause-secret"), { code: "ENOENT" });
+    f.runtime.launch.mockRejectedValueOnce(new Error("private-launch-secret", { cause: launchCause }));
+    f.runtime.recover.mockImplementation(async () => {
+      const saved = (await store.read())[0];
+      expect(saved.executionFailures?.launch).toMatchObject({ attemptId: saved.attemptId, causes: [{ type: "Error" }, { type: "TypeError", code: "ENOENT", parent: 0, relation: "cause" }] });
+      expect(saved.executionFailures?.cleanup).toBeUndefined();
+      return { tabIds: ["claimed-before-launch"] };
+    });
+    f.runtime.close.mockRejectedValue(new ForgeExecutionOwnershipError("private-cleanup-secret", "restore_evidence"));
+    const worker = await service.startReview(f.deps.settings().repository, 7, false, placement);
+    expect(worker).toMatchObject({ status: "cleanup_failed", executionFailures: {
+      launch: { attemptId: worker.attemptId, causes: [{ type: "Error" }, { type: "TypeError", code: "ENOENT" }] },
+      cleanup: { attemptId: worker.attemptId, causes: [{ type: "ForgeExecutionOwnershipError" }], recovery: "restore_evidence" },
+    } });
+    expect(worker.error).toContain("Restarting only CloudX cannot prove termination");
+    const originalFailures = structuredClone(worker.executionFailures);
+    await service.dispose();
+    f.runtime.recover.mockRejectedValue(new ForgeExecutionOwnershipError("private-restart-secret", "wait"));
+    restarted = new ForgeWorkflowService({ ...f.deps, store });
+    const recovered = (await restarted.dashboard()).workers[0];
+    expect(recovered.executionFailures).toEqual(originalFailures);
+    expect(recovered.status).toBe("cleanup_failed");
+    expect(recovered.error).toContain("The original execution is still active");
+    expect((await store.read())[0].executionFailures).toEqual(originalFailures);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    expect(JSON.stringify(await store.read())).not.toContain("private-");
+    expect(JSON.stringify(f.logger.error.mock.calls)).not.toContain("private-");
+    expect(JSON.stringify(vi.mocked(f.deps.notify).mock.calls)).not.toContain("private-");
+  });
 
   it("records timeout budget and attempt identity before stopping the tab", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

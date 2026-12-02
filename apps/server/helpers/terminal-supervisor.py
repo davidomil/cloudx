@@ -168,6 +168,14 @@ class TerminalSupervisor:
             "executionId": self.execution["executionId"], "bootId": boot_id,
             "pidNamespace": pid_namespace, "started": started,
         })
+        if "owner" in self.execution:
+            owner = self.execution["owner"]
+            if not isinstance(owner, dict) or any(
+                not isinstance(owner.get(key), str) or not owner[key]
+                for key in ("workerId", "attemptId", "tabId")
+            ):
+                raise RuntimeError("Terminal execution owner is invalid")
+            self.identity["owner"] = owner
         if (
             self.execution["directory"] != str(self.directory)
             or self.execution["bootId"] != boot_id

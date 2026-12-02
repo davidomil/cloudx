@@ -51,6 +51,7 @@ export class ForgeReviewConversation {
     const sources = new CodexStateSources(this.dataDir);
     let transport: ConversationTransport | undefined;
     let client: AppServerClient | undefined;
+    let preparationError: Error | undefined;
     let abortError: unknown;
     let creatingThread = false;
     const abort = () => {
@@ -127,16 +128,19 @@ export class ForgeReviewConversation {
       signal?.throwIfAborted();
       return threadId;
     } catch (error) {
-      if (error instanceof AppServerOwnershipError) throw error;
-      throw new PluginSessionNotStartedError(signal?.aborted ? signal.reason : error);
+      const cause = signal?.aborted && signal.reason !== error
+        ? new AggregateError([error, signal.reason], signal.reason instanceof Error ? signal.reason.message : "Worker conversation preparation was cancelled.")
+        : error;
+      preparationError = error instanceof AppServerOwnershipError ? error : new PluginSessionNotStartedError(cause);
+      throw preparationError;
     } finally {
       signal?.removeEventListener("abort", abort);
       const errors: unknown[] = abortError ? [abortError] : [];
       try { client?.close(); } catch (error) { errors.push(error); }
       try { await transport?.terminate(); } catch (error) { errors.push(error); }
       try { await sources.dispose(); } catch (error) { errors.push(error); }
-      if (errors.length === 1 && errors[0] instanceof AppServerOwnershipError) throw errors[0];
-      if (errors.length) throw new AppServerOwnershipError("Worker conversation cleanup is incomplete. Local resources were preserved.", { cause: new AggregateError(errors) });
+      if (!preparationError && errors.length === 1 && errors[0] instanceof AppServerOwnershipError) throw errors[0];
+      if (errors.length) throw new AppServerOwnershipError("Worker conversation cleanup is incomplete. Local resources were preserved.", { cause: new AggregateError(preparationError ? [preparationError, ...errors] : errors) });
     }
   }
 

@@ -15,6 +15,7 @@ import { PluginSessionNotStartedError } from "@cloudx/plugin-api";
 import type { AgentOwner, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, ForgeChangeRequest, ForgeReviewRevision, ForgeTurnCompletion, ForgeWorker, WorkspaceTab } from "@cloudx/shared";
 
 import { PathPolicy } from "../pathPolicy.js";
+import { JsonStateFile } from "../jsonStateFile.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
 import { RetainedSnapshotFixture } from "./fixtures/RetainedSnapshotFixture.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
@@ -4046,14 +4047,18 @@ describe("ForgeRuntime Codex tabs", () => {
     expect(dispose).toHaveBeenCalledTimes(failure === "unsupported session" ? 0 : 1);
   });
 
-  async function nativeWorker() {
+  async function nativeWorker(withExecution = false) {
     const deps = dependencies();
     runtime = new ForgeRuntime(deps);
     const workspace = await prepare();
     const tab = workerTab(workspace);
     vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
     vi.mocked(deps.sessions.listTabs).mockReturnValue([tab]);
-    vi.mocked(deps.workspaceCommands.createTab).mockResolvedValue({ tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>);
+    let execution: import("@cloudx/plugin-api").TerminalExecutionBinding | undefined;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      if (withExecution) execution = await options!.prepareTerminalExecution!(tab.id);
+      return { tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>;
+    });
     const request = {
       id: workspace.id, attemptId: "attempt-1", worktreePath: workspace.worktreePath,
       templateId: "worker", ...codingModel, prompt: "Resolve the issue.", windowId: "window", paneId: "pane",
@@ -4065,7 +4070,7 @@ describe("ForgeRuntime Codex tabs", () => {
       threadId: randomUUID(), turnId: randomUUID(), status: "completed",
     };
     const receipt = (value: unknown) => fs.writeFile(tracking.receiptPath, JSON.stringify(value));
-    return { deps, workspace, tab, request, tracking, completion, receipt };
+    return { deps, workspace, tab, request, tracking, completion, receipt, execution };
   }
 
   it("waits for its native turn before successful shutdown and retains the receipt after retirement", async () => {
@@ -4179,12 +4184,11 @@ describe("ForgeRuntime Codex tabs", () => {
   });
 
   it("recovers an existing native worker tab and completes it through the same process controls", async () => {
-    const { deps, workspace, tab, completion, receipt } = await nativeWorker();
-    const options = vi.mocked(deps.workspaceCommands.createTab).mock.calls[0]![1]!;
-    const execution = await options.prepareTerminalExecution!(tab.id);
+    const { deps, workspace, tab, completion, receipt, execution: ownedExecution } = await nativeWorker(true);
+    const execution = ownedExecution!;
     const stat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
     const supervisor = { executionId: execution.executionId, bootId: execution.bootId,
-      pidNamespace: execution.pidNamespace, pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] };
+      pidNamespace: execution.pidNamespace, owner: execution.owner, pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] };
     await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor));
     await receipt(completion);
     vi.mocked(deps.sessions.executePluginAction).mockImplementation(async (_tabId, action, input) => {
@@ -4208,12 +4212,11 @@ describe("ForgeRuntime Codex tabs", () => {
   });
 
   it("keeps publication blocked until matching supervisor evidence confirms every descendant stopped", async () => {
-    const { deps, workspace, tab, completion, receipt } = await nativeWorker();
-    const options = vi.mocked(deps.workspaceCommands.createTab).mock.calls[0]![1]!;
-    const execution = await options.prepareTerminalExecution!(tab.id);
+    const { deps, workspace, tab, completion, receipt, execution: ownedExecution } = await nativeWorker(true);
+    const execution = ownedExecution!;
     const stat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
     const supervisor = { executionId: execution.executionId, bootId: execution.bootId,
-      pidNamespace: execution.pidNamespace, pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] };
+      pidNamespace: execution.pidNamespace, owner: execution.owner, pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] };
     await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor));
     await receipt(completion);
     await expect(runtime.finish(tab.id, completion)).rejects.toThrow("descendants stopped");
@@ -4401,15 +4404,16 @@ describe("ForgeRuntime Codex tabs", () => {
 
   it("preserves reviewer resources when preparatory process shutdown cannot be verified", async () => {
     const deps = dependencies({ trustRepository: true });
-    deps.reviewConversations = { prepare: vi.fn(async (_launch, options) => {
+    deps.reviewConversations = { prepare: vi.fn(async (launch, options) => {
       await options.save(conversationBinding());
+      await launch.prepareExecution!();
       throw new AppServerOwnershipError("Reviewer process shutdown is unconfirmed.");
     }) };
     runtime = new ForgeRuntime(deps);
     const workspace = await prepare("review-ownership-failed", true);
     const fixture = installReviewTabs(deps, workspace);
 
-    await expect(runtime.launch(fixture.request)).rejects.toThrow("shutdown is unconfirmed");
+    await expect(runtime.launch(fixture.request)).rejects.toThrow("preparation cleanup is incomplete");
 
     expect((await fs.stat(fixture.launchPath())).isDirectory()).toBe(true);
     expect((await fs.stat(path.dirname(fixture.lastTab().contextPath!))).isDirectory()).toBe(true);
@@ -4586,7 +4590,7 @@ describe("ForgeRuntime Codex tabs", () => {
         windowId: "window-1",
         paneId: "pane-1",
       }),
-      { ownerPluginId: "forge", authorizeProjectTrust: expect.any(Function), prepareTerminalExecution: expect.any(Function),
+      { ownerPluginId: "forge", prepareLaunch: expect.any(Function), prepareExecution: expect.any(Function), authorizeProjectTrust: expect.any(Function), prepareTerminalExecution: expect.any(Function),
         agentTurn: { workerId: workspace.id, attemptId: request.attemptId,
           receiptPath: path.join(deps.dataDir, "forge-workers", "turns", workspace.id, `${request.attemptId}.json`) } },
     );
@@ -4775,6 +4779,190 @@ describe("ForgeRuntime Codex tabs", () => {
     expect((await fs.stat(workspace.worktreePath)).isDirectory()).toBe(true);
   });
 
+  it("retires failed reviewer preparation with proved no dispatch and keeps the current-head conversation", async () => {
+    const deps = dependencies();
+    deps.reviewConversations = { prepare: vi.fn(async (_launch, options) => {
+      await options.save(conversationBinding());
+      throw new Error("Preparation failed before any helper dispatch");
+    }) };
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare("preparation-review", true);
+    const tabs = installReviewTabs(deps, workspace);
+    await expect(runtime.launch(tabs.request)).rejects.toThrow("Preparation failed before any helper dispatch");
+    const tabId = tabs.lastTab().id;
+    const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tabId}.json`), "utf8"));
+    expect(record).toMatchObject({ closed: true, quiescent: true, preparationExecutions: [] });
+    expect(record.execution).toBeUndefined();
+    const stored = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`), "utf8"));
+    expect(stored.launchPending).toBe(false);
+    expect(stored.reviewConversation.threadId).toBe(conversationBinding().threadId);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(headSha);
+    vi.mocked(deps.reviewConversations.prepare).mockImplementation(async (_launch, options) => options.binding!.threadId!);
+    await expect(new ForgeRuntime(deps).launch({ ...tabs.request, attemptId: "attempt-2" })).resolves.toBe("review-tab-2");
+    expect(deps.reviewConversations.prepare).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ binding: expect.objectContaining({ threadId: stored.reviewConversation.threadId }) }), undefined);
+  });
+
+  it.each(["persist", "spawn", "acknowledgement"])("protects interrupted preparation at the %s boundary until exact completion", async boundary => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const request = { id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" };
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    const tabFile = path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`);
+    const supervisor = () => ({ executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner,
+      pid: process.pid, started: "0" });
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      await options!.prepareLaunch!(tab.id);
+      execution = await options!.prepareExecution!(tab.id);
+      expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({ workerId: workspace.id, attemptId: request.attemptId, preparationExecutions: [execution] });
+      if (boundary !== "persist") await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor()));
+      if (boundary === "acknowledgement") await fs.writeFile(path.join(execution.directory, "complete.json"), JSON.stringify({ ...supervisor(), exitCode: 0 }));
+      throw new AppServerOwnershipError("Original preparation exception");
+    });
+    if (boundary === "acknowledgement") {
+      await expect(runtime.launch(request)).rejects.toThrow("Original preparation exception");
+      expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({ closed: true, quiescent: true });
+    } else {
+      const failure = await runtime.launch(request).catch(error => error);
+      expect(failure).toBeInstanceOf(AggregateError);
+      expect(failure.errors[0].message).toBe("Original preparation exception");
+      expect(failure.errors[1].message).toMatch(/ownership is unresolved/);
+      runtime = new ForgeRuntime(deps);
+      expect((await runtime.recover(workspace.id)).tabIds).toEqual([tab.id]);
+      await expect(runtime.close(tab.id)).rejects.toThrow("ownership is unresolved");
+      await expect(runtime.launch({ ...request, attemptId: "duplicate" })).rejects.toThrow("Stop the worker process");
+      await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor()));
+      await fs.writeFile(path.join(execution.directory, "complete.json"), JSON.stringify({ ...supervisor(), exitCode: 0 }));
+      await fs.writeFile(path.join(workspace.worktreePath, "retained.txt"), "working files");
+      await runtime.close(tab.id);
+      expect((await runtime.recover(workspace.id)).tabIds).toEqual([]);
+      expect(await fs.readFile(path.join(workspace.worktreePath, "retained.txt"), "utf8")).toBe("working files");
+    }
+    expect(deps.workspaceCommands.createTab).toHaveBeenCalledOnce();
+  });
+
+  it.each(["before-write", "after-write"])("records no dispatch when execution persistence fails %s before returning the binding", async boundary => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const original = JsonStateFile.prototype.write;
+    let failed = false;
+    const write = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      if (!failed && this.filePath.endsWith(`/tabs/${tab.id}.json`) && (value as { preparationExecutions?: unknown[] }).preparationExecutions?.length) {
+        failed = true;
+        if (boundary === "after-write") await original.call(this, value);
+        throw Object.assign(new Error("Injected ownership write failure"), { code: "EIO" });
+      }
+      await original.call(this, value);
+    });
+    const spawn = vi.fn();
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      await options!.prepareLaunch!(tab.id);
+      const execution = await options!.prepareExecution!(tab.id);
+      spawn(execution);
+      return { tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>;
+    });
+    try {
+      await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("Injected ownership write failure");
+      expect(spawn).not.toHaveBeenCalled();
+      const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`), "utf8"));
+      expect(record).toMatchObject({ closed: true, quiescent: true, preparationExecutions: [{ notDispatched: true }] });
+      expect((await new ForgeRuntime(deps).recover(workspace.id)).tabIds).toEqual([]);
+      await expect(fs.stat(record.preparationExecutions[0].directory)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { write.mockRestore(); }
+  });
+
+  it.each([{}, { attemptId: 7 }, { attemptId: "valid", tabId: "../outside" }])("rejects malformed no-dispatch launch proof %j", async launchPreparation => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const file = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
+    const record = JSON.parse(await fs.readFile(file, "utf8"));
+    Object.assign(record, { launchPending: true, launchPreparation });
+    await fs.writeFile(file, JSON.stringify(record));
+    await expect(new ForgeRuntime(deps).recover(workspace.id)).rejects.toThrow("ownership record is missing or invalid");
+    expect(JSON.parse(await fs.readFile(file, "utf8")).launchPending).toBe(true);
+  });
+
+  it("serializes Resume and cancellation with delayed launch results and rejects retired callbacks", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    let release!: () => void;
+    let claimed!: () => void;
+    const entered = new Promise<void>(resolve => { claimed = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let callbacks!: NonNullable<Parameters<ForgeRuntimeDependencies["workspaceCommands"]["createTab"]>[1]>;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      callbacks = options!;
+      await options!.prepareLaunch!(tab.id);
+      claimed();
+      await gate;
+      return { tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>;
+    });
+    const controller = new AbortController();
+    const launching = runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" }, controller.signal).catch(error => error);
+    await entered;
+    const recovering = new ForgeRuntime(deps).recover(workspace.id);
+    const closing = new ForgeRuntime(deps).close(tab.id);
+    controller.abort(new Error("Cancelled during preparation"));
+    release();
+    expect((await launching).message).toBe("Cancelled during preparation");
+    expect((await recovering).tabIds).toEqual([]);
+    await closing;
+    await expect(callbacks.prepareExecution!(tab.id)).rejects.toThrow();
+    await expect(callbacks.prepareTerminalExecution!(tab.id)).rejects.toThrow();
+    const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`), "utf8"));
+    expect(record).toMatchObject({ closed: true, quiescent: true, preparationExecutions: [] });
+    expect(record.execution).toBeUndefined();
+  });
+
+  it.each(["pause", "finish"] as const)("serializes %s with retirement across runtime instances", async action => {
+    const f = await nativeWorker();
+    await f.receipt(f.completion);
+    let stopped!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { stopped = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(f.deps.sessions.executePluginAction).mockImplementation(async () => { stopped(); await gate; return {}; });
+    const closing = runtime.close(f.tab.id);
+    await entered;
+    const other = new ForgeRuntime(f.deps);
+    const delayed = (action === "pause" ? other.pause(f.tab.id) : other.finish(f.tab.id, f.completion)).catch(error => error);
+    release();
+    await closing;
+    expect(await delayed).toBeInstanceOf(Error);
+    const record = JSON.parse(await fs.readFile(path.join(f.deps.dataDir, "forge-workers", "tabs", `${f.tab.id}.json`), "utf8"));
+    expect(record).toMatchObject({ closed: true, quiescent: true });
+    expect(f.deps.sessions.executePluginAction).toHaveBeenCalledOnce();
+  });
+
+  it("does not release another worker attempt from matching process receipts", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      execution = await options!.prepareExecution!(tab.id);
+      throw new Error("Uncertain dispatch");
+    });
+    await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("preparation cleanup is incomplete");
+    const file = path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`);
+    const record = JSON.parse(await fs.readFile(file, "utf8"));
+    record.attemptId = "another-attempt";
+    await fs.writeFile(file, JSON.stringify(record));
+    await expect(new ForgeRuntime(deps).close(tab.id)).rejects.toThrow(/exact tab and attempt owner|record is invalid/);
+    expect((await fs.stat(execution.directory)).isDirectory()).toBe(true);
+  });
+
   it("persists execution ownership before spawn and refuses a second agent until retirement", async () => {
     const deps = dependencies();
     runtime = new ForgeRuntime(deps);
@@ -4788,7 +4976,7 @@ describe("ForgeRuntime Codex tabs", () => {
       throw new Error("Server died before the process was spawned");
     });
     const request = { id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" };
-    await expect(runtime.launch(request)).rejects.toThrow("Server died");
+    await expect(runtime.launch(request)).rejects.toThrow("preparation cleanup is incomplete");
     runtime = new ForgeRuntime(deps);
     expect((await runtime.recover(workspace.id)).tabIds).toEqual([tab.id]);
     await expect(runtime.close(tab.id)).rejects.toThrow("launch receipt is missing");
@@ -4811,6 +4999,11 @@ describe("ForgeRuntime Codex tabs", () => {
     const workspace = await prepare();
     vi.mocked(deps.workspaceCommands.createTab).mockRejectedValue(new Error("Server died before preparing a tab"));
     await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("Server died");
+    const legacyFile = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
+    const legacy = JSON.parse(await fs.readFile(legacyFile, "utf8"));
+    legacy.launchPending = true;
+    delete legacy.launchPreparation;
+    await fs.writeFile(legacyFile, JSON.stringify(legacy));
     await expect(new ForgeRuntime(deps).recover(workspace.id)).rejects.toThrow("Reboot the host");
     const file = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
     const owned = JSON.parse(await fs.readFile(file, "utf8"));
@@ -4859,6 +5052,11 @@ describe("ForgeRuntime Codex tabs", () => {
         paneId: "pane",
       }),
     ).rejects.toThrow("Interrupted during launch");
+    const legacyFile = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
+    const legacy = JSON.parse(await fs.readFile(legacyFile, "utf8"));
+    legacy.launchPending = true;
+    delete legacy.launchPreparation;
+    await fs.writeFile(legacyFile, JSON.stringify(legacy));
     runtime = new ForgeRuntime(deps);
     await expect(runtime.recover(workspace.id)).rejects.toThrow(
       "before its process ownership was recorded",
@@ -4890,7 +5088,7 @@ describe("ForgeRuntime hardware ownership", () => {
     vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
     vi.mocked(deps.sessions.listTabs).mockReturnValue([tab]);
     vi.mocked(deps.sessions.discardPreparedTab).mockImplementation(async () => { vi.mocked(deps.sessions.listTabs).mockReturnValue([]); });
-    let execution!: { executionId: string; directory: string; bootId: string; pidNamespace: string };
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
     vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
       execution = await options!.prepareTerminalExecution!(tab.id);
       expect((await readTab()).hardwareOwner).toEqual(ownerAtLaunch);
@@ -4903,7 +5101,7 @@ describe("ForgeRuntime hardware ownership", () => {
     const completion: ForgeTurnCompletion = { workerId: workspace.id, attemptId, threadId: randomUUID(), turnId: randomUUID(), status: "completed" };
     await fs.writeFile(tracking.receiptPath, JSON.stringify(completion));
     const processStat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
-    const supervisor = { executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace,
+    const supervisor = { executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner,
       pid: process.pid, started: processStat.slice(processStat.lastIndexOf(")") + 2).split(" ")[19] };
     await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor));
     const confirmQuiescence = () => fs.writeFile(path.join(execution.directory, "complete.json"), JSON.stringify({ ...supervisor, exitCode: 0 }));
@@ -5021,8 +5219,14 @@ describe("Legacy filesystem ownership reconciliation", () => {
     runtime = new ForgeRuntime(deps);
     const workspace = await prepare("review-legacy", true);
     const tabs = installReviewTabs(deps, workspace, sourceHome);
+    const createTab = vi.mocked(deps.workspaceCommands.createTab).getMockImplementation()!;
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (request, options) => {
+      const result = await createTab(request, options);
+      execution = await options!.prepareTerminalExecution!(result.tab.id);
+      return result;
+    });
     const tabId = await runtime.launch(tabs.request);
-    const execution = await vi.mocked(deps.workspaceCommands.createTab).mock.calls[0]![1]!.prepareTerminalExecution!(tabId);
     const workspaceFile = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
     const tabFile = path.join(deps.dataDir, "forge-workers", "tabs", `${tabId}.json`);
     const sourceFile = path.join(tabs.launchPath(), ".cloudx-source.json");

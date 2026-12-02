@@ -38,16 +38,23 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
     if (process.platform !== "linux") throw new Error("Owned Codex sessions require Linux subreaper support.");
     const helper = fileURLToPath(new URL("../../helpers/terminal-supervisor.py", import.meta.url));
     await fs.access(helper);
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-app-server-"));
+    const execution = await launch.prepareExecution?.();
+    const directory = execution?.directory ?? await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-app-server-"));
     let supervisor: TerminalSupervisor | undefined;
     const abort = () => supervisor?.kill();
     try {
-      const native = spawn("python3", ["-I", "-S", helper, directory, String(process.pid), "null", launch.command, ...launch.configurationArgs, "app-server", "--listen", "stdio://"], {
+      if (execution && (await fs.readdir(directory)).length) throw new Error("App-server execution receipt directory must be empty before launch.");
+      signal?.throwIfAborted();
+      const native = spawn("python3", ["-I", "-S", helper, directory, String(process.pid), JSON.stringify(execution ?? null), launch.command, ...launch.configurationArgs, "app-server", "--listen", "stdio://"], {
         cwd: launch.cwd, env: launch.env, stdio: ["pipe", "pipe", "ignore"],
       });
       if (!native.pid) {
-        await new Promise<void>((resolve) => { native.on("error", () => undefined); native.once("close", () => resolve()); });
-        throw new Error("Owned Codex sessions require Python 3.9 or newer on PATH.");
+        const cause = await new Promise<Error | undefined>((resolve) => {
+          let failure: Error | undefined;
+          native.on("error", error => { failure = error; });
+          native.once("close", () => resolve(failure));
+        });
+        throw new Error("Owned Codex sessions require Python 3.9 or newer on PATH.", { cause });
       }
       supervisor = new TerminalSupervisor({
         pid: native.pid,
@@ -57,7 +64,7 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
           native.once("close", exit);
           return { dispose: () => native.off("close", exit) };
         },
-      }, directory);
+      }, directory, execution);
       const transport = new OwnedAppServerTransport(native, supervisor);
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
@@ -69,7 +76,7 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
         try { await supervisor.terminate(); } catch (cleanupError) {
           throw new AppServerOwnershipError("Codex conversation preparation failed and process ownership is unresolved.", { cause: new AggregateError([error, cleanupError]) });
         }
-      } else await fs.rm(directory, { recursive: true, force: true });
+      } else if (!execution) await fs.rm(directory, { recursive: true, force: true });
       throw error;
     } finally {
       signal?.removeEventListener("abort", abort);

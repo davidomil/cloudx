@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import type { AgentCliRunner } from "../agentCli.js";
 import { claudeLoadedSettingsFiles } from "./ClaudeSettingsSources.js";
 import { isRecord, type ClaudeLaunchMode } from "@cloudx/shared";
 
@@ -8,9 +9,9 @@ const MAX_SETTINGS_BYTES = 1024 * 1024;
 
 // File-backed policy preflight. Remote/MDM/registry policy and changes after
 // launch still require native capability verification; this never rewrites policy.
-export async function assertClaudeHookCompatibility(providerHome: string, cwd?: string, managedFiles = defaultManagedFiles(), mode: ClaudeLaunchMode = "native-project"): Promise<void> {
+export async function assertClaudeHookCompatibility(providerHome: string, cwd?: string, managedFiles = defaultManagedFiles(), mode: ClaudeLaunchMode = "native-project", runCli?: AgentCliRunner): Promise<void> {
   const files = [
-    ...(await claudeLoadedSettingsFiles(providerHome, cwd, mode)).map(file => ({ file, managed: false })),
+    ...(await claudeLoadedSettingsFiles(providerHome, cwd, mode, runCli)).map(file => ({ file, managed: false })),
     ...(await managedSettingsFiles(managedFiles)).map(file => ({ file, managed: true }))
   ];
   let disabledBy: string | undefined;

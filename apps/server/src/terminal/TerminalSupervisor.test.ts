@@ -29,6 +29,7 @@ describe("TerminalSupervisor ownership receipts", () => {
 
   it.each([
     { executionId: "another-execution" },
+    { owner: undefined }, { owner: { workerId: "worker", attemptId: "other", tabId: "tab" } },
     { bootId: "another-boot" },
     { pidNamespace: "pid:[another-namespace]" },
     { started: "0" },
@@ -294,10 +295,10 @@ async function supervisorFixture(durable = false) {
     onExit: (listener: () => void) => { exit = listener; return { dispose() {} }; },
     kill: vi.fn()
   };
-  const execution = { executionId: "test-execution", bootId: "test-boot", pidNamespace: "pid:[test-namespace]", directory };
+  const execution = { owner: { workerId: "worker", attemptId: "attempt", tabId: "tab" }, executionId: "test-execution", bootId: "test-boot", pidNamespace: "pid:[test-namespace]", directory };
   const stat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
   const identity = {
-    executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace,
+    executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner,
     pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]!
   };
   const supervisor = new TerminalSupervisor(native as unknown as IPty, directory, durable ? execution : undefined);

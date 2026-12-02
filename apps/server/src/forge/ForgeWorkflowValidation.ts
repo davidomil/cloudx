@@ -1,9 +1,10 @@
-import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, isForgeTurnCompletion, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH } from "@cloudx/shared";
+import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH, isForgeTurnCompletion } from "@cloudx/shared";
 import type {
   ForgeAutoReview,
   ForgeBatchIssueResult,
   ForgeCiDiagnostic,
   ForgeCiRepair,
+  ForgeExecutionFailure,
   ForgeIssueBatch,
   ForgeIssueCompletionReport,
   ForgePublicationObservation,
@@ -703,6 +704,39 @@ function parsePendingPublication(
   };
 }
 
+function parseExecutionFailure(value: unknown): ForgeExecutionFailure {
+  const input = object(value);
+  if (Object.keys(input).some(key => !["attemptId", "occurredAt", "causes", "truncated", "recovery"].includes(key)) ||
+      typeof input.truncated !== "boolean" || !Array.isArray(input.causes) || !input.causes.length || input.causes.length > MAX_FORGE_EXECUTION_FAILURE_CAUSES ||
+      input.attemptId !== undefined && (typeof input.attemptId !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(input.attemptId)) ||
+      input.recovery !== undefined && input.recovery !== "wait" && input.recovery !== "restore_evidence" && input.recovery !== "host_reboot" && input.recovery !== "repository_settings")
+    throw new Error("Invalid saved execution failure.");
+  const causes: ForgeExecutionFailure["causes"] = input.causes.map((raw, index) => {
+    const cause = object(raw);
+    if (Object.keys(cause).some(key => !["type", "code", "parent", "relation", "frames"].includes(key)) ||
+        !FORGE_EXECUTION_ERROR_TYPES.includes(cause.type as ForgeExecutionFailure["causes"][number]["type"]) ||
+        cause.code !== undefined && !FORGE_EXECUTION_ERROR_CODES.includes(cause.code as NonNullable<ForgeExecutionFailure["causes"][number]["code"]>) ||
+        index === 0 && (cause.parent !== undefined || cause.relation !== undefined) ||
+        index > 0 && (!Number.isSafeInteger(cause.parent) || Number(cause.parent) < 0 || Number(cause.parent) >= index || cause.relation !== "cause" && cause.relation !== "aggregate"))
+      throw new Error("Invalid saved execution failure cause.");
+    if (cause.frames !== undefined) {
+      if (!Array.isArray(cause.frames) || cause.frames.length > MAX_FORGE_EXECUTION_FAILURE_FRAMES)
+        throw new Error("Invalid saved execution failure frames.");
+      for (const rawFrame of cause.frames) {
+        const frame = object(rawFrame);
+        if (Object.keys(frame).some(key => !["path", "line", "column"].includes(key)) ||
+            typeof frame.path !== "string" || frame.path.length > 512 || !/^(apps|packages)\/[a-zA-Z0-9_-]+\/(src|dist)\/[a-zA-Z0-9_./-]+\.[cm]?[jt]sx?$/.test(frame.path) || frame.path.split("/").some(part => !part || part === "." || part === "..") ||
+            !Number.isSafeInteger(frame.line) || Number(frame.line) < 1 || Number(frame.line) > 9_999_999 ||
+            !Number.isSafeInteger(frame.column) || Number(frame.column) < 1 || Number(frame.column) > 9_999_999)
+          throw new Error("Invalid saved execution failure frame.");
+      }
+    }
+    return structuredClone(cause) as unknown as ForgeExecutionFailure["causes"][number];
+  });
+  return { ...(input.attemptId ? { attemptId: String(input.attemptId) } : {}), occurredAt: isoTimestamp(input.occurredAt, "execution failure timestamp"), causes,
+    truncated: input.truncated, ...(input.recovery ? { recovery: input.recovery as ForgeExecutionFailure["recovery"] } : {}) };
+}
+
 export function parseWorkers(value: unknown): ForgeWorker[] {
   if (!Array.isArray(value) || value.length > 10_000)
     throw new Error("Invalid saved Forge worker list.");
@@ -791,6 +825,15 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     ))
       throw new Error("A saved merge attempt requires an issue worker with a published request and commit.");
     const parsed = structuredClone(worker) as unknown as ForgeWorker;
+    if (worker.executionFailures !== undefined) {
+      const failures = object(worker.executionFailures);
+      if (!Object.values(failures).some(value => value !== undefined) || Object.keys(failures).some(key => !["launch", "cleanup"].includes(key)))
+        throw new Error("Invalid saved execution failures.");
+      parsed.executionFailures = {
+        ...(failures.launch !== undefined ? { launch: parseExecutionFailure(failures.launch) } : {}),
+        ...(failures.cleanup !== undefined ? { cleanup: parseExecutionFailure(failures.cleanup) } : {}),
+      };
+    }
     if (worker.humanWait !== undefined) {
       const wait = object(worker.humanWait);
       if (!Number.isSafeInteger(wait.remainingMs) || Number(wait.remainingMs) < 0 ||

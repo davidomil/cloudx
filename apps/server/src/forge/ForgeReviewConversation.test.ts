@@ -197,6 +197,30 @@ it("preserves unresolved process ownership instead of declaring a safe startup f
   expect(binding).toMatchObject({ threadId, creating: false });
 });
 
+it.each(["conversation creation", "writer shutdown"])("preserves the original %s failure alongside a cleanup failure", async phase => {
+  const transport = new ConversationTransport();
+  const original = new Error(`Native ${phase} failed.`);
+  const cleanup = new AppServerOwnershipError("Native descendant cleanup is unconfirmed.");
+  if (phase === "conversation creation") {
+    const respond = transport.respond;
+    transport.respond = method => {
+      if (method === "thread/start") throw original;
+      return respond(method);
+    };
+  } else transport.finish.mockRejectedValue(original);
+  transport.terminate.mockRejectedValue(cleanup);
+
+  const failure = await new ForgeReviewConversation(dataDir, async () => transport).prepare(launch, options()).catch(error => error);
+
+  expect(failure).toBeInstanceOf(AppServerOwnershipError);
+  expect(failure.cause).toBeInstanceOf(AggregateError);
+  expect(failure.cause.errors).toHaveLength(2);
+  expect(failure.cause.errors[0]).toBeInstanceOf(PluginSessionNotStartedError);
+  expect(failure.cause.errors[0].cause).toBe(original);
+  expect(failure.cause.errors[1]).toBe(cleanup);
+  expect(transport.terminate).toHaveBeenCalledOnce();
+});
+
 it("rejects changed shared storage before starting another app-server", async () => {
   await new ForgeReviewConversation(dataDir, async () => new ConversationTransport()).prepare(launch, options());
   binding!.source.ino = "0";

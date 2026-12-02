@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { forgeErrorFields } from "./ForgeLog.js";
+import { MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
+import { fileURLToPath } from "node:url";
+import { forgeErrorFields, forgeExecutionFailure, forgeExecutionRecoveryMessage } from "./ForgeLog.js";
+import { ForgeExecutionOwnershipError } from "./ForgeExecution.js";
 import { ForgeRequestFailures } from "./providers/ForgeRequestFailures.js";
 import { ForgeMutationUncertainError, ForgeMergeNotStartedError, ForgeProviderError, ForgeProviderUnavailableError } from "./providers/ForgeProvider.js";
 
@@ -30,5 +33,61 @@ describe("Forge log error fields", () => {
       .toEqual({ failure: "provider_rejected", statusCode: 403 });
     for (const error of [new Error("private-error"), { name: "private-name", code: "private-code" }, "private-token", null])
       expect(forgeErrorFields(error)).toEqual({ failure: "unknown" });
+  });
+});
+
+describe("Forge execution failure diagnostics", () => {
+  it("keeps safe cause relationships and source locations while excluding private exception values", () => {
+    const cause = Object.assign(new TypeError("private-cause"), { code: "ENOENT", path: "/private/home/token" });
+    const error = new AggregateError([new RangeError("private-child")], "private-message", { cause });
+    error.stack = `Error: private-token\n    at private-function (/private/home/token:1:2)\n    at private-function (${fileURLToPath(import.meta.url)}:12:3)`;
+    const diagnostic = forgeExecutionFailure(error, "attempt");
+    expect(diagnostic).toMatchObject({ attemptId: "attempt", truncated: false, causes: [
+      { type: "AggregateError", frames: [{ path: "apps/server/src/forge/ForgeLog.test.ts", line: 12, column: 3 }] },
+      { type: "TypeError", code: "ENOENT", parent: 0, relation: "cause" },
+      { type: "RangeError", parent: 0, relation: "aggregate" },
+    ] });
+    expect(JSON.stringify(diagnostic)).not.toContain("private");
+    expect(JSON.stringify(diagnostic)).not.toContain(fileURLToPath(new URL("../../../../", import.meta.url)));
+  });
+
+  it("bounds aggregate trees, source frames and cyclic causes", () => {
+    const error = new AggregateError(Array.from({ length: 100 }, () => new Error("private")));
+    error.stack = `Error: private\n${Array.from({ length: 100 }, () => `    at private (${fileURLToPath(import.meta.url)}:12:3)`).join("\n")}`;
+    Object.assign(error, { cause: error });
+    const diagnostic = forgeExecutionFailure(error);
+    expect(diagnostic.causes).toHaveLength(MAX_FORGE_EXECUTION_FAILURE_CAUSES);
+    expect(diagnostic.causes[0].frames).toHaveLength(MAX_FORGE_EXECUTION_FAILURE_FRAMES);
+    expect(diagnostic.truncated).toBe(true);
+    const cycle = new Error("private");
+    Object.assign(cycle, { cause: cycle });
+    expect(forgeExecutionFailure(cycle)).toMatchObject({ causes: [{ type: "Error" }], truncated: true });
+  });
+
+  it("does not read arbitrary getters or retain unapproved error names and codes", () => {
+    const getter = () => { throw new Error("private getter executed"); };
+    const error = Object.defineProperties({}, { code: { get: getter }, cause: { get: getter }, stack: { get: getter } });
+    expect(forgeExecutionFailure(error).causes).toEqual([{ type: "unknown" }]);
+    class PrivateError extends Error {}
+    const diagnostic = forgeExecutionFailure(Object.assign(new PrivateError("private-token"), { code: "PRIVATE_TOKEN" }));
+    expect(diagnostic.causes[0]).toMatchObject({ type: "unknown" });
+    expect(diagnostic.causes[0]).not.toHaveProperty("code");
+    expect(JSON.stringify(diagnostic)).not.toContain("private");
+    expect(forgeExecutionFailure(new Proxy({}, { getOwnPropertyDescriptor: getter })).truncated).toBe(true);
+  });
+
+  it("keeps the trusted repository-settings action without copying exception text", () => {
+    const failure = forgeExecutionFailure(new ForgeExecutionOwnershipError("private contents", "repository_settings"));
+    expect(failure.recovery).toBe("repository_settings");
+    expect(forgeExecutionRecoveryMessage(failure)).toContain("must match the current Forge settings");
+    expect(forgeExecutionRecoveryMessage(failure)).toContain("Resume");
+    expect(JSON.stringify(failure)).not.toContain("private contents");
+  });
+
+  it.each(["wait", "restore_evidence", "host_reboot"] as const)("explains the effective %s recovery action and service restart limit", recovery => {
+    const message = forgeExecutionRecoveryMessage({ occurredAt: new Date().toISOString(), causes: [{ type: "Error" }], truncated: false, recovery });
+    expect(message).toContain("Resume");
+    expect(message).toContain("Restarting only CloudX");
+    if (recovery === "host_reboot") expect(message).toContain("Reboot the host");
   });
 });

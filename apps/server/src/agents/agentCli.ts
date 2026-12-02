@@ -1,4 +1,9 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { PluginSessionOwnershipError, type CreatePluginSessionInput, type TerminalExecutionBinding } from "@cloudx/plugin-api";
+
+import { TerminalSupervisor } from "../terminal/TerminalSupervisor.js";
 
 import type { AgentProviderId, AgentProviderStatus } from "@cloudx/shared";
 import { agentProviderLabel } from "@cloudx/shared";
@@ -22,6 +27,82 @@ export interface AgentCliOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   maxOutputBytes?: number;
+}
+
+export type AgentCliRunner = (command: string, args: string[], options?: AgentCliOptions) => Promise<AgentCliResult>;
+
+/** Forge preparation commands receive their own durable process-tree owner. */
+export function preparationAgentCli(input: Pick<CreatePluginSessionInput, "prepareExecution" | "tab">): AgentCliRunner {
+  const prepare = input.prepareExecution;
+  return prepare ? async (command, args, options = {}) => {
+    options.signal?.throwIfAborted();
+    const helper = fileURLToPath(new URL("../../helpers/terminal-supervisor.py", import.meta.url));
+    await fs.access(helper);
+    const execution = await prepare(input.tab.id);
+    return runSupervisedAgentCli(command, args, options, helper, execution);
+  } : runAgentCli;
+}
+
+async function runSupervisedAgentCli(command: string, args: string[], options: AgentCliOptions, helper: string, execution: TerminalExecutionBinding): Promise<AgentCliResult> {
+  let supervisor: TerminalSupervisor | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let failure: Error | undefined;
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  const bytes = { stdout: 0, stderr: 0 };
+  const maxOutput = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
+  let interrupt!: (error: Error) => void;
+  const interrupted = new Promise<never>((_resolve, reject) => { interrupt = reject; });
+  const stop = (error: Error) => { failure ??= error; supervisor?.kill(); interrupt(error); };
+  const abort = () => stop(new Error("The provider command was cancelled."));
+  try {
+    const child = spawn("python3", ["-I", "-S", helper, execution.directory, String(process.pid), JSON.stringify(execution), command, ...args], {
+      cwd: options.cwd, env: buildToolEnv(options.env ?? process.env), stdio: ["pipe", "pipe", "pipe"]
+    });
+    child.on("error", error => { failure ??= error; });
+    if (!child.pid) {
+      await new Promise<void>(resolve => child.once("close", () => resolve()));
+      throw failure ?? new Error("Provider command supervision requires Python 3.9 or newer on PATH.");
+    }
+    supervisor = new TerminalSupervisor({
+      pid: child.pid, kill: signal => { child.kill(signal as NodeJS.Signals); },
+      onExit: listener => {
+        const exit = (code: number | null) => listener({ exitCode: code ?? 125 });
+        child.once("close", exit);
+        return { dispose: () => child.off("close", exit) };
+      }
+    }, execution.directory, execution);
+    const collect = (stream: "stdout" | "stderr", chunks: Buffer[]) => (chunk: Buffer) => {
+      if (bytes[stream] + chunk.length > maxOutput) {
+        if (stream === "stdout") stop(new Error(`Provider command produced more than ${maxOutput} bytes of output.`));
+        return;
+      }
+      bytes[stream] += chunk.length;
+      chunks.push(chunk);
+    };
+    child.stdout.on("data", collect("stdout", stdout));
+    child.stderr.on("data", collect("stderr", stderr));
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(options.stdin ?? "");
+    options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) abort();
+    timer = setTimeout(() => stop(new Error(`Provider command did not finish within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} seconds.`)), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    await Promise.race([supervisor.ready(), interrupted]);
+    const result = await Promise.race([supervisor.completion, interrupted]);
+    if (result.error) throw new PluginSessionOwnershipError("Provider preparation did not confirm descendant termination. Local resources were preserved.", { cause: result.error });
+    if (failure) throw failure;
+    return { code: result.event.signal ? null : result.event.exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
+  } catch (error) {
+    if (supervisor) {
+      try { await supervisor.terminate(); } catch (cleanupError) {
+        throw new PluginSessionOwnershipError("Provider preparation failed and process ownership is unresolved. Local resources were preserved.", { cause: new AggregateError([error, cleanupError]) });
+      }
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", abort);
+  }
 }
 
 export function agentCommand(providerId: AgentProviderId, env: NodeJS.ProcessEnv = process.env): string {
@@ -80,15 +161,16 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
   });
 }
 
-export async function readAgentProviderStatus(providerId: AgentProviderId, env: NodeJS.ProcessEnv = process.env): Promise<AgentProviderStatus> {
+export async function readAgentProviderStatus(providerId: AgentProviderId, env: NodeJS.ProcessEnv = process.env, run: AgentCliRunner = runAgentCli): Promise<AgentProviderStatus> {
   const command = agentCommand(providerId, env);
   const status: AgentProviderStatus = { providerId, label: agentProviderLabel(providerId), installed: false, command };
   try {
-    const result = await runAgentCli(command, ["--version"], { env, timeoutMs: 5_000 });
+    const result = await run(command, ["--version"], { env, timeoutMs: 5_000 });
     if (result.code !== 0) return status;
     const version = result.stdout.trim().split(/\r?\n/u)[0]?.slice(0, 120);
     return { ...status, installed: true, ...(version ? { version } : {}) };
-  } catch {
+  } catch (error) {
+    if (run !== runAgentCli || error instanceof PluginSessionOwnershipError) throw error;
     return status;
   }
 }
