@@ -702,6 +702,20 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     {!archivedDraft && worker.activity ? <p role="status" className="forge-notice">{activityText(worker.activity)}</p> : null}
     {!archivedDraft && !worker.activity && busy ? <p role="status" className="forge-muted">Worker action pending. Waiting for Forge to report its phase.</p> : null}
     {!archivedDraft && worker.error && worker.status !== "awaiting_publication" ? <p role="alert" className="forge-notice">{worker.error}</p> : null}
+    {!archivedDraft ? (["launch", "cleanup"] as const).map(phase => {
+      const failure = worker.executionFailures?.[phase];
+      const label = phase === "launch" ? "Launch failure" : "Cleanup failure";
+      return failure ? <details key={phase} aria-label={label}>
+        <summary>{label}</summary>
+        <p><time dateTime={failure.occurredAt}>{new Date(failure.occurredAt).toLocaleString()}</time>{failure.attemptId ? <> · Attempt <code>{failure.attemptId}</code></> : null}</p>
+        <ol>{failure.causes.map((cause, index) => <li key={index}>
+          <code>{cause.type}{cause.code ? ` · ${cause.code}` : ""}</code>
+          {cause.parent !== undefined ? cause.relation === "cleanup" ? " · Later cleanup failure" : ` · ${cause.relation === "aggregate" ? "Aggregate member" : "Cause"} of exception ${cause.parent + 1}` : null}
+          {cause.frames?.length ? <ul>{cause.frames.map((frame, frameIndex) => <li key={frameIndex}><code>{frame.path}:{frame.line}:{frame.column}</code></li>)}</ul> : null}
+        </li>)}</ol>
+        {failure.truncated ? <p>The cause record was truncated.</p> : null}
+      </details> : null;
+    }) : null}
     {!archivedDraft && worker.completion?.continuationRequired ? <p role="status" className="forge-notice">{worker.completion.continuationRequired} Use Continue with message to finish the implementation and submit a new handoff.</p> : null}
     {!archivedDraft ? <SavedContinuations worker={worker} disabled={busy || controlling} onCancel={continuationId => void runAction(() => request("forge.worker.cancelContinuation", { id: worker.id, continuationId }))} /> : null}
     {!archivedDraft && retainedFiles ? <section aria-label="Retained working files">

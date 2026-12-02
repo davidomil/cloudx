@@ -3,6 +3,8 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { PluginSessionOwnershipError } from "@cloudx/plugin-api";
+import type { AgentCliRunner } from "../agentCli.js";
 
 import { CLAUDE_SKILL_NAME_PATTERN, isRecord, type ClaudeSkillOrigin, type ClaudeLaunchMode } from "@cloudx/shared";
 
@@ -40,6 +42,7 @@ export interface ClaudeSkillPolicyInput {
   // Directory names of the skills CloudX itself provides. They stay on.
   cloudxSkillNames: readonly string[];
   launchMode?: ClaudeLaunchMode;
+  runCli?: AgentCliRunner;
 }
 
 // The selected additions are snapshots. Native-project discovery stays native;
@@ -47,7 +50,7 @@ export interface ClaudeSkillPolicyInput {
 export async function claudeSkillPolicy(input: ClaudeSkillPolicyInput): Promise<ClaudeSkillPolicy> {
   const allowed = new Set(input.allowedSkills);
   const user = await discoverClaudeUserSkills(input.providerHome);
-  const project = input.cwd && input.launchMode !== "cloudx-managed" ? await discoverProjectSkills(input.cwd) : { names: [], settingsDirectories: [] };
+  const project = input.cwd && input.launchMode !== "cloudx-managed" ? await discoverProjectSkills(input.cwd, input.runCli) : { names: [], settingsDirectories: [] };
   assertSelectedSkillSources(input, user, project.names);
   const selected = user.filter(skill => allowed.has(skill.name));
   const hidden = [...BUILT_IN_PLUGIN_SKILLS, ...(input.launchMode === "cloudx-managed" ? ["design"] : [])]
@@ -98,12 +101,12 @@ export async function discoverClaudeUserSkills(providerHome: string): Promise<Cl
 // checkout's skills (Claude Code 2.1.277 and later); those directories are read
 // from the filesystem, so ignored and symlinked skills count. Nested ones load
 // once Claude works in their directory; Git lists those, ignored ones included.
-async function discoverProjectSkills(cwd: string): Promise<{ names: string[]; settingsDirectories: string[] }> {
+async function discoverProjectSkills(cwd: string, runCli?: AgentCliRunner): Promise<{ names: string[]; settingsDirectories: string[] }> {
   const start = path.resolve(cwd);
-  const root = (await git(start, ["rev-parse", "--show-toplevel"]))?.trim();
+  const root = (await git(start, ["rev-parse", "--show-toplevel"], runCli))?.trim();
   const startup = root ? directoriesUpTo(start, root) : [start];
   if (root) {
-    const common = await git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    const common = await git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], runCli);
     const main = common ? path.dirname(common.trim()) : root;
     if (main !== root && !fs.existsSync(path.join(root, ".claude", "skills"))) startup.push(main);
   }
@@ -115,8 +118,8 @@ async function discoverProjectSkills(cwd: string): Promise<{ names: string[]; se
   if (root) {
     const patterns = ["--", ":(glob)**/.claude/skills/*", ":(glob)**/.claude/skills/*/SKILL.md", ":(glob)**/.claude/commands/**/*.md"];
     const listed = [
-      await git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", ...patterns]),
-      await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", ...patterns])
+      await git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", ...patterns], runCli),
+      await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", ...patterns], runCli)
     ].join("\0");
     for (const file of new Set(listed.split("\0").filter(Boolean))) names.push(...await projectSkillName(root, file));
   }
@@ -136,13 +139,18 @@ async function projectSkillName(root: string, file: string): Promise<string[]> {
   return name && CLAUDE_SKILL_NAME_PATTERN.test(name) ? [name] : [];
 }
 
-async function git(cwd: string, args: string[]): Promise<string | undefined> {
+async function git(cwd: string, args: string[], runCli?: AgentCliRunner): Promise<string | undefined> {
   try {
+    if (runCli) {
+      const result = await runCli("git", args, { cwd, timeoutMs: GIT_TIMEOUT_MS, maxOutputBytes: GIT_MAX_OUTPUT_BYTES, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
+      return result.code === 0 ? result.stdout : undefined;
+    }
     const { stdout } = await run("git", args, {
       cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_OUTPUT_BYTES, encoding: "utf8", env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }
     });
     return stdout;
-  } catch {
+  } catch (error) {
+    if (runCli || error instanceof PluginSessionOwnershipError) throw error;
     return undefined;
   }
 }

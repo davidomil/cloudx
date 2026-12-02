@@ -3,6 +3,7 @@ import path from "node:path";
 import { CLAUDE_NATIVE_REVIEW as nativeReview } from "@cloudx/shared";
 
 import { isRecord, type ClaudeLaunchMode } from "@cloudx/shared";
+import type { AgentCliRunner } from "../agentCli.js";
 import { defaultManagedFiles, managedSettingsFiles, readPolicy } from "./ClaudeHookPolicy.js";
 import { claudeLoadedSettingsFiles, worktreeLocalSettings } from "./ClaudeSettingsSources.js";
 
@@ -18,12 +19,12 @@ export const CLAUDE_MANAGED_SOURCE_ENV_KEYS = [
 ] as const;
 const INJECTED_SOURCES = /^(?:CLAUDE_CODE_(?:PLUGIN(?:_|$)|HOST_SKILL_CATALOG$|DESKTOP_SKILLS_PLUGIN_DIR$|MCP_SERVE_ENABLED_PLUGINS$|USE_COWORK_PLUGINS$|RESTRICT_PERSONAL_CONFIG$|PROJECT_DIR_NAME$)|CLAUDE_AI_PLUGINS_SCOPE$)/u;
 
-export async function assertClaudeCatalogOwnership(providerHome: string, names: string[], managedFiles = defaultManagedFiles(), launch: { cwd?: string; mode: ClaudeLaunchMode } = { mode: "native-project" }): Promise<void> {
+export async function assertClaudeCatalogOwnership(providerHome: string, names: string[], managedFiles = defaultManagedFiles(), launch: { cwd?: string; mode: ClaudeLaunchMode; runCli?: AgentCliRunner } = { mode: "native-project" }): Promise<void> {
   const assertAvailable = (settings: Record<string, unknown>, file: string) => {
     if (isRecord(settings.skillOverrides)) for (const name of names) if (settings.skillOverrides[name] === "off")
       throw new Error(`Claude skillOverrides in ${file} disables required CloudX skill ${name}. Ask the policy owner to permit the CloudX catalog before launching; CloudX has not changed policy.`);
   };
-  for (const file of await claudeLoadedSettingsFiles(providerHome, launch.cwd, launch.mode)) assertAvailable(await readPolicy(file), file);
+  for (const file of await claudeLoadedSettingsFiles(providerHome, launch.cwd, launch.mode, launch.runCli)) assertAvailable(await readPolicy(file), file);
   for (const file of await managedSettingsFiles(managedFiles)) {
     const policy = await readPolicy(file);
     assertAvailable(policy, file);
@@ -39,7 +40,7 @@ export async function assertClaudeCatalogOwnership(providerHome: string, names: 
 }
 
 export async function assertClaudeManagedCompatibility(input: {
-  providerHome: string; cwd?: string; nativeVersion?: string; env?: NodeJS.ProcessEnv; skillNames: string[]; userSettings?: Record<string, unknown>;
+  providerHome: string; cwd?: string; runCli?: AgentCliRunner; nativeVersion?: string; env?: NodeJS.ProcessEnv; skillNames: string[]; userSettings?: Record<string, unknown>;
 }, managedFiles = defaultManagedFiles()): Promise<void> {
   if (!CLAUDE_MANAGED_VERSIONS.includes(input.nativeVersion?.replace(/ \(Claude Code\)$/u, "") ?? ""))
     throw new Error(`CloudX-managed Claude launches are verified only with Claude Code ${CLAUDE_MANAGED_VERSIONS.join(", ")}. Install a reviewed version or choose Native project; no session has started.`);
@@ -77,7 +78,7 @@ export async function assertClaudeManagedCompatibility(input: {
   if (input.cwd) for (let directory = path.resolve(input.cwd); ; directory = path.dirname(directory)) {
     localFiles.add(path.join(directory, ".claude", "settings.local.json"));
     localFiles.add(path.join(directory, "CLAUDE.local.md"));
-    const canonicalLocal = await worktreeLocalSettings(directory);
+    const canonicalLocal = await worktreeLocalSettings(directory, input.runCli);
     if (canonicalLocal) localFiles.add(canonicalLocal);
     if (path.dirname(directory) === directory) break;
   }

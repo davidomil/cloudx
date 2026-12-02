@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { PluginSessionNotStartedError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionPreconditionError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
 
 import {
   AGENT_TERMINAL_PLUGIN_ID,
@@ -53,7 +53,7 @@ import type { WorkspaceLayoutStore } from "../workspace/WorkspaceLayoutStore.js"
 import { forgeLog, type ForgeLogger } from "./ForgeLog.js";
 import { validateRepository } from "./providers/ForgeCredentials.js";
 import { ForgeReviewConversation, forgeConversationContext, isReviewConversationBinding, retireReviewSessionView, type ReviewConversationBinding } from "./ForgeReviewConversation.js";
-import { ForgeExecutionRecovery, executionEnvironment, isUuid, type ForgeExecution } from "./ForgeExecution.js";
+import { ForgeExecutionOwnershipError, ForgeExecutionRecovery, ForgeDiagnosticPersistenceError, executionEnvironment, isUuid, type ForgeExecution } from "./ForgeExecution.js";
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
 import { cleanupIgnoredForgePath } from "./ForgeGeneratedCleanup.js";
 import { isGeneratedForgeLink, isGeneratedForgePath } from "./ForgeGeneratedArtifacts.js";
@@ -101,7 +101,7 @@ export interface ForgeRuntimeDependencies {
     | "executePluginAction"
     | "discardPreparedTab"
     | "getActiveTabId"
-  > & Partial<Pick<SessionStore, "withCodexConversationRetirement" | "referencedCodexConversations">>;
+  > & Partial<Pick<SessionStore, "withCodexConversationRetirement" | "referencedCodexConversations" | "reconcileFailedPreparation">>;
   workspaceCommands: Pick<WorkspaceCommandService, "createTab">;
   workspace: Pick<WorkspaceLayoutStore, "state">;
   rulesSkills: Pick<RulesSkillsCatalogService, "list">;
@@ -195,6 +195,7 @@ interface OwnedWorkspace extends ForgeWorkspace {
   baseCommit: string;
   prepared: boolean;
   launchPending: boolean;
+  launchPreparation?: { attemptId: string; tabId?: string };
   launchBootId?: string;
   baseUpdate?: OwnedBaseUpdate;
   issueRebase?: OwnedIssueRebase;
@@ -222,6 +223,7 @@ interface OwnedTab {
   closed: boolean;
   quiescent: boolean;
   execution?: ForgeExecution;
+  preparationExecutions?: ForgeExecution[];
   observedBootId?: string;
   hardwareOwner?: AgentOwner;
 }
@@ -737,6 +739,7 @@ export class ForgeRuntime {
       claudeLaunchMode?: ClaudeLaunchMode;
       preserveConversation?: true;
       cooperationContinuationOf?: string;
+      recordFailure?: (error: unknown) => Promise<void>;
       prompt: string;
       windowId: string;
       paneId: string;
@@ -780,14 +783,12 @@ export class ForgeRuntime {
     this.dependencies.pathPolicy.resolve(owned.worktreePath);
     const catalog = await this.dependencies.rulesSkills.list();
     if (!catalog.templates.some((template) => template.id === input.templateId))
-      throw new Error(
-        `Unknown worker personality template: ${input.templateId}`,
-      );
+      throw new PluginSessionPreconditionError("personality_template_missing");
     const authorizeProjectTrust = this.dependencies.isRepositoryTrusted?.(owned.expectedRepository)
       ? () => this.authorizeProjectTrust(owned)
       : undefined;
     if (!authorizeProjectTrust)
-      throw new Error("The worker repository must match the current Forge settings before starting or resuming a worker.");
+      throw new ForgeExecutionOwnershipError("The worker repository must match the current Forge settings before starting or resuming a worker.", "repository_settings");
     const receipt = this.turnReceipt(input.id, input.attemptId);
     if (await receipt.read<unknown>() !== undefined)
       throw new Error("This worker attempt already has native turn evidence. Resume its completion instead of starting another turn.");
@@ -795,19 +796,90 @@ export class ForgeRuntime {
       create: true, label: "Forge native turn directory",
     });
     owned.launchPending = true;
+    owned.launchPreparation = { attemptId: input.attemptId };
     owned.launchBootId = (await executionEnvironment()).bootId;
     await this.manifest(owned.id).write(owned);
     let preparingTabId: string | undefined;
+    let acceptingExecutions = true;
+    const claimTab = async (tabId: string) => {
+      signal?.throwIfAborted();
+      if (!acceptingExecutions || !owned.launchPending || owned.launchPreparation?.attemptId !== input.attemptId)
+        throw new Error("The worker launch no longer accepts process dispatch.");
+      if (preparingTabId && preparingTabId !== tabId) throw new Error("Worker launch cannot claim another tab.");
+      preparingTabId = tabId;
+      const tab = this.dependencies.sessions.getTab(tabId);
+      if (tab.id !== tabId || tab.cwd !== owned.worktreePath || tab.ownerPluginId !== "forge" || tab.pluginMetadata?.["forge-workers"]?.workerId !== owned.id)
+        throw new Error("Worker execution tab does not match its checkout ownership.");
+      const ownership = this.ownedTabs.get(tabId) ?? await this.tabManifest(tabId).read<OwnedTab>() ?? {
+        tabId, workerId: owned.id, attemptId: input.attemptId, closed: false, quiescent: false, preparationExecutions: [],
+      };
+      if (ownership.closed || ownership.quiescent || ownership.workerId !== owned.id || ownership.attemptId !== input.attemptId)
+        throw new Error("The worker tab belongs to a different or retired execution owner.");
+      this.ownedTabs.set(tabId, ownership);
+      await this.captureTab(tab, ownership);
+      owned.launchPreparation.tabId = tabId;
+      await this.manifest(owned.id).write(owned);
+      return { tab, ownership };
+    };
+    let registration = Promise.resolve();
+    const prepareExecution = (tabId: string, terminal = false): Promise<ForgeExecution> => {
+      if (!acceptingExecutions) return Promise.reject(new Error("The worker launch no longer accepts process dispatch."));
+      const pending = registration.then(async () => {
+        const { tab, ownership } = await claimTab(tabId);
+        if (ownership.execution) throw new Error("This worker tab already owns a terminal execution. Resume through Forge to start a new attempt.");
+        if (terminal && input.cooperationContinuationOf) {
+          const source = await this.tabManifest(input.cooperationContinuationOf).read<OwnedTab>();
+          if (!source || source.workerId !== owned.id || !source.quiescent || !this.dependencies.cooperation)
+            throw new PluginSessionNotStartedError(new Error("The cooperation continuation does not match this worker's confirmed prior execution."));
+          await this.dependencies.cooperation.transfer(input.cooperationContinuationOf, tabId);
+        }
+        const execution = await this.executions.prepare({ workerId: owned.id, attemptId: input.attemptId, tabId });
+        if (terminal) ownership.execution = execution;
+        else ownership.preparationExecutions!.push(execution);
+        try {
+          await this.captureTab(tab, ownership);
+          signal?.throwIfAborted();
+          if (!acceptingExecutions) throw new Error("The worker launch ended before process dispatch.");
+          return execution;
+        } catch (error) {
+          // The binding has not left this callback. No consumer can dispatch it.
+          const cancelled = { ...execution, notDispatched: true as const };
+          if (terminal) ownership.execution = cancelled;
+          else ownership.preparationExecutions = ownership.preparationExecutions!.map(value => value.executionId === execution.executionId ? cancelled : value);
+          try { await this.tabManifest(tabId).write(ownership); } catch (cleanupError) {
+            throw new AggregateError([error, cleanupError], "Process dispatch was prevented, but its durable cancellation could not be recorded.");
+          }
+          throw error;
+        }
+      });
+      registration = pending.then(() => undefined, () => undefined);
+      return pending;
+    };
+    const recordExecutionNotDispatched = (tabId: string, executionId: string): Promise<void> => {
+      if (!acceptingExecutions) return Promise.reject(new Error("The worker launch no longer accepts process dispatch evidence."));
+      const pending = registration.then(async () => {
+        const ownership = await this.tabManifest(tabId).read<OwnedTab>();
+        if (!acceptingExecutions || !owned.launchPending || owned.launchPreparation?.attemptId !== input.attemptId ||
+          preparingTabId !== tabId || !ownership || ownership.tabId !== tabId || ownership.workerId !== owned.id ||
+          ownership.attemptId !== input.attemptId || ownership.closed || ownership.quiescent)
+          throw new Error("No-dispatch evidence does not match the current Forge execution owner.");
+        const execution = [...(ownership.preparationExecutions ?? []), ...(ownership.execution ? [ownership.execution] : [])]
+          .find(value => value.executionId === executionId);
+        if (!execution?.owner || execution.owner.workerId !== owned.id || execution.owner.attemptId !== input.attemptId || execution.owner.tabId !== tabId)
+          throw new Error("No-dispatch evidence does not match the exact registered execution.");
+        const cancelled = await this.executions.confirmNotDispatched(execution);
+        if (ownership.execution?.executionId === executionId) ownership.execution = cancelled;
+        else ownership.preparationExecutions = ownership.preparationExecutions!.map(value => value.executionId === executionId ? cancelled : value);
+        await this.tabManifest(tabId).write(ownership);
+        this.ownedTabs.set(tabId, ownership);
+      });
+      registration = pending.then(() => undefined, () => undefined);
+      return pending;
+    };
     const claimConversationTab = async (launch: PreparedAgentLaunch) => {
-      preparingTabId = launch.tabId;
       try {
         if (launch.cwd !== owned.worktreePath) throw new Error("Worker conversation checkout ownership does not match.");
-        const tab = this.dependencies.sessions.getTab(launch.tabId);
-        if (tab.id !== launch.tabId || tab.cwd !== owned.worktreePath || tab.ownerPluginId !== "forge" || tab.pluginMetadata?.["forge-workers"]?.workerId !== owned.id)
-          throw new Error("Worker conversation tab ownership does not match.");
-        const ownership: OwnedTab = { tabId: tab.id, workerId: owned.id, attemptId: input.attemptId, closed: false, quiescent: false };
-        this.ownedTabs.set(tab.id, ownership);
-        await this.captureTab(tab, ownership);
+        await claimTab(launch.tabId);
         await this.authorizeProjectTrust(owned);
       } catch (error) { throw new PluginSessionNotStartedError(error); }
     };
@@ -825,7 +897,7 @@ export class ForgeRuntime {
     };
     const prepareAgentSession = conversationKey && providerId === "claude" ? prepareClaudeSession : conversationKey ? async (launch: PreparedAgentLaunch) => {
       await claimConversationTab(launch);
-      return this.reviewConversations.prepare(launch, {
+      return this.reviewConversations.prepare({ ...launch, prepareExecution: () => prepareExecution(launch.tabId), recordExecutionNotDispatched: executionId => recordExecutionNotDispatched(launch.tabId, executionId) }, {
         purpose: conversationKey === "batchConversation" ? "batch" : "review",
         binding: owned[conversationKey],
         model: input.model,
@@ -837,6 +909,10 @@ export class ForgeRuntime {
         },
       }, signal);
     } : undefined;
+    const recordFailureBeforeCleanup = async (error: unknown): Promise<void> => {
+      try { await input.recordFailure?.(error); }
+      catch (diagnosticError) { throw new ForgeDiagnosticPersistenceError(error, diagnosticError); }
+    };
     const { tab } = await this.dependencies.workspaceCommands.createTab({
       pluginId: AGENT_TERMINAL_PLUGIN_ID,
       cwd: owned.worktreePath,
@@ -856,35 +932,22 @@ export class ForgeRuntime {
       },
     }, {
       ownerPluginId: "forge",
+      prepareLaunch: async tabId => { await claimTab(tabId); },
+      prepareExecution: tabId => prepareExecution(tabId),
+      recordExecutionNotDispatched,
       authorizeProjectTrust,
       agentTurn: { workerId: input.id, attemptId: input.attemptId, receiptPath: receipt.filePath },
-      prepareTerminalExecution: async tabId => {
-        preparingTabId = tabId;
-        const tab = this.dependencies.sessions.getTab(tabId);
-        if (tab.cwd !== owned.worktreePath || tab.ownerPluginId !== "forge" || tab.pluginMetadata?.["forge-workers"]?.workerId !== owned.id)
-          throw new Error("Worker execution tab does not match its checkout ownership.");
-        const ownership = this.ownedTabs.get(tabId) ?? { tabId, workerId: owned.id, attemptId: input.attemptId, closed: false, quiescent: false };
-        if (ownership.execution) throw new Error("This worker tab already owns an execution. Resume through Forge to start a new attempt.");
-        ownership.execution = await this.executions.prepare();
-        this.ownedTabs.set(tabId, ownership);
-        await this.captureTab(tab, ownership);
-        if (input.cooperationContinuationOf) {
-          const source = await this.tabManifest(input.cooperationContinuationOf).read<OwnedTab>();
-          if (!source || source.workerId !== owned.id || !source.quiescent || !this.dependencies.cooperation)
-            throw new PluginSessionNotStartedError(new Error("The cooperation continuation does not match this worker's confirmed prior execution."));
-          await this.dependencies.cooperation.transfer(input.cooperationContinuationOf, tabId);
-        }
-        return ownership.execution;
-      },
+      prepareTerminalExecution: tabId => prepareExecution(tabId, true),
       ...(prepareAgentSession ? { prepareAgentSession } : {}),
-    }).catch(async error => {
-      if (error instanceof PluginSessionNotStartedError) {
-        if (preparingTabId && this.ownedTabs.has(preparingTabId)) {
-          await this.recordQuiescence(preparingTabId);
-          await this.close(preparingTabId);
-        }
+    }).finally(async () => { acceptingExecutions = false; await registration; }).catch(async error => {
+      await recordFailureBeforeCleanup(error);
+      try {
+        if (preparingTabId && this.ownedTabs.has(preparingTabId)) await this.closeOwnedTab(preparingTabId);
         owned.launchPending = false;
+        owned.launchPreparation = undefined;
         await this.manifest(owned.id).write(owned);
+      } catch (cleanupError) {
+        throw new PluginSessionLaunchCleanupError(error, cleanupError, "Worker launch failed and preparation cleanup is incomplete.");
       }
       throw error;
     });
@@ -901,19 +964,22 @@ export class ForgeRuntime {
       if (conversationKey && (preparingTabId !== tab.id || !(providerId === "claude" ? owned.claudeConversation?.sessionId : owned[conversationKey]?.threadId)))
         throw new Error("The worker launch did not bind its exact agent conversation.");
       owned.launchPending = false;
+      owned.launchPreparation = undefined;
       await this.manifest(owned.id).write(owned);
       signal?.throwIfAborted();
       return tab.id;
     } catch (error) {
+      await recordFailureBeforeCleanup(error);
       try {
-        await this.close(tab.id);
+        await this.closeOwnedTab(tab.id);
       } catch (cleanupError) {
-        throw new AggregateError(
-          [error, cleanupError],
+        throw new PluginSessionLaunchCleanupError(
+          error, cleanupError,
           "Worker launch failed and tab cleanup is incomplete.",
         );
       }
       owned.launchPending = false;
+      owned.launchPreparation = undefined;
       await this.manifest(owned.id).write(owned);
       throw error;
     }
@@ -921,10 +987,16 @@ export class ForgeRuntime {
   }
 
   async pause(tabId: string): Promise<void> {
-    await this.requireWorkerTab(tabId);
-    await this.dependencies.sessions.executePluginAction(tabId, "stop", {});
-    await this.recordQuiescence(tabId);
-    await this.captureHistory(tabId);
+    const owned = await this.tabManifest(tabId).read<OwnedTab>() ?? this.ownedTabs.get(tabId);
+    if (!owned) throw new Error("The tab is not an owned Forge worker.");
+    return this.serialize(owned.workerId, "pause", undefined, async () => {
+      await this.requireWorkerTab(tabId);
+      await this.dependencies.sessions.executePluginAction(tabId, "stop", {});
+      const current = await this.tabManifest(tabId).read<OwnedTab>();
+      if (current) await this.assertExecutionsEnded(current);
+      await this.recordQuiescence(tabId);
+      await this.captureHistory(tabId);
+    });
   }
 
   async humanRequestHead(workspace: ForgeWorkspace): Promise<string> {
@@ -960,7 +1032,13 @@ export class ForgeRuntime {
   }
 
   async finish(tabId: string, expected: ForgeTurnCompletion): Promise<void> {
-    const owned = this.ownedTabs.get(tabId) ?? await this.tabManifest(tabId).read<OwnedTab>();
+    const owned = await this.tabManifest(tabId).read<OwnedTab>() ?? this.ownedTabs.get(tabId);
+    if (!owned) throw new Error("The worker tab has no owned native turn attempt.");
+    return this.serialize(owned.workerId, "finish", undefined, () => this.finishOwnedTab(tabId, expected));
+  }
+
+  private async finishOwnedTab(tabId: string, expected: ForgeTurnCompletion): Promise<void> {
+    const owned = await this.tabManifest(tabId).read<OwnedTab>() ?? this.ownedTabs.get(tabId);
     if (!owned || owned.tabId !== tabId || !owned.attemptId || owned.closed)
       throw new Error("The worker tab has no owned native turn attempt.");
     if (!isForgeTurnCompletion(expected) || expected.status !== "completed" ||
@@ -979,37 +1057,57 @@ export class ForgeRuntime {
       } else if (!owned.execution) {
         throw new Error("Worker process ownership is unresolved after its terminal disappeared. Native turn completion does not prove its descendants ended.");
       }
-      if (owned.execution) await this.executions.assertEnded(owned.execution);
+      await this.assertExecutionsEnded(owned);
       await this.recordQuiescence(tabId);
     }
     if (hasTab) await this.captureHistory(tabId);
   }
 
   async close(tabId: string): Promise<void> {
+    const owned = await this.tabManifest(tabId).read<OwnedTab>() ?? this.ownedTabs.get(tabId);
+    if (!owned) return this.closeOwnedTab(tabId);
+    return this.serialize(owned.workerId, "close", undefined, () => this.closeOwnedTab(tabId));
+  }
+
+  private async assertExecutionsEnded(owned: OwnedTab): Promise<void> {
+    for (const execution of [...(owned.preparationExecutions ?? []), ...(owned.execution ? [owned.execution] : [])]) {
+      if (execution.owner && (execution.owner.workerId !== owned.workerId || execution.owner.attemptId !== owned.attemptId || execution.owner.tabId !== owned.tabId))
+        throw new Error("Worker process execution does not match the exact tab and attempt owner.");
+      await this.executions.assertEnded(execution);
+    }
+  }
+
+  private async closeOwnedTab(tabId: string): Promise<void> {
     const owned =
-      this.ownedTabs.get(tabId) ??
-      (await this.tabManifest(tabId).read<OwnedTab>());
+      await this.tabManifest(tabId).read<OwnedTab>() ?? this.ownedTabs.get(tabId);
     if (
       owned &&
       (owned.tabId !== tabId ||
         typeof owned.workerId !== "string" ||
-        typeof owned.closed !== "boolean")
+        typeof owned.closed !== "boolean" ||
+        (owned.preparationExecutions !== undefined && (!Array.isArray(owned.preparationExecutions) || !owned.attemptId ||
+          owned.preparationExecutions.some(execution => !execution?.owner || execution.owner.workerId !== owned.workerId || execution.owner.attemptId !== owned.attemptId || execution.owner.tabId !== tabId))))
     )
       throw new Error("Worker tab ownership record is invalid.");
     if (!owned && !this.dependencies.sessions.listTabs().some(tab => tab.id === tabId))
       throw new Error("Worker tab ownership record is missing. Restore the original ownership record before Resume; termination cannot be verified. Local resources were preserved.");
-    if (this.dependencies.sessions.listTabs().some((tab) => tab.id === tabId)) {
+    const reconciled = owned?.preparationExecutions && owned.attemptId && await this.dependencies.sessions.reconcileFailedPreparation?.(
+        tabId, { workerId: owned.workerId, attemptId: owned.attemptId }, async () => {
+          await this.assertExecutionsEnded(owned);
+        });
+    if (reconciled || this.dependencies.sessions.listTabs().some((tab) => tab.id === tabId)) {
       await this.requireWorkerTab(tabId);
-      if (!owned?.quiescent) await this.dependencies.sessions.executePluginAction(tabId, "stop", {});
+      if (!owned?.quiescent && !reconciled) await this.dependencies.sessions.executePluginAction(tabId, "stop", {});
       if (owned) {
+        await this.assertExecutionsEnded(owned);
         await this.recordQuiescence(tabId, owned);
       }
-      await this.captureHistory(tabId);
+      if (!reconciled) await this.captureHistory(tabId);
       if (owned?.context) await this.assertContextIdentity(owned.context);
       await this.dependencies.sessions.discardPreparedTab(tabId);
     } else if (owned && !owned.closed && !owned.quiescent) {
-      if (owned.execution) await this.executions.assertEnded(owned.execution);
-      else {
+      await this.assertExecutionsEnded(owned);
+      if (!owned.execution && owned.preparationExecutions === undefined) {
         const { bootId } = await executionEnvironment();
         if (owned.observedBootId !== undefined && !isUuid(owned.observedBootId))
           throw new Error("Worker ownership observation is invalid. Local resources were preserved.");
@@ -1018,7 +1116,7 @@ export class ForgeRuntime {
           await this.tabManifest(tabId).write(owned);
         }
         if (owned.observedBootId === bootId)
-          throw new Error("Worker process ownership is unresolved after its terminal disappeared: no durable execution evidence was recorded. Reboot the host, then Resume to prove the old execution ended. Local resources were preserved.");
+          throw new ForgeExecutionOwnershipError("Worker process ownership is unresolved after its terminal disappeared: no durable execution evidence was recorded. Reboot the host, then Resume to prove the old execution ended. Restarting only CloudX does not change the host boot identity. Local resources were preserved.", "host_reboot");
       }
       await this.recordQuiescence(tabId, owned);
     }
@@ -1031,6 +1129,7 @@ export class ForgeRuntime {
       }
       await this.removeClaudeLaunch(tabId);
       if (owned.execution) await this.executions.remove(owned.execution);
+      for (const execution of owned.preparationExecutions ?? []) await this.executions.remove(execution);
       owned.closed = true;
       await this.tabManifest(tabId).write(owned);
       this.ownedTabs.delete(tabId);
@@ -1162,11 +1261,11 @@ export class ForgeRuntime {
             throw new Error("Worker nested directory ownership record is invalid.");
           tab[key] = await disposable(expected);
         }
-        if (tab.execution) {
-          if (tab.execution.directory !== path.join(path.resolve(this.dependencies.dataDir), "forge-workers", "executions", tab.execution.executionId) ||
-            tab.execution.receiptDirectory.path !== tab.execution.directory)
+        for (const execution of [...(tab.preparationExecutions ?? []), ...(tab.execution ? [tab.execution] : [])]) {
+          if (execution.directory !== path.join(path.resolve(this.dependencies.dataDir), "forge-workers", "executions", execution.executionId) ||
+            execution.receiptDirectory.path !== execution.directory)
             throw new Error("Worker execution ownership record is invalid.");
-          tab.execution.receiptDirectory = await disposable(tab.execution.receiptDirectory);
+          execution.receiptDirectory = await disposable(execution.receiptDirectory);
         }
         tabs.push(tab);
       }
@@ -1230,8 +1329,8 @@ export class ForgeRuntime {
         throw new Error("Stop the worker process before reconciling filesystem ownership.");
     for (const tab of tabs) {
       if (tab.quiescent) continue;
-      if (tab.execution) await this.executions.assertEnded(tab.execution);
-      else if (!tab.observedBootId || tab.observedBootId === environment.bootId)
+      await this.assertExecutionsEnded(tab);
+      if (!tab.execution && tab.preparationExecutions === undefined && (!tab.observedBootId || tab.observedBootId === environment.bootId))
         throw new Error("Worker process ownership is unresolved. Reboot the host after its recorded execution before reconciling filesystem ownership.");
     }
   }
@@ -1297,16 +1396,21 @@ export class ForgeRuntime {
       let executionEnded = false;
       if (owned?.launchPending) {
         if (tabIds.size === 0) {
-          const { bootId } = await executionEnvironment();
-          if (!owned.launchBootId) {
-            owned.launchBootId = bootId;
-            await this.manifest(id).write(owned);
+          if (owned.launchPreparation && !owned.launchPreparation.tabId) {
+            executionEnded = true;
+          } else {
+            const { bootId } = await executionEnvironment();
+            if (!owned.launchBootId) {
+              owned.launchBootId = bootId;
+              await this.manifest(id).write(owned);
+            }
+            if (owned.launchBootId === bootId)
+              throw new ForgeExecutionOwnershipError("A worker launch was interrupted before its process ownership was recorded. Reboot the host, then Resume to prove the old execution ended. Restarting only CloudX is insufficient. Local resources were preserved.", "host_reboot");
+            executionEnded = true;
           }
-          if (owned.launchBootId === bootId)
-            throw new Error("A worker launch was interrupted before its process ownership was recorded. Reboot the host, then Resume to prove the old execution ended. Local resources were preserved.");
-          executionEnded = true;
         }
         owned.launchPending = false;
+        owned.launchPreparation = undefined;
         await this.manifest(id).write(owned);
       }
       const workspace =
@@ -2552,8 +2656,7 @@ export class ForgeRuntime {
   private async requireWorkerTab(tabId: string): Promise<void> {
     const tab = this.dependencies.sessions.getTab(tabId);
     const owned =
-      this.ownedTabs.get(tabId) ??
-      (await this.tabManifest(tabId).read<OwnedTab>());
+      await this.tabManifest(tabId).read<OwnedTab>() ?? this.ownedTabs.get(tabId);
     if (
       !isAgentTab(tab) ||
       tab.ownerPluginId !== "forge" ||
@@ -2617,6 +2720,9 @@ export class ForgeRuntime {
       (value.cleanupRemovalContents !== undefined && (!value.cleanupRemoval || !isForgeRemovalContents(value.cleanupRemovalContents))) ||
       typeof value.prepared !== "boolean" ||
       typeof value.launchPending !== "boolean" ||
+      (value.launchPreparation !== undefined && (!value.launchPending || !value.launchPreparation ||
+        typeof value.launchPreparation.attemptId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(value.launchPreparation.attemptId) ||
+        (value.launchPreparation.tabId !== undefined && (typeof value.launchPreparation.tabId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(value.launchPreparation.tabId))))) ||
       (value.launchBootId !== undefined && !isUuid(value.launchBootId)) ||
       typeof value.baseCommit !== "string" ||
       (value.role === "reviewer") !== (value.branch === "") ||
@@ -2870,11 +2976,11 @@ export class ForgeRuntime {
 
   private async recordQuiescence(tabId: string, captured?: OwnedTab): Promise<void> {
     const owned = captured ??
-      this.ownedTabs.get(tabId) ??
-      (await this.tabManifest(tabId).read<OwnedTab>());
+      await this.tabManifest(tabId).read<OwnedTab>() ?? this.ownedTabs.get(tabId);
     if (!owned) throw new Error("Worker tab ownership record is missing.");
     owned.quiescent = true;
     await this.tabManifest(tabId).write(owned);
+    this.ownedTabs.set(tabId, owned);
     if (owned.hardwareOwner) await this.dependencies.hardware?.ended(owned.hardwareOwner);
   }
 

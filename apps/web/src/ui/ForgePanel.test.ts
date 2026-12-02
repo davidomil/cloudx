@@ -565,6 +565,39 @@ describe("ForgePanel", () => {
     expect(f.calls.some(call => ["forge.worker.previewOwnership", "forge.worker.reconcileOwnership", "forge.worker.resume"].includes(call.hook))).toBe(false);
   });
 
+  it("shows the launch and cleanup diagnostics separately while retaining scoped recovery controls", async () => {
+    const attemptId = "11111111-1111-4111-8111-111111111111";
+    const occurredAt = "2026-12-02T12:00:00.000Z";
+    const f = fixture({ workers: [{ ...worker, status: "cleanup_failed", attemptId,
+      error: "Resume to verify matching completion evidence. Restarting only CloudX cannot prove termination.",
+      executionFailures: {
+        launch: { attemptId, occurredAt, truncated: true, causes: [{ type: "Error", frames: [{ path: "apps/server/src/forge/ForgeRuntime.ts", line: 120, column: 5 }] },
+          { type: "TypeError", code: "ENOENT", parent: 0, relation: "cause" }] },
+        cleanup: { attemptId, occurredAt, truncated: false, recovery: "wait", causes: [{ type: "ForgeExecutionOwnershipError" },
+          { type: "Error", code: "EACCES", parent: 0, relation: "cleanup" }, { type: "Error", code: "EPERM", parent: 1, relation: "cause" }] },
+      } }] });
+    const panel = await renderPanel(f);
+    const launch = panel.querySelector('details[aria-label="Launch failure"]')!;
+    const cleanup = panel.querySelector('details[aria-label="Cleanup failure"]')!;
+    expect(launch.querySelector("summary")?.textContent).toBe("Launch failure");
+    expect(launch.querySelector("time")?.dateTime).toBe(occurredAt);
+    expect(launch.textContent).toContain(attemptId);
+    expect(launch.textContent).toContain("TypeError · ENOENT");
+    expect(launch.textContent).toContain("Cause of exception 1");
+    expect(launch.textContent).toContain("apps/server/src/forge/ForgeRuntime.ts:120:5");
+    expect(launch.textContent).toContain("The cause record was truncated");
+    expect(cleanup.querySelector("summary")?.textContent).toBe("Cleanup failure");
+    expect(cleanup.textContent).toContain("ForgeExecutionOwnershipError");
+    expect(cleanup.textContent).toContain("Error · EACCES · Later cleanup failure");
+    expect(cleanup.textContent).toContain("Error · EPERM · Cause of exception 2");
+    expect(cleanup.textContent).not.toContain("ENOENT");
+    expect(panel.textContent).toContain("Restarting only CloudX cannot prove termination");
+    expect(button(panel, "Resume").disabled).toBe(false);
+    expect(button(panel, "Continue with message").disabled).toBe(false);
+    await click(panel, "Resume");
+    expect(f.calls).toContainEqual({ hook: "forge.worker.resume", input: { id: worker.id, windowId: "window-1", paneId: "pane-2" }, tabId: tab.id });
+  });
+
   it("selects issues across pages, reloads the saved draft, edits membership and starts one batch", async () => {
     const issues = [issue, { ...issue, number: 9, title: "Fix cache" }, { ...issue, number: 11, title: "Fix retries" }];
     let saved: ForgeWorker | undefined;

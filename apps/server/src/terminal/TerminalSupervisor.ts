@@ -186,6 +186,7 @@ export class TerminalSupervisor {
     if (!receipt || receipt.pid !== this.process.pid) return false;
     if (!this.execution) return true;
     return receipt.executionId === this.execution.executionId && receipt.bootId === this.execution.bootId
+      && (!this.execution.owner || sameExecutionOwner(receipt.owner, this.execution.owner))
       && receipt.pidNamespace === this.execution.pidNamespace && typeof receipt.started === "string"
       && /^\d+$/u.test(receipt.started) && (this.started === undefined || receipt.started === this.started);
   }
@@ -200,6 +201,11 @@ export class TerminalSupervisor {
       throw error;
     }
   }
+}
+
+function sameExecutionOwner(value: unknown, owner: NonNullable<TerminalExecutionBinding["owner"]>): boolean {
+  const actual = value as Partial<typeof owner> | undefined;
+  return actual?.workerId === owner.workerId && actual?.attemptId === owner.attemptId && actual?.tabId === owner.tabId;
 }
 
 function isCompletionReceipt(value: Record<string, unknown> | undefined, pid: number): value is Record<string, unknown> & TerminalExit {

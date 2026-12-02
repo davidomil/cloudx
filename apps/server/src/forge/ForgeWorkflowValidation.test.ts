@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS } from "@cloudx/shared";
+import { MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
 import type { ForgeCiDiagnostic, ForgeCiRepair, ForgeIssueCompletionReport, ForgeReviewScope, ForgeWorker } from "@cloudx/shared";
 import { parseReview, parseScopedReview, parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
 import { reviewScopeSummary } from "./ForgeReviewScope.js";
@@ -32,6 +32,59 @@ const reviewWorkerId = "22222222-2222-4222-8222-222222222222";
 const autoReview: NonNullable<ForgeWorker["autoReview"]> = {
   enabled: true, phase: "implementing", placement: { windowId: "window-1", paneId: "pane-1" }
 };
+
+describe("Persisted execution failures", () => {
+  const failure = { attemptId: reviewWorkerId, occurredAt: worker.updatedAt, truncated: false, recovery: "restore_evidence" as const,
+    causes: [{ type: "Error" as const, frames: [{ path: "apps/server/src/forge/ForgeRuntime.ts", line: 20, column: 5 }] },
+      { type: "TypeError" as const, code: "ENOENT" as const, parent: 0, relation: "cause" as const }] };
+
+  it("preserves launch and cleanup separately after the report owner is retired", () => {
+    const saved = { ...worker, executionFailures: { launch: failure, cleanup: { ...failure, recovery: "wait" as const } } };
+    const parsed = parseWorkers([saved])[0];
+    expect(parsed).toEqual(saved);
+    expect(parsed.executionFailures).not.toBe(saved.executionFailures);
+    expect(parseWorkers([parsed])).toEqual([saved]);
+  });
+
+  it.each([
+    null, {}, { ...failure, message: "private" }, { ...failure, stack: "private" }, { ...failure, truncated: 1 },
+    { ...failure, attemptId: "private" }, { ...failure, attemptId: [reviewWorkerId] }, { ...failure, attemptId: "-".repeat(36) },
+    { ...failure, precondition: "private action" }, { ...failure, precondition: ["claude_bypass_consent"] },
+    { ...failure, occurredAt: "tomorrow" }, { ...failure, recovery: "ignore_ownership" }, { ...failure, recovery: ["wait"] },
+    { ...failure, causes: [] }, { ...failure, causes: Array(MAX_FORGE_EXECUTION_FAILURE_CAUSES + 1).fill({ type: "Error" }) },
+    { ...failure, causes: [{ type: "PrivateToken" }] }, { ...failure, causes: [{ type: "Error", code: "PRIVATE_TOKEN" }] },
+    { ...failure, causes: [{ type: "Error", message: "private" }] }, { ...failure, causes: [{ type: "Error", parent: 0, relation: "cause" }] },
+    { ...failure, causes: [{ type: "Error" }, { type: "Error", parent: 1, relation: "cause" }] },
+    { ...failure, causes: [{ type: "Error" }, { type: "Error", parent: 0 }] },
+    { ...failure, causes: [{ type: "Error" }, { type: "Error", parent: 0, relation: ["cause"] }] },
+    { ...failure, causes: [{ type: "Error", frames: Array(MAX_FORGE_EXECUTION_FAILURE_FRAMES + 1).fill(failure.causes[0].frames![0]) }] },
+    ...["/private/home/token.ts", "apps/server/src/../token.ts", "apps/server/src/./token.ts", "apps/server/src//token.ts"].map(path =>
+      ({ ...failure, causes: [{ type: "Error", frames: [{ path, line: 1, column: 2 }] }] })),
+    ...[0, -1, 1.5, 10_000_000].map(line => ({ ...failure, causes: [{ type: "Error", frames: [{ ...failure.causes[0].frames![0], line }] }] })),
+  ])("rejects unbounded, unsafe or malformed failure evidence %#", launch => {
+    expect(() => parseWorkers([{ ...worker, executionFailures: { launch } }])).toThrow();
+  });
+
+  it.each(["claude_bypass_consent", "claude_bypass_disabled", "personality_template_missing"] as const)("preserves bounded %s preconditions", precondition => {
+    const saved = { ...worker, executionFailures: { launch: { ...failure, precondition } } };
+    expect(parseWorkers([saved])).toEqual([saved]);
+  });
+
+  it("preserves independent cleanup observations and validates their phase and root links", () => {
+    const cleanup = { ...failure, causes: [...failure.causes,
+      { type: "Error" as const, code: "EACCES" as const, parent: 0, relation: "cleanup" as const }] };
+    expect(parseWorkers([{ ...worker, executionFailures: { cleanup } }])[0].executionFailures?.cleanup).toEqual(cleanup);
+    expect(() => parseWorkers([{ ...worker, executionFailures: { launch: cleanup } }])).toThrow();
+    for (const parent of [1, -1, 2])
+      expect(() => parseWorkers([{ ...worker, executionFailures: { cleanup: { ...cleanup, causes: [...failure.causes,
+        { type: "Error", parent, relation: "cleanup" }] } } }])).toThrow();
+  });
+
+  it("rejects arbitrary fields outside the phase records", () => {
+    expect(() => parseWorkers([{ ...worker, executionFailures: { launch: failure, message: "private" } }])).toThrow();
+    expect(() => parseWorkers([{ ...worker, executionFailures: { launch: undefined } }])).toThrow();
+  });
+});
 
 describe("Cancelled continuation history", () => {
   const cancelled = { cancelledAt: worker.updatedAt, continuation: { message: "Repair current CI.", ciRepair: true as const,

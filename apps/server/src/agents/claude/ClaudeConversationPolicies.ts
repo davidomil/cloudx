@@ -2,6 +2,7 @@ import path from "node:path";
 import { parseClaudeResolvedLaunchPolicy, resolveClaudeLaunchMode, type ClaudeLaunchMode, type ClaudeResolvedLaunchPolicy } from "@cloudx/shared";
 import { JsonStateFile } from "../../jsonStateFile.js";
 import { defaultManagedFiles, managedSettingsFiles, readPolicy } from "./ClaudeHookPolicy.js";
+import type { AgentCliRunner } from "../agentCli.js";
 import { worktreeLocalSettings } from "./ClaudeSettingsSources.js";
 const files = await import(new URL("../../../helpers/claude-conversation-policy.mjs", import.meta.url).href);
 
@@ -14,7 +15,7 @@ interface ConversationPolicy {
 }
 
 export async function assertClaudeConversationNavigationCompatibility(input: {
-  providerHome: string; cwd?: string; env?: NodeJS.ProcessEnv; mode: ClaudeLaunchMode;
+  providerHome: string; cwd?: string; runCli?: AgentCliRunner; env?: NodeJS.ProcessEnv; mode: ClaudeLaunchMode;
 }, managedFiles = defaultManagedFiles()): Promise<void> {
   const key = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
   const check = (env: unknown, source: string) => {
@@ -25,7 +26,7 @@ export async function assertClaudeConversationNavigationCompatibility(input: {
   const files = new Set([path.join(input.providerHome, "settings.json"), ...await managedSettingsFiles(managedFiles)]);
   if (input.mode === "native-project" && input.cwd) for (let directory = path.resolve(input.cwd); ; directory = path.dirname(directory)) {
     for (const name of ["settings.json", "settings.local.json"]) files.add(path.join(directory, ".claude", name));
-    const canonical = await worktreeLocalSettings(directory); if (canonical) files.add(canonical);
+    const canonical = await worktreeLocalSettings(directory, input.runCli); if (canonical) files.add(canonical);
     if (path.dirname(directory) === directory) break;
   }
   for (const file of files) check((await readPolicy(file)).env, file);

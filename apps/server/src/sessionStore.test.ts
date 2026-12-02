@@ -212,6 +212,150 @@ describe.each(["create", "restart"] as const)("SessionStore session registration
 });
 
 describe("SessionStore voice actions", () => {
+  it("records launch ownership before runtime context or plugin preparation can execute", async () => {
+    const order: string[] = [];
+    const runtimeContextResolver = {
+      runtimeContextFor: vi.fn(() => { order.push("runtime context"); return {}; }),
+      tabIndicatorFor: vi.fn(() => { order.push("tab indicator"); return undefined; }),
+    };
+    const { store, root, plugin } = await createStore({ runtimeContextResolver });
+    const ownershipEntered = deferred<void>();
+    const persistedOwnership = deferred<void>();
+    const execution = { executionId: "preparation", directory: path.join(root, "receipts"), bootId: "boot", pidNamespace: "namespace" };
+    const prepareExecution = vi.fn(async () => execution);
+    const recordExecutionNotDispatched = vi.fn(async () => undefined);
+    const createSession = plugin.createSession.bind(plugin);
+    plugin.createSession = async input => {
+      order.push("plugin preparation");
+      expect(input.prepareExecution).toBe(prepareExecution);
+      expect(await input.prepareExecution!(input.tab.id)).toBe(execution);
+      expect(input.recordExecutionNotDispatched).toBe(recordExecutionNotDispatched);
+      await input.recordExecutionNotDispatched!(input.tab.id, execution.executionId);
+      return createSession(input);
+    };
+    let tabId!: string;
+    const pending = store.prepareTab({ pluginId: plugin.id, cwd: root }, undefined, {
+      prepareLaunch: async id => {
+        tabId = id;
+        order.push("persist launch owner");
+        expect((await fs.stat(store.getTab(id).contextPath!)).isFile()).toBe(true);
+        ownershipEntered.resolve();
+        await persistedOwnership.promise;
+      },
+      prepareExecution,
+      recordExecutionNotDispatched,
+    });
+    try {
+      await ownershipEntered.promise;
+      expect(order).toEqual(["persist launch owner"]);
+      expect(plugin.createCount).toBe(0);
+      expect(runtimeContextResolver.runtimeContextFor).not.toHaveBeenCalled();
+      persistedOwnership.resolve();
+      expect((await pending).id).toBe(tabId);
+      expect(order).toEqual(["persist launch owner", "runtime context", "tab indicator", "plugin preparation"]);
+      expect(prepareExecution).toHaveBeenCalledExactlyOnceWith(tabId);
+      expect(recordExecutionNotDispatched).toHaveBeenCalledExactlyOnceWith(tabId, execution.executionId);
+    } finally {
+      persistedOwnership.resolve();
+      await pending.catch(() => undefined);
+      await store.dispose();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents runtime context and plugin execution when launch ownership persistence fails", async () => {
+    const runtimeContextResolver = { runtimeContextFor: vi.fn(() => ({})), tabIndicatorFor: vi.fn(() => undefined) };
+    const { store, root, plugin } = await createStore({ runtimeContextResolver });
+    const failure = new Error("Launch ownership persistence failed.");
+    let tabId!: string;
+    try {
+      await expect(store.prepareTab({ pluginId: plugin.id, cwd: root }, undefined, {
+        prepareLaunch: async id => { tabId = id; throw failure; },
+      })).rejects.toBe(failure);
+      expect(runtimeContextResolver.runtimeContextFor).not.toHaveBeenCalled();
+      expect(runtimeContextResolver.tabIndicatorFor).not.toHaveBeenCalled();
+      expect(plugin.createCount).toBe(0);
+      expect(() => store.getTab(tabId)).toThrow("Unknown tab");
+      expect(store.listTabs()).toEqual([]);
+    } finally {
+      await store.dispose();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retires a failed preparation only after its exact Forge owner confirms termination", async () => {
+    const { store, root, tab, owner, failure } = await failedForgePreparation();
+    try {
+      const context = store.getContextDirectory(tab.id)!;
+      await expect(store.discardPreparedTab(tab.id)).rejects.toBe(failure);
+      const confirmEnded = vi.fn(async () => {
+        expect(store.getContextDirectory(tab.id)).toEqual(context);
+        await expect(store.discardPreparedTab(tab.id)).rejects.toBe(failure);
+      });
+      await expect(store.reconcileFailedPreparation(tab.id, owner, confirmEnded)).resolves.toBe(true);
+      expect(confirmEnded).toHaveBeenCalledOnce();
+      expect(store.getTab(tab.id)).toMatchObject({ status: "failed" });
+      await store.discardPreparedTab(tab.id);
+      expect(() => store.getTab(tab.id)).toThrow("Unknown tab");
+      await expect(fs.access(context.path)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(store.reconcileFailedPreparation(tab.id, owner, confirmEnded)).resolves.toBe(false);
+      expect(confirmEnded).toHaveBeenCalledOnce();
+    } finally {
+      await store.dispose().catch(() => undefined);
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["workerId", "attemptId"] as const)("protects failed preparation from a different %s", async field => {
+    const { store, root, tab, owner, failure } = await failedForgePreparation();
+    const confirmEnded = vi.fn(async () => undefined);
+    try {
+      await expect(store.reconcileFailedPreparation(tab.id, { ...owner, [field]: "another-owner" }, confirmEnded)).rejects.toThrow("exact Forge execution owner");
+      expect(confirmEnded).not.toHaveBeenCalled();
+      await expect(store.discardPreparedTab(tab.id)).rejects.toBe(failure);
+      expect(store.getContextDirectory(tab.id)).toBeDefined();
+    } finally {
+      await store.dispose().catch(() => undefined);
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a failed preparation protected when termination cannot be confirmed", async () => {
+    const { store, root, tab, owner, failure } = await failedForgePreparation();
+    const unconfirmed = new Error("Matching descendant termination is unconfirmed.");
+    try {
+      await expect(store.reconcileFailedPreparation(tab.id, owner, async () => { throw unconfirmed; })).rejects.toBe(unconfirmed);
+      await expect(store.discardPreparedTab(tab.id)).rejects.toBe(failure);
+      expect(() => store.publishPreparedTab(tab.id)).toThrow(failure);
+      expect(store.getContextDirectory(tab.id)).toBeDefined();
+    } finally {
+      await store.dispose().catch(() => undefined);
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a delayed termination result when the failed preparation changed during recovery", async () => {
+    const { store, root, tab, owner } = await failedForgePreparation();
+    const checking = deferred<void>();
+    const completion = deferred<void>();
+    const replacement = new PluginSessionOwnershipError("A different preparation now owns the tab.");
+    const pending = store.reconcileFailedPreparation(tab.id, owner, async () => { checking.resolve(); await completion.promise; });
+    try {
+      await checking.promise;
+      const failures = (store as unknown as { preparedTabFailures: Map<string, Error> }).preparedTabFailures;
+      failures.set(tab.id, replacement);
+      completion.resolve();
+      await expect(pending).rejects.toThrow("ownership changed during recovery");
+      await expect(store.discardPreparedTab(tab.id)).rejects.toBe(replacement);
+      expect(store.getContextDirectory(tab.id)).toBeDefined();
+    } finally {
+      completion.resolve();
+      await pending.catch(() => undefined);
+      await store.dispose().catch(() => undefined);
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["discard", "close", "restart", "dispose"] as const)("preserves unresolved session context through %s", async action => {
     const { store, root, plugin } = await createStore();
     const failure = new PluginSessionOwnershipError("Conversation process shutdown is unconfirmed.");
@@ -2039,7 +2183,21 @@ describe("SessionStore voice actions", () => {
   });
 });
 
-async function createStore(pluginOptions: { handlesUnhandledVoice?: boolean; withWorkspace?: boolean } = {}) {
+async function failedForgePreparation() {
+  const fixture = await createStore();
+  const { store, root, plugin, registry } = fixture;
+  registry.register({ ...plugin, id: "forge", descriptor: () => ({ ...plugin.descriptor(), id: "forge" }), createSession: input => new FakeSession(input.tab) });
+  const owner = { workerId: "retained-reviewer", attemptId: "current-attempt" };
+  const failure = new PluginSessionOwnershipError("Conversation process ownership is unresolved.");
+  let tab!: WorkspaceTab;
+  plugin.createSession = input => { tab = input.tab; throw failure; };
+  await expect(store.prepareTab({ pluginId: plugin.id, cwd: root, pluginMetadata: { "forge-workers": { workerId: owner.workerId } } }, undefined, {
+    ownerPluginId: "forge", agentTurn: { ...owner, receiptPath: path.join(root, "native-turn.json") },
+  })).rejects.toBe(failure);
+  return { ...fixture, tab, owner, failure };
+}
+
+async function createStore(pluginOptions: { handlesUnhandledVoice?: boolean; withWorkspace?: boolean; runtimeContextResolver?: SessionRuntimeContextResolver } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-session-store-"));
   const plugin = new FakeDefaultPlugin(pluginOptions);
   const registry = new PluginRegistry();
@@ -2047,7 +2205,7 @@ async function createStore(pluginOptions: { handlesUnhandledVoice?: boolean; wit
   registry.register(new WorkspaceControlPlugin());
   const pathPolicy = new PathPolicy([root]);
   const workspace = pluginOptions.withWorkspace ? new WorkspaceLayoutStore(path.join(root, ".cloudx"), pathPolicy) : undefined;
-  const store = new SessionStore(registry, pathPolicy, new TabContextService(path.join(root, ".cloudx")), { getPluginConfig: () => ({}) }, workspace);
+  const store = new SessionStore(registry, pathPolicy, new TabContextService(path.join(root, ".cloudx")), { getPluginConfig: () => ({}) }, workspace, pluginOptions.runtimeContextResolver);
   const workspaceCommands = workspace ? new WorkspaceCommandService(store, workspace) : undefined;
   if (workspace && workspaceCommands) {
     const hooks = new HookRegistry();

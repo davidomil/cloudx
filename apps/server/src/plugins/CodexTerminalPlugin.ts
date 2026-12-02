@@ -9,13 +9,14 @@ import type {
   PluginVoiceContext,
   WorkspacePlugin
 } from "@cloudx/plugin-api";
-import { PluginSessionMissingError, PluginSessionNotStartedError } from "@cloudx/plugin-api";
+import { PluginSessionMissingError, PluginSessionNotStartedError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
 import { AGENT_TERMINAL_PLUGIN_ID, MODEL_ID_PATTERN, CODEX_REASONING_EFFORTS, RULES_SKILLS_PLUGIN_ID, isForgeTurnCompletion, isRecord, readAgentSelection, type AgentSelection, type AgentSwitchRequest, type DirectoryOwnershipAvailability, type DirectoryOwnershipPreview, type DirectoryOwnershipReconciliation, type WorkspaceRuntimeContext, type WorkspaceTab } from "@cloudx/shared";
 
 import { materializeCodexHomeOverlay, parseCodexSkillOverrides, readCodexSkillOverrides, resolveCodexHome, type CodexHomeOverlay, type CodexSkillOverride } from "../rulesSkills/CodexHomeOverlay.js";
 import type { CodexLaunchCacheLifecycle } from "./CodexLaunchCacheLifecycle.js";
 import { legacyCodexConfigKeys } from "./CodexConfigRepairService.js";
 import { readCodexVersion } from "../../../../scripts/codex-updater.mjs";
+import { isExactCodexVersion } from "../../../../scripts/codex-selection.mjs";
 import { CodexStateSources } from "./CodexStateSources.js";
 import { CodexConversationRecovery, findCodexTranscript } from "./CodexConversationRecovery.js";
 import { CodexConversationForks, type CodexConversationFork, type CodexForkObservation } from "./CodexConversationForks.js";
@@ -43,7 +44,7 @@ import type { AgentUsageRecorder } from "../agents/usage/AgentUsageRecorder.js";
 import { cooperationLaunchEnv } from "../cooperationAgent/AgentCooperationContext.js";
 import { hardwareLaunchEnv } from "../hardware/AgentHardwareContext.js";
 import { AgentLaunchRecords } from "../agents/AgentLaunchRecords.js";
-import { readAgentProviderStatus } from "../agents/agentCli.js";
+import { preparationAgentCli, readAgentProviderStatus, type AgentCliRunner } from "../agents/agentCli.js";
 
 // Provider services the agent terminal needs beyond the Codex state sources.
 export interface AgentTerminalProviders {
@@ -162,6 +163,7 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
 
   private async startSessionNow(input: CreatePluginSessionInput, recovering: boolean): Promise<PluginSession> {
     const preparationStarted = performance.now();
+    const runCli = preparationAgentCli(input);
     const agent = readAgentSelection(input.initialInput?.agent);
     if (agent?.providerId === "claude") return this.requireClaude().start(input, recovering, agent);
     if (recovering && this.sources && !input.tab.ownerPluginId) {
@@ -202,9 +204,11 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
         authorizeProjectTrust: input.authorizeProjectTrust,
         sources: this.sources,
         authHome,
-        nativeSkillOverrides
+        nativeSkillOverrides,
+        runCli: input.prepareExecution ? runCli : undefined
       });
     } catch (error) {
+      if (error instanceof PluginSessionOwnershipError) throw error;
       throw new PluginSessionNotStartedError(error);
     }
     const workspaceId = recovering && typeof input.initialInput?.codexWorkspaceId === "string" ? input.initialInput.codexWorkspaceId : input.workspaceId;
@@ -292,9 +296,8 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
         })
       ], launchTemplate.env, enforced)
       : buildEnforcedLoginShellLaunch(command, launchArgs, launchTemplate.env, enforced);
-    const execution = await input.prepareTerminalExecution?.(input.tab.id);
     if (this.dataDir && selection && this.sources) {
-      const status = await readAgentProviderStatus("codex", launchTemplate.env);
+      const status = await readAgentProviderStatus("codex", launchTemplate.env, runCli);
       const source = await this.sources.readBinding(input.tab.id);
       await new AgentLaunchRecords(this.dataDir).record({
         providerId: "codex", tabId: input.tab.id, executionId: selection.executionId,
@@ -308,6 +311,7 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
         ],
       });
     }
+    const execution = await input.prepareTerminalExecution?.(input.tab.id);
     const terminalProcess = await this.factory.spawn(launch.command, launch.args, {
       cwd: input.cwd,
       env: launch.env,
@@ -736,6 +740,7 @@ export interface MaterializeCodexTemplateOptions extends PluginSessionLaunchOpti
   sources?: CodexStateSources;
   authHome?: string;
   nativeSkillOverrides?: CodexSkillOverride[];
+  runCli?: AgentCliRunner;
 }
 
 export async function materializeCodexTemplate(
@@ -756,7 +761,7 @@ export async function materializeCodexTemplate(
   const sourceConfig = sources && source ? await sources.readConfig(source) : undefined;
   const legacyKeys = sourceConfig ? legacyCodexConfigKeys(sourceConfig) : [];
   const configurationNotice = legacyKeys.length
-    ? `CloudX: ${path.join(source!.home, "config.toml")} contains legacy settings (${legacyKeys.join(", ")}). Selected executable: ${command}; Codex ${await readCodexVersion(command, { env })}. Review the source correction in Settings → Codex; this tab's generated config is rebuilt from that source.`
+    ? `CloudX: ${path.join(source!.home, "config.toml")} contains legacy settings (${legacyKeys.join(", ")}). Selected executable: ${command}; Codex ${await (options.runCli ? readPreparedCodexVersion(command, env, options.runCli) : readCodexVersion(command, { env }))}. Review the source correction in Settings → Codex; this tab's generated config is rebuilt from that source.`
     : undefined;
   if (!env.CODEX_SQLITE_HOME?.trim()) env.CODEX_SQLITE_HOME = source?.home ?? path.resolve(resolveCodexHome(baseEnv));
   const overlay = dataDir && options.tabId
@@ -1698,4 +1703,12 @@ function keyToSequence(key: string): string {
     default:
       throw new Error(`Unsupported key: ${key}`);
   }
+}
+
+async function readPreparedCodexVersion(command: string, env: NodeJS.ProcessEnv, run: AgentCliRunner): Promise<string> {
+  const result = await run(command, ["--version"], { env });
+  const version = /^codex-cli (\S+)\s*$/mu.exec(result.stdout)?.[1];
+  if (result.code !== 0 || !version || !isExactCodexVersion(version))
+    throw new Error("Codex --version did not report a usable version. Check the configured executable before launching.");
+  return version;
 }

@@ -169,6 +169,21 @@ draft.
 Forge tracks one configured repository on the Linux host. Changing its
 settings does not retarget existing workers. **Pause** and **Stop**
 retain unfinished issue work; inspect errors before **Resume**.
+After a failed reviewer launch, select **Resume** on the existing worker.
+Forge checks each preparation process and the terminal against their saved
+execution owner. It retires the stale tab only after it proves that no command
+was dispatched or that the matching supervisor reaped all descendants. The
+reviewer keeps its checkout and conversation. The next review uses the current
+request head; an old review does not approve a changed head.
+
+The worker card shows **Launch failure** and **Cleanup failure** separately.
+Each diagnostic retains bounded error types, error codes and source locations.
+Raw exception messages, command output and credentials are omitted.
+If an execution is still active, wait for it to finish and select **Resume**.
+If a legacy tab has no durable execution binding, preserve the hold until the
+original termination evidence is restored or a host reboot changes the boot
+identity. Restarting only CloudX cannot prove that its descendants stopped.
+
 If a completed issue worker has pushed its commit but has no PR/MR,
 select **Check publication**. Forge checks the saved repository, owned
 head branch, target branch, pushed commit and completed handoff. It

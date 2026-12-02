@@ -517,8 +517,9 @@ export class SessionStore {
       this.tabs.set(id, tab);
       this.initialInputs.set(id, request.initialInput);
       if (ownerPluginId) this.workspace?.registerEmbeddedTab(id);
-      if (launchOptions) this.launchOptions.set(id, { authorizeProjectTrust: launchOptions.authorizeProjectTrust, prepareAgentSession: launchOptions.prepareAgentSession, prepareTerminalExecution: launchOptions.prepareTerminalExecution, agentTurn: launchOptions.agentTurn });
+      if (launchOptions) this.launchOptions.set(id, { authorizeProjectTrust: launchOptions.authorizeProjectTrust, prepareAgentSession: launchOptions.prepareAgentSession, prepareExecution: launchOptions.prepareExecution, recordExecutionNotDispatched: launchOptions.recordExecutionNotDispatched, prepareTerminalExecution: launchOptions.prepareTerminalExecution, agentTurn: launchOptions.agentTurn });
       this.unpublishedTabIds.add(id);
+      await launchOptions?.prepareLaunch?.(id);
       const runtimeContext = await this.runtimeContextResolver?.runtimeContextFor(tab, window);
       const templateIndicator = await this.runtimeContextResolver?.tabIndicatorFor(tab, window);
       if (templateIndicator) {
@@ -535,6 +536,8 @@ export class SessionStore {
         initialInput: request.initialInput,
         authorizeProjectTrust: this.launchOptions.get(id)?.authorizeProjectTrust,
         prepareAgentSession: this.launchOptions.get(id)?.prepareAgentSession,
+        prepareExecution: this.launchOptions.get(id)?.prepareExecution,
+        recordExecutionNotDispatched: this.launchOptions.get(id)?.recordExecutionNotDispatched,
         prepareTerminalExecution: this.launchOptions.get(id)?.prepareTerminalExecution,
         agentTurn: this.launchOptions.get(id)?.agentTurn,
         config: this.configProvider.getPluginConfig(plugin.id),
@@ -617,6 +620,21 @@ export class SessionStore {
     if (failures.length > 1) {
       throw new AggregateError(failures, `Failed to discard prepared tab ${tabId}.`);
     }
+  }
+
+  async reconcileFailedPreparation(tabId: string, owner: { workerId: string; attemptId: string }, confirmEnded: () => Promise<void>): Promise<boolean> {
+    const failure = this.preparedTabFailures.get(tabId);
+    if (!(failure instanceof PluginSessionOwnershipError)) return false;
+    const tab = this.getTab(tabId);
+    const binding = this.launchOptions.get(tabId)?.agentTurn;
+    if (!this.unpublishedTabIds.has(tabId) || this.sessions.has(tabId) || tab.ownerPluginId !== "forge" ||
+      tab.pluginMetadata?.["forge-workers"]?.workerId !== owner.workerId || binding?.workerId !== owner.workerId || binding.attemptId !== owner.attemptId)
+      throw new Error("Failed preparation does not match the exact Forge execution owner.");
+    await confirmEnded();
+    if (this.preparedTabFailures.get(tabId) !== failure || this.tabs.get(tabId) !== tab || this.sessions.has(tabId))
+      throw new Error("Failed preparation ownership changed during recovery.");
+    this.preparedTabFailures.delete(tabId);
+    return true;
   }
 
   private createTabCwdExpression(plugin: WorkspacePlugin, request: StartTabRequest): string {
@@ -1140,6 +1158,8 @@ export class SessionStore {
         workspaceId: window?.id,
         authorizeProjectTrust: this.launchOptions.get(tabId)?.authorizeProjectTrust,
         prepareAgentSession: this.launchOptions.get(tabId)?.prepareAgentSession,
+        prepareExecution: this.launchOptions.get(tabId)?.prepareExecution,
+        recordExecutionNotDispatched: this.launchOptions.get(tabId)?.recordExecutionNotDispatched,
         prepareTerminalExecution: this.launchOptions.get(tabId)?.prepareTerminalExecution,
         agentTurn: this.launchOptions.get(tabId)?.agentTurn,
         runtimeContext,
