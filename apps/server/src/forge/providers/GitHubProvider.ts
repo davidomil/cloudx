@@ -1,6 +1,8 @@
 import type {
   ForgeChangeRequest,
   ForgeCiDiagnostic,
+  ForgeCiAdmissionLease,
+  ForgeCiAdmissionSnapshot,
   ForgeChangeRequestStatus,
   ForgeChangeRequestSummary,
   ForgeComment,
@@ -45,6 +47,8 @@ import {
 import { validateCreateRequest, validateRequestText, validateReview } from "./reviewValidation.js";
 import { assertGitHubScopedFilter, resolveListScope } from "./listScope.js";
 import { GitHubCiDiagnostics } from "./GitHubCiDiagnostics.js";
+import { GitHubCiAdmission } from "./GitHubCiAdmission.js";
+import { GitHubCiAdmissionRequest } from "./GitHubCiAdmissionRequest.js";
 import { ciId, ciSha } from "./ciEvidence.js";
 
 interface GitHubReadiness {
@@ -138,6 +142,14 @@ export class GitHubProvider implements ForgeProvider {
       await this.canMergeThroughUpdateRestriction(status.baseBranch, readiness.headChecks);
     const identityFailure = readiness.headChecks === "failed"
       ? await this.mergeIdentityFailureReason(headSha) : undefined;
+    const admission = status.state === "open" ? await new GitHubCiAdmission(this.http).collect({
+      number, headSha, headBranch: status.headBranch, baseBranch: status.baseBranch, targetHeadSha: baseSha,
+      ...(recordOrUndefined(head.repo)?.full_name === undefined ? {} : { sourceRepository: string(record(head.repo).full_name) }),
+    }) : undefined;
+    const checksState = identityFailure ? "failed" : admission?.admission.state === "unknown" ? "unknown" :
+      admission?.state ?? (readiness.headChecks === "absent" || readiness.headChecks === "blocked" ? "unknown" : readiness.headChecks);
+    const ciAdmitted = admission === undefined || admission.admission.state === "eligible" &&
+      admission.admission.gates.every(gate => gate.state === "eligible");
     return {
       ...issue,
       ...status,
@@ -145,13 +157,15 @@ export class GitHubProvider implements ForgeProvider {
       reviewReady: true,
       mergeable:
         readiness.mergeable === "MERGEABLE" &&
-        (readiness.mergeStateStatus === "CLEAN" || canUseUpdatePermission),
+        (readiness.mergeStateStatus === "CLEAN" || canUseUpdatePermission) &&
+        ciAdmitted && checksState !== "pending" && checksState !== "failed",
       requiresBaseUpdate: readiness.mergeStateStatus === "BEHIND",
       hasConflicts: readiness.mergeStateStatus === "DIRTY" || readiness.mergeable === "CONFLICTING",
       checks: {
-        state: readiness.headChecks === "absent" || readiness.headChecks === "blocked" ? "unknown" : readiness.headChecks,
+        state: checksState,
         url: `${issue.url}/checks`,
         ...(identityFailure ? { reason: identityFailure } : {}),
+        ...(admission ? { admission: admission.admission } : {}),
       },
       approved,
       unresolvedDiscussions: readiness.unresolved,
@@ -171,6 +185,14 @@ export class GitHubProvider implements ForgeProvider {
 
   async getCiFailure(change: ForgeChangeRequest): Promise<ForgeCiDiagnostic> {
     return new GitHubCiDiagnostics(this.http).collect(change);
+  }
+
+  async inspectCiAdmissionRequest(lease: ForgeCiAdmissionLease): Promise<ForgeCiAdmissionSnapshot> {
+    return new GitHubCiAdmissionRequest(this.http).inspect(lease);
+  }
+
+  async setCiAdmissionRequestState(lease: ForgeCiAdmissionLease, state: "closed" | "open", reviewsDigest: string): Promise<ForgeCiAdmissionSnapshot> {
+    return new GitHubCiAdmissionRequest(this.http).setState(lease, state, reviewsDigest);
   }
 
   async getCiRun(change: ForgeChangeRequest, runId: string, testedSha: string): Promise<ForgeCiRunState> {

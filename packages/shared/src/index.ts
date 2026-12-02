@@ -3,6 +3,7 @@ import { isUsableTabLayoutState, listTabLayoutPanes } from "./workspaceLayout.js
 
 export * from "./logs.js";
 export * from "./forge.js";
+export * from "./forgeCiAdmissionRecovery.js";
 export * from "./forgeWorkers.js";
 export * from "./forgeConnections.js";
 export * from "./jira.js";
