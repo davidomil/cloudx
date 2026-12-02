@@ -131,6 +131,53 @@ describe("durable preparation commands", () => {
     await expect(fs.access(marker)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("records definitive no dispatch after the helper emits a spawn error without a PID", async () => {
+    const f = await preparation();
+    const recordExecutionNotDispatched = vi.fn(async () => undefined);
+    const run = preparationAgentCli({ tab: { id: "owned-tab" } as WorkspaceTab, prepareExecution: f.prepareExecution, recordExecutionNotDispatched });
+
+    await expect(run(process.execPath, ["-e", ""], { env: { ...process.env, PATH: "/cloudx-test-no-executables", CLOUDX_TOOL_PATH: "/cloudx-test-no-executables" }, cwd: f.root })).rejects.toMatchObject({ code: "ENOENT" });
+
+    expect(recordExecutionNotDispatched).toHaveBeenCalledExactlyOnceWith("owned-tab", f.executions[0]!.executionId);
+    expect(await fs.readdir(f.executions[0]!.directory)).toEqual([]);
+  });
+
+  it("records definitive no dispatch when cancellation arrives after the binding handoff", async () => {
+    const f = await preparation();
+    const controller = new AbortController();
+    const cancellation = new Error("Cancelled after allocation and before helper dispatch.");
+    const recordExecutionNotDispatched = vi.fn(async () => undefined);
+    const run = preparationAgentCli({ tab: { id: "owned-tab" } as WorkspaceTab, recordExecutionNotDispatched,
+      prepareExecution: async () => {
+        const execution = await f.prepareExecution();
+        controller.abort(cancellation);
+        return execution;
+      } });
+
+    await expect(run(process.execPath, ["-e", ""], { signal: controller.signal })).rejects.toBe(cancellation);
+
+    expect(recordExecutionNotDispatched).toHaveBeenCalledExactlyOnceWith("owned-tab", f.executions[0]!.executionId);
+    expect(await fs.readdir(f.executions[0]!.directory)).toEqual([]);
+  });
+
+  it("preserves uncertain ownership when the consumer has no lifecycle proof callback", async () => {
+    const f = await preparation();
+    await expect(f.run(process.execPath, ["-e", ""], { env: { PATH: "/cloudx-test-no-executables" }, cwd: f.root })).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(f.recovery.assertEnded(f.executions[0]!)).rejects.toThrow("launch receipt is missing");
+  });
+
+  it("preserves the original spawn error when its no-dispatch proof cannot be saved", async () => {
+    const f = await preparation();
+    const proofFailure = new Error("No-dispatch proof write failed.");
+    const run = preparationAgentCli({ tab: { id: "owned-tab" } as WorkspaceTab, prepareExecution: f.prepareExecution,
+      recordExecutionNotDispatched: async () => { throw proofFailure; } });
+    const failure = await run(process.execPath, ["-e", ""], { env: { PATH: "/cloudx-test-no-executables" }, cwd: f.root }).catch(error => error);
+    expect(failure).toBeInstanceOf(PluginSessionOwnershipError);
+    expect(failure.cause.errors[0]).toMatchObject({ code: "ENOENT" });
+    expect(failure.cause.errors[1]).toBe(proofFailure);
+    await expect(f.recovery.assertEnded(f.executions[0]!)).rejects.toThrow("launch receipt is missing");
+  });
+
   it("does not replace failed owned preparation with an unavailable provider status", async () => {
     const failure = new PluginSessionOwnershipError("supervisor completion is missing");
     const run = vi.fn(async () => { throw failure; });

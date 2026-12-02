@@ -180,6 +180,7 @@ export interface PluginSessionLaunchOptions {
   authorizeProjectTrust?: () => Promise<string>;
   prepareAgentSession?: (launch: PreparedAgentLaunch) => Promise<string>;
   prepareExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
+  recordExecutionNotDispatched?: (tabId: string, executionId: string) => Promise<void>;
   prepareTerminalExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
   agentTurn?: { workerId: string; attemptId: string; receiptPath: string };
   ownerPluginId?: PluginId;
@@ -195,6 +196,7 @@ export interface TerminalExecutionBinding {
 
 export interface PreparedAgentLaunch {
   prepareExecution?: () => Promise<TerminalExecutionBinding>;
+  recordExecutionNotDispatched?: (executionId: string) => Promise<void>;
   tabId: string;
   cwd: string;
   command: string;

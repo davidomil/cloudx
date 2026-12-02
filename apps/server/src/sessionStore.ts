@@ -517,7 +517,7 @@ export class SessionStore {
       this.tabs.set(id, tab);
       this.initialInputs.set(id, request.initialInput);
       if (ownerPluginId) this.workspace?.registerEmbeddedTab(id);
-      if (launchOptions) this.launchOptions.set(id, { authorizeProjectTrust: launchOptions.authorizeProjectTrust, prepareAgentSession: launchOptions.prepareAgentSession, prepareExecution: launchOptions.prepareExecution, prepareTerminalExecution: launchOptions.prepareTerminalExecution, agentTurn: launchOptions.agentTurn });
+      if (launchOptions) this.launchOptions.set(id, { authorizeProjectTrust: launchOptions.authorizeProjectTrust, prepareAgentSession: launchOptions.prepareAgentSession, prepareExecution: launchOptions.prepareExecution, recordExecutionNotDispatched: launchOptions.recordExecutionNotDispatched, prepareTerminalExecution: launchOptions.prepareTerminalExecution, agentTurn: launchOptions.agentTurn });
       this.unpublishedTabIds.add(id);
       await launchOptions?.prepareLaunch?.(id);
       const runtimeContext = await this.runtimeContextResolver?.runtimeContextFor(tab, window);
@@ -537,6 +537,7 @@ export class SessionStore {
         authorizeProjectTrust: this.launchOptions.get(id)?.authorizeProjectTrust,
         prepareAgentSession: this.launchOptions.get(id)?.prepareAgentSession,
         prepareExecution: this.launchOptions.get(id)?.prepareExecution,
+        recordExecutionNotDispatched: this.launchOptions.get(id)?.recordExecutionNotDispatched,
         prepareTerminalExecution: this.launchOptions.get(id)?.prepareTerminalExecution,
         agentTurn: this.launchOptions.get(id)?.agentTurn,
         config: this.configProvider.getPluginConfig(plugin.id),
@@ -1158,6 +1159,7 @@ export class SessionStore {
         authorizeProjectTrust: this.launchOptions.get(tabId)?.authorizeProjectTrust,
         prepareAgentSession: this.launchOptions.get(tabId)?.prepareAgentSession,
         prepareExecution: this.launchOptions.get(tabId)?.prepareExecution,
+        recordExecutionNotDispatched: this.launchOptions.get(tabId)?.recordExecutionNotDispatched,
         prepareTerminalExecution: this.launchOptions.get(tabId)?.prepareTerminalExecution,
         agentTurn: this.launchOptions.get(tabId)?.agentTurn,
         runtimeContext,

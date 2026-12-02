@@ -223,11 +223,14 @@ describe("SessionStore voice actions", () => {
     const persistedOwnership = deferred<void>();
     const execution = { executionId: "preparation", directory: path.join(root, "receipts"), bootId: "boot", pidNamespace: "namespace" };
     const prepareExecution = vi.fn(async () => execution);
+    const recordExecutionNotDispatched = vi.fn(async () => undefined);
     const createSession = plugin.createSession.bind(plugin);
     plugin.createSession = async input => {
       order.push("plugin preparation");
       expect(input.prepareExecution).toBe(prepareExecution);
       expect(await input.prepareExecution!(input.tab.id)).toBe(execution);
+      expect(input.recordExecutionNotDispatched).toBe(recordExecutionNotDispatched);
+      await input.recordExecutionNotDispatched!(input.tab.id, execution.executionId);
       return createSession(input);
     };
     let tabId!: string;
@@ -240,6 +243,7 @@ describe("SessionStore voice actions", () => {
         await persistedOwnership.promise;
       },
       prepareExecution,
+      recordExecutionNotDispatched,
     });
     try {
       await ownershipEntered.promise;
@@ -250,6 +254,7 @@ describe("SessionStore voice actions", () => {
       expect((await pending).id).toBe(tabId);
       expect(order).toEqual(["persist launch owner", "runtime context", "tab indicator", "plugin preparation"]);
       expect(prepareExecution).toHaveBeenCalledExactlyOnceWith(tabId);
+      expect(recordExecutionNotDispatched).toHaveBeenCalledExactlyOnceWith(tabId, execution.executionId);
     } finally {
       persistedOwnership.resolve();
       await pending.catch(() => undefined);

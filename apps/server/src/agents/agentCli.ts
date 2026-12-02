@@ -32,18 +32,19 @@ export interface AgentCliOptions {
 export type AgentCliRunner = (command: string, args: string[], options?: AgentCliOptions) => Promise<AgentCliResult>;
 
 /** Forge preparation commands receive their own durable process-tree owner. */
-export function preparationAgentCli(input: Pick<CreatePluginSessionInput, "prepareExecution" | "tab">): AgentCliRunner {
+export function preparationAgentCli(input: Pick<CreatePluginSessionInput, "prepareExecution" | "recordExecutionNotDispatched" | "tab">): AgentCliRunner {
   const prepare = input.prepareExecution;
   return prepare ? async (command, args, options = {}) => {
     options.signal?.throwIfAborted();
     const helper = fileURLToPath(new URL("../../helpers/terminal-supervisor.py", import.meta.url));
     await fs.access(helper);
     const execution = await prepare(input.tab.id);
-    return runSupervisedAgentCli(command, args, options, helper, execution);
+    return runSupervisedAgentCli(command, args, options, helper, execution, input.recordExecutionNotDispatched
+      ? () => input.recordExecutionNotDispatched!(input.tab.id, execution.executionId) : undefined);
   } : runAgentCli;
 }
 
-async function runSupervisedAgentCli(command: string, args: string[], options: AgentCliOptions, helper: string, execution: TerminalExecutionBinding): Promise<AgentCliResult> {
+async function runSupervisedAgentCli(command: string, args: string[], options: AgentCliOptions, helper: string, execution: TerminalExecutionBinding, recordNotDispatched?: () => Promise<void>): Promise<AgentCliResult> {
   let supervisor: TerminalSupervisor | undefined;
   let readiness: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -56,13 +57,17 @@ async function runSupervisedAgentCli(command: string, args: string[], options: A
   const interrupted = new Promise<never>((_resolve, reject) => { interrupt = reject; });
   const stop = (error: Error) => { failure ??= error; interrupt(error); };
   const abort = () => stop(new Error("The provider command was cancelled."));
+  let notDispatched = true;
   try {
+    options.signal?.throwIfAborted();
+    notDispatched = false;
     const child = spawn("python3", ["-I", "-S", helper, execution.directory, String(process.pid), JSON.stringify(execution), command, ...args], {
       cwd: options.cwd, env: buildToolEnv(options.env ?? process.env), stdio: ["pipe", "pipe", "pipe"]
     });
     child.on("error", error => { failure ??= error; });
     if (!child.pid) {
       await new Promise<void>(resolve => child.once("close", () => resolve()));
+      notDispatched = failure !== undefined;
       throw failure ?? new Error("Provider command supervision requires Python 3.9 or newer on PATH.");
     }
     supervisor = new TerminalSupervisor({
@@ -103,6 +108,10 @@ async function runSupervisedAgentCli(command: string, args: string[], options: A
         await supervisor.terminate();
       } catch (cleanupError) {
         throw new PluginSessionOwnershipError("Provider preparation failed and process ownership is unresolved. Local resources were preserved.", { cause: new AggregateError([error, cleanupError]) });
+      }
+    } else if (notDispatched && recordNotDispatched) {
+      try { await recordNotDispatched(); } catch (cleanupError) {
+        throw new PluginSessionOwnershipError("Provider preparation was not dispatched, but its durable ownership proof could not be saved.", { cause: new AggregateError([error, cleanupError]) });
       }
     }
     throw error;

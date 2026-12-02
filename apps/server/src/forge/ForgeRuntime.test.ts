@@ -4590,7 +4590,7 @@ describe("ForgeRuntime Codex tabs", () => {
         windowId: "window-1",
         paneId: "pane-1",
       }),
-      { ownerPluginId: "forge", prepareLaunch: expect.any(Function), prepareExecution: expect.any(Function), authorizeProjectTrust: expect.any(Function), prepareTerminalExecution: expect.any(Function),
+      { ownerPluginId: "forge", prepareLaunch: expect.any(Function), prepareExecution: expect.any(Function), recordExecutionNotDispatched: expect.any(Function), authorizeProjectTrust: expect.any(Function), prepareTerminalExecution: expect.any(Function),
         agentTurn: { workerId: workspace.id, attemptId: request.attemptId,
           receiptPath: path.join(deps.dataDir, "forge-workers", "turns", workspace.id, `${request.attemptId}.json`) } },
     );
@@ -4873,6 +4873,87 @@ describe("ForgeRuntime Codex tabs", () => {
       expect(record).toMatchObject({ closed: true, quiescent: true, preparationExecutions: [{ notDispatched: true }] });
       expect((await new ForgeRuntime(deps).recover(workspace.id)).tabIds).toEqual([]);
       await expect(fs.stat(record.preparationExecutions[0].directory)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { write.mockRestore(); }
+  });
+
+  it("persists consumer no-dispatch evidence for the exact handed-off execution and rejects retired callbacks", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const tabFile = path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`);
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    let recordNotDispatched!: NonNullable<import("@cloudx/plugin-api").PluginSessionLaunchOptions["recordExecutionNotDispatched"]>;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      execution = await options!.prepareExecution!(tab.id);
+      recordNotDispatched = options!.recordExecutionNotDispatched!;
+      await recordNotDispatched(tab.id, execution.executionId);
+      expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({
+        tabId: tab.id, workerId: workspace.id, attemptId: "attempt-1",
+        preparationExecutions: [{ ...execution, notDispatched: true }],
+      });
+      throw new Error("Consumer prevented process dispatch.");
+    });
+
+    await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("Consumer prevented process dispatch.");
+
+    expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({ closed: true, quiescent: true });
+    expect((await new ForgeRuntime(deps).recover(workspace.id)).tabIds).toEqual([]);
+    await expect(recordNotDispatched(tab.id, execution.executionId)).rejects.toThrow("no longer accepts process dispatch evidence");
+  });
+
+  it.each(["worker", "attempt", "tab", "execution", "process receipts"])("rejects consumer no-dispatch evidence with a different %s", async mismatch => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const tabFile = path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`);
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      const execution = await options!.prepareExecution!(tab.id);
+      if (mismatch === "worker" || mismatch === "attempt") {
+        const record = JSON.parse(await fs.readFile(tabFile, "utf8"));
+        record[mismatch === "worker" ? "workerId" : "attemptId"] = "another-owner";
+        await fs.writeFile(tabFile, JSON.stringify(record));
+      }
+      if (mismatch === "process receipts") await fs.writeFile(path.join(execution.directory, "ready.json"), "{}");
+      await expect(options!.recordExecutionNotDispatched!(mismatch === "tab" ? "another-tab" : tab.id, mismatch === "execution" ? randomUUID() : execution.executionId))
+        .rejects.toThrow(mismatch === "process receipts" ? "Process receipts conflict" : /does not match/);
+      throw new Error("The ownership mismatch must remain protected.");
+    });
+
+    await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("preparation cleanup is incomplete");
+
+    const record = JSON.parse(await fs.readFile(tabFile, "utf8"));
+    expect(record.closed).toBe(false);
+    expect(record.preparationExecutions[0].notDispatched).toBeUndefined();
+    expect((await fs.stat(record.preparationExecutions[0].directory)).isDirectory()).toBe(true);
+  });
+
+  it("keeps handed-off execution ownership protected when consumer no-dispatch proof cannot be persisted", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const original = JsonStateFile.prototype.write;
+    const failure = new Error("No-dispatch proof persistence failed.");
+    const write = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      if ((value as { preparationExecutions?: { notDispatched?: true }[] }).preparationExecutions?.some(execution => execution.notDispatched)) throw failure;
+      await original.call(this, value);
+    });
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      const execution = await options!.prepareExecution!(tab.id);
+      await expect(options!.recordExecutionNotDispatched!(tab.id, execution.executionId)).rejects.toBe(failure);
+      throw new Error("Consumer could not record prevented dispatch.");
+    });
+    try {
+      await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("preparation cleanup is incomplete");
+      const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`), "utf8"));
+      expect(record.closed).toBe(false);
+      expect(record.preparationExecutions[0].notDispatched).toBeUndefined();
+      await expect(new ForgeRuntime(deps).close(tab.id)).rejects.toThrow("launch receipt is missing");
     } finally { write.mockRestore(); }
   });
 

@@ -41,9 +41,12 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
     const execution = await launch.prepareExecution?.();
     const directory = execution?.directory ?? await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-app-server-"));
     let supervisor: TerminalSupervisor | undefined;
+    let notDispatched = false;
     try {
       if (execution && (await fs.readdir(directory)).length) throw new Error("App-server execution receipt directory must be empty before launch.");
+      notDispatched = true;
       signal?.throwIfAborted();
+      notDispatched = false;
       const native = spawn("python3", ["-I", "-S", helper, directory, String(process.pid), JSON.stringify(execution ?? null), launch.command, ...launch.configurationArgs, "app-server", "--listen", "stdio://"], {
         cwd: launch.cwd, env: launch.env, stdio: ["pipe", "pipe", "ignore"],
       });
@@ -53,6 +56,7 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
           native.on("error", error => { failure = error; });
           native.once("close", () => resolve(failure));
         });
+        notDispatched = cause !== undefined;
         throw new Error("Owned Codex sessions require Python 3.9 or newer on PATH.", { cause });
       }
       supervisor = new TerminalSupervisor({
@@ -73,6 +77,10 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
       if (supervisor) {
         try { await supervisor.terminate(); } catch (cleanupError) {
           throw new AppServerOwnershipError("Codex conversation preparation failed and process ownership is unresolved.", { cause: new AggregateError([error, cleanupError]) });
+        }
+      } else if (execution && notDispatched && launch.recordExecutionNotDispatched) {
+        try { await launch.recordExecutionNotDispatched(execution.executionId); } catch (cleanupError) {
+          throw new AppServerOwnershipError("Codex conversation was not dispatched, but its durable ownership proof could not be saved.", { cause: new AggregateError([error, cleanupError]) });
         }
       } else if (!execution) await fs.rm(directory, { recursive: true, force: true });
       throw error;

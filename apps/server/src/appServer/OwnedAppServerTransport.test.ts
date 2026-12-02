@@ -4,8 +4,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, it } from "vitest";
-import type { TerminalExecutionBinding } from "@cloudx/plugin-api";
+import { afterEach, expect, it, vi } from "vitest";
+import { PluginSessionOwnershipError, type TerminalExecutionBinding } from "@cloudx/plugin-api";
 
 import { AppServerClient } from "./AppServerClient.js";
 import { OwnedAppServerTransport } from "./OwnedAppServerTransport.js";
@@ -152,6 +152,95 @@ it("retains the original helper spawn error and its durable ownership directory"
   expect(failure.message).toContain("Python 3.9 or newer");
   expect(failure.cause).toMatchObject({ code: "ENOENT", syscall: "spawn python3", path: "python3" });
   expect(await fs.readdir(execution.directory)).toEqual([]);
+});
+
+it("records definitive no dispatch when cancellation arrives during the pre-spawn directory check", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-app-server-no-dispatch-"));
+  directories.push(directory);
+  const execution = await executionBinding(directory);
+  const controller = new AbortController();
+  const cancellation = new Error("Cancelled before app-server dispatch.");
+  const recordExecutionNotDispatched = vi.fn(async () => undefined);
+  const readdir = fs.readdir;
+  const observe = vi.spyOn(fs, "readdir").mockImplementation(async (...args) => {
+    const entries = await readdir(...args);
+    if (args[0] === execution.directory) controller.abort(cancellation);
+    return entries;
+  });
+  try {
+    await expect(OwnedAppServerTransport.create({
+      command: "/unused/codex", configurationArgs: [], cwd: directory, tabId: "cancelled-before-spawn", env: process.env,
+      prepareExecution: async () => execution, recordExecutionNotDispatched,
+    }, controller.signal)).rejects.toBe(cancellation);
+    expect(recordExecutionNotDispatched).toHaveBeenCalledExactlyOnceWith(execution.executionId);
+    expect(await readdir(execution.directory)).toEqual([]);
+  } finally { observe.mockRestore(); }
+});
+
+it("records definitive no dispatch after Python emits a spawn error without a PID", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-app-server-rejected-spawn-"));
+  directories.push(directory);
+  const execution = await executionBinding(directory);
+  const recordExecutionNotDispatched = vi.fn(async () => undefined);
+
+  await expect(OwnedAppServerTransport.create({
+    command: "/unused/codex", configurationArgs: [], cwd: directory, tabId: "rejected-spawn",
+    env: { ...process.env, PATH: "/cloudx-test-no-executables" }, prepareExecution: async () => execution, recordExecutionNotDispatched,
+  })).rejects.toMatchObject({ cause: { code: "ENOENT" } });
+
+  expect(recordExecutionNotDispatched).toHaveBeenCalledExactlyOnceWith(execution.executionId);
+  expect(await fs.readdir(execution.directory)).toEqual([]);
+});
+
+it("preserves the spawn failure and a failed no-dispatch proof write as separate causes", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-app-server-proof-write-"));
+  directories.push(directory);
+  const execution = await executionBinding(directory);
+  const proofFailure = new Error("No-dispatch proof write failed.");
+
+  const failure = await OwnedAppServerTransport.create({
+    command: "/unused/codex", configurationArgs: [], cwd: directory, tabId: "proof-write-failed",
+    env: { ...process.env, PATH: "/cloudx-test-no-executables" }, prepareExecution: async () => execution,
+    recordExecutionNotDispatched: async () => { throw proofFailure; },
+  }).catch(error => error);
+
+  expect(failure).toBeInstanceOf(PluginSessionOwnershipError);
+  expect(failure.cause.errors[0].cause).toMatchObject({ code: "ENOENT" });
+  expect(failure.cause.errors[1]).toBe(proofFailure);
+  expect(await fs.readdir(execution.directory)).toEqual([]);
+});
+
+it.each(["uncertain throw", "missing error event"])("does not record no dispatch from an %s in either preparation adapter", async outcome => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-preparation-uncertain-"));
+  directories.push(directory);
+  const execution = await executionBinding(directory);
+  const { stdout, stderr } = await execute(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import { EventEmitter } from 'node:events';
+    import { syncBuiltinESMExports } from 'node:module';
+    const outcome = ${JSON.stringify(outcome)};
+    const uncertain = new Error('The dispatch outcome is unknown.');
+    childProcess.spawn = () => {
+      if (outcome === 'uncertain throw') throw uncertain;
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit('close', 125));
+      return child;
+    };
+    syncBuiltinESMExports();
+    const { OwnedAppServerTransport } = await import(${JSON.stringify(new URL("./OwnedAppServerTransport.ts", import.meta.url).href)});
+    const { preparationAgentCli } = await import(${JSON.stringify(new URL("../agents/agentCli.ts", import.meta.url).href)});
+    const execution = ${JSON.stringify(execution)};
+    let proofs = 0;
+    const recordExecutionNotDispatched = async () => { proofs++; };
+    await assert.rejects(OwnedAppServerTransport.create({ command: '/unused/codex', configurationArgs: [], env: process.env,
+      cwd: ${JSON.stringify(directory)}, tabId: 'uncertain', prepareExecution: async () => execution, recordExecutionNotDispatched }));
+    await assert.rejects(preparationAgentCli({ tab: { id: 'uncertain' }, prepareExecution: async () => execution,
+      recordExecutionNotDispatched })('/unused/codex', []));
+    console.log(JSON.stringify({ proofs }));
+  `], { timeout: 5_000 });
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({ proofs: 0 });
 });
 
 it.each(["durable", "ephemeral"] as const)("preserves startup abort until the %s supervisor can confirm termination", async ownership => {

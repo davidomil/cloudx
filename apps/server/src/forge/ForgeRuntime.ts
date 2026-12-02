@@ -856,6 +856,27 @@ export class ForgeRuntime {
       registration = pending.then(() => undefined, () => undefined);
       return pending;
     };
+    const recordExecutionNotDispatched = (tabId: string, executionId: string): Promise<void> => {
+      if (!acceptingExecutions) return Promise.reject(new Error("The worker launch no longer accepts process dispatch evidence."));
+      const pending = registration.then(async () => {
+        const ownership = await this.tabManifest(tabId).read<OwnedTab>();
+        if (!acceptingExecutions || !owned.launchPending || owned.launchPreparation?.attemptId !== input.attemptId ||
+          preparingTabId !== tabId || !ownership || ownership.tabId !== tabId || ownership.workerId !== owned.id ||
+          ownership.attemptId !== input.attemptId || ownership.closed || ownership.quiescent)
+          throw new Error("No-dispatch evidence does not match the current Forge execution owner.");
+        const execution = [...(ownership.preparationExecutions ?? []), ...(ownership.execution ? [ownership.execution] : [])]
+          .find(value => value.executionId === executionId);
+        if (!execution?.owner || execution.owner.workerId !== owned.id || execution.owner.attemptId !== input.attemptId || execution.owner.tabId !== tabId)
+          throw new Error("No-dispatch evidence does not match the exact registered execution.");
+        const cancelled = await this.executions.confirmNotDispatched(execution);
+        if (ownership.execution?.executionId === executionId) ownership.execution = cancelled;
+        else ownership.preparationExecutions = ownership.preparationExecutions!.map(value => value.executionId === executionId ? cancelled : value);
+        await this.tabManifest(tabId).write(ownership);
+        this.ownedTabs.set(tabId, ownership);
+      });
+      registration = pending.then(() => undefined, () => undefined);
+      return pending;
+    };
     const claimConversationTab = async (launch: PreparedAgentLaunch) => {
       try {
         if (launch.cwd !== owned.worktreePath) throw new Error("Worker conversation checkout ownership does not match.");
@@ -877,7 +898,7 @@ export class ForgeRuntime {
     };
     const prepareAgentSession = conversationKey && providerId === "claude" ? prepareClaudeSession : conversationKey ? async (launch: PreparedAgentLaunch) => {
       await claimConversationTab(launch);
-      return this.reviewConversations.prepare({ ...launch, prepareExecution: () => prepareExecution(launch.tabId) }, {
+      return this.reviewConversations.prepare({ ...launch, prepareExecution: () => prepareExecution(launch.tabId), recordExecutionNotDispatched: executionId => recordExecutionNotDispatched(launch.tabId, executionId) }, {
         purpose: conversationKey === "batchConversation" ? "batch" : "review",
         binding: owned[conversationKey],
         model: input.model,
@@ -910,6 +931,7 @@ export class ForgeRuntime {
       ownerPluginId: "forge",
       prepareLaunch: async tabId => { await claimTab(tabId); },
       prepareExecution: tabId => prepareExecution(tabId),
+      recordExecutionNotDispatched,
       authorizeProjectTrust,
       agentTurn: { workerId: input.id, attemptId: input.attemptId, receiptPath: receipt.filePath },
       prepareTerminalExecution: tabId => prepareExecution(tabId, true),

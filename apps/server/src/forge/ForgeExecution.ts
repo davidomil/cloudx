@@ -59,6 +59,18 @@ export class ForgeExecutionRecovery {
     throw new ForgeExecutionOwnershipError(`Worker process ownership is unresolved: its supervisor ended without matching completion evidence; descendants may still be running. ${rebootRecovery}`);
   }
 
+  async confirmNotDispatched(execution: ForgeExecution): Promise<ForgeExecution> {
+    this.validate(execution);
+    const directory = await this.open(execution);
+    if (!directory) throw new Error("Worker execution receipt directory is missing. No-dispatch evidence was not recorded.");
+    try {
+      if ((await fs.readdir(path.dirname(directory.childPath("ready.json")))).length)
+        throw new Error("Process receipts conflict with the no-dispatch evidence.");
+      await directory.assertCurrent();
+      return { ...execution, notDispatched: true };
+    } finally { await directory.close(); }
+  }
+
   async remove(execution: ForgeExecution): Promise<void> {
     this.validate(execution);
     const directory = await this.open(execution);
