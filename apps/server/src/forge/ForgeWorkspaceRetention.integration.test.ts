@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { ForgeRepository, ForgeWorker, WorkspaceTab } from "@cloudx/shared";
+import type { ForgeChangeRequest, ForgeCiAdmissionLease, ForgeRepository, ForgeWorker, WorkspaceTab } from "@cloudx/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { PathPolicy } from "../pathPolicy.js";
@@ -30,6 +30,89 @@ afterEach(async () => {
 });
 
 describe("Forge workflow retention after completed workspace discard", () => {
+  it.each([
+    { phase: "observed", retainedFiles: true, resourceError: false },
+    { phase: "observed", retainedFiles: false, resourceError: true },
+    { phase: "observed", retainedFiles: true, resourceError: true },
+    { phase: "superseded", retainedFiles: true, resourceError: false },
+    { phase: "superseded", retainedFiles: false, resourceError: true },
+    { phase: "superseded", retainedFiles: true, resourceError: true },
+  ] as const)("persists settled CI recovery through issue closure and cleanup: %j", async ({ phase, retainedFiles, resourceError }) => {
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const source = fixture.worker.headSha!;
+    const investigation = path.join(fixture.workspace.worktreePath, "research.txt");
+    await fs.unlink(investigation);
+    await fixture.workflowDependencies.runtime.publishBranch(fixture.workspace, undefined, source);
+    if (retainedFiles) await fs.writeFile(investigation, "Useful investigation\n");
+    Object.assign(fixture.worker, { status: "paused", worktreePath: fixture.workspace.worktreePath, branch: fixture.workspace.branch,
+      changeNumber: 7, changeUrl: "https://github.com/cloudx/test/pull/7",
+      pendingContinuation: { id: randomUUID(), message: "Preserve the undelivered investigation request." },
+      ciRepair: { phase: "blocked", attempts: 1, attemptedHeads: [source] } });
+    let issueState = "open";
+    const change: ForgeChangeRequest = { number: 7, title: "Recovered CI", body: "", url: fixture.worker.changeUrl!, state: "open",
+      labels: [], author: "fixture", updatedAt: new Date().toISOString(), draft: false, headSha: source,
+      headBranch: fixture.workspace.branch, baseBranch: "main", merged: false, mergeable: false, requiresBaseUpdate: false,
+      reviewReady: true, approved: true, unresolvedDiscussions: 0, linkedIssues: [], comments: [], baseSha: source, targetHeadSha: source,
+      checks: { state: "unknown", url: "https://github.com/cloudx/test/pull/7/checks", admission: { state: "missing",
+        sourceHeadSha: source, targetHeadSha: source, reason: "No PR-associated CI is visible.", action: "Recover PR CI admission.",
+        gates: [{ context: "CI", state: "missing" }], runs: [] } } };
+    const inspect = vi.fn(async (lease: ForgeCiAdmissionLease) => ({ ...lease, state: change.state as "open" | "closed",
+      merged: false, reviewsDigest: "d".repeat(64) }));
+    const mutate = vi.fn(async (lease: ForgeCiAdmissionLease, state: "open" | "closed") => {
+      change.state = state;
+      if (state === "open" && phase === "observed") {
+        change.checks!.admission!.state = "eligible";
+        change.checks!.admission!.runs.push({ runId: "200", runAttempt: 1, event: "pull_request", headSha: source,
+          targetHeadSha: source, status: "queued", url: "https://github.com/cloudx/test/actions/runs/200", checkSuiteId: "201",
+          createdAt: new Date().toISOString(), eligible: true, pullRequestNumber: 7 });
+      }
+      return inspect(lease);
+    });
+    const provider = { getIssue: vi.fn(async (number: number) => ({ number, state: issueState })),
+      getChangeRequestStatus: vi.fn(async () => ({ ...change })), getChangeRequest: vi.fn(async () => structuredClone(change)),
+      inspectCiAdmissionRequest: inspect, setCiAdmissionRequestState: mutate };
+    fixture.workflowDependencies.provider = () => provider as unknown as ReturnType<ForgeWorkflowDependencies["provider"]>;
+    if (resourceError)
+      fixture.workflowDependencies.cleanupDisposableResources = async () => { throw new Error("Container evidence export is pending."); };
+    await fixture.store.write([fixture.worker]);
+
+    const input = { action: "recover" as const, headSha: source, targetHeadSha: source };
+    let recovered = await fixture.service.recoverCiAdmission(fixture.worker.id, input);
+    if (phase === "superseded") {
+      change.targetHeadSha = "e".repeat(40);
+      recovered = await fixture.service.recoverCiAdmission(fixture.worker.id, { ...input, action: "reconcile" });
+    }
+    expect(recovered.ciAdmissionRecovery?.phase).toBe(phase);
+    expect(mutate.mock.calls.map(([, state]) => state)).toEqual(["closed", "open"]);
+    issueState = "closed";
+
+    await fixture.service.poll();
+
+    const [completed] = await fixture.store.read();
+    expect(completed).toMatchObject({ status: "completed", ciAdmissionRecovery: recovered.ciAdmissionRecovery,
+      pendingContinuation: recovered.pendingContinuation, ciRepair: recovered.ciRepair });
+    expect(completed!.branch).toBeUndefined();
+    expect(completed!.worktreePath).toBeUndefined();
+    expect(completed!.error).toBe(resourceError ? "Disposable resource cleanup pending: Container evidence export is pending." : undefined);
+    if (retainedFiles) {
+      expect(completed!.retainedWorkspace).toMatchObject({ worktreePath: fixture.workspace.worktreePath, retainedPaths: ["research.txt"] });
+      expect(await fs.readFile(investigation, "utf8")).toBe("Useful investigation\n");
+    } else {
+      expect(completed!.retainedWorkspace).toBeUndefined();
+      await expect(fs.lstat(fixture.workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(await fixture.receipt()).toMatchObject({ cleaned: true,
+      ...(retainedFiles ? { retainedWorkspace: completed!.retainedWorkspace } : {}) });
+    await fixture.restart();
+    const [restored] = (await fixture.service.dashboard()).workers;
+    expect(restored).toEqual({ ...completed, updatedAt: expect.any(String) });
+    expect(await fixture.store.read()).toEqual([restored]);
+    expect(await fixture.reports.read(fixture.worker.attemptId!)).toEqual(fixture.report);
+    expect(await fixture.service.workerHistory(fixture.worker.id)).toEqual(fixture.history);
+    expect(mutate.mock.calls.map(([, state]) => state)).toEqual(["closed", "open"]);
+    expect(fixture.runtimeDependencies.workspaceCommands.createTab).not.toHaveBeenCalled();
+  });
+
   it("retires reports after real runtime cleanup when an issue closes before publication", async () => {
     const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
     await fs.unlink(path.join(fixture.workspace.worktreePath, "research.txt"));

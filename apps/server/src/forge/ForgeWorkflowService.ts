@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, isForgeTurnCompletion, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerIssueNumbers, validateForgeDiagnosticSnapshotInput } from "@cloudx/shared";
+import { isSettledCiAdmissionRecovery, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, isForgeTurnCompletion, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerIssueNumbers, validateForgeDiagnosticSnapshotInput } from "@cloudx/shared";
 import type {
   ClaudeLaunchMode,
   CodexReasoningEffort,
@@ -49,6 +49,7 @@ import { reviewScopeInstructions } from "./ForgeReviewScope.js";
 import { rejectQuickActions, validateRequestText, validateReview } from "./providers/reviewValidation.js";
 import { appendForgeCleanupFailure, forgeErrorFields, forgeExecutionFailure, forgeExecutionRecoveryMessage, forgeLog, forgeWorkerContext, type ForgeLogger, type ForgeWorkerLogContext } from "./ForgeLog.js";
 import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
+import { ciAdmissionBindings, ForgeCiAdmissionOperation } from "./ForgeCiAdmissionOperation.js";
 import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 
 export interface ForgeSettings {
@@ -67,6 +68,7 @@ export interface ForgeSettings {
   maxRunMinutes: number;
 }
 interface Runtime {
+  withCiAdmissionLease?<T>(workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string }, expectedHeadSha: string, operation: () => Promise<T>): Promise<T>;
   humanRequestHead?(workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string }): Promise<string>;
   humanRequestArtifact?(workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string }, headSha: string, path: string): Promise<string>;
   beginCooperationContinuation?(tabId: string): Promise<boolean>;
@@ -642,6 +644,8 @@ export class ForgeWorkflowService {
   }
   setAutoReview(id: string, enabled: boolean, placement: ForgePlacement): Promise<ForgeWorker> {
     const current = this.workers.find(worker => worker.id === id);
+    if (current && this.unsettledCiAdmission(current))
+      return Promise.reject(new Error("Reconcile the saved PR CI admission recovery before changing automatic review."));
     const automaticLoop = current?.kind === "issue" && current.autoReview?.enabled &&
       current.autoReview.phase !== "implementing" && this.reservationFor(current);
     if (!enabled && (automaticLoop || this.providerRecoveries.has(id) || this.ciFailureOperations.has(id) ||
@@ -653,6 +657,7 @@ export class ForgeWorkflowService {
       const worker = this.requireWorker(id);
       if (worker.kind !== "issue" || ["completed", "draft"].includes(worker.status))
         throw new Error("Auto review requires an existing issue worker.");
+      this.requireSettledCiAdmission(worker);
       worker.autoReview ??= { enabled, phase: worker.changeNumber && !worker.pendingPublication ? "reviewing" : "implementing", placement };
       worker.autoReview.enabled = enabled;
       worker.autoReview.placement = placement;
@@ -884,15 +889,18 @@ export class ForgeWorkflowService {
           throw new Error(
             "This worker cannot be paused or stopped in its current state.",
           );
-        await this.deps.humanRequests?.cancelOwner("forge", worker.id);
-        if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
-          worker.pendingContinuation = undefined;
-          worker.humanContinuation = undefined;
+        const preserveSavedWork = this.unsettledCiAdmission(worker);
+        if (!preserveSavedWork) {
+          await this.deps.humanRequests?.cancelOwner("forge", worker.id);
+          if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
+            worker.pendingContinuation = undefined;
+            worker.humanContinuation = undefined;
+          }
         }
         worker.humanWait = undefined;
         await this.quiesce(worker, { closeTab: false, retainReport: true });
         this.cancelProviderRecovery(worker);
-        worker.modelCapacityRecovery = undefined;
+        if (!preserveSavedWork) worker.modelCapacityRecovery = undefined;
         worker.status = status;
         await this.persist();
         this.operations.delete(worker.id);
@@ -910,6 +918,7 @@ export class ForgeWorkflowService {
   resume(id: string, placement: ForgePlacement): Promise<ForgeWorker> {
     return this.workerAction(id, "Resuming worker", async () => {
       const worker = this.requireWorker(id);
+      this.requireSettledCiAdmission(worker);
       for (const member of this.controlGroup(id)) await this.retireStoppedHumanContinuation(member);
       const savedHumanContinuation = this.controlGroup(id).find(member => member.pendingContinuation?.humanRequests);
       if (savedHumanContinuation) {
@@ -953,6 +962,60 @@ export class ForgeWorkflowService {
       if (issue.autoReview?.enabled && issue.autoReview.phase !== "implementing" && !issue.pendingPublication)
         return this.resumeAutoReview(issue, placement);
       return this.resumeWorker(issue.id, placement, { refreshPublicationCredentials: true });
+    });
+  }
+  recoverCiAdmission(id: string, input: { action: "recover" | "reconcile"; headSha: string; targetHeadSha: string }): Promise<ForgeWorker> {
+    return this.workerAction(id, "Recovering PR CI admission", async () => {
+      const worker = this.requireWorker(id);
+      if (input.action !== "recover" && input.action !== "reconcile" ||
+          !/^[a-f0-9]{40,64}$/i.test(input.headSha) || !/^[a-f0-9]{40,64}$/i.test(input.targetHeadSha))
+        throw new Error("Choose a recovery action and exact source and target commits.");
+      const recovery = worker.ciAdmissionRecovery;
+      if (input.action === "reconcile" && recovery && isSettledCiAdmissionRecovery(recovery)) {
+        if (input.headSha !== recovery.lease.headSha || input.targetHeadSha !== recovery.lease.targetHeadSha)
+          throw new Error("The selected CI recovery receipt changed. Refresh before inspecting it.");
+        return structuredClone(worker);
+      }
+      const reconcilingStopped = input.action === "reconcile" && worker.status === "stopped" && Boolean(recovery);
+      if (worker.kind !== "issue" || worker.repository.provider !== "github" || !worker.changeNumber || !worker.headSha ||
+          worker.pendingPublication || worker.mergeAttempted || worker.mergeRejectionPending || worker.status !== "paused" && !reconcilingStopped)
+        throw new Error("Pause the published GitHub issue loop before recovering PR CI admission.");
+      if (input.headSha !== worker.headSha || worker.ciAdmissionRecovery &&
+          (input.headSha !== worker.ciAdmissionRecovery.lease.headSha || input.targetHeadSha !== worker.ciAdmissionRecovery.lease.targetHeadSha))
+        throw new Error("The saved CI recovery source or target changed. Refresh before proceeding.");
+      if (input.action === "recover" && worker.ciAdmissionRecovery)
+        throw new Error("A CI admission recovery is already recorded. Reconcile its outcome; do not close the request again.");
+      const group = this.relatedWorkers(worker);
+      if (group.some(member => member.providerRetryAt || member.modelCapacityRecovery?.retryAt || !["paused", "stopped", "completed"].includes(member.status) ||
+          member.tabId && this.deps.runtime.isActive(member.tabId)))
+        throw new Error("Pause every related loop, native review and scheduled restart before recovering PR CI admission.");
+      const runtime = this.deps.runtime;
+      if (!runtime.withCiAdmissionLease) throw new Error("The runtime cannot verify a quiescent CI source lease.");
+      const controller = new AbortController();
+      this.operations.set(worker.id, controller);
+      try {
+        const provider = this.providerFor(worker);
+        if (!provider.inspectCiAdmissionRequest || !provider.setCiAdmissionRequestState)
+          throw new Error("The provider does not support controlled PR CI admission recovery.");
+        const operation = new ForgeCiAdmissionOperation(worker, provider, () => ciAdmissionBindings(this.relatedWorkers(worker)), async () => this.queue.runWhileYielded(async () => {
+          worker.error = worker.ciAdmissionRecovery?.reason;
+          if (reconcilingStopped) worker.status = "paused";
+          await this.persist();
+        }), controller.signal);
+        const superseded = input.action === "reconcile" && await this.waitForWorkerIO(worker, "Checking the retained recovery identity", () => operation.reconcileSuperseded());
+        if (!superseded)
+          await this.waitForWorkerIO(worker, "Holding the paused CI source lease", () => runtime.withCiAdmissionLease!(workerWorkspace(worker), worker.headSha!,
+            () => input.action === "recover" ? operation.start(input.headSha, input.targetHeadSha) : operation.reconcile()));
+      } catch (error) {
+        if (!worker.ciAdmissionRecovery) throw error;
+        if (["observed", "waiting"].includes(worker.ciAdmissionRecovery.phase)) worker.ciAdmissionRecovery.phase = "blocked";
+        worker.ciAdmissionRecovery.reason = message(error).slice(0, 4096);
+        worker.error = worker.ciAdmissionRecovery.reason;
+        await this.persist();
+      } finally {
+        if (this.operations.get(worker.id) === controller) this.operations.delete(worker.id);
+      }
+      return structuredClone(worker);
     });
   }
   recoverPublication(
@@ -1051,6 +1114,7 @@ export class ForgeWorkflowService {
   cancelContinuation(id: string, continuationId: string): Promise<ForgeWorker> {
     return this.workerAction(id, "Cancelling saved continuation", async () => {
       const worker = this.requireWorker(id);
+      this.requireSettledCiAdmission(worker);
       if (!continuationId || worker.pendingContinuation?.id !== continuationId)
         throw new Error("The selected saved continuation is stale or already cancelled. Refresh Forge.");
       const blocker = forgeWorkerContinuationCancellationBlocker(worker);
@@ -1074,6 +1138,7 @@ export class ForgeWorkflowService {
     });
   }
   private async continueWorkerTurn(worker: ForgeWorker, input: string, placement: ForgePlacement, options: { ciRepair?: true; humanRequestDispatch?: true } = {}): Promise<ForgeWorker> {
+    this.requireSettledCiAdmission(worker);
     if (this.disposed) throw new Error("Forge Workers is shutting down.");
     if (typeof input !== "string" || !input.trim() || input.length > MAX_FORGE_CONTINUATION_MESSAGE_LENGTH)
       throw new Error(`A continuation message must contain 1 to ${MAX_FORGE_CONTINUATION_MESSAGE_LENGTH} characters.`);
@@ -1271,6 +1336,7 @@ export class ForgeWorkflowService {
   syncAndReview(id: string, placement: ForgePlacement): Promise<ForgeWorker> {
     return this.workerAction(id, "Syncing and reviewing", async () => {
       const worker = this.requireWorker(id);
+      this.requireSettledCiAdmission(worker);
       if (worker.completion?.continuationRequired) throw new Error(worker.completion.continuationRequired);
       if (worker.kind !== "issue" || !worker.changeNumber || !worker.headSha ||
           !["paused", "stopped", "failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
@@ -1352,6 +1418,7 @@ export class ForgeWorkflowService {
   }
   private async resumeWorker(id: string, placement: ForgePlacement, { refreshPublicationCredentials = false, modelCapacityRecovery }: { refreshPublicationCredentials?: boolean; modelCapacityRecovery?: "automatic" | "manual" | "continuation" } = {}): Promise<ForgeWorker> {
     const worker = this.requireWorker(id);
+    this.requireSettledCiAdmission(worker);
     if (worker.ciRepair?.phase === "launching")
       throw new Error("The CI repair launch outcome is uncertain. Inspect the retained native turn evidence and terminal ownership before continuing; Forge will not launch a duplicate repair.");
     if (worker.completion?.continuationRequired)
@@ -1521,6 +1588,7 @@ export class ForgeWorkflowService {
   ): Promise<ForgeWorker> {
     return this.workerAction(id, "Saving review", async () => {
       const worker = this.requireWorker(id);
+      this.requireSettledCiAdmission(worker);
       this.requireCurrentReview(worker, draftId);
       if (!worker.draft || worker.draft.status !== "draft")
         throw new Error("Only an unsubmitted draft can be edited.");
@@ -1537,6 +1605,7 @@ export class ForgeWorkflowService {
   submitReview(id: string, draftId: string): Promise<ForgeWorker> {
     return this.workerAction(id, "Submitting review", async () => {
       const worker = this.requireWorker(id);
+      this.requireSettledCiAdmission(worker);
       this.requireCurrentReview(worker, draftId);
       await this.postDraft(worker);
       return structuredClone(worker);
@@ -1725,7 +1794,8 @@ export class ForgeWorkflowService {
         continuation.originAttemptId === request.scope.attemptId) {
       if (continuation.deliveryAttemptId === worker.attemptId && continuation.deliveryAttemptId) return true;
       if (continuation.state === "preparing" && !continuation.deliveryAttemptId &&
-          ["paused", "starting", "waiting_for_answer", "failed"].includes(worker.status) && this.deps.runtime.humanRequestHead) {
+          (["paused", "starting", "waiting_for_answer", "failed"].includes(worker.status) ||
+            worker.status === "stopped" && this.unsettledCiAdmission(worker)) && this.deps.runtime.humanRequestHead) {
         return await this.deps.runtime.humanRequestHead(workerWorkspace(worker)) === request.scope.headSha &&
           JSON.stringify(forgeWorkerIssueNumbers(this.issueOwner(worker) ?? worker)) === JSON.stringify(request.scope.issueNumbers);
       }
@@ -1771,6 +1841,8 @@ export class ForgeWorkflowService {
   continueHumanRequest(request: HumanRequest): Promise<HumanRequestDelivery> {
     return this.workerAction(request.owner.id, "Delivering user answer", async () => {
       const worker = this.requireWorker(request.owner.id);
+      if (this.unsettledCiAdmission(worker))
+        return { state: "unavailable", reason: "Reconcile the saved PR CI admission recovery before delivering this answer. The saved continuation remains undelivered." };
       const submissionId = request.answer?.submissionId ?? request.recovery?.submissionId;
       if (!submissionId || !await this.validateHumanRequest(request)) throw new Error("The worker request scope changed before continuation.");
       const prior = worker.humanContinuation;
@@ -2010,6 +2082,7 @@ export class ForgeWorkflowService {
   }
 
   private async resumeModelCapacityWorkers(worker: ForgeWorker): Promise<void> {
+    if (this.unsettledCiAdmission(worker)) return;
     const recovery = worker.modelCapacityRecovery;
     if (this.disposed || worker.status !== "paused" || !recovery?.retryAt || Date.parse(recovery.retryAt) > Date.now()) return;
     try {
@@ -2373,7 +2446,7 @@ export class ForgeWorkflowService {
   private async resumeScheduledWorkers(onlyWorker?: ForgeWorker): Promise<void> {
     for (const worker of this.workers.filter(candidate => (!onlyWorker || candidate === onlyWorker) && candidate.providerRetryAt && Date.parse(candidate.providerRetryAt) <= Date.now())) {
       if (this.disposed) return;
-      if (this.isReserved(worker)) continue;
+      if (this.isReserved(worker) || this.unsettledCiAdmission(worker)) continue;
       await this.forWorker(worker, async () => {
         this.log(worker, "info", "provider_reset_resuming", { retryAt: worker.providerRetryAt });
         worker.providerRetryAt = undefined;
@@ -2413,6 +2486,7 @@ export class ForgeWorkflowService {
     const signal = this.operations.get(worker.id)?.signal;
     const change = await this.observeProvider(worker, "getChangeRequest", () => provider.getChangeRequest(worker.changeNumber!));
     signal?.throwIfAborted();
+    worker.ciAdmission = change.checks?.admission;
     const ciWait = worker.autoReview?.ciWait;
     const ciRecovery = worker.ciRecovery?.actions.at(-1);
     const awaitingCi = ["pending", "failed"].includes(change.checks?.state ?? "") ||
@@ -2680,6 +2754,7 @@ export class ForgeWorkflowService {
     return active;
   }
   private async waitForMergeRequirements(worker: ForgeWorker, change: ForgeChangeRequest): Promise<void> {
+    worker.ciAdmission = change.checks?.admission;
     if (change.checks?.state === "failed" && worker.autoReview?.enabled) {
       const context = await this.autoReviewContext(worker);
       if (context && await this.repairFailedCi(worker, context)) return;
@@ -2689,6 +2764,7 @@ export class ForgeWorkflowService {
       !change.approved ? "Waiting for approval of the published commit." :
       change.checks?.state === "pending" ? `Waiting for CI checks to finish. ${change.checks.url}` :
       change.checks?.state === "failed" ? `CI checks failed. Inspect ${change.checks.url}, resolve the failure, then Resume the issue loop.` :
+      change.checks?.admission && change.checks.admission.state !== "eligible" ? `${change.checks.admission.reason} ${change.checks.admission.action}` :
       worker.ciRepair?.phase === "reviewing" && change.checks?.state !== "passed" ? `Waiting for fresh passing CI on the repaired commit. Inspect ${change.checks?.url ?? change.url}.` :
       `Waiting for the provider's merge requirements. Inspect ${worker.changeUrl ?? change.url}.`;
     if (change.checks?.state === "pending" || worker.ciRepair?.phase === "reviewing" && change.checks?.state !== "passed" && change.checks?.state !== "failed") {
@@ -2811,6 +2887,8 @@ export class ForgeWorkflowService {
     return structuredClone({ workerId: review.id, draft, revision: baseline.revision });
   }
   private requireRecoveryPublication(worker: ForgeWorker): void {
+    if (worker.ciAdmissionRecovery && !isSettledCiAdmissionRecovery(worker.ciAdmissionRecovery))
+      throw new Error("Reconcile the saved PR CI admission recovery before changing the source or continuing implementation.");
     if (worker.pendingPublication || worker.mergeAttempted || ["creating", "uncertain"].includes(worker.publicationState ?? ""))
       throw new Error("Reconcile the pending publication or merge before rebasing this worker.");
     if (!sameRepository(worker.repository, this.deps.settings().repository))
@@ -3889,6 +3967,7 @@ export class ForgeWorkflowService {
     }
   }
   private async reconcileClosedIssues(worker: ForgeWorker): Promise<boolean> {
+    if (worker.ciAdmissionRecovery && !isSettledCiAdmissionRecovery(worker.ciAdmissionRecovery)) return false;
     const provider = this.deps.provider(worker.repository, "worker", this.completionChecks.signal, forgeWorkerContext(worker));
     let allClosed = true;
     for (const number of forgeWorkerIssueNumbers(worker)) {
@@ -4376,6 +4455,13 @@ export class ForgeWorkflowService {
       return snapshot;
     });
   }
+  private unsettledCiAdmission(worker: ForgeWorker): boolean {
+    return this.relatedWorkers(worker).some(member => member.ciAdmissionRecovery && !isSettledCiAdmissionRecovery(member.ciAdmissionRecovery));
+  }
+  private requireSettledCiAdmission(worker: ForgeWorker): void {
+    if (this.unsettledCiAdmission(worker))
+      throw new Error("Reconcile the saved PR CI admission recovery before resuming or changing work. The saved continuation remains undelivered.");
+  }
   private requireWorker(id: string): ForgeWorker {
     const worker = this.workers.find((w) => w.id === id);
     if (!worker) throw new Error("Unknown worker.");
@@ -4384,7 +4470,10 @@ export class ForgeWorkflowService {
   }
   private requireConfirmedPublication(repository: ForgeRepository, number: number): void {
     for (const worker of this.workers)
-      if (sameRepository(worker.repository, repository) && changeNumber(worker) === number) this.assertAvailable(worker);
+      if (sameRepository(worker.repository, repository) && changeNumber(worker) === number) {
+        this.assertAvailable(worker);
+        this.requireSettledCiAdmission(worker);
+      }
     if (this.workers.some(worker => worker.kind === "issue" && worker.changeNumber === number &&
       sameRepository(worker.repository, repository) && worker.rebaseRecovery && worker.rebaseRecovery.phase !== "reviewing"))
       throw new Error("Wait for conflict recovery to finish and publish before reviewing this request.");

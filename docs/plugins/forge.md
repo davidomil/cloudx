@@ -100,6 +100,53 @@ review or uncertain native launch outcomes must be reconciled first.
 A manual repair still requires publication, review and fresh passing CI
 before merge.
 
+## Recover missing PR CI
+
+For GitHub, **PR CI admission** shows the required contexts, expected publishers,
+source and target commits, and workflow run identities. It separates missing CI,
+validation-only runs, admitted events and unknown metadata. Pending and failed
+checks retain their own status. Forge uses the current test merge's checks when
+present and verifies its ordered target and source parents and current PR merge
+ref. A successful `workflow_dispatch` run does not
+satisfy a PR gate. GitHub documents the
+[eligible events and publisher requirements](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#checks-from-some-workflow-jobs-are-not-evaluated).
+
+When current evidence confirms missing PR CI, pause the issue loop and every
+related reviewer or scheduled restart. Select the approval checkbox, then
+**Close and reopen PR for CI**. This authorizes one controlled close and reopen
+of the existing owned PR. The action keeps the source, reviews, saved
+continuations and CI repair history unchanged. It holds the worker's source
+lease and does not launch another native worker. GitHub supports
+[`pull_request: reopened`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+as a workflow event; repository trigger filters and permissions still apply.
+
+Forge saves the close and reopen outcomes before it observes new CI. Select
+**Reconcile CI admission** after an interruption or when provider metadata is
+late. A recorded mutation is never repeated. Reconciliation can finish a
+confirmed close whose reopen was not yet requested. If the close or reopen
+outcome is unknown and the PR is closed, inspect and reopen that exact PR in
+GitHub, then reconcile. The card retains the operation and any returned
+PR-associated run identity across restarts. If the source or target moves after a
+confirmed reopen, reconciliation can mark the original operation superseded.
+It verifies the open request and unchanged reviews, retains the original history,
+and permits normal source sync and re-review. It sends no further close or reopen.
+
+While recovery is unresolved, auto review settings and related review drafts stay
+fixed. An observed or superseded operation becomes a historical receipt. Normal
+workflow actions can then change saved work without invalidating that receipt.
+The receipt retains its original refs after checkout cleanup and across restarts.
+Unresolved recovery preserves prepared human-answer checkpoints during Pause and
+Stop. Answer delivery stays on hold until CI recovery is reconciled.
+After Stop, select **Reconcile CI admission** on the recorded recovery. Successful
+reconciliation leaves the worker paused without delivering a saved answer. When
+recovery settles, use **Retry continuation** on the original request to deliver
+its accepted answer.
+
+The loop stays paused after recovery. Inspect the new checks, then select
+**Resume**. Admission does not establish passing CI or bypass the separate
+synthetic merge identity guard. Missing or uncertain evidence keeps the merge
+blocked.
+
 ## Answer a worker request
 
 A worker that needs a decision shows **Waiting for your answer**. Open
