@@ -11640,7 +11640,7 @@ describe("Forge scoped human waits", () => {
 });
 
 describe("Owned PR CI admission recovery", () => {
-  async function recoveryFixture(patch: Partial<ForgeWorker> = {}, withReviewer = false) {
+  async function recoveryFixture(patch: Partial<ForgeWorker> = {}, withReviewer = false, reviewPatch: Partial<ForgeWorker> = {}) {
     const f = fixture();
     f.runtime.isActive.mockReturnValue(false);
     const lease = vi.fn(async <T>(_workspace: unknown, _headSha: string, operation: () => Promise<T>) => operation());
@@ -11658,7 +11658,7 @@ describe("Owned PR CI admission recovery", () => {
     Object.assign(worker, patch);
     const reviewer: ForgeWorker = { id: randomUUID(), kind: "review", number: f.change.number, title: "Existing review",
       repository: worker.repository, baseBranch: worker.baseBranch, templateId: "review", status: "paused", autoPost: false,
-      startedAt: now, updatedAt: now, pendingContinuation: { id: randomUUID(), message: "Preserve the reviewer continuation." } };
+      startedAt: now, updatedAt: now, pendingContinuation: { id: randomUUID(), message: "Preserve the reviewer continuation." }, ...reviewPatch };
     const manual = { runId: "100", runAttempt: 1, event: "workflow_dispatch", headSha: f.change.headSha,
       status: "completed", conclusion: "success", url: `${f.change.url}/checks`, checkSuiteId: "101", createdAt: "2026-11-01T00:00:00Z", eligible: false };
     f.change.checks = { state: "unknown", url: `${f.change.url}/checks`, admission: { state: "validation_only",
@@ -11891,7 +11891,7 @@ describe("Owned PR CI admission recovery", () => {
     const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
     expect(result.ciAdmissionRecovery?.phase).toBe("observed");
     expect(result.ciAdmissionRecovery?.runs).toEqual(first.ciAdmissionRecovery?.runs);
-    expect(result.ciAdmissionRecovery?.reason).toContain("receipt is retained");
+    expect(result.ciAdmissionRecovery).toEqual(first.ciAdmissionRecovery);
     expect(result.ciAdmission?.state).toBe("unknown");
     expect(f.setState).toHaveBeenCalledTimes(2);
   });
@@ -11935,6 +11935,116 @@ describe("Owned PR CI admission recovery", () => {
     await expect(f.service.syncAndReview(f.worker.id, placement)).rejects.toThrow("Reconcile");
     expect(f.runtime.syncPublishedBranch).not.toHaveBeenCalled();
     expect(f.setState.mock.calls.filter(call => call[1] === "closed")).toHaveLength(1);
+  });
+
+  it("keeps a settled receipt unchanged after cancelling a saved continuation, stale reconciliation and Resume", async () => {
+    const f = await recoveryFixture();
+    f.setState.mockImplementation(async (_lease, state) => { f.setRemoteState(state); if (state === "open") f.addRun(); return f.snapshot(); });
+    const first = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await f.service.cancelContinuation(f.worker.id, f.worker.pendingContinuation!.id!);
+    f.lease.mockClear(); f.inspect.mockClear(); f.provider.getChangeRequest.mockClear();
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.ciAdmissionRecovery).toEqual(first.ciAdmissionRecovery);
+    expect(result.pendingContinuation).toBeUndefined();
+    expect(result.cancelledContinuations).toHaveLength(1);
+    expect(result.ciRepair).toEqual(first.ciRepair);
+    expect(f.lease).not.toHaveBeenCalled();
+    expect(f.inspect).not.toHaveBeenCalled();
+    expect(f.provider.getChangeRequest).not.toHaveBeenCalled();
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    const resumed = await f.service.resume(f.worker.id, placement);
+    expect(resumed.ciAdmissionRecovery).toEqual(first.ciAdmissionRecovery);
+    expect(resumed.error ?? "").not.toContain("Reconcile");
+    expect(resumed.status).not.toBe("failed");
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    expect(f.runtime.launch.mock.calls[0][0]).toMatchObject({ templateId: "review" });
+    expect(f.runtime.launch.mock.calls[0][0].id).not.toBe(f.worker.id);
+  });
+
+  it("rejects an auto-review change while recovery is unresolved, then observes CI and resumes without resetting counters", async () => {
+    const f = await recoveryFixture();
+    const first = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await expect(f.service.setAutoReview(f.worker.id, false, placement)).rejects.toThrow("Reconcile");
+    const retained = (await f.service.dashboard()).workers[0];
+    expect(retained.autoReview).toEqual(first.autoReview);
+    expect(retained.ciAdmissionRecovery).toEqual(first.ciAdmissionRecovery);
+    f.addRun();
+    const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    const changed = await f.service.setAutoReview(f.worker.id, false, placement);
+    expect(changed.autoReview?.enabled).toBe(false);
+    const repeated = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(repeated.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    const resumed = await f.service.resume(f.worker.id, placement);
+    expect(resumed.status).toBe("running");
+    expect(resumed.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect(resumed.ciRepair).toEqual(first.ciRepair);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+  });
+
+  it("keeps related review drafts unchanged until CI recovery settles", async () => {
+    const draft: ForgeWorker["draft"] = { id: randomUUID(), startedAt: new Date().toISOString(), headSha: "a".repeat(40),
+      body: "Keep the saved review.", comments: [], event: "approve", status: "draft" };
+    const f = await recoveryFixture({}, true, { draft });
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await expect(f.service.saveReview(f.reviewer.id, draft.id, { body: "Changed review", comments: [], event: "request_changes" }))
+      .rejects.toThrow("Reconcile");
+    await expect(f.service.submitReview(f.reviewer.id, draft.id)).rejects.toThrow("Reconcile");
+    expect((await f.service.dashboard()).workers.find(worker => worker.id === f.reviewer.id)!.draft).toEqual(draft);
+    expect(f.provider.postReview).not.toHaveBeenCalled();
+    f.addRun();
+    const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    const edited = await f.service.saveReview(f.reviewer.id, draft.id, { body: "Updated after recovery", comments: [], event: "approve" });
+    expect(edited.draft?.body).toBe("Updated after recovery");
+    expect(f.setState).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["pause", "stop"] as const)("retains bound capacity history when %s interrupts the wait for PR CI", async control => {
+    const modelCapacityRecovery = { retries: 5, failedAttemptId: randomUUID(), threadId: "saved-thread", turnId: "saved-turn" };
+    const f = await recoveryFixture({ modelCapacityRecovery, executionSettings: { model: "test-model", reasoningEffort: "medium" } });
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    const controlled = await f.service[control](f.worker.id);
+    expect(controlled.modelCapacityRecovery).toEqual(modelCapacityRecovery);
+    expect(controlled.ciAdmissionRecovery).toEqual(waiting.ciAdmissionRecovery);
+    if (control === "stop") await f.service.pause(f.worker.id);
+    f.addRun();
+    const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(observed.modelCapacityRecovery).toEqual(modelCapacityRecovery);
+    expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it("retains a settled receipt across cancellation and a real store restart without depending on the original bindings", async () => {
+    const f = await recoveryFixture();
+    await f.service.dispose();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-ci-settled-history-"));
+    let store = new ForgeWorkflowStore(new PluginDataStore(root));
+    await store.write([f.worker]); f.deps.store = store;
+    let service = new ForgeWorkflowService(f.deps);
+    onTestFinished(async () => { await service.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+    f.setState.mockImplementation(async (_lease, state) => { f.setRemoteState(state); if (state === "open") f.addRun(); return f.snapshot(); });
+    const observed = await service.recoverCiAdmission(f.worker.id, f.input);
+    await service.cancelContinuation(f.worker.id, f.worker.pendingContinuation!.id!);
+    await service.setAutoReview(f.worker.id, false, placement);
+    await service.dispose();
+    store = new ForgeWorkflowStore(new PluginDataStore(root)); f.deps.store = store;
+    service = new ForgeWorkflowService(f.deps);
+    const checked = await service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(checked.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect(checked.cancelledContinuations).toHaveLength(1);
+    expect(checked.ciRepair).toEqual(observed.ciRepair);
+    const resumed = await service.resume(f.worker.id, placement);
+    expect(resumed.status).toBe("running");
+    expect(resumed.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect((await store.read()).find(worker => worker.id === f.worker.id)!.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    expect(f.setState).toHaveBeenCalledTimes(2);
   });
 
 });

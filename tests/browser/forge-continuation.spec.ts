@@ -2995,3 +2995,117 @@ test("missing PR CI recovery needs explicit approval and pins reconciliation to 
     fullPage: true,
   });
 });
+
+for (const phase of ["waiting", "observed"] as const) {
+  test(`${phase} CI recovery preserves its receipt through normal workflow controls`, async ({
+    page,
+  }, testInfo) => {
+    const source = "a".repeat(40);
+    const target = "b".repeat(40);
+    const repository = {
+      provider: "github" as const,
+      apiUrl: "https://api.github.com",
+      projectPath: "cloudx/example",
+    };
+    const recovery: NonNullable<ForgeWorker["ciAdmissionRecovery"]> = {
+      id: "11111111-1111-4111-8111-111111111111",
+      requestedAt: "2026-12-02T00:00:00Z",
+      quiescentAt: "2026-12-02T00:00:00Z",
+      lease: {
+        repository,
+        changeNumber: 12,
+        headSha: source,
+        targetHeadSha: target,
+        headBranch: "cloudx/forge/issue-worker",
+        baseBranch: "main",
+      },
+      bindingsDigest: "c".repeat(64),
+      reviewsDigest: "d".repeat(64),
+      baselineRunIds: [],
+      phase,
+      close: { outcome: "confirmed", completedAt: "2026-12-02T00:00:00Z" },
+      reopen: { outcome: "confirmed", completedAt: "2026-12-02T00:00:00Z" },
+      runs:
+        phase === "observed"
+          ? [
+              {
+                runId: "200",
+                runAttempt: 1,
+                event: "pull_request",
+                headSha: source,
+                targetHeadSha: target,
+                pullRequestNumber: 12,
+                status: "queued",
+                url: "https://github.com/cloudx/example/actions/runs/200",
+                checkSuiteId: "201",
+                createdAt: "2026-12-02T00:00:01Z",
+                eligible: true,
+              },
+            ]
+          : [],
+    };
+    const f = await workers(page, {
+      issueWorker: {
+        status: "paused",
+        changeNumber: 12,
+        headSha: source,
+        branch: recovery.lease.headBranch,
+        ciAdmissionRecovery: recovery,
+        autoReview: {
+          enabled: true,
+          phase: "merging",
+          placement: { windowId: "window-1", paneId: "pane-2" },
+        },
+        pendingContinuation: {
+          id: "22222222-2222-4222-8222-222222222222",
+          message: "Keep this saved continuation until explicitly cancelled.",
+        },
+      },
+    });
+    const worker = page.getByRole("article", { name: "issue worker #7" });
+    const receipt = worker.getByRole("region", { name: "PR CI admission" });
+    const autoReview = worker.getByRole("checkbox", {
+      name: "Auto review",
+      exact: true,
+    });
+    const cancel = worker.getByRole("button", {
+      name: "Cancel saved continuation",
+      exact: true,
+    });
+    await expect(receipt).toContainText(`Recorded recovery · ${phase}`);
+    await expect(autoReview).toBeChecked();
+    if (phase === "waiting") {
+      await expect(autoReview).toBeDisabled();
+      await expect(cancel).toBeDisabled();
+      await expect(
+        receipt.getByRole("button", { name: "Reconcile CI admission" }),
+      ).toBeEnabled();
+      await expect(worker).toContainText(
+        "Reconcile CI admission before changing auto review.",
+      );
+    } else {
+      await expect(autoReview).toBeEnabled();
+      await expect(receipt).toContainText("historical evidence");
+      await expect(
+        receipt.getByRole("button", { name: "Reconcile CI admission" }),
+      ).toHaveCount(0);
+      await cancel.click();
+      await expect(cancel).toHaveCount(0);
+      await expect(
+        receipt.getByRole("link", { name: "Run #200" }),
+      ).toBeVisible();
+      await expect(receipt).toContainText("pull_request");
+      await worker.getByRole("button", { name: "Resume", exact: true }).click();
+      await expect.poll(() => f.resumes.length).toBe(1);
+      expect(f.cancellations).toHaveLength(1);
+      expect(f.entries[0].cancelledContinuations).toHaveLength(1);
+    }
+    expect(f.entries[0].ciAdmissionRecovery).toEqual(recovery);
+    expect(f.admissions).toEqual([]);
+    expect(f.continuations).toEqual([]);
+    await page.screenshot({
+      path: testInfo.outputPath(`${phase}-ci-recovery.png`),
+      fullPage: true,
+    });
+  });
+}

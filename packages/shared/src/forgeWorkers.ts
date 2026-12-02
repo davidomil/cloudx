@@ -1,4 +1,4 @@
-import type { ForgeCiAdmissionRecovery } from "./forgeCiAdmissionRecovery.js";
+import { isSettledCiAdmissionRecovery, type ForgeCiAdmissionRecovery } from "./forgeCiAdmissionRecovery.js";
 import type { ForgeCiAdmission, ForgeRepository, ForgeReviewComment, ForgeReviewPublication, ForgeReviewSubmission } from "./forge.js";
 
 export const FORGE_PLUGIN_ID = "forge";
@@ -429,7 +429,7 @@ export function forgeWorkerContinuationBlocker(worker: ForgeWorker, workers: rea
 
 export function forgeWorkerContinuationCancellationBlocker(worker: ForgeWorker): string | undefined {
   if (worker.activity) return `${worker.activity.phase}. Wait for this action to finish before cancelling the saved continuation.`;
-  if (worker.ciAdmissionRecovery && !["observed", "superseded"].includes(worker.ciAdmissionRecovery.phase))
+  if (worker.ciAdmissionRecovery && !isSettledCiAdmissionRecovery(worker.ciAdmissionRecovery))
     return "Reconcile the saved PR CI admission recovery before cancelling its saved continuation.";
   if (!worker.pendingContinuation) return "This worker has no saved continuation to cancel.";
   if (worker.pendingContinuation.humanRequests || worker.humanContinuation)
@@ -445,7 +445,7 @@ export function forgeWorkerContinuationCancellationBlocker(worker: ForgeWorker):
 }
 
 function continuationStateBlocker(worker: ForgeWorker): string | undefined {
-  if (worker.ciAdmissionRecovery && !["observed", "superseded"].includes(worker.ciAdmissionRecovery.phase))
+  if (worker.ciAdmissionRecovery && !isSettledCiAdmissionRecovery(worker.ciAdmissionRecovery))
     return "Reconcile the saved PR CI admission recovery before continuing. The saved continuation remains undelivered.";
   if (worker.retainedWorkspace)
     return "This completed checkout is retained for file recovery. Start a new worker to do further work.";

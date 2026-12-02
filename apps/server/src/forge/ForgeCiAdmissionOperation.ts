@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { ForgeCiAdmissionLease, ForgeWorker } from "@cloudx/shared";
+import { isSettledCiAdmissionRecovery, type ForgeCiAdmissionLease, type ForgeWorker } from "@cloudx/shared";
 import type { ForgeProvider } from "./providers/ForgeProvider.js";
 
 // Bind recovery to the saved work, independently of its error and observation fields.
@@ -65,8 +65,8 @@ export class ForgeCiAdmissionOperation {
   async reconcileSuperseded(): Promise<boolean> {
     const recovery = this.worker.ciAdmissionRecovery;
     if (!recovery) throw new Error("There is no saved CI admission recovery to reconcile.");
+    if (isSettledCiAdmissionRecovery(recovery)) return true;
     this.requireBindings();
-    if (recovery.phase === "superseded") return true;
     if (recovery.close.outcome !== "confirmed" || recovery.reopen?.outcome !== "confirmed") return false;
     const current = await this.provider.getChangeRequest(recovery.lease.changeNumber);
     this.signal.throwIfAborted();
@@ -90,6 +90,7 @@ export class ForgeCiAdmissionOperation {
   async reconcile(): Promise<void> {
     const recovery = this.worker.ciAdmissionRecovery;
     if (!recovery) throw new Error("There is no saved CI admission recovery to reconcile.");
+    if (isSettledCiAdmissionRecovery(recovery)) return;
     this.requireBindings();
     const current = await this.provider.inspectCiAdmissionRequest!(recovery.lease);
     this.signal.throwIfAborted();

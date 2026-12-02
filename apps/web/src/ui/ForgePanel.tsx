@@ -1,7 +1,7 @@
 import { ForgeCiAdmissionPanel } from "./ForgeCiAdmissionPanel.js";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Check, ExternalLink, GitPullRequest, MessageSquare, Pause, Play, RefreshCw, Settings, Square, Monitor, Terminal, Trash2 } from "lucide-react";
-import { forgeWorkerIssueNumbers, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH } from "@cloudx/shared";
+import { forgeWorkerIssueNumbers, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, isSettledCiAdmissionRecovery, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH } from "@cloudx/shared";
 import type { AgentUsageSummary, DirectoryOwnershipAvailability, DirectoryOwnershipPreview, ForgeChangeRequest, ForgeComment, ForgeDashboard, ForgeIssue, ForgeIssueDetail, ForgeListScope, ForgePage, ForgePlacement, ForgeRepository, ForgeReviewComment, ForgeReviewDraft, ForgeWorker, ForgeWorkerHistory, WorkspaceTab } from "@cloudx/shared";
 
 import { AgentSwitchMenu, useAgentSwitchMenu } from "./AgentSwitchMenu.js";
@@ -286,6 +286,7 @@ function ForgeItems({ kind, repository, request, revision, workers, placement, r
   const reviewDisabled = busy || unconfirmedPublication || !changeDetail || changeDetail.state !== "open" || changeDetail.merged;
   const item = currentDetail ?? selected;
   const autoReview = activeWorker ? !!activeWorker.autoReview?.enabled : !!autoReviewDrafts[item?.number ?? 0];
+  const autoReviewRecoveryBlocked = !!activeWorker && hasUnresolvedCiAdmissionRecovery(activeWorker, workers);
   const applyScope = (scope?: ForgeListScope) => {
     if (!scope) setFilterText(defaultFilter);
     setSelected(undefined);
@@ -379,11 +380,12 @@ function ForgeItems({ kind, repository, request, revision, workers, placement, r
           {kind === "issues" ? <>
             <div className="forge-actions">
               <ControlButton tone="primary" size="compact" disabled={busy || !!activeWorker || item.state !== "open"} onClick={() => void runAction(() => request("forge.issue.start", { repository, number: item.number, autoReview, ...placement }))}><Play size={14} /> Start work</ControlButton>
-              <AutoReviewToggle enabled={autoReview} disabled={busy || (!activeWorker && item.state !== "open")} onChange={enabled => {
+              <AutoReviewToggle enabled={autoReview} disabled={busy || autoReviewRecoveryBlocked || (!activeWorker && item.state !== "open")} onChange={enabled => {
                 if (activeWorker) void runAction(() => request("forge.worker.autoReview", { id: activeWorker.id, enabled, ...placement }), false, activeWorker.id);
                 else setAutoReviewDrafts(drafts => ({ ...drafts, [item.number]: enabled }));
               }} />
             </div>
+            {autoReviewRecoveryBlocked ? <p className="forge-muted">Reconcile CI admission before changing auto review.</p> : null}
             <p className="forge-muted">{autoReview ? "Automatically review changes, address feedback, and merge after approval." : "The worker opens a PR/MR and waits for review. Resume after review to address comments, merge when approved, and clean up."}</p>
           </> : null}
           <ForgeComments comments={currentDetail?.comments ?? []} />
@@ -483,6 +485,10 @@ function relatedWorkers(id: string, workers: ForgeWorker[]): ForgeWorker[] {
     change !== undefined && (candidate.kind === "review" ? candidate.number : candidate.changeNumber) === change &&
     candidate.repository.provider === worker.repository.provider && candidate.repository.apiUrl === worker.repository.apiUrl &&
     candidate.repository.projectPath === worker.repository.projectPath);
+}
+
+function hasUnresolvedCiAdmissionRecovery(worker: ForgeWorker, workers: ForgeWorker[]): boolean {
+  return relatedWorkers(worker.id, workers).some(member => member.ciAdmissionRecovery && !isSettledCiAdmissionRecovery(member.ciAdmissionRecovery));
 }
 
 function activityText(activity: NonNullable<ForgeWorker["activity"]>): string {
@@ -668,6 +674,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     finally { controlRunning.current = false; setControlling(false); }
   }
   const automaticReview = !!worker.autoReview?.enabled;
+  const autoReviewRecoveryBlocked = hasUnresolvedCiAdmissionRecovery(worker, workers);
   const reviews = workers.filter(candidate => worker.kind === "issue" && candidate.kind === "review" && candidate.number === worker.changeNumber &&
     candidate.repository.provider === worker.repository.provider && candidate.repository.apiUrl === worker.repository.apiUrl && candidate.repository.projectPath === worker.repository.projectPath);
   const reviewRunning = reviews.some(review => ["starting", "running"].includes(review.status));
@@ -772,10 +779,11 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
       {canSync ? <ControlButton size="compact" disabled={busy} onClick={() => void runAction(() => request("forge.worker.syncAndReview", { id: worker.id, ...placement }))}><RefreshCw size={14} /> Sync and re-review</ControlButton> : null}
       {canResolveConflicts ? <ControlButton size="compact" disabled={busy} onClick={() => void runAction(() => request("forge.worker.rebaseAndResolve", { id: worker.id, ...placement }))}><RefreshCw size={14} /> Rebase and resolve conflicts</ControlButton> : null}
       {canStop ? <ControlButton size="compact" disabled={controlling} onClick={() => void interruptWorker("stop")}><Square size={13} /> Stop</ControlButton> : null}
-      {showAutoReview && worker.kind === "issue" && worker.status !== "completed" ? <AutoReviewToggle enabled={automaticReview} disabled={busy} onChange={enabled => void runAction(() => request("forge.worker.autoReview", { id: worker.id, enabled, ...placement }))} /> : null}
+      {showAutoReview && worker.kind === "issue" && worker.status !== "completed" ? <AutoReviewToggle enabled={automaticReview} disabled={busy || autoReviewRecoveryBlocked} onChange={enabled => void runAction(() => request("forge.worker.autoReview", { id: worker.id, enabled, ...placement }))} /> : null}
       {onViewWorker ? <ControlButton size="compact" onClick={() => onViewWorker(worker.id)}><Terminal size={14} /> View worker</ControlButton> : null}
       {worker.changeUrl ? <a href={worker.changeUrl} target="_blank" rel="noreferrer">Open PR/MR <ExternalLink size={12} /></a> : null}
     </div> : null}
+    {!archivedDraft && showAutoReview && worker.kind === "issue" && worker.status !== "completed" && autoReviewRecoveryBlocked ? <p className="forge-muted">Reconcile CI admission before changing auto review.</p> : null}
     {!archivedDraft && pendingPublication?.headSha ? <PublicationDiagnostics publication={pendingPublication} waiting={worker.status === "awaiting_publication"} /> : null}
     {!archivedDraft && continuing && worker.status !== "waiting_for_answer" ? <form aria-label="Continue worker with a message" onSubmit={event => { event.preventDefault(); void continueWorker(); }}>
       <p className="forge-muted">Continue this {worker.kind === "issue" ? "issue" : "review"} worker with additional instructions. This starts implementation work; Resume rechecks the existing loop.</p>

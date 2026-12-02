@@ -1,4 +1,4 @@
-import type { ForgeCiAdmission, ForgeCiAdmissionLease, ForgeCiAdmissionRecovery, ForgeWorker } from "@cloudx/shared";
+import { isSettledCiAdmissionRecovery, type ForgeCiAdmission, type ForgeCiAdmissionLease, type ForgeCiAdmissionRecovery, type ForgeWorker } from "@cloudx/shared";
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid CI admission record.");
@@ -77,10 +77,11 @@ export function parseCiAdmissionRecovery(value: unknown, worker: ForgeWorker): F
   const savedLease = object(input.lease);
   const repository = object(savedLease.repository);
   if (Object.keys(worker.repository).some(key => repository[key] !== worker.repository[key as keyof typeof worker.repository]) ||
-      savedLease.changeNumber !== worker.changeNumber || savedLease.headBranch !== worker.branch || savedLease.baseBranch !== worker.baseBranch)
+      savedLease.changeNumber !== worker.changeNumber)
     throw new Error("The saved CI admission lease does not match its owner.");
   const lease: ForgeCiAdmissionLease = { repository: { ...worker.repository }, changeNumber: worker.changeNumber,
-    headSha: sha(savedLease.headSha), targetHeadSha: sha(savedLease.targetHeadSha), headBranch: worker.branch!, baseBranch: worker.baseBranch };
+    headSha: sha(savedLease.headSha), targetHeadSha: sha(savedLease.targetHeadSha),
+    headBranch: text(savedLease.headBranch, "source branch", 1024), baseBranch: text(savedLease.baseBranch, "target branch", 1024) };
   const phase = input.phase;
   if (phase !== "closing" && phase !== "closed" && phase !== "reopening" && phase !== "waiting" && phase !== "observed" && phase !== "superseded" && phase !== "blocked")
     throw new Error("Invalid CI admission recovery phase.");
@@ -114,8 +115,11 @@ export function parseCiAdmissionRecovery(value: unknown, worker: ForgeWorker): F
     throw new Error("A superseded CI recovery requires the observed changed request identity.");
   const id = text(input.id, "operation identity", 36);
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) throw new Error("Invalid CI admission operation identity.");
-  return { id, requestedAt: timestamp(input.requestedAt), quiescentAt: timestamp(input.quiescentAt),
+  const recovery: ForgeCiAdmissionRecovery = { id, requestedAt: timestamp(input.requestedAt), quiescentAt: timestamp(input.quiescentAt),
     lease, bindingsDigest: digest(input.bindingsDigest), reviewsDigest: digest(input.reviewsDigest), phase, close,
     ...(reopen ? { reopen } : {}), ...(supersededBy ? { supersededBy } : {}), baselineRunIds, runs: observed,
     ...(input.reason === undefined ? {} : { reason: text(input.reason, "recovery reason") }) };
+  if (!isSettledCiAdmissionRecovery(recovery) && (lease.headBranch !== worker.branch || lease.baseBranch !== worker.baseBranch))
+    throw new Error("The saved CI admission lease does not match its owner.");
+  return recovery;
 }

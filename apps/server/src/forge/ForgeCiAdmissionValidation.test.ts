@@ -30,6 +30,26 @@ describe("Persisted PR CI admission evidence", () => {
     expect(parseWorkers([{ ...worker, ciAdmission: admission, ciAdmissionRecovery: recovery }])[0].ciAdmissionRecovery).toEqual(recovery);
   });
 
+  it.each(["observed", "superseded"] as const)("retains %s recovery history after active checkout ownership is cleared or changed", phase => {
+    const receipt: ForgeCiAdmissionRecovery = phase === "observed" ? recovery : { ...recovery, phase,
+      supersededBy: { headSha: source, targetHeadSha: "e".repeat(40), observedAt: recovery.requestedAt } };
+    const completed = { ...worker, status: "completed" as const, branch: undefined, worktreePath: undefined, ciAdmissionRecovery: receipt };
+    expect(parseWorkers([completed])[0].ciAdmissionRecovery).toEqual(receipt);
+    expect(parseCiAdmissionRecovery(receipt, { ...worker, branch: "later-work", baseBranch: "next-main" })).toEqual(receipt);
+  });
+
+  it.each([
+    { branch: undefined }, { branch: "other" }, { baseBranch: "other" },
+  ])("requires current checkout ownership while recovery remains unresolved: %j", patch => {
+    expect(() => parseCiAdmissionRecovery({ ...recovery, phase: "waiting", runs: [] }, { ...worker, ...patch }))
+      .toThrow("The saved CI admission lease does not match its owner.");
+  });
+
+  it.each([undefined, "", " ", "x".repeat(1025)])("validates historical branch names independently of the active checkout: %j", headBranch => {
+    expect(() => parseCiAdmissionRecovery({ ...recovery, lease: { ...recovery.lease, headBranch } }, { ...worker, branch: undefined })).toThrow();
+    expect(() => parseCiAdmissionRecovery({ ...recovery, lease: { ...recovery.lease, baseBranch: headBranch } }, { ...worker, branch: undefined })).toThrow();
+  });
+
   it.each([
     { state: "success" }, { sourceHeadSha: "wrong" }, { reason: "" }, { action: "x".repeat(4097) }, { gates: null },
     { gates: [{ context: "CI", state: "passed" }] }, { gates: [{ context: "CI", state: "eligible", appId: 0 }] },
@@ -43,7 +63,7 @@ describe("Persisted PR CI admission evidence", () => {
 
   it.each([
     { id: "bad" }, { phase: "superseded" }, { phase: "superseded", supersededBy: { headSha: source, targetHeadSha: target, observedAt: recovery.requestedAt } }, { phase: "superseded", close: { outcome: "unknown" }, supersededBy: { headSha: target, targetHeadSha: target, observedAt: recovery.requestedAt } }, { phase: "done" }, { reviewsDigest: "bad" }, { requestedAt: "bad" }, { baselineRunIds: ["100", "100"] },
-    { lease: { ...recovery.lease, changeNumber: 8 } }, { lease: { ...recovery.lease, headBranch: "other" } },
+    { lease: { ...recovery.lease, changeNumber: 8 } },
     { lease: { ...recovery.lease, repository: { ...worker.repository, projectPath: "other/repo" } } },
     { close: { outcome: "confirmed" } }, { close: { outcome: "done" } }, { runs: [] },
     { phase: "closed" }, { phase: "waiting", reopen: undefined }, { phase: "waiting", reopen: { outcome: "unknown" } },

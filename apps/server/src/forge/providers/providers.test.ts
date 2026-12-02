@@ -198,6 +198,7 @@ function hubFixture(
               mergeable: "MERGEABLE",
               mergeStateStatus: "CLEAN",
               headRef: { target: { oid: headSha, statusCheckRollup: { state: "SUCCESS" } } },
+              potentialMergeCommit: null,
               reviewThreads: {
                 nodes: (overrides.threads ?? [{ isResolved: true }]).map(
                   (thread, index) => ({

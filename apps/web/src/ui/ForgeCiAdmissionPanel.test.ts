@@ -152,7 +152,7 @@ describe("PR CI admission", () => {
     expect(container.textContent).not.toContain("Validation only; cannot satisfy the PR gate");
   });
 
-  it.each(["closing", "closed", "reopening", "waiting", "observed", "blocked"] as const)("shows recorded %s recovery and reconciles its original lease without a second start", async phase => {
+  it.each(["closing", "closed", "reopening", "waiting", "blocked"] as const)("shows recorded %s recovery and reconciles its original lease without a second start", async phase => {
     await render({ ...worker, headSha: other, ciAdmission: { ...admission, state: "unknown", sourceHeadSha: other }, ciAdmissionRecovery: { ...recovery, phase } });
     expect(container.textContent).toContain(`Recorded recovery · ${phase}`);
     expect(container.textContent).toContain("Close: confirmed · Reopen: unknown");
@@ -165,6 +165,25 @@ describe("PR CI admission", () => {
     expect(container.querySelector("input")).toBeNull();
     await act(async () => button("Reconcile CI admission")!.click());
     expect(onRecover).toHaveBeenCalledExactlyOnceWith("reconcile", source, target);
+  });
+
+  it("retains an observed CI event as historical evidence after normal work changes without reconciliation", async () => {
+    const observed: ForgeCiAdmissionRecovery = { ...recovery, phase: "observed", close: { outcome: "confirmed" }, reopen: { outcome: "confirmed" }, reason: undefined,
+      runs: [{ ...admission.runs[0], event: "pull_request", eligible: true, targetHeadSha: target, pullRequestNumber: 350 }],
+    };
+    await render({ ...worker, ciAdmissionRecovery: observed, pendingContinuation: { message: "Saved follow-up" } });
+    await render({ ...worker, ciAdmissionRecovery: observed, pendingContinuation: undefined });
+    expect(container.textContent).toContain("Recorded recovery · observed");
+    expect(container.textContent).toContain("historical evidence");
+    expect(container.textContent).toContain("Normal workflow actions are available.");
+    expect(container.textContent).toContain("Run #100 · Attempt 1");
+    expect(container.textContent).toContain("pull_request");
+    expect(container.textContent).toContain(source);
+    expect(container.textContent).toContain(target);
+    expect(container.textContent).not.toContain("Keep the loop paused.");
+    expect(button()).toBeUndefined();
+    expect(button("Reconcile CI admission")).toBeUndefined();
+    expect(onRecover).not.toHaveBeenCalled();
   });
 
   it("shows recorded run identity and close-only outcomes when live admission is absent", async () => {

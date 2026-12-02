@@ -5,6 +5,7 @@ import { createForgeProvider, ForgeCredentials } from "./index.js";
 const source = "a".repeat(40);
 const target = "b".repeat(40);
 const other = "c".repeat(40);
+const mergeSha = "d".repeat(40);
 const repository: ForgeRepository = { provider: "github", apiUrl: "https://api.github.com", projectPath: "owner/repo" };
 const linked = { number: 7, head: { sha: source }, base: { sha: target } };
 const run = {
@@ -16,6 +17,15 @@ const check = {
   __typename: "CheckRun", databaseId: 300, name: "CI", status: "COMPLETED", conclusion: "SUCCESS", isRequired: true,
   checkSuite: { databaseId: 200, app: { databaseId: 15368, slug: "github-actions" }, workflowRun: { databaseId: 100, runAttempt: 1 } },
 };
+const externalCheck = { ...check, checkSuite: { databaseId: 201, app: { databaseId: 999, slug: "external-ci" }, workflowRun: null } };
+const externalRule = { type: "required_status_checks", parameters: { required_status_checks: [{ context: "CI", integration_id: 999 }] } };
+
+function checkedMerge(state: string | null = "SUCCESS", contexts?: unknown[], parents = [target, source]) {
+  return { oid: mergeSha, parents: { nodes: parents.map(oid => ({ oid })) }, statusCheckRollup: state === null ? null : {
+    state, contexts: { nodes: contexts ?? [{ ...externalCheck, status: state === "PENDING" ? "IN_PROGRESS" : "COMPLETED",
+      conclusion: state === "PENDING" ? null : state === "FAILURE" ? "FAILURE" : "SUCCESS" }], pageInfo: { hasNextPage: false } },
+  } };
+}
 const pull = {
   number: 7, title: "Fix CI", body: "", html_url: "https://github.com/owner/repo/pull/7", state: "open", merged: false,
   draft: false, labels: [], user: { login: "worker" }, updated_at: "2026-12-02T00:00:00Z",
@@ -27,9 +37,11 @@ function fixture(options: {
   runs?: unknown[]; contexts?: unknown[]; rollup?: string | null;
   rules?: unknown[]; classic?: unknown; graph?: Record<string, unknown>;
   finalPull?: Record<string, unknown>; deny?: number; incompleteContexts?: boolean;
+  merge?: Record<string, unknown> | null; mergeRef?: string; finalMergeRef?: string; mergeStateStatus?: string; identityChecks?: unknown[];
   intercept?: (url: URL, init: RequestInit) => Response | undefined;
 } = {}) {
   let pulls = 0;
+  let mergeReads = 0;
   const fetcher = vi.fn<typeof fetch>(async (value, init = {}) => {
     const url = new URL(String(value));
     const intercepted = options.intercept?.(url, init);
@@ -38,7 +50,10 @@ function fixture(options: {
     if (path === "/repos/owner/repo/pulls/7") return Response.json({ ...pull, ...(++pulls > 1 ? options.finalPull : {}) });
     if (path.endsWith("/comments")) return Response.json([]);
     if (path.endsWith("/reviews")) return Response.json([{ id: 1, state: "APPROVED", commit_id: source, user: { login: "reviewer" }, body: "", html_url: `${pull.html_url}#review` }]);
-    if (path.endsWith("/check-runs")) return Response.json({ check_runs: [] });
+    if (path.endsWith("/check-runs")) return Response.json({ check_runs: options.identityChecks ?? [] });
+    if (path === "/repos/owner/repo/git/ref/pull/7/merge") return Response.json({ ref: "refs/pull/7/merge", object: {
+      type: "commit", sha: ++mergeReads > 1 ? options.finalMergeRef ?? options.mergeRef ?? mergeSha : options.mergeRef ?? mergeSha,
+    } });
     if (path === "/repos/owner/repo/rules/branches/main") return Response.json(options.rules ?? [
       { type: "required_status_checks", ruleset_id: 1, ruleset_source: "owner/repo", ruleset_source_type: "Repository", parameters: { required_status_checks: [{ context: "CI", integration_id: 15368 }] } },
     ]);
@@ -62,7 +77,8 @@ function fixture(options: {
           number: 7, state: "OPEN", merged: false, headRefOid: source, baseRefOid: target,
           headRefName: "fix", baseRefName: "main", closingIssuesReferences: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
           headRef: { target: { oid: source, statusCheckRollup: rollup } }, reviewDecision: "APPROVED", mergeable: "MERGEABLE",
-          mergeStateStatus: options.rollup === null ? "BLOCKED" : "CLEAN",
+          potentialMergeCommit: options.merge ?? null,
+          mergeStateStatus: options.mergeStateStatus ?? (options.rollup === null ? "BLOCKED" : "CLEAN"),
           reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
           ...(admission ? options.graph : {}),
         },
@@ -96,6 +112,46 @@ describe("GitHub PR CI event admission", () => {
   it("identifies the missing gate when there are no current runs", async () => {
     const { provider } = fixture({ rollup: null, runs: [] });
     expect((await provider.getChangeRequest(7)).checks?.admission).toMatchObject({ state: "missing", gates: [{ context: "CI", state: "missing" }], runs: [] });
+  });
+
+  it.each(["before", "after"])("ignores another branch's run %s an exact PR run in the SHA-wide inventory", async order => {
+    const unrelated = { ...run, id: 101, event: "push", head_branch: "release-copy", pull_requests: [] };
+    const { provider } = fixture({ runs: order === "before" ? [unrelated, run] : [run, unrelated] });
+    const change = await provider.getChangeRequest(7);
+    expect(change).toMatchObject({ mergeable: true, checks: { state: "passed", admission: { state: "eligible" } } });
+    expect(change.checks?.admission?.runs.map(run => run.runId)).toEqual(["100"]);
+  });
+
+  it("keeps manual validation distinct from an unrelated eligible event at the same SHA", async () => {
+    const { provider } = fixture({ rollup: null, runs: [
+      { ...run, id: 101, event: "push", head_branch: "release-copy", pull_requests: [] },
+      { ...run, event: "workflow_dispatch" },
+    ] });
+    const change = await provider.getChangeRequest(7);
+    expect(change).toMatchObject({ mergeable: false, checks: { state: "unknown", admission: { state: "validation_only" } } });
+    expect(change.checks?.admission?.runs.map(run => run.event)).toEqual(["workflow_dispatch"]);
+  });
+
+  it("retains validation-only evidence alongside eligible PR CI without admitting another branch's run", async () => {
+    const { provider } = fixture({ runs: [
+      { ...run, id: 101, check_suite_id: 201, event: "workflow_dispatch" },
+      { ...run, id: 102, event: "push", head_branch: "release-copy", pull_requests: [] }, run,
+    ] });
+    const change = await provider.getChangeRequest(7);
+    expect(change).toMatchObject({ mergeable: true, checks: { state: "passed", admission: { state: "eligible" } } });
+    expect(change.checks?.admission?.runs.map(({ runId, eligible }) => ({ runId, eligible }))).toEqual([
+      { runId: "101", eligible: false }, { runId: "100", eligible: true },
+    ]);
+  });
+
+  it("does not validate run details after an explicit unrelated branch binding", async () => {
+    const { provider } = fixture({ runs: [{ head_branch: "release-copy" }, run] });
+    expect((await provider.getChangeRequest(7)).checks?.admission?.state).toBe("eligible");
+  });
+
+  it.each([undefined, null, ""])("keeps incomplete branch metadata %s unknown alongside exact eligible CI", async head_branch => {
+    const { provider } = fixture({ runs: [run, { ...run, id: 101, head_branch }] });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: false, checks: { state: "unknown", admission: { state: "unknown" } } });
   });
 
   it.each(["pull_request", "pull_request_review", "pull_request_target", "deployment", "deployment_status", "push"])("accepts a %s event only with its exact PR source and target binding", async event => {
@@ -188,6 +244,63 @@ describe("GitHub PR CI event admission", () => {
   it("does not treat a completed eligible run with an empty rollup as an absent event to recover", async () => {
     const { provider } = fixture({ rollup: null });
     expect((await provider.getChangeRequest(7)).checks?.admission?.state).toBe("unknown");
+  });
+
+  it.each([
+    ["SUCCESS", "passed", true], ["PENDING", "pending", false], ["FAILURE", "failed", false],
+  ] as const)("uses required external checks with %s on the exact current merge when the head rollup is null", async (state, expected, mergeable) => {
+    const { provider, fetcher } = fixture({ rollup: null, runs: [], merge: checkedMerge(state), rules: [externalRule], mergeStateStatus: "CLEAN" });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable, checks: { state: expected, admission: {
+      state: "eligible", gates: [{ context: "CI", appId: 999, state: "eligible" }], runs: [],
+    } } });
+    expect(fetcher.mock.calls.filter(([url]) => new URL(String(url)).pathname === "/repos/owner/repo/git/ref/pull/7/merge")).toHaveLength(2);
+  });
+
+  it("uses the merge check result even when head checks have passed", async () => {
+    const { provider } = fixture({ merge: checkedMerge("FAILURE"), rules: [externalRule], runs: [] });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: false, checks: { state: "failed", admission: { state: "eligible" } } });
+  });
+
+  it("reports the effective merge result when the target has no required contexts", async () => {
+    const { provider } = fixture({ rollup: "FAILURE", merge: checkedMerge(), rules: [], runs: [] });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: true, checks: { state: "passed", admission: { state: "eligible", gates: [] } } });
+  });
+
+  it("uses head checks when the current merge has no status", async () => {
+    const { provider, fetcher } = fixture({ merge: checkedMerge(null) });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: true, checks: { state: "passed", admission: { state: "eligible" } } });
+    expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).pathname.includes("/git/ref/pull/"))).toBe(false);
+  });
+
+  it.each([
+    [target, other], [other, source], [source, target], [target], [target, source, other],
+  ])("rejects a checked merge with superseded or invalid ordered parents %j", async (...parents) => {
+    const { provider } = fixture({ rollup: null, runs: [], merge: checkedMerge("SUCCESS", [externalCheck], parents), rules: [externalRule], mergeStateStatus: "CLEAN" });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: false, checks: { state: "unknown", admission: { state: "unknown", reason: expect.stringContaining("merge parents") } } });
+  });
+
+  it.each([{ mergeRef: other }, { finalMergeRef: other }])("rejects a checked merge that is no longer the current PR merge ref: %j", async ref => {
+    const { provider } = fixture({ rollup: null, runs: [], merge: checkedMerge(), rules: [externalRule], mergeStateStatus: "CLEAN", ...ref });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: false, checks: { state: "unknown", admission: { state: "unknown", reason: expect.stringContaining("merge identity") } } });
+  });
+
+  it("does not accept the required merge check from the wrong publisher", async () => {
+    const { provider } = fixture({ rollup: null, runs: [], merge: checkedMerge(), mergeStateStatus: "CLEAN" });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: false, checks: { state: "unknown", admission: { state: "missing", gates: [{ appId: 15368, state: "missing" }] } } });
+  });
+
+  it("keeps manual workflow checks ineligible on the checked merge", async () => {
+    const { provider } = fixture({ rollup: null, merge: checkedMerge("SUCCESS", [check]), runs: [{ ...run, event: "workflow_dispatch" }], mergeStateStatus: "CLEAN" });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: false, checks: { state: "unknown", admission: { state: "validation_only" } } });
+  });
+
+  it.each([
+    ["Superseded merge identity", "superseded_merge_identity"], ["Pending merge identity", "pending_merge_identity"],
+  ])("preserves the separate %s guard even with passing current merge checks", async (name, reason) => {
+    const { provider } = fixture({ rollup: "FAILURE", merge: checkedMerge(), rules: [externalRule], runs: [], identityChecks: [{
+      name, head_sha: source, status: "completed", conclusion: "failure", app: { slug: "github-actions", owner: { login: "github" } },
+    }] });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: false, checks: { state: "failed", reason, admission: { state: "eligible" } } });
   });
 
   it("keeps a missing PR source repository unknown even with an empty workflow inventory", async () => {

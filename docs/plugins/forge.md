@@ -105,7 +105,9 @@ before merge.
 For GitHub, **PR CI admission** shows the required contexts, expected publishers,
 source and target commits, and workflow run identities. It separates missing CI,
 validation-only runs, admitted events and unknown metadata. Pending and failed
-checks retain their own status. A successful `workflow_dispatch` run does not
+checks retain their own status. Forge uses the current test merge's checks when
+present and verifies its ordered target and source parents and current PR merge
+ref. A successful `workflow_dispatch` run does not
 satisfy a PR gate. GitHub documents the
 [eligible events and publisher requirements](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#checks-from-some-workflow-jobs-are-not-evaluated).
 
@@ -128,6 +130,11 @@ PR-associated run identity across restarts. If the source or target moves after 
 confirmed reopen, reconciliation can mark the original operation superseded.
 It verifies the open request and unchanged reviews, retains the original history,
 and permits normal source sync and re-review. It sends no further close or reopen.
+
+While recovery is unresolved, auto review settings and related review drafts stay
+fixed. An observed or superseded operation becomes a historical receipt. Normal
+workflow actions can then change saved work without invalidating that receipt.
+The receipt retains its original refs after checkout cleanup and across restarts.
 
 The loop stays paused after recovery. Inspect the new checks, then select
 **Resume**. Admission does not establish passing CI or bypass the separate

@@ -30,3 +30,7 @@ export interface ForgeCiAdmissionRecovery {
   supersededBy?: { headSha: string; targetHeadSha: string; observedAt: string };
   reason?: string;
 }
+
+export function isSettledCiAdmissionRecovery(recovery: ForgeCiAdmissionRecovery): boolean {
+  return recovery.phase === "observed" || recovery.phase === "superseded";
+}

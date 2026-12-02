@@ -44,6 +44,7 @@ export class GitHubCiAdmission {
       const contexts = evidence.contexts;
       admission.runs = runs;
       admission.gates = gates.map(gate => ({ ...gate, state: this.gateAdmission(gate, contexts, runs) }));
+      if (evidence.mergeSha) await this.requireCurrentMerge(identity, evidence.mergeSha);
       await this.requireCurrentRequest(identity);
       if (admission.gates.some(gate => gate.state === "unknown"))
         return this.unknown(admission, "Required CI has incomplete event, publisher, or workflow-run identity.");
@@ -64,7 +65,7 @@ export class GitHubCiAdmission {
         admission.state = "eligible";
         admission.reason = "The target branch has no required CI contexts.";
         admission.action = "Follow the provider's remaining merge requirements.";
-        return { admission };
+        return { admission, ...(evidence.rollupState ? { state: rollupCheckState(evidence.rollupState) } : {}) };
       }
       if (eligibleRuns.length || runs.some(run => eligibleEvents.has(run.event)))
         return this.unknown(admission, "An eligible-event workflow has no confirmed current required gates or target binding. Refresh lagging metadata before recovery.");
@@ -91,13 +92,14 @@ export class GitHubCiAdmission {
   }
 
   private async readEvidence(identity: RequestIdentity): Promise<{
-    classic: Record<string, unknown> | null; contexts: Record<string, unknown>[]; rollupState?: string;
+    classic: Record<string, unknown> | null; contexts: Record<string, unknown>[]; rollupState?: string; mergeSha?: string;
   }> {
     const [owner, name] = this.http.repository.projectPath.split("/");
     const response = record((await this.http.request("/graphql", {
       method: "POST", graphql: true,
       body: {
-        query: "query ForgeCiAdmission($owner:String!,$name:String!,$number:Int!,$base:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$base){name prefix refUpdateRule{requiredStatusCheckContexts} branchProtectionRule{requiredStatusChecks{context app{databaseId}}}} pullRequest(number:$number){headRefOid baseRefOid headRefName baseRefName state headRef{target{... on Commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{databaseId name status conclusion isRequired(pullRequestNumber:$number) checkSuite{databaseId app{databaseId slug} workflowRun{databaseId runAttempt}}} ... on StatusContext{context state isRequired(pullRequestNumber:$number)}} pageInfo{hasNextPage}}}}}}}}}",
+        query: `query ForgeCiAdmission($owner:String!,$name:String!,$number:Int!,$base:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$base){name prefix refUpdateRule{requiredStatusCheckContexts} branchProtectionRule{requiredStatusChecks{context app{databaseId}}}} pullRequest(number:$number){headRefOid baseRefOid headRefName baseRefName state headRef{target{... on Commit{...AdmissionCommit}}} potentialMergeCommit{...AdmissionCommit}}}}
+          fragment AdmissionCommit on Commit{oid parents(first:3){nodes{oid}} statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{databaseId name status conclusion isRequired(pullRequestNumber:$number) checkSuite{databaseId app{databaseId slug} workflowRun{databaseId runAttempt}}} ... on StatusContext{context state isRequired(pullRequestNumber:$number)}} pageInfo{hasNextPage}}}}`,
         variables: { owner, name, number: identity.number, base: `refs/heads/${identity.baseBranch}` },
       },
     })).body);
@@ -110,11 +112,21 @@ export class GitHubCiAdmission {
     if (request.headRefOid !== identity.headSha || request.baseRefOid !== identity.targetHeadSha ||
         request.headRefName !== identity.headBranch || request.baseRefName !== identity.baseBranch || request.state !== "OPEN")
       throw new ForgeProviderError("The source or target changed during CI admission inspection.", 409);
-    const commit = record(record(request.headRef).target);
-    if (ciSha(commit.oid) !== identity.headSha) throw new ForgeProviderError("The CI rollup belongs to another source.");
+    const sourceCommit = record(record(request.headRef).target);
+    if (ciSha(sourceCommit.oid) !== identity.headSha) throw new ForgeProviderError("The CI rollup belongs to another source.");
     const classic = ref.branchProtectionRule === null ? null : record(ref.branchProtectionRule);
     if (classic === null && ref.refUpdateRule !== null && list(record(ref.refUpdateRule).requiredStatusCheckContexts).length)
       throw new ForgeProviderError("Classic required CI publisher metadata is unavailable.");
+    const mergeCommit = request.potentialMergeCommit === null ? undefined : record(request.potentialMergeCommit);
+    const commit = mergeCommit?.statusCheckRollup === null ? sourceCommit : mergeCommit ?? sourceCommit;
+    let mergeSha: string | undefined;
+    if (commit === mergeCommit) {
+      mergeSha = ciSha(commit.oid);
+      const parents = list(record(commit.parents).nodes).map(value => ciSha(record(value).oid));
+      if (parents.length !== 2 || parents[0] !== identity.targetHeadSha || parents[1] !== identity.headSha)
+        throw new ForgeProviderError("The checked merge parents do not match the exact current target and source in order.", 409);
+      await this.requireCurrentMerge(identity, mergeSha);
+    }
     if (commit.statusCheckRollup === null) return { classic, contexts: [] };
     const rollup = record(commit.statusCheckRollup);
     const contexts = record(rollup.contexts);
@@ -122,7 +134,7 @@ export class GitHubCiAdmission {
       throw new ForgeProviderError("CI admission exceeds the 100-context inspection bound.");
     const rollupState = string(rollup.state);
     rollupCheckState(rollupState);
-    return { classic, contexts: list(contexts.nodes).map(record), rollupState };
+    return { classic, contexts: list(contexts.nodes).map(record), rollupState, ...(mergeSha ? { mergeSha } : {}) };
   }
 
   private async requiredGates(identity: RequestIdentity, classic: Record<string, unknown> | null): Promise<RequiredGate[]> {
@@ -152,6 +164,7 @@ export class GitHubCiAdmission {
       const response = await this.http.request(`${this.path}/actions/runs?head_sha=${identity.headSha}&per_page=100&page=${page}`);
       for (const value of list(record(response.body).workflow_runs)) {
         const raw = record(value);
+        if (typeof raw.head_branch === "string" && raw.head_branch && raw.head_branch !== identity.headBranch) continue;
         if (ciSha(raw.head_sha) !== identity.headSha || record(raw.repository).full_name !== this.http.repository.projectPath)
           throw new ForgeProviderError("A workflow run does not match the requested source and repository.");
         if (identity.sourceRepository === undefined || record(raw.head_repository).full_name !== identity.sourceRepository)
@@ -230,6 +243,13 @@ export class GitHubCiAdmission {
         record(request.head).sha !== identity.headSha || record(request.base).sha !== identity.targetHeadSha ||
         record(request.head).ref !== identity.headBranch || record(request.base).ref !== identity.baseBranch)
       throw new ForgeProviderError("The source or target changed during CI admission inspection.", 409);
+  }
+
+  private async requireCurrentMerge(identity: RequestIdentity, mergeSha: string): Promise<void> {
+    const merge = record((await this.http.request(`${this.path}/git/ref/pull/${identity.number}/merge`)).body);
+    if (merge.ref !== `refs/pull/${identity.number}/merge` || record(merge.object).type !== "commit" ||
+        ciSha(record(merge.object).sha) !== mergeSha)
+      throw new ForgeProviderError("The checked merge is no longer the current pull-request merge identity.", 409);
   }
 }
 
