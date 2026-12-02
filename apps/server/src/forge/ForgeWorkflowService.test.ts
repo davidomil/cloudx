@@ -9012,7 +9012,26 @@ describe("Forge issue auto review", () => {
     expect(f.provider.merge).not.toHaveBeenCalled();
   });
 
-  it.each(["pending publication", "uncertain merge", "uncertain review", "changed branches", "dirty checkout"])("refuses synchronization with %s", async reason => {
+  it("rejects a PR head race after synchronization and preserves its previous review", async () => {
+    const f = await approvedIssue();
+    const review = f.currentReview();
+    const oldDraft = review.draft!;
+    const synchronizedHead = "d".repeat(40);
+    f.change.headSha = synchronizedHead;
+    await f.poll();
+    f.runtime.launch.mockClear();
+    f.runtime.syncPublishedBranch.mockImplementationOnce(async () => { f.change.headSha = "e".repeat(40); });
+
+    await expect(f.service.syncAndReview(f.issue.id, placement)).rejects.toThrow("published commit changed");
+
+    expect(f.currentIssue()).toMatchObject({ headSha: synchronizedHead, status: "failed" });
+    expect(f.stored().find(worker => worker.id === review.id)).toMatchObject({ draft: oldDraft });
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    expect(f.provider.postReview).toHaveBeenCalledOnce();
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending publication", "creating publication", "uncertain publication", "uncertain merge", "uncertain review", "changed branches", "dirty checkout"])("refuses synchronization with %s", async reason => {
     const f = await approvedIssue();
     f.change.headSha = "d".repeat(40);
     await f.poll();
@@ -9020,6 +9039,8 @@ describe("Forge issue auto review", () => {
     const issue = saved.find(worker => worker.id === f.issue.id)!;
     const review = saved.find(worker => worker.kind === "review")!;
     if (reason === "pending publication") issue.pendingPublication = { report: { kind: "issue", title: "Fix", body: "Ready", resolvedDiscussionIds: [], discussionReplies: [] }, repliedDiscussionIds: [] };
+    if (reason === "creating publication") issue.publicationState = "creating";
+    if (reason === "uncertain publication") issue.publicationState = "uncertain";
     if (reason === "uncertain merge") issue.mergeAttempted = true;
     if (reason === "uncertain review") { review.draft!.status = "post_failed"; delete review.draft!.publication; delete review.draft!.postedAt; }
     if (reason === "changed branches") f.change.headBranch = "someone-else";

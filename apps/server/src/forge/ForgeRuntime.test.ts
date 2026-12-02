@@ -2290,6 +2290,14 @@ describe("ForgeRuntime owned branch updates", () => {
     return { file, value: JSON.parse(await fs.readFile(file, "utf8")) };
   }
 
+  async function alreadyPublishedIssue() {
+    const { workspace, publishedHead } = await publishedIssue();
+    await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: externally published update");
+    const nextHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    await git(workspace.worktreePath, "push", origin, `HEAD:refs/heads/${workspace.branch}`);
+    return { workspace, publishedHead, nextHead };
+  }
+
   async function completedCiRepair() {
     const { workspace, publishedHead } = await publishedIssue();
     await fs.writeFile(path.join(workspace.worktreePath, "repair.txt"), "Completed repair\n");
@@ -2479,6 +2487,104 @@ describe("ForgeRuntime owned branch updates", () => {
     expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
   });
 
+  it("adopts an already-published clean head without a saved intent and stays idempotent after restart", async () => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
+    const previousPublication = (await ownership(workspace.id)).value.branchPublication;
+    expect((await ownership(workspace.id)).value.publishedSync).toBeUndefined();
+    vi.mocked(deps.git).mockClear();
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      runtime = new ForgeRuntime(deps);
+      await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
+      expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
+      expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-sync/${publishedHead}`)).toBe(publishedHead);
+      expect((await ownership(workspace.id)).value).toMatchObject({
+        publishedSync: { expectedLocalHeadSha: publishedHead, expectedRemoteHeadSha: nextHead, confirmed: true },
+        branchPublication: previousPublication,
+      });
+    }
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["reset", "push"].includes(args[0]!))).toBe(false);
+    expect(await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all")).toBe("");
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(nextHead);
+  });
+
+  it.each(["dirty", "staged", "deleted", "untracked", "unpublished commit", "wrong branch", "changed origin", "changed access", "pending git", "uncertain publication", "replaced checkout"])("refuses already-published adoption with %s", async condition => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
+    if (condition === "dirty" || condition === "staged") {
+      await fs.writeFile(path.join(workspace.worktreePath, "issue.txt"), "Unpublished edits");
+      if (condition === "staged") await git(workspace.worktreePath, "add", "issue.txt");
+    }
+    if (condition === "deleted") await fs.unlink(path.join(workspace.worktreePath, "issue.txt"));
+    if (condition === "untracked") {
+      await fs.mkdir(path.join(workspace.worktreePath, "notes"));
+      await fs.writeFile(path.join(workspace.worktreePath, "notes", "unpublished\nnotes.txt"), "Retained notes");
+    }
+    if (condition === "unpublished commit") await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: unpublished work");
+    if (condition === "wrong branch") await git(workspace.worktreePath, "checkout", "-b", "other");
+    if (condition === "changed origin") await git(workspace.worktreePath, "remote", "set-url", "origin", "https://github.com/cloudx/other.git");
+    if (condition === "changed access") vi.mocked(deps.gitAccess).mockResolvedValue({ cloneUrl: "https://github.com/cloudx/other.git", authorization: "Basic fixture-secret" });
+    if (condition === "pending git") await fs.writeFile(path.join(workspace.worktreePath, ".git", "CHERRY_PICK_HEAD"), nextHead);
+    if (condition === "uncertain publication") {
+      const saved = await ownership(workspace.id);
+      saved.value.branchPublication = { headSha: nextHead, confirmed: false };
+      await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    }
+    if (condition === "replaced checkout") {
+      await fs.rename(workspace.worktreePath, `${workspace.worktreePath}-preserved`);
+      await git(root, "clone", "--branch", workspace.branch, origin, workspace.worktreePath);
+    }
+    const localHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    const localStatus = await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all");
+    const index = await fs.readFile(path.join(workspace.worktreePath, ".git", "index"));
+
+    await expect(runtime.syncPublishedBranch(workspace, publishedHead, nextHead)).rejects.toThrow();
+
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(localHead);
+    expect(await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all")).toBe(localStatus);
+    expect(await fs.readFile(path.join(workspace.worktreePath, ".git", "index"))).toEqual(index);
+    expect((await ownership(workspace.id)).value.publishedSync).toBeUndefined();
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(nextHead);
+  });
+
+  it.each(["remote before fetch", "remote after fetch", "local head", "working files", "git operation"])("rejects already-published adoption when %s changes during verification", async condition => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
+    let concurrentHead = nextHead;
+    deps.git = async (...args) => {
+      if (condition === "remote before fetch" && args[1][0] === "fetch")
+        await git(workspace.worktreePath, "push", "--force", origin, `${publishedHead}:refs/heads/${workspace.branch}`);
+      const result = await executeGit(...args);
+      if (args[1][0] === "fetch") {
+        if (condition === "remote after fetch") await git(workspace.worktreePath, "push", "--force", origin, `${publishedHead}:refs/heads/${workspace.branch}`);
+        if (condition === "local head") {
+          await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: concurrent local work");
+          concurrentHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+        }
+        if (condition === "working files") await fs.writeFile(path.join(workspace.worktreePath, "notes.txt"), "Concurrent notes");
+        if (condition === "git operation") await fs.writeFile(path.join(workspace.worktreePath, ".git", "CHERRY_PICK_HEAD"), nextHead);
+      }
+      return result;
+    };
+
+    await expect(runtime.syncPublishedBranch(workspace, publishedHead, nextHead)).rejects.toThrow(condition.startsWith("remote")
+      ? "published branch changed" : condition === "local head" ? "Worker head differs"
+      : condition === "working files" ? "working files" : "Git operation is already in progress");
+
+    expect((await ownership(workspace.id)).value.publishedSync?.confirmed).not.toBe(true);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(concurrentHead);
+    if (condition === "local head") expect(await git(workspace.worktreePath, "rev-parse", "HEAD^")).toBe(nextHead);
+    if (condition === "working files") expect(await fs.readFile(path.join(workspace.worktreePath, "notes.txt"), "utf8")).toBe("Concurrent notes");
+    if (condition === "git operation") expect(await fs.readFile(path.join(workspace.worktreePath, ".git", "CHERRY_PICK_HEAD"), "utf8")).toBe(nextHead);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(condition.startsWith("remote") ? publishedHead : nextHead);
+  });
+
   it("recovers a completed synchronization whose caller lost its result", async () => {
     const deps = dependencies();
     const executeGit = deps.git!;
@@ -2497,6 +2603,33 @@ describe("ForgeRuntime owned branch updates", () => {
     runtime = new ForgeRuntime(deps);
     await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
     expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-sync/${publishedHead}`)).toBe(publishedHead);
+    expect((await ownership(workspace.id)).value.publishedSync).toEqual({ expectedLocalHeadSha: publishedHead, expectedRemoteHeadSha: nextHead, confirmed: true });
+    runtime = new ForgeRuntime(deps);
+    await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
+  });
+
+  it("resumes an already-published adoption intent after its final remote observation was lost", async () => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
+    deps.git = async (...args) => {
+      const result = await executeGit(...args);
+      if (args[1][0] === "ls-remote") throw new Error("Remote observation was lost");
+      return result;
+    };
+
+    await expect(runtime.syncPublishedBranch(workspace, publishedHead, nextHead)).rejects.toThrow("Remote observation was lost");
+    expect((await ownership(workspace.id)).value.publishedSync).toEqual({ expectedLocalHeadSha: publishedHead, expectedRemoteHeadSha: nextHead });
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
+
+    deps.git = vi.fn(executeGit);
+    runtime = new ForgeRuntime(deps);
+    await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
+    expect((await ownership(workspace.id)).value.publishedSync?.confirmed).toBe(true);
+    expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-sync/${publishedHead}`)).toBe(publishedHead);
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["reset", "push"].includes(args[0]!))).toBe(false);
   });
 
   it("preserves ignored files that do not collide with the published update", async () => {

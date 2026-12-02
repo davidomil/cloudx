@@ -1357,7 +1357,7 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     }
   }, 20_000);
 
-  it("syncs an externally rewritten published branch and reviews its new commit before merging", async () => {
+  it.each(["previous", "published"])("syncs an externally rewritten branch with checkout at the %s head and reviews before merging", async localHead => {
     const fixture = await LifecycleFixture.create({ autoReview: true, approveFirst: true });
     const started = await fixture.workflow.startIssue(repository, 1, fixture.placement, true);
     const implementation = await fixture.completedAssistantTurn(started);
@@ -1376,6 +1376,13 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     fixture.advanceTime(5_001);
     await fixture.workflow.poll();
     expect(await fixture.worker(started.id)).toMatchObject({ status: "failed", headSha: implementation.headSha });
+
+    if (localHead === "published") {
+      await git(started.worktreePath!, "fetch", fixture.origin, `refs/heads/${started.branch}`);
+      await git(started.worktreePath!, "reset", "--keep", rewrittenHead);
+      expect(await git(started.worktreePath!, "status", "--porcelain=v1", "-z", "--untracked-files=all")).toBe("");
+      await fixture.restartWorkflow();
+    }
 
     await fixture.workflow.syncAndReview(started.id, fixture.placement);
 
