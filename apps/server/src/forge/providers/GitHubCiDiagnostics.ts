@@ -216,12 +216,14 @@ export class GitHubCiDiagnostics {
         const inspected = await inspect(job);
         if (diagnostic.jobs.length > MAX_FORGE_CI_DIAGNOSTIC_JOBS)
           throw new ForgeProviderError("Too many failed CI leaves to retain safely.");
-        const runTestedSha = diagnostic.jobs.at(-1)?.testedSha;
+        const producers = diagnostic.jobs.filter(job => job.runId === String(failure.runId) && job.runAttempt === failure.runAttempt);
+        const runTestedSha = producers.at(-1)?.testedSha;
         if (inspected) {
-          const testedShas = new Set(diagnostic.jobs.map(job => job.testedSha));
-          if (testedShas.size !== 1)
+          if (new Set(producers.map(job => job.testedSha)).size !== 1)
             throw new ForgeProviderError("The failed producers do not prove one tested checkout revision.");
-          diagnostic.testedSha = runTestedSha;
+          const testedShas = new Set(diagnostic.jobs.map(job => job.testedSha));
+          if (testedShas.size === 1) diagnostic.testedSha = runTestedSha;
+          else delete diagnostic.testedSha;
         }
         const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         const currentJobs = await this.jobs(failure);

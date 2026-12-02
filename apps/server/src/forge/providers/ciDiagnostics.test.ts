@@ -544,6 +544,76 @@ describe("GitHub required CI diagnostics", () => {
   });
 });
 
+type RequiredWorkflow = "push" | "pull_request" | "push_gate";
+function independentWorkflowsFixture(required: RequiredWorkflow[]) {
+  const workflows = required.map((kind, index) => {
+    const event = kind === "pull_request" ? "pull_request" : "push";
+    const runId = event === "push" ? 100 : 200;
+    const runAttempt = event === "push" ? 2 : 3;
+    const testedSha = event === "push" ? source : tested;
+    const name = kind === "push_gate" ? "Push gate" : event === "push" ? "Push tests" : "PR tests";
+    const job = { ...hubJob, id: 501 + index, run_id: runId, run_attempt: runAttempt, name,
+      check_run_url: `https://api.github.com/repos/owner/repo/check-runs/${901 + index}`,
+      html_url: `https://github.com/owner/repo/actions/runs/${runId}/job/${501 + index}` };
+    return { kind, event, runId, runAttempt, testedSha, job,
+      check: { ...check, databaseId: 901 + index, name, checkSuite: { workflowRun: { databaseId: runId, runAttempt } } },
+      log: kind === "push_gate" ? "Dependency failed\n" : checkout.replace(tested, testedSha) + codeFailure };
+  });
+  const original = githubFixture({ checks: workflows.map(workflow => workflow.check),
+    logs: Object.fromEntries(workflows.map(workflow => [workflow.job.id, workflow.log])) });
+  const fixture = githubFixture({ intercept: (url, init) => {
+    const runRoute = /\/actions\/runs\/(100|200)$/.exec(url.pathname);
+    if (runRoute) {
+      const workflow = workflows.find(workflow => workflow.runId === Number(runRoute[1]))!;
+      return Response.json({ ...run, id: workflow.runId, run_attempt: workflow.runAttempt, event: workflow.event,
+        path: `.github/workflows/${workflow.event}.yml`,
+        ...(workflow.event === "push" ? { pull_requests: [], head_branch: "fix" } : {}) });
+    }
+    const jobsRoute = /\/actions\/runs\/(100|200)\/attempts\/(\d+)\/jobs$/.exec(url.pathname);
+    if (jobsRoute) {
+      const selected = workflows.filter(workflow => workflow.runId === Number(jobsRoute[1]));
+      expect(Number(jobsRoute[2])).toBe(selected[0].runAttempt);
+      return Response.json({ jobs: selected.map(workflow => workflow.job) });
+    }
+    const workflowRoute = /\/contents\/\.github\/workflows\/(push|pull_request)\.yml$/.exec(url.pathname);
+    if (workflowRoute) {
+      const push = workflowRoute[1] === "push";
+      expect(url.searchParams.get("ref")).toBe(push ? source : tested);
+      const content = Buffer.from(JSON.stringify({ jobs: push
+        ? { test: { name: "Push tests" }, gate: { name: "Push gate", needs: "test" } }
+        : { test: { name: "PR tests" } } }));
+      return Response.json({ type: "file", path: `.github/workflows/${workflowRoute[1]}.yml`, encoding: "base64", size: content.length,
+        content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
+    }
+    return original.fetcher(url, init);
+  } });
+  return { ...fixture, producers: workflows.filter(workflow => workflow.kind !== "push_gate") };
+}
+
+describe("GitHub independent required workflow revisions", () => {
+  it.each([
+    { required: ["push"] }, { required: ["pull_request"] }, { required: ["push", "pull_request"] },
+    { required: ["pull_request", "push"] }, { required: ["push", "pull_request", "push_gate"] },
+  ] satisfies { required: RequiredWorkflow[] }[])("retains proved producer revisions across required checks: $required", async ({ required }) => {
+    const fixture = independentWorkflowsFixture(required);
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "actionable", sourceHeadSha: source, targetHeadSha: target,
+      jobs: fixture.producers.map(workflow => ({ runId: String(workflow.runId), runAttempt: workflow.runAttempt,
+        jobId: String(workflow.job.id), name: workflow.job.name, classification: "code", testedSha: workflow.testedSha, log: workflow.log })) });
+    expect(diagnostic.jobs).toHaveLength(fixture.producers.length);
+    if (fixture.producers.length === 1) expect(diagnostic.testedSha).toBe(fixture.producers[0].testedSha);
+    else expect(JSON.parse(JSON.stringify(diagnostic))).not.toHaveProperty("testedSha");
+    expect(diagnostic.reason).toBeUndefined();
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+    if (required.includes("push_gate")) {
+      expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/jobs/501/logs"))).toHaveLength(1);
+      const lastCheckoutProof = fixture.fetcher.mock.calls.map(([url]) => new URL(String(url)))
+        .filter(url => url.pathname.includes("/compare/") || url.pathname.includes("/git/commits/")).at(-1)!;
+      expect(lastCheckoutProof.pathname).toBe(`/repos/owner/repo/compare/${target}...${source}`);
+    }
+  });
+});
+
 describe.each(["direct", "aggregate"] as const)("GitHub generated matrix leaves through %s checks", scope => {
   it.each(["code", "unknown"] as const)("preserves %s failure evidence for an unnamed literal matrix", async classification => {
     const name = "test (18)";
