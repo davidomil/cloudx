@@ -7,7 +7,7 @@ import type { WorkspaceTab } from "@cloudx/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ForgeExecutionRecovery } from "../forge/ForgeExecution.js";
-import { preparationAgentCli, readAgentProviderStatus } from "./agentCli.js";
+import { preparationAgentCli, readAgentProviderStatus, runAgentCli } from "./agentCli.js";
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))); });
@@ -24,6 +24,25 @@ async function preparation() {
   });
   const run = preparationAgentCli({ tab: { id: "owned-tab" } as WorkspaceTab, prepareExecution });
   return { root, recovery, executions, prepareExecution, run };
+}
+
+async function gatedInterpreter(root: string) {
+  const python = (await runAgentCli("python3", ["-c", "import os, sys; print(os.path.realpath(sys.executable))"])).stdout.trim();
+  const entered = path.join(root, "interpreter-started");
+  const release = path.join(root, "release-interpreter");
+  await fs.writeFile(path.join(root, "python3"), `#!${python}
+import os, pathlib, runpy, sys, time
+pathlib.Path(os.environ["CLOUDX_CLI_INTERPRETER_STARTED"]).write_text(str(os.getpid()))
+while not pathlib.Path(os.environ["CLOUDX_CLI_INTERPRETER_RELEASE"]).exists():
+    time.sleep(0.001)
+sys.argv = sys.argv[3:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`, { mode: 0o700 });
+  return {
+    entered,
+    env: { ...process.env, CLOUDX_TOOL_PATH: root, CLOUDX_CLI_INTERPRETER_STARTED: entered, CLOUDX_CLI_INTERPRETER_RELEASE: release },
+    release: () => fs.writeFile(release, "continue"),
+  };
 }
 
 describe("durable preparation commands", () => {
@@ -57,18 +76,51 @@ describe("durable preparation commands", () => {
   it.each(["timeout", "output limit", "cancellation"])("confirms descendant termination after %s", async reason => {
     const f = await preparation();
     const controller = new AbortController();
-    const command = f.run(process.execPath, ["-e", reason === "output limit" ? "process.stdout.write('x'.repeat(2048)); setInterval(() => {}, 1000)" : "setInterval(() => {}, 1000)"], {
+    const marker = path.join(f.root, "active-command.json");
+    const source = reason === "cancellation" ? `
+      const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+      require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid, child: child.pid }));
+      setInterval(() => {}, 1000);
+    ` : reason === "output limit" ? "process.stdout.write('x'.repeat(2048)); setInterval(() => {}, 1000)" : "setInterval(() => {}, 1000)";
+    const outcome = f.run(process.execPath, ["-e", source, marker], {
       cwd: f.root, timeoutMs: reason === "timeout" ? 200 : 5_000,
       maxOutputBytes: reason === "output limit" ? 32 : undefined, signal: controller.signal,
-    });
-    const rejected = expect(command).rejects.toThrow(reason === "timeout" ? /did not finish/ : reason === "output limit" ? /more than 32/ : /cancelled/);
-    if (reason === "cancellation") {
-      await vi.waitFor(() => expect(f.executions).toHaveLength(1));
+    }).then(result => result, error => error);
+    try {
+      let active: { pid: number; child: number } | undefined;
+      if (reason === "cancellation") {
+        await vi.waitFor(async () => { active = JSON.parse(await fs.readFile(marker, "utf8")); }, { timeout: 5_000 });
+        controller.abort();
+      }
+      expect(await outcome).toMatchObject({ message: expect.stringMatching(reason === "timeout" ? /did not finish/ : reason === "output limit" ? /more than 32/ : /cancelled/) });
+      await f.recovery.assertEnded(f.executions[0]!);
+      if (active) for (const pid of [active.pid, active.child]) expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
       controller.abort();
+      await outcome;
     }
-    await rejected;
-    await f.recovery.assertEnded(f.executions[0]!);
-  });
+  }, 15_000);
+
+  it("preserves cancellation before the Python supervisor installs its signal handlers", async () => {
+    const f = await preparation();
+    const interpreter = await gatedInterpreter(f.root);
+    const controller = new AbortController();
+    const outcome = f.run(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      cwd: f.root, env: interpreter.env, signal: controller.signal,
+    }).then(() => undefined, error => error);
+    try {
+      await vi.waitFor(() => fs.access(interpreter.entered), { timeout: 5_000 });
+      expect(await fs.readdir(f.executions[0]!.directory)).toEqual([]);
+      controller.abort();
+      await interpreter.release();
+      expect(await outcome).toMatchObject({ message: expect.stringMatching(/cancelled/) });
+      await f.recovery.assertEnded(f.executions[0]!);
+    } finally {
+      controller.abort();
+      await interpreter.release();
+      await outcome;
+    }
+  }, 15_000);
 
   it("does not dispatch when ownership persistence fails", async () => {
     const f = await preparation();

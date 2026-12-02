@@ -45,6 +45,7 @@ export function preparationAgentCli(input: Pick<CreatePluginSessionInput, "prepa
 
 async function runSupervisedAgentCli(command: string, args: string[], options: AgentCliOptions, helper: string, execution: TerminalExecutionBinding): Promise<AgentCliResult> {
   let supervisor: TerminalSupervisor | undefined;
+  let readiness: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
   let failure: Error | undefined;
   const stdout: Buffer[] = [];
@@ -53,7 +54,7 @@ async function runSupervisedAgentCli(command: string, args: string[], options: A
   const maxOutput = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
   let interrupt!: (error: Error) => void;
   const interrupted = new Promise<never>((_resolve, reject) => { interrupt = reject; });
-  const stop = (error: Error) => { failure ??= error; supervisor?.kill(); interrupt(error); };
+  const stop = (error: Error) => { failure ??= error; interrupt(error); };
   const abort = () => stop(new Error("The provider command was cancelled."));
   try {
     const child = spawn("python3", ["-I", "-S", helper, execution.directory, String(process.pid), JSON.stringify(execution), command, ...args], {
@@ -87,14 +88,20 @@ async function runSupervisedAgentCli(command: string, args: string[], options: A
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
     timer = setTimeout(() => stop(new Error(`Provider command did not finish within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} seconds.`)), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-    await Promise.race([supervisor.ready(), interrupted]);
+    readiness = supervisor.ready();
+    await Promise.race([readiness, interrupted]);
     const result = await Promise.race([supervisor.completion, interrupted]);
     if (result.error) throw new PluginSessionOwnershipError("Provider preparation did not confirm descendant termination. Local resources were preserved.", { cause: result.error });
     if (failure) throw failure;
     return { code: result.event.signal ? null : result.event.exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
   } catch (error) {
     if (supervisor) {
-      try { await supervisor.terminate(); } catch (cleanupError) {
+      try {
+        // Python must install its shutdown handlers before cancellation sends a signal.
+        // A failed startup still requires the normal termination proof.
+        await readiness?.catch(() => undefined);
+        await supervisor.terminate();
+      } catch (cleanupError) {
         throw new PluginSessionOwnershipError("Provider preparation failed and process ownership is unresolved. Local resources were preserved.", { cause: new AggregateError([error, cleanupError]) });
       }
     }

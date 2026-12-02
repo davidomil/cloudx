@@ -154,6 +154,41 @@ it("retains the original helper spawn error and its durable ownership directory"
   expect(await fs.readdir(execution.directory)).toEqual([]);
 });
 
+it.each(["durable", "ephemeral"] as const)("preserves startup abort until the %s supervisor can confirm termination", async ownership => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-app-server-startup-abort-"));
+  directories.push(directory);
+  const interpreter = await startupInterpreter(directory);
+  const controller = new AbortController();
+  const cancellation = new Error("App-server preparation was cancelled before supervisor readiness.");
+  const execution = ownership === "durable" ? { ...await executionBinding(directory), owner: { workerId: "startup-worker", attemptId: "startup-attempt", tabId: "startup-owned" } } : undefined;
+  let unexpected: OwnedAppServerTransport | undefined;
+  const outcome = OwnedAppServerTransport.create({
+    command: process.execPath, configurationArgs: ["-e", "setInterval(() => {}, 1000)"],
+    env: interpreter.env, cwd: directory, tabId: "startup-owned",
+    ...(execution ? { prepareExecution: async () => execution } : {}),
+  }, controller.signal).then(transport => { unexpected = transport; }, error => error);
+  try {
+    await waitUntil(() => fs.access(interpreter.entered).then(() => true, () => false));
+    const starting = JSON.parse(await fs.readFile(interpreter.entered, "utf8")) as { pid: number; directory: string };
+    expect(await fs.readdir(starting.directory)).toEqual([]);
+    controller.abort(cancellation);
+    await interpreter.release();
+    expect(await outcome).toBe(cancellation);
+    await expect(fs.access(`/proc/${starting.pid}/stat`)).rejects.toMatchObject({ code: "ENOENT" });
+    if (execution) {
+      const ready = JSON.parse(await fs.readFile(path.join(execution.directory, "ready.json"), "utf8"));
+      expect(ready).toMatchObject({ pid: starting.pid, executionId: execution.executionId, owner: execution.owner, bootId: execution.bootId, pidNamespace: execution.pidNamespace });
+      expect(JSON.parse(await fs.readFile(path.join(execution.directory, "complete.json"), "utf8"))).toMatchObject(ready);
+      expect((await fs.readdir(execution.directory)).sort()).toEqual(["complete.json", "ready.json"]);
+    } else await expect(fs.access(starting.directory)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    controller.abort(cancellation);
+    await interpreter.release();
+    await outcome;
+    await unexpected?.terminate();
+  }
+}, 15_000);
+
 it.each(["setup-error", "emitted-error"])("survives a receipt watcher %s through the production create consumer", async mode => {
   const evidence = await receiptObserverProbe(mode);
 
@@ -266,6 +301,25 @@ async function executionBinding(directory: string): Promise<TerminalExecutionBin
     executionId: "app-server-preparation", directory: receipts,
     bootId: (await fs.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim(),
     pidNamespace: await fs.readlink("/proc/self/ns/pid"),
+  };
+}
+
+async function startupInterpreter(directory: string) {
+  const python = (await execute("python3", ["-c", "import os, sys; print(os.path.realpath(sys.executable))"])).stdout.trim();
+  const entered = path.join(directory, "interpreter-started.json");
+  const release = path.join(directory, "release-interpreter");
+  await fs.writeFile(path.join(directory, "python3"), `#!${python}
+import json, os, pathlib, runpy, sys, time
+pathlib.Path(os.environ["CLOUDX_APP_SERVER_INTERPRETER_STARTED"]).write_text(json.dumps({"pid": os.getpid(), "directory": sys.argv[4]}))
+while not pathlib.Path(os.environ["CLOUDX_APP_SERVER_INTERPRETER_RELEASE"]).exists():
+    time.sleep(0.001)
+sys.argv = sys.argv[3:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`, { mode: 0o700 });
+  return {
+    entered,
+    env: { ...process.env, PATH: `${directory}${path.delimiter}${process.env.PATH ?? ""}`, CLOUDX_APP_SERVER_INTERPRETER_STARTED: entered, CLOUDX_APP_SERVER_INTERPRETER_RELEASE: release },
+    release: () => fs.writeFile(release, "continue"),
   };
 }
 

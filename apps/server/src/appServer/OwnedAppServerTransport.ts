@@ -41,7 +41,6 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
     const execution = await launch.prepareExecution?.();
     const directory = execution?.directory ?? await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-app-server-"));
     let supervisor: TerminalSupervisor | undefined;
-    const abort = () => supervisor?.kill();
     try {
       if (execution && (await fs.readdir(directory)).length) throw new Error("App-server execution receipt directory must be empty before launch.");
       signal?.throwIfAborted();
@@ -66,8 +65,7 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
         },
       }, directory, execution);
       const transport = new OwnedAppServerTransport(native, supervisor);
-      signal?.addEventListener("abort", abort, { once: true });
-      if (signal?.aborted) abort();
+      // Cancellation must wait until Python has installed its shutdown handlers.
       await supervisor.ready();
       signal?.throwIfAborted();
       return transport;
@@ -78,8 +76,6 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
         }
       } else if (!execution) await fs.rm(directory, { recursive: true, force: true });
       throw error;
-    } finally {
-      signal?.removeEventListener("abort", abort);
     }
   }
 
