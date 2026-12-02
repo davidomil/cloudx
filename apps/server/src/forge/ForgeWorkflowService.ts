@@ -47,7 +47,7 @@ import { ForgeMergeQueue } from "./ForgeMergeQueue.js";
 import { ForgeDisposableCleanupError } from "./ForgeDisposableResources.js";
 import { reviewScopeInstructions } from "./ForgeReviewScope.js";
 import { rejectQuickActions, validateRequestText, validateReview } from "./providers/reviewValidation.js";
-import { forgeErrorFields, forgeExecutionFailure, forgeExecutionRecoveryMessage, forgeLog, forgeWorkerContext, type ForgeLogger, type ForgeWorkerLogContext } from "./ForgeLog.js";
+import { appendForgeCleanupFailure, forgeErrorFields, forgeExecutionFailure, forgeExecutionRecoveryMessage, forgeLog, forgeWorkerContext, type ForgeLogger, type ForgeWorkerLogContext } from "./ForgeLog.js";
 import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 
@@ -3822,7 +3822,9 @@ export class ForgeWorkflowService {
       try { await this.persist(); }
       catch (writeError) {
         if (error instanceof ForgeDiagnosticPersistenceError) throw error;
-        throw writeError;
+        worker.status = "cleanup_failed";
+        this.recordExecutionFailure(worker, "cleanup", writeError);
+        throw new ForgeDiagnosticPersistenceError(error, writeError);
       }
       throw error;
     }
@@ -4202,7 +4204,7 @@ export class ForgeWorkflowService {
     if (!wasCleanupFailure && worker.status !== "cleanup_failed")
       worker.status = "failed";
     worker.error = error instanceof ForgeDiagnosticPersistenceError
-      ? "The launch diagnostic could not be saved before cleanup. Restore workflow storage, then Resume. Local resources remain owned."
+      ? "The worker execution diagnostic could not be saved. Restore workflow storage, then Resume. Local resources remain owned."
       : worker.executionFailures?.launch && (launchFailed || worker.status === "cleanup_failed")
       ? worker.status === "cleanup_failed" || worker.executionFailures.launch.recovery || worker.executionFailures.launch.precondition ? `Worker launch failed. ${forgeExecutionRecoveryMessage(worker.executionFailures.cleanup ?? worker.executionFailures.launch)}` : "Worker launch failed. Inspect the retained launch diagnostic, then Resume."
       : message(error);
@@ -4234,14 +4236,19 @@ export class ForgeWorkflowService {
     const diagnostic = this.recordExecutionFailure(worker, "launch", error instanceof PluginSessionLaunchCleanupError ? error.launchError : error);
     this.log(worker, "error", "worker_launch_failed", { diagnostic });
     if (error instanceof PluginSessionLaunchCleanupError) {
-      const cleanup = this.recordExecutionFailure(worker, "cleanup", error.cleanupError);
-      this.log(worker, "error", "worker_cleanup_failed", { diagnostic: cleanup });
+      for (const failure of error.cleanupErrors) {
+        const cleanup = this.recordExecutionFailure(worker, "cleanup", failure);
+        this.log(worker, "error", "worker_cleanup_failed", { diagnostic: cleanup });
+      }
+      if (error.cleanupErrorsTruncated) worker.executionFailures!.cleanup!.truncated = true;
     }
   }
   private recordExecutionFailure(worker: ForgeWorker, phase: "launch" | "cleanup", error: unknown) {
     const diagnostic = forgeExecutionFailure(error, worker.attemptId);
     worker.executionFailures ??= {};
-    worker.executionFailures[phase] ??= diagnostic;
+    const previous = worker.executionFailures[phase];
+    worker.executionFailures[phase] = phase === "cleanup" && previous
+      ? appendForgeCleanupFailure(previous, diagnostic) : previous ?? diagnostic;
     return diagnostic;
   }
   private providerFor(

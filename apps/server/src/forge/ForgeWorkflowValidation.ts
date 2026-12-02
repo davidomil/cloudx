@@ -704,7 +704,7 @@ function parsePendingPublication(
   };
 }
 
-function parseExecutionFailure(value: unknown): ForgeExecutionFailure {
+function parseExecutionFailure(value: unknown, phase: "launch" | "cleanup"): ForgeExecutionFailure {
   const input = object(value);
   if (Object.keys(input).some(key => !["attemptId", "occurredAt", "causes", "truncated", "recovery", "precondition"].includes(key)) ||
       typeof input.truncated !== "boolean" || !Array.isArray(input.causes) || !input.causes.length || input.causes.length > MAX_FORGE_EXECUTION_FAILURE_CAUSES ||
@@ -718,7 +718,7 @@ function parseExecutionFailure(value: unknown): ForgeExecutionFailure {
         !FORGE_EXECUTION_ERROR_TYPES.includes(cause.type as ForgeExecutionFailure["causes"][number]["type"]) ||
         cause.code !== undefined && !FORGE_EXECUTION_ERROR_CODES.includes(cause.code as NonNullable<ForgeExecutionFailure["causes"][number]["code"]>) ||
         index === 0 && (cause.parent !== undefined || cause.relation !== undefined) ||
-        index > 0 && (!Number.isSafeInteger(cause.parent) || Number(cause.parent) < 0 || Number(cause.parent) >= index || cause.relation !== "cause" && cause.relation !== "aggregate"))
+        index > 0 && (!Number.isSafeInteger(cause.parent) || Number(cause.parent) < 0 || Number(cause.parent) >= index || cause.relation !== "cause" && cause.relation !== "aggregate" && (phase !== "cleanup" || cause.relation !== "cleanup" || cause.parent !== 0)))
       throw new Error("Invalid saved execution failure cause.");
     if (cause.frames !== undefined) {
       if (!Array.isArray(cause.frames) || cause.frames.length > MAX_FORGE_EXECUTION_FAILURE_FRAMES)
@@ -831,8 +831,8 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
       if (!Object.values(failures).some(value => value !== undefined) || Object.keys(failures).some(key => !["launch", "cleanup"].includes(key)))
         throw new Error("Invalid saved execution failures.");
       parsed.executionFailures = {
-        ...(failures.launch !== undefined ? { launch: parseExecutionFailure(failures.launch) } : {}),
-        ...(failures.cleanup !== undefined ? { cleanup: parseExecutionFailure(failures.cleanup) } : {}),
+        ...(failures.launch !== undefined ? { launch: parseExecutionFailure(failures.launch, "launch") } : {}),
+        ...(failures.cleanup !== undefined ? { cleanup: parseExecutionFailure(failures.cleanup, "cleanup") } : {}),
       };
     }
     if (worker.humanWait !== undefined) {

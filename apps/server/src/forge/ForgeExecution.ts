@@ -23,7 +23,7 @@ export class ForgeExecutionOwnershipError extends Error {
 
 export class ForgeDiagnosticPersistenceError extends PluginSessionOwnershipError {
   constructor(readonly launchError: unknown, readonly diagnosticError: unknown) {
-    super("The original worker launch diagnostic could not be saved. Process ownership was retained for recovery.", { cause: new AggregateError([launchError, diagnosticError]) });
+    super("The worker execution diagnostic could not be saved. Process ownership was retained for recovery.", { cause: new AggregateError([launchError, diagnosticError]) });
     this.name = "ForgeDiagnosticPersistenceError";
   }
 }

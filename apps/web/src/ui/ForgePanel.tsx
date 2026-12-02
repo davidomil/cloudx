@@ -710,7 +710,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
         <p><time dateTime={failure.occurredAt}>{new Date(failure.occurredAt).toLocaleString()}</time>{failure.attemptId ? <> · Attempt <code>{failure.attemptId}</code></> : null}</p>
         <ol>{failure.causes.map((cause, index) => <li key={index}>
           <code>{cause.type}{cause.code ? ` · ${cause.code}` : ""}</code>
-          {cause.parent !== undefined ? ` · ${cause.relation === "aggregate" ? "Aggregate member" : "Cause"} of exception ${cause.parent + 1}` : null}
+          {cause.parent !== undefined ? cause.relation === "cleanup" ? " · Later cleanup failure" : ` · ${cause.relation === "aggregate" ? "Aggregate member" : "Cause"} of exception ${cause.parent + 1}` : null}
           {cause.frames?.length ? <ul>{cause.frames.map((frame, frameIndex) => <li key={frameIndex}><code>{frame.path}:{frame.line}:{frame.column}</code></li>)}</ul> : null}
         </li>)}</ol>
         {failure.truncated ? <p>The cause record was truncated.</p> : null}

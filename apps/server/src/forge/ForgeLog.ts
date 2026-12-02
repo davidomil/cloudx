@@ -85,6 +85,27 @@ export function forgeExecutionFailure(error: unknown, attemptId?: string): Forge
   return result;
 }
 
+/** Combines only bounded, sanitized diagnostics from the same attempt. */
+export function appendForgeCleanupFailure(first: ForgeExecutionFailure, next: ForgeExecutionFailure): ForgeExecutionFailure {
+  if (first.attemptId !== next.attemptId) return first;
+  const signature = (causes: ForgeExecutionFailure["causes"], index: number): unknown => {
+    const { parent: _parent, relation: _relation, ...cause } = causes[index];
+    return { ...cause, children: causes.flatMap((child, childIndex) => child.parent === index && child.relation !== "cleanup"
+      ? [{ relation: child.relation, cause: signature(causes, childIndex) }] : []) };
+  };
+  const key = JSON.stringify(signature(next.causes, 0));
+  const recorded = first.causes.some((cause, index) => (index === 0 || cause.relation === "cleanup") && JSON.stringify(signature(first.causes, index)) === key);
+  const available = MAX_FORGE_EXECUTION_FAILURE_CAUSES - first.causes.length;
+  const truncated = first.truncated || next.truncated;
+  if (recorded) return { ...first, truncated };
+  if (available < 1) return { ...first, truncated: true };
+  const additional = next.causes.slice(0, available).map((cause, index) => ({
+    ...cause, parent: index === 0 ? 0 : cause.parent! + first.causes.length,
+    relation: index === 0 ? "cleanup" as const : cause.relation,
+  }));
+  return { ...first, truncated: truncated || next.causes.length > available, causes: [...first.causes, ...additional] };
+}
+
 export function forgeExecutionRecoveryMessage(failure: ForgeExecutionFailure): string {
   if (!failure.recovery && failure.precondition === "claude_bypass_consent")
     return "Accept Claude Code’s bypass-permissions warning in Settings → Claude, then Resume the worker.";

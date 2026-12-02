@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import type { ForgeChangeRequest } from "@cloudx/shared";
+import { FORGE_EXECUTION_ERROR_CODES, MAX_FORGE_EXECUTION_FAILURE_CAUSES, type ForgeChangeRequest, type ForgeWorker } from "@cloudx/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TabContextService } from "../context/TabContextService.js";
+import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
+import { JsonStateFile } from "../jsonStateFile.js";
 import { PathPolicy } from "../pathPolicy.js";
 import { PluginRegistry } from "../pluginRegistry.js";
 import { CodexStateSources } from "../plugins/CodexStateSources.js";
@@ -168,6 +170,139 @@ describe.skipIf(process.platform !== "linux")("Reviewer preparation recovery thr
     expect(reconstructed!.executionFailures).toEqual(failed.executionFailures);
     expect(JSON.stringify(await f.durableRecords())).not.toMatch(/private-(?:launch|cleanup)-canary/u);
     expect(f.terminals).toHaveLength(0);
+  }, 15_000);
+
+  it("retains distinct Runtime cleanup failures without duplicating them during Resume and reconstruction", async () => {
+    const f = await preparationFixture();
+    fixtures.push(f);
+    f.failNextPreparation("app-server cleanup failure");
+    const denied = denyRuntimeCompletion(f, "EACCES");
+    try {
+      const failed = await f.workflow.startReview(repository, 7, false, f.placement);
+
+      expect(failed.status).toBe("cleanup_failed");
+      expect(failureCodes(denied.beforeCleanup?.launch)).toContain("ENOENT");
+      expect(failureCodes(denied.beforeCleanup?.cleanup)).toContain("EIO");
+      expect(failed.executionFailures?.launch).toEqual(denied.beforeCleanup?.launch);
+      expect(failureCodes(failed.executionFailures?.cleanup)).toEqual(expect.arrayContaining(["EIO", "EACCES"]));
+      expect(failed.executionFailures?.cleanup).toMatchObject({ attemptId: failed.attemptId, occurredAt: denied.beforeCleanup!.cleanup!.occurredAt, truncated: false });
+      const held = (await f.tabs()).find(tab => tab.workerId === failed.id)!;
+      expect(held).toMatchObject({ attemptId: failed.attemptId, closed: false, quiescent: false });
+      expect((await f.store.read())[0]!.executionFailures).toEqual(failed.executionFailures);
+
+      const repeated = await f.workflow.resume(failed.id, f.placement);
+      const [reconstructed] = (await f.reconstruct()).workers;
+
+      for (const worker of [repeated, reconstructed!]) {
+        expect(worker).toMatchObject({ id: failed.id, attemptId: failed.attemptId, status: "cleanup_failed" });
+        expect(worker.executionFailures).toEqual(failed.executionFailures);
+      }
+      expect(await f.tab(held.tabId)).toEqual(held);
+      expect(f.terminals).toHaveLength(0);
+      expect(JSON.stringify(await f.durableRecords())).not.toContain("private-runtime-cleanup-canary");
+      denied.restore();
+      const currentHead = await f.advanceHead();
+
+      const resumed = await f.workflow.resume(failed.id, f.placement);
+
+      expect(resumed).toMatchObject({ id: failed.id, worktreePath: failed.worktreePath, headSha: currentHead, status: "running" });
+      expect(resumed.attemptId).not.toBe(failed.attemptId);
+      expect(await git(resumed.worktreePath!, ["rev-parse", "HEAD"])).toBe(currentHead);
+      expect(await f.tab(held.tabId)).toMatchObject({ closed: true, quiescent: true });
+      expect(f.terminals).toHaveLength(1);
+    } finally {
+      denied.restore();
+      for (const tab of await f.tabs()) if (!tab.closed) await f.runtime.close(tab.tabId);
+    }
+  }, 15_000);
+
+  it.each(["first late write", "all late writes"])("retains nested cleanup ownership when saving a distinct later failure rejects: %s", async mode => {
+    const f = await preparationFixture();
+    fixtures.push(f);
+    f.failNextPreparation("app-server cleanup failure");
+    const denied = denyRuntimeCompletion(f, "EACCES");
+    const save = f.store.write.bind(f.store);
+    let rejectedWrites = 0;
+    let durableBefore: ForgeWorker[] | undefined;
+    let ownershipBefore: TabOwnership | undefined;
+    let cleanupCallsBefore: number | undefined;
+    const write = vi.spyOn(f.store, "write").mockImplementation(async workers => {
+      if (workers.some(worker => failureCodes(worker.executionFailures?.cleanup).includes("EACCES"))) {
+        if (!rejectedWrites) {
+          durableBefore = await f.store.read();
+          ownershipBefore = (await f.tabs())[0];
+          cleanupCallsBefore = denied.cleanupCalls;
+        }
+        if (!rejectedWrites || mode === "all late writes") {
+          rejectedWrites++;
+          throw Object.assign(new Error("private-late-storage-canary"), { code: "ENOSPC" });
+        }
+      }
+      await save(workers);
+    });
+    try {
+      const outcome = await f.workflow.startReview(repository, 7, false, f.placement).then(worker => ({ worker, error: undefined }), error => ({ worker: undefined, error }));
+
+      expect(rejectedWrites).toBeGreaterThan(0);
+      expect(denied.cleanupCalls).toBe(cleanupCallsBefore);
+      expect(await f.tab(ownershipBefore!.tabId)).toEqual(ownershipBefore);
+      expect(ownershipBefore).toMatchObject({ closed: false, quiescent: false });
+      expect(f.terminals).toHaveLength(0);
+      const [persisted] = await f.store.read();
+      if (mode === "first late write") {
+        expect(outcome.worker).toMatchObject({ id: ownershipBefore!.workerId, attemptId: ownershipBefore!.attemptId, status: "cleanup_failed" });
+        expect(outcome.worker!.error).toMatch(/worker execution diagnostic.*Restore workflow storage/iu);
+        expect(outcome.worker!.error).not.toContain("before cleanup");
+        expect(outcome.worker!.executionFailures?.launch).toEqual(denied.beforeCleanup?.launch);
+        expect(failureCodes(outcome.worker!.executionFailures?.cleanup)).toEqual(expect.arrayContaining(["EIO", "EACCES", "ENOSPC"]));
+        expect(persisted!.executionFailures).toEqual(outcome.worker!.executionFailures);
+      } else {
+        expect(outcome.error).toBeInstanceOf(ForgeDiagnosticPersistenceError);
+        expect(outcome.error.diagnosticError).toMatchObject({ code: "ENOSPC" });
+        expect(outcome.error.message).toContain("worker execution diagnostic could not be saved");
+        expect(await f.store.read()).toEqual(durableBefore);
+        expect(failureCodes(persisted!.executionFailures?.cleanup)).toContain("EIO");
+        expect(failureCodes(persisted!.executionFailures?.cleanup)).not.toContain("EACCES");
+      }
+      expect(JSON.stringify(await f.durableRecords())).not.toMatch(/private-(?:late-storage|runtime-cleanup)-canary/u);
+    } finally {
+      write.mockRestore();
+      denied.restore();
+      for (const tab of await f.tabs()) if (!tab.closed) await f.runtime.close(tab.tabId);
+    }
+  }, 15_000);
+
+  it("bounds distinct cleanup diagnostics and keeps the first failure when repeated recovery exceeds the limit", async () => {
+    const f = await preparationFixture();
+    fixtures.push(f);
+    f.failNextPreparation("app-server cleanup failure");
+    const denied = denyRuntimeCompletion(f, "EACCES");
+    try {
+      const failed = await f.workflow.startReview(repository, 7, false, f.placement);
+      const held = (await f.tabs()).find(tab => tab.workerId === failed.id)!;
+      const codes = FORGE_EXECUTION_ERROR_CODES.filter(code => !["ENOENT", "EIO", "EACCES"].includes(code));
+      expect(codes.length).toBeGreaterThan(MAX_FORGE_EXECUTION_FAILURE_CAUSES);
+      let latest = failed;
+      for (const code of codes.slice(0, MAX_FORGE_EXECUTION_FAILURE_CAUSES + 1)) {
+        denied.failWith(code);
+        latest = await f.workflow.resume(failed.id, f.placement);
+        expect(latest).toMatchObject({ attemptId: failed.attemptId, status: "cleanup_failed" });
+      }
+
+      expect(latest.executionFailures?.launch).toEqual(denied.beforeCleanup?.launch);
+      expect(failureCodes(latest.executionFailures?.cleanup)).toEqual(expect.arrayContaining(["EIO", "EACCES"]));
+      expect(latest.executionFailures?.cleanup?.causes.length).toBeLessThanOrEqual(MAX_FORGE_EXECUTION_FAILURE_CAUSES);
+      expect(latest.executionFailures?.cleanup).toMatchObject({ attemptId: failed.attemptId, occurredAt: denied.beforeCleanup!.cleanup!.occurredAt, truncated: true });
+      expect((await f.store.read())[0]!.executionFailures).toEqual(latest.executionFailures);
+      expect((await f.workflow.resume(failed.id, f.placement)).executionFailures).toEqual(latest.executionFailures);
+      const [reconstructed] = (await f.reconstruct()).workers;
+      expect(reconstructed!.executionFailures).toEqual(latest.executionFailures);
+      expect(await f.tab(held.tabId)).toEqual(held);
+      expect(f.terminals).toHaveLength(0);
+    } finally {
+      denied.restore();
+      for (const tab of await f.tabs()) if (!tab.closed) await f.runtime.close(tab.tabId);
+    }
   }, 15_000);
 
   it("keeps uncertain dispatch protected during Resume without retiring another reviewer", async () => {
@@ -348,6 +483,45 @@ async function createPreparationFixture(root: string) {
         await sources.dispose();
         await fs.rm(root, { recursive: true, force: true });
       }
+    },
+  };
+}
+
+function failureCodes(failure: NonNullable<ForgeWorker["executionFailures"]>["cleanup"]): string[] {
+  return failure?.causes.flatMap(cause => cause.code ? [cause.code] : []) ?? [];
+}
+
+function denyRuntimeCompletion(fixture: Awaited<ReturnType<typeof preparationFixture>>, code: string) {
+  const cleanupRuntime = fixture.runtime as unknown as { closeOwnedTab(tabId: string): Promise<void> };
+  const close = cleanupRuntime.closeOwnedTab.bind(fixture.runtime);
+  const read = JsonStateFile.prototype.read;
+  let failure = Object.assign(new Error("private-runtime-cleanup-canary"), { code });
+  let completionPath: string | undefined;
+  let beforeCleanup: ForgeWorker["executionFailures"];
+  let cleanupCalls = 0;
+  const receipt = vi.spyOn(JsonStateFile.prototype, "read").mockImplementation(async function<T>(this: JsonStateFile): Promise<T | undefined> {
+    if (this.filePath === completionPath) throw failure;
+    return read.call(this) as Promise<T | undefined>;
+  });
+  const cleanup = vi.spyOn(cleanupRuntime, "closeOwnedTab").mockImplementation(async tabId => {
+    cleanupCalls++;
+    if (!completionPath) {
+      const owned = await fixture.tab(tabId);
+      completionPath = path.join(owned.preparationExecutions[0]!.directory, "complete.json");
+      beforeCleanup = (await fixture.store.read()).find(worker => worker.id === owned.workerId)!.executionFailures;
+    }
+    return close(tabId);
+  });
+  let restored = false;
+  return {
+    get beforeCleanup() { return beforeCleanup; },
+    get cleanupCalls() { return cleanupCalls; },
+    failWith: (code: string) => { failure = Object.assign(new Error("private-runtime-cleanup-canary"), { code }); },
+    restore: () => {
+      if (restored) return;
+      restored = true;
+      receipt.mockRestore();
+      cleanup.mockRestore();
     },
   };
 }

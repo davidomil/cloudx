@@ -573,7 +573,8 @@ describe("ForgePanel", () => {
       executionFailures: {
         launch: { attemptId, occurredAt, truncated: true, causes: [{ type: "Error", frames: [{ path: "apps/server/src/forge/ForgeRuntime.ts", line: 120, column: 5 }] },
           { type: "TypeError", code: "ENOENT", parent: 0, relation: "cause" }] },
-        cleanup: { attemptId, occurredAt, truncated: false, recovery: "wait", causes: [{ type: "ForgeExecutionOwnershipError" }] },
+        cleanup: { attemptId, occurredAt, truncated: false, recovery: "wait", causes: [{ type: "ForgeExecutionOwnershipError" },
+          { type: "Error", code: "EACCES", parent: 0, relation: "cleanup" }, { type: "Error", code: "EPERM", parent: 1, relation: "cause" }] },
       } }] });
     const panel = await renderPanel(f);
     const launch = panel.querySelector('details[aria-label="Launch failure"]')!;
@@ -587,6 +588,8 @@ describe("ForgePanel", () => {
     expect(launch.textContent).toContain("The cause record was truncated");
     expect(cleanup.querySelector("summary")?.textContent).toBe("Cleanup failure");
     expect(cleanup.textContent).toContain("ForgeExecutionOwnershipError");
+    expect(cleanup.textContent).toContain("Error · EACCES · Later cleanup failure");
+    expect(cleanup.textContent).toContain("Error · EPERM · Cause of exception 2");
     expect(cleanup.textContent).not.toContain("ENOENT");
     expect(panel.textContent).toContain("Restarting only CloudX cannot prove termination");
     expect(button(panel, "Resume").disabled).toBe(false);

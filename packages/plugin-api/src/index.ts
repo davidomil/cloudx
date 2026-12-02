@@ -1,4 +1,5 @@
 import {
+  MAX_FORGE_EXECUTION_FAILURE_CAUSES,
   UI_RENDERER_STATUS_DOT,
   type AgentSwitchRequest,
   type CodexNativeWork,
@@ -224,12 +225,19 @@ export class PluginSessionPreconditionError extends Error {
 export class PluginSessionLaunchCleanupError extends PluginSessionOwnershipError {
   readonly launchError: unknown;
   readonly cleanupError: unknown;
+  readonly cleanupErrors: readonly unknown[];
+  readonly cleanupErrorsTruncated: boolean;
 
   constructor(launchError: unknown, cleanupError: unknown, message: string) {
     super(message, { cause: new AggregateError([launchError, cleanupError]) });
     this.name = "PluginSessionLaunchCleanupError";
-    this.launchError = launchError instanceof PluginSessionLaunchCleanupError ? launchError.launchError : launchError;
-    this.cleanupError = launchError instanceof PluginSessionLaunchCleanupError ? launchError.cleanupError : cleanupError;
+    const previous = launchError instanceof PluginSessionLaunchCleanupError ? launchError : undefined;
+    this.launchError = previous ? previous.launchError : launchError;
+    this.cleanupError = previous ? previous.cleanupError : cleanupError;
+    const cleanups = previous ? [...previous.cleanupErrors] : [];
+    if (!cleanups.includes(cleanupError)) cleanups.push(cleanupError);
+    this.cleanupErrorsTruncated = (previous?.cleanupErrorsTruncated ?? false) || cleanups.length > MAX_FORGE_EXECUTION_FAILURE_CAUSES;
+    this.cleanupErrors = Object.freeze(cleanups.slice(0, MAX_FORGE_EXECUTION_FAILURE_CAUSES));
   }
 }
 

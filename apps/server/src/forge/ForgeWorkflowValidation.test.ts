@@ -70,6 +70,16 @@ describe("Persisted execution failures", () => {
     expect(parseWorkers([saved])).toEqual([saved]);
   });
 
+  it("preserves independent cleanup observations and validates their phase and root links", () => {
+    const cleanup = { ...failure, causes: [...failure.causes,
+      { type: "Error" as const, code: "EACCES" as const, parent: 0, relation: "cleanup" as const }] };
+    expect(parseWorkers([{ ...worker, executionFailures: { cleanup } }])[0].executionFailures?.cleanup).toEqual(cleanup);
+    expect(() => parseWorkers([{ ...worker, executionFailures: { launch: cleanup } }])).toThrow();
+    for (const parent of [1, -1, 2])
+      expect(() => parseWorkers([{ ...worker, executionFailures: { cleanup: { ...cleanup, causes: [...failure.causes,
+        { type: "Error", parent, relation: "cleanup" }] } } }])).toThrow();
+  });
+
   it("rejects arbitrary fields outside the phase records", () => {
     expect(() => parseWorkers([{ ...worker, executionFailures: { launch: failure, message: "private" } }])).toThrow();
     expect(() => parseWorkers([{ ...worker, executionFailures: { launch: undefined } }])).toThrow();

@@ -2,7 +2,7 @@ import { PluginSessionPreconditionError, PluginSessionNotStartedError } from "@c
 import { describe, expect, it } from "vitest";
 import { MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
 import { fileURLToPath } from "node:url";
-import { forgeErrorFields, forgeExecutionFailure, forgeExecutionRecoveryMessage } from "./ForgeLog.js";
+import { appendForgeCleanupFailure, forgeErrorFields, forgeExecutionFailure, forgeExecutionRecoveryMessage } from "./ForgeLog.js";
 import { ForgeExecutionOwnershipError } from "./ForgeExecution.js";
 import { ForgeRequestFailures } from "./providers/ForgeRequestFailures.js";
 import { ForgeMutationUncertainError, ForgeMergeNotStartedError, ForgeProviderError, ForgeProviderUnavailableError } from "./providers/ForgeProvider.js";
@@ -106,5 +106,60 @@ describe("Forge execution failure diagnostics", () => {
     expect(message).toContain("Resume");
     expect(message).toContain("Restarting only CloudX");
     if (recovery === "host_reboot") expect(message).toContain("Reboot the host");
+  });
+});
+
+
+describe("Retained cleanup diagnostics", () => {
+  function failure(code: string, cause?: Error) {
+    return forgeExecutionFailure(Object.assign(new Error("private exception", { cause }), { code }), "attempt-1");
+  }
+
+  it("retains the first cleanup and later distinct failures without changing their cause relationships", () => {
+    const first = failure("EIO", Object.assign(new Error("private cause"), { code: "EPIPE" }));
+    const later = failure("EACCES");
+    const combined = appendForgeCleanupFailure(first, later);
+    expect(combined).toMatchObject({ attemptId: first.attemptId, occurredAt: first.occurredAt, truncated: false, causes: [
+      { type: "Error", code: "EIO" },
+      { type: "Error", code: "EPIPE", parent: 0, relation: "cause" },
+      { type: "Error", code: "EACCES", parent: 0, relation: "cleanup" },
+    ] });
+    expect(appendForgeCleanupFailure(combined, first)).toEqual(combined);
+    expect(appendForgeCleanupFailure(combined, later)).toEqual(combined);
+    expect(first.causes[0].parent).toBeUndefined();
+    expect(JSON.stringify(combined)).not.toContain("private");
+  });
+
+  it("keeps a later independent cleanup distinct from an earlier causal descendant", () => {
+    const first = { ...failure("EIO"), causes: [
+      { type: "Error" as const, code: "EIO" as const },
+      { type: "Error" as const, code: "EACCES" as const, parent: 0, relation: "cause" as const },
+    ] };
+    const later = { ...first, causes: [{ type: "Error" as const, code: "EACCES" as const }] };
+    const combined = appendForgeCleanupFailure(first, later);
+    expect(combined.causes).toEqual([...first.causes, { type: "Error", code: "EACCES", parent: 0, relation: "cleanup" }]);
+    expect(appendForgeCleanupFailure(combined, later)).toEqual(combined);
+    expect(appendForgeCleanupFailure(combined, first)).toEqual(combined);
+  });
+
+  it("never replaces existing causes when later failures exceed the bound", () => {
+    const first = failure("EIO");
+    let retained = first;
+    for (const code of ["EACCES", "ENOSPC", "EPERM", "EPIPE", "ENOENT", "EEXIST", "ETIMEDOUT", "ENOTDIR"])
+      retained = appendForgeCleanupFailure(retained, failure(code));
+    const before = structuredClone(retained);
+    const repeated = appendForgeCleanupFailure(retained, failure("ENOENT"));
+    expect(retained.truncated).toBe(true);
+    expect(retained.causes.length).toBeLessThanOrEqual(MAX_FORGE_EXECUTION_FAILURE_CAUSES);
+    expect(retained.causes.some(cause => cause.code === "EIO")).toBe(true);
+    expect(retained.occurredAt).toBe(first.occurredAt);
+    expect(repeated.causes).toEqual(before.causes);
+    expect(appendForgeCleanupFailure(retained, first)).toEqual(retained);
+  });
+
+  it("retains truncation even for repeated failures and refuses to mix attempts", () => {
+    const first = failure("EIO");
+    expect(appendForgeCleanupFailure(first, { ...first, truncated: true }).truncated).toBe(true);
+    expect(appendForgeCleanupFailure(first, { ...failure("EACCES"), attemptId: "attempt-2" })).toBe(first);
   });
 });

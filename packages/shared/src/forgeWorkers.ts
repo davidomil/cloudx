@@ -32,7 +32,7 @@ export interface ForgeExecutionFailure {
     type: typeof FORGE_EXECUTION_ERROR_TYPES[number];
     code?: typeof FORGE_EXECUTION_ERROR_CODES[number];
     parent?: number;
-    relation?: "cause" | "aggregate";
+    relation?: "cause" | "aggregate" | "cleanup";
     frames?: Array<{ path: string; line: number; column: number }>;
   }>;
   truncated: boolean;

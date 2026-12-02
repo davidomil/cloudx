@@ -10312,7 +10312,7 @@ describe("Forge worker diagnostics", () => {
     expect(f.runtime.recover).toHaveBeenCalled();
   });
 
-  it("persists the launch failure before cleanup and retains both safe causes through restart", async () => {
+  it("persists the launch failure before cleanup and retains original and later cleanup causes through restart", async () => {
     const f = fixture();
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-launch-diagnostic-"));
     const data = new PluginDataStore(directory);
@@ -10345,10 +10345,14 @@ describe("Forge worker diagnostics", () => {
     f.runtime.recover.mockRejectedValue(new ForgeExecutionOwnershipError("private-restart-secret", "wait"));
     restarted = new ForgeWorkflowService({ ...f.deps, store });
     const recovered = (await restarted.dashboard()).workers[0];
-    expect(recovered.executionFailures).toEqual(originalFailures);
+    expect(recovered.executionFailures?.launch).toEqual(originalFailures?.launch);
+    expect(recovered.executionFailures?.cleanup).toMatchObject({ ...originalFailures!.cleanup, causes: [
+      originalFailures!.cleanup!.causes[0],
+      { type: "ForgeExecutionOwnershipError", parent: 0, relation: "cleanup" },
+    ] });
     expect(recovered.status).toBe("cleanup_failed");
     expect(recovered.error).toContain("The original execution is still active");
-    expect((await store.read())[0].executionFailures).toEqual(originalFailures);
+    expect((await store.read())[0].executionFailures).toEqual(recovered.executionFailures);
     expect(f.runtime.launch).toHaveBeenCalledOnce();
     expect(JSON.stringify(await store.read())).not.toContain("private-");
     expect(JSON.stringify(f.logger.error.mock.calls)).not.toContain("private-");
