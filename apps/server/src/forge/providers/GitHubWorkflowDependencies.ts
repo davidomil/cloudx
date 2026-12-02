@@ -110,10 +110,10 @@ export class GitHubWorkflowDependencies {
     return resolve(gateId);
   }
 
-  pinnedArtifactStep(job: Record<string, unknown>, failedStep: { name: string; number: number }, runJobs: Record<string, unknown>[]): boolean {
+  pinnedArtifactStep(job: Record<string, unknown>, failedStep: { name: string; number: number }, runJobs: Record<string, unknown>[], observe?: (job: Record<string, unknown>) => void): boolean {
     const [id, definition] = this.definition(job);
     this.validateGraph(id, new Set(), new Set());
-    if (definition.needs !== undefined && this.failedDependencies(job, runJobs).length) return false;
+    if (definition.needs !== undefined && this.failedDependencies(job, runJobs, observe).length) return false;
     if (!Array.isArray(definition.steps) || !Array.isArray(job.steps)) return false;
     const executed = job.steps.map(record);
     const numbers = executed.map(step => step.number);

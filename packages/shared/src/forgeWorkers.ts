@@ -9,6 +9,9 @@ export const MAX_FORGE_CANCELLED_CONTINUATIONS = 1000;
 export const MAX_FORGE_BATCH_ISSUES = 50;
 export const MAX_FORGE_CI_REPAIR_ATTEMPTS = 2;
 export const MAX_FORGE_CI_RECOVERY_ATTEMPTS = 2;
+export const MAX_FORGE_CI_DIAGNOSTIC_JOBS = 32;
+export const MAX_FORGE_CI_JOB_LOG_LENGTH = 32_000;
+export const MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH = 1_024_000;
 export interface ForgeCiDiagnostic {
   repository: ForgeRepository;
   changeNumber: number;

@@ -1,4 +1,4 @@
-import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, isForgeTurnCompletion, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH } from "@cloudx/shared";
+import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, isForgeTurnCompletion, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH } from "@cloudx/shared";
 import type {
   ForgeAutoReview,
   ForgeBatchIssueResult,
@@ -397,8 +397,8 @@ function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnost
   if (state !== "actionable" && state !== "blocked" && state !== "pending" && state !== "obsolete")
     throw new Error("Invalid CI diagnostic state.");
   const testedSha = input.testedSha === undefined ? undefined : commitSha(input.testedSha, "CI tested commit");
-  if (!Array.isArray(input.jobs) || input.jobs.length > 10)
-    throw new Error("CI diagnostics can contain at most 10 failing jobs.");
+  if (!Array.isArray(input.jobs) || input.jobs.length > MAX_FORGE_CI_DIAGNOSTIC_JOBS)
+    throw new Error(`CI diagnostics can contain at most ${MAX_FORGE_CI_DIAGNOSTIC_JOBS} failing jobs.`);
   const jobs: ForgeCiDiagnostic["jobs"] = input.jobs.map(raw => {
     const job = object(raw);
     if (!Number.isSafeInteger(job.runAttempt) || Number(job.runAttempt) < 1)
@@ -418,7 +418,7 @@ function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnost
       requiredGate = {
         jobId: nonblankText(gate.jobId, "CI required gate identity", 256),
         name: nonblankText(gate.name, "CI required gate name", 4096), url: gateUrl,
-        log: nonblankText(gate.log, "CI required gate log", 32_000),
+        log: nonblankText(gate.log, "CI required gate log", MAX_FORGE_CI_JOB_LOG_LENGTH),
       };
       if (requiredGate.jobId === job.jobId) throw new Error("CI producers must differ from their required gate.");
     }
@@ -438,12 +438,14 @@ function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnost
       jobId: nonblankText(job.jobId, "CI job identity", 256), name: nonblankText(job.name, "CI job name", 4096),
       url, conclusion: nonblankText(job.conclusion, "CI job conclusion", 128),
       ...(job.testedSha === undefined ? {} : { testedSha: commitSha(job.testedSha, "CI job tested commit") }), classification,
-      ...(job.log === undefined ? {} : { log: text(job.log, "CI job log", 32_000) }),
+      ...(job.log === undefined ? {} : { log: text(job.log, "CI job log", MAX_FORGE_CI_JOB_LOG_LENGTH) }),
       ...(requiredGate ? { requiredGate } : {}),
       ...(failedStep ? { failedStep } : {}),
       ...(job.retryableFailure === undefined ? {} : { retryableFailure: "artifact_transport" as const }),
     };
   });
+  if (jobs.reduce((length, job) => length + (job.log?.length ?? 0) + (job.requiredGate?.log.length ?? 0), 0) > MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH)
+    throw new Error(`CI diagnostic logs can contain at most ${MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH} characters in total.`);
   const jobIdentities = jobs.map(job => JSON.stringify([job.runId, job.runAttempt, job.jobId]));
   if (new Set(jobIdentities).size !== jobIdentities.length)
     throw new Error("CI job attempt identities must be unique.");
