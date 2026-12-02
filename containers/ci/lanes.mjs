@@ -77,6 +77,7 @@ export function selectCommands(commands, lane) {
           "--reporter=dot",
           "--reporter=blob",
           "--reporter=json",
+          "--reporter=./scripts/ci/execution-reporter.mjs",
           "--outputFile.json=test-results/timings/vitest.json",
           "--coverage.thresholds.statements=0",
           "--coverage.thresholds.functions=0",

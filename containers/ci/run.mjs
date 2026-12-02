@@ -13,7 +13,12 @@ import {
 } from "./diagnostics.mjs";
 
 import { selectCommands, coverageLanes } from "./lanes.mjs";
-import { readReport, fixtureReports, lifecycleReports } from "./reports.mjs";
+import {
+  readReport,
+  fixtureReports,
+  lifecycleReports,
+  vitestExecution,
+} from "./reports.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(import.meta.url);
@@ -780,6 +785,7 @@ export async function completeVerificationEvidence({
       if (coverageLanes.includes(lane)) {
         reports.coverage_report = `.vitest-reports/blob-${lane.slice(-1)}-4.json`;
         reports.timing_report = "test-results/timings/vitest.json";
+        reports.execution_report = "test-results/timings/execution.json";
       }
       if (lane.startsWith("browser-"))
         reports.timing_report = "test-results/timings/browser.json";
@@ -798,6 +804,14 @@ export async function completeVerificationEvidence({
             reason: "not-produced",
           });
         }
+      }
+      if (coverageLanes.includes(lane) && evidence.execution_report) {
+        evidence.test_execution = vitestExecution(evidence.execution_report);
+        if (
+          !evidence.test_execution.complete ||
+          evidence.commands?.some((command) => command.exit_code !== 0)
+        )
+          evidence.verdict = "failed";
       }
       evidence.fixture_reports = await fixtureReports(root);
       evidence.lifecycle_reports = await lifecycleReports(root);
