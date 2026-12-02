@@ -31,6 +31,17 @@ coverage aggregation require terminal results for every scheduled file, no
 pending or failed cases, no unhandled errors, and successful command exits.
 The Vitest JSON reporter's `success` flag cannot establish complete execution.
 
+The two four-snapshot retirement cases in `ForgeRuntime.test.ts` use a 10-second
+integration deadline. The reported hosted run exhausted five seconds; the
+unchanged full coverage-2 workload measured 2.44 seconds locally, with most time
+in authoritative completion. This bound applies only to those two cases.
+Their test-only owner records named phase durations and cleanup outcomes in
+`test-results/fixtures`, which the verifier includes in its evidence. It cancels
+new phases and joins the body and workflow disposal before removing the root.
+If the five-second drain bound expires, it retains the root and records active
+work. Cleanup errors remain separate from the original test failure. Failure
+summaries are bounded for the collector's 64 KiB per-file limit.
+
 Browser setup is defined in `playwright.config.ts`; service setup is described
 in `docs/SETUP.md`. Missing environments and skipped checks are verification gaps,
 not passes. Actual supported-host checks are needed for platform-specific claims.
