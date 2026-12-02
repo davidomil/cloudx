@@ -89,27 +89,34 @@ export class GitHubCiDiagnostics {
         const artifactSteps = new Map<number, NonNullable<CiJob["failedStep"]>>();
         let workflow: GitHubWorkflowDependencies | undefined;
         let workflowSha: string | undefined;
+        let workflowBlobSha: string | undefined;
+        let sourceWorkflowVerified = false;
+        const sourceWorkflowEventMatches = (candidate: Record<string, unknown>): boolean => candidate.event === "pull_request" &&
+          list(candidate.pull_requests).some(value => {
+            const request = record(value);
+            return request.number === change.number && record(request.head).sha === change.headSha &&
+              record(request.base).sha === change.targetHeadSha;
+          });
         const loadWorkflow = async (testedSha?: string): Promise<boolean> => {
           if (!workflow) {
             workflowSha = await this.workflowRevision(run, change, diagnostic);
             if (!workflowSha) return false;
             const pinned = await this.pinnedWorkflow(run, workflowSha);
             workflow = pinned.dependencies;
-            if (testedSha && testedSha !== workflowSha && testedSha === change.headSha && run.event === "pull_request") {
-              const boundBase = list(run.pull_requests).some(value => {
-                const request = record(value);
-                return request.number === change.number && record(request.head).sha === testedSha &&
-                  record(request.base).sha === change.targetHeadSha;
-              });
-              if (!boundBase) throw new ForgeProviderError("The source checkout does not bind the workflow event to the current target.");
+            workflowBlobSha = pinned.blobSha;
+          }
+          if (testedSha && testedSha !== workflowSha) {
+            if (testedSha !== change.headSha || run.event !== "pull_request")
+              throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
+            if (!sourceWorkflowVerified) {
+              if (!sourceWorkflowEventMatches(run))
+                throw new ForgeProviderError("The source checkout does not bind the workflow event to the current target.");
               const checkedOut = await this.pinnedWorkflow(run, testedSha);
-              if (checkedOut.blobSha !== pinned.blobSha)
+              if (checkedOut.blobSha !== workflowBlobSha)
                 throw new ForgeProviderError("The source checkout workflow differs from the pinned event workflow.");
-              workflowSha = testedSha;
+              sourceWorkflowVerified = true;
             }
           }
-          if (testedSha && testedSha !== workflowSha)
-            throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
           return true;
         };
         const inspect = async (producer: Record<string, unknown>, gate?: CiJob["requiredGate"]): Promise<boolean> => {
@@ -131,7 +138,7 @@ export class GitHubCiDiagnostics {
           try {
             const existing = diagnostic.jobs.find(job => job.runId === String(failure.runId) && job.runAttempt === failure.runAttempt && job.jobId === String(jobId));
             if (existing) {
-              if (workflowSha && existing.testedSha !== workflowSha) throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
+              if (!await loadWorkflow(existing.testedSha)) return false;
               const inspected = Boolean(existing.testedSha);
               if (inspected) completed.add(jobId);
               return inspected;
@@ -162,13 +169,15 @@ export class GitHubCiDiagnostics {
               throw new ForgeProviderError("The complete job log does not prove one tested checkout revision in the configured repository.");
             const testedSha = collected.checkout.shas[0];
             if (testedSha) {
-              if (workflowSha && testedSha !== workflowSha) throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
+              if (workflow && !await loadWorkflow(testedSha)) return false;
               if (!await this.testedCurrentCommit(testedSha, change, diagnostic)) return false;
               evidence.testedSha = testedSha;
               provedCheckouts.add(evidence);
             }
             if (collected.artifactTransportFailure && failedStep && evidence.classification !== "code") {
               if (!await loadWorkflow(testedSha)) return false;
+              if (testedSha && testedSha !== workflowSha)
+                throw new ForgeProviderError("The artifact checkout differs from the pinned aggregate workflow revision.");
               if (workflow!.pinnedArtifactStep(producer, failedStep, jobs, observeDependency)) {
                 const step = await this.http.ciLogEvidence(`${this.path}/actions/jobs/${jobId}/steps/${failedStep.number}/logs`, logBudget);
                 if (step.artifactTransportFailure && !["code", "credentials", "policy"].includes(step.classification)) {
@@ -210,12 +219,15 @@ export class GitHubCiDiagnostics {
         const runTestedSha = diagnostic.jobs.at(-1)?.testedSha;
         if (inspected) {
           const testedShas = new Set(diagnostic.jobs.map(job => job.testedSha));
-          diagnostic.testedSha = testedShas.size === 1 ? runTestedSha : undefined;
+          if (testedShas.size !== 1)
+            throw new ForgeProviderError("The failed producers do not prove one tested checkout revision.");
+          diagnostic.testedSha = runTestedSha;
         }
         const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         const currentJobs = await this.jobs(failure);
         if (!this.currentRun(current, failure, change) || current.status !== "completed" || current.conclusion !== run.conclusion ||
-            current.path !== run.path || current.workflow_id !== run.workflow_id ||
+            current.path !== run.path || current.workflow_id !== run.workflow_id || current.event !== run.event ||
+            sourceWorkflowVerified && !sourceWorkflowEventMatches(current) ||
             [...identities, ...dependencyIdentities].some(([id, identity]) => {
               const matches = currentJobs.filter(job => ciId(job.id) === id);
               return matches.length !== 1 || this.jobIdentity(matches[0]) !== identity;

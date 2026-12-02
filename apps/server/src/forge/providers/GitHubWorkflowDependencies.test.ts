@@ -28,6 +28,94 @@ describe("Pinned workflow dependencies", () => {
     expect(workflow.failedDependencies(leaf, [])).toEqual([]);
   });
 
+  it.each([undefined, "Unit tests"])("resolves the exact generated literal matrix name with display name %j", name => {
+    const workflow = new GitHubWorkflowDependencies(`jobs: ${JSON.stringify({
+      gate: { needs: "test" }, test: { ...(name ? { name } : {}), strategy: { matrix: { node: [18, 20] } } },
+    })}`);
+    const failed = terminal(`${name ?? "test"} (18)`, "failure");
+    expect(workflow.isLeaf(failed)).toBe(true);
+    expect(workflow.failedDependencies(failed, [])).toEqual([]);
+    expect(workflow.failedDependencies(terminal("gate"), [failed, terminal(`${name ?? "test"} (20)`)])).toEqual([failed]);
+    for (const unproved of [name ?? "test", `${name ?? "test"} (19)`, `${name ?? "test"} (18) / other`])
+      expect(() => workflow.isLeaf(terminal(unproved))).toThrow("unambiguous");
+  });
+
+  it("keeps declared scalar axis order in generated names", () => {
+    const workflow = new GitHubWorkflowDependencies("jobs: {test: {strategy: {matrix: {os: [linux], experimental: [false], node: [18]}}}}");
+    expect(workflow.isLeaf(terminal("test (linux, false, 18)", "failure"))).toBe(true);
+    expect(() => workflow.isLeaf(terminal("test (18, linux, false)"))).toThrow("unambiguous");
+  });
+
+  it("applies exclusions and includes without adding merged extras to generated names", () => {
+    const workflow = new GitHubWorkflowDependencies(`jobs:
+  gate: {needs: test}
+  test:
+    strategy:
+      matrix:
+        os: [linux, mac]
+        node: [18]
+        exclude: [{os: mac}]
+        include:
+          - {os: linux, note: original}
+          - {note: extra, node: 20, os: windows}
+`);
+    const failed = terminal("test (20, windows, extra)", "failure");
+    expect(workflow.failedDependencies(terminal("gate"), [terminal("test (linux, 18)"), failed])).toEqual([failed]);
+    expect(() => workflow.isLeaf(terminal("test (linux, 18, original)"))).toThrow("unambiguous");
+    expect(() => workflow.isLeaf(terminal("test (mac, 18)"))).toThrow("unambiguous");
+  });
+
+  it("resolves generated include-only scalar names in mapping order", () => {
+    const workflow = new GitHubWorkflowDependencies("jobs: {gate: {needs: test}, test: {strategy: {matrix: {include: [{os: linux, node: 18}, {node: 20, os: windows}]}}}}");
+    const failed = terminal("test (20, windows)", "failure");
+    expect(workflow.failedDependencies(terminal("gate"), [terminal("test (linux, 18)"), failed])).toEqual([failed]);
+  });
+
+  it("omits empty generated segments and applies GitHub's display-name limit", () => {
+    const value = "v".repeat(100);
+    const workflow = new GitHubWorkflowDependencies(`jobs: ${JSON.stringify({ test: { strategy: { matrix: { empty: [""], value: [value] } } } })}`);
+    expect(workflow.isLeaf(terminal(`${`test (${value})`.slice(0, 97)}...`))).toBe(true);
+    expect(() => workflow.isLeaf(terminal(`test (, ${value})`))).toThrow("unambiguous");
+  });
+
+  it.each([
+    { matrix: { node: [18, "18"] }, name: "test (18)" },
+    { matrix: { node: ["same", "same"] }, name: "test (same)" },
+    { matrix: { include: [{ node: 18 }, { node: 18 }] }, name: "test (18)" },
+    { matrix: { node: ["x".repeat(100), `${"x".repeat(100)}different`] }, name: `${`test (${"x".repeat(100)})`.slice(0, 97)}...` },
+    { matrix: { node: ["${{ inputs.node }}"] }, name: "test (${{ inputs.node }})" },
+    { matrix: { node: [18], include: [{ node: 18, extra: "${{ inputs.extra }}" }] }, name: "test (18)" },
+    { matrix: { node: [18], exclude: [{ node: "${{ inputs.node }}" }] }, name: "test (18)" },
+    { matrix: { node: [{ version: 18 }] }, name: "test ([object Object])" },
+    { matrix: { node: [0.00001] }, name: "test (0.00001)" },
+    { matrix: { node: [1e15] }, name: "test (1000000000000000)" },
+    { matrix: { node: [1.2345678901234567] }, name: "test (1.2345678901234567)" },
+    { matrix: { include: [{}] }, name: "test" },
+    { matrix: { node: [18], exclude: [{}] }, name: "test (18)" },
+    { matrix: "${{ fromJSON(needs.setup.outputs.matrix) }}", name: "test (18)" },
+    { matrix: { node: Array.from({ length: 65 }, (_, index) => index) }, name: "test (0)" },
+  ])("rejects ambiguous, dynamic or unbounded generated matrix names %#", ({ matrix, name }) => {
+    const workflow = new GitHubWorkflowDependencies(`jobs: ${JSON.stringify({ test: { strategy: { matrix } } })}`);
+    expect(() => workflow.isLeaf(terminal(name, "failure"))).toThrow();
+  });
+
+  it("rejects generated negative-zero numeric formatting instead of assuming JavaScript formatting", () => {
+    const workflow = new GitHubWorkflowDependencies("jobs: {test: {strategy: {matrix: {node: [-0]}}}}");
+    expect(() => workflow.isLeaf(terminal("test (0)", "failure"))).toThrow("unambiguous");
+  });
+
+  it("rejects generated-name collisions across unnamed and static-named matrices", () => {
+    const workflow = new GitHubWorkflowDependencies("jobs: {test: {strategy: {matrix: {node: [18]}}}, other: {name: test, strategy: {matrix: {node: [18]}}}}");
+    expect(() => workflow.isLeaf(terminal("test (18)", "failure"))).toThrow("unambiguous");
+  });
+
+  it("requires each generated dependency name to have one terminal runtime job", () => {
+    const workflow = new GitHubWorkflowDependencies("jobs: {gate: {needs: test}, test: {strategy: {matrix: {node: [18, 20]}}}}");
+    const failed = terminal("test (18)", "failure");
+    for (const siblings of [[], [terminal("test (20)"), terminal("test (20)")], [{ name: "test (20)", status: "in_progress" }]])
+      expect(() => workflow.failedDependencies(terminal("gate"), [failed, ...siblings])).toThrow();
+  });
+
   it("expands literal matrices with include/exclude and chooses only failed dependencies", () => {
     const workflow = new GitHubWorkflowDependencies(`jobs:
   gate:
