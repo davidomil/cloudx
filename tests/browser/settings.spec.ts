@@ -28,6 +28,16 @@ let testRoot: string;
 let baseUrl: string;
 let server: ChildProcess;
 let serverLogs = "";
+type SettingsStartupInput = {
+  type: string;
+  control: string;
+  trusted: boolean;
+  theme: string | undefined;
+  scale: string;
+};
+type SettingsStartupWindow = typeof window & {
+  settingsStartupInputs: SettingsStartupInput[];
+};
 const mainUpdatePreview: CloudxUpdatePreview = {
   runtime: {
     verification: "verified",
@@ -189,6 +199,157 @@ test.afterEach(async ({}, testInfo) => {
     contentType: "text/plain",
   });
   if (testRoot) await fs.rm(testRoot, { recursive: true, force: true });
+});
+
+for (const startup of [
+  { themeId: "cloudx-neon", uiScale: 100 },
+  { themeId: "minimalist-dark", uiScale: 150 },
+]) {
+  test(`Settings accepts one click after delayed ${startup.themeId} startup at ${startup.uiScale}% scale`, async ({
+    page,
+    isMobile,
+  }, testInfo) => {
+    let releaseConfig!: () => void;
+    const configGate = new Promise<void>((resolve) => {
+      releaseConfig = resolve;
+    });
+    await page.route("**/api/config", async (route) => {
+      const response = await route.fetch();
+      const config: CloudxConfigResponse = await response.json();
+      Object.assign(config.values.global, startup);
+      await configGate;
+      await route.fulfill({ json: config });
+    });
+    await page.addInitScript(() => {
+      const inputs: SettingsStartupInput[] = [];
+      (window as SettingsStartupWindow).settingsStartupInputs = inputs;
+      for (const type of ["pointerdown", "pointerup", "click"]) {
+        document.addEventListener(
+          type,
+          (event) => {
+            const control = (event.target as Element).closest("button");
+            if (!control) return;
+            inputs.push({
+              type,
+              control: control.getAttribute("aria-label") ?? control.title,
+              trusted: event.isTrusted,
+              theme: document.documentElement.dataset.theme,
+              scale:
+                document.documentElement.style.getPropertyValue("--ui-scale"),
+            });
+          },
+          true,
+        );
+      }
+    });
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await expect(page.locator(".workspace-pane").first()).toBeVisible();
+    if (isMobile) {
+      await page
+        .getByRole("button", { name: "Workspace actions", exact: true })
+        .tap();
+    }
+    const entry = page.getByRole(isMobile ? "menuitem" : "button", {
+      name: "Settings",
+      exact: true,
+    });
+    try {
+      await expect(entry).toBeDisabled();
+      const click = isMobile
+        ? entry.tap({ timeout: 5_000 })
+        : entry.click({ timeout: 5_000 });
+      releaseConfig();
+      await click;
+      await expect(
+        page.getByRole("dialog", { name: "Settings", exact: true }),
+      ).toBeVisible();
+      const inputs = await page.evaluate(
+        () => (window as SettingsStartupWindow).settingsStartupInputs,
+      );
+      const clicks = inputs.filter((input) => input.type === "click");
+      expect(clicks.map((input) => input.control)).toEqual(
+        isMobile ? ["Workspace actions", "Settings"] : ["Settings"],
+      );
+      for (const input of inputs.filter(
+        (input) => input.control === "Settings",
+      )) {
+        expect(input.trusted).toBe(true);
+        expect(input.theme).toBe(startup.themeId);
+        expect(input.scale).toBe(String(startup.uiScale / 100));
+      }
+    } finally {
+      releaseConfig();
+      await testInfo.attach("settings-startup-inputs.json", {
+        body: JSON.stringify(
+          await page.evaluate(
+            () => (window as SettingsStartupWindow).settingsStartupInputs,
+          ),
+          null,
+          2,
+        ),
+        contentType: "application/json",
+      });
+    }
+  });
+}
+
+test("Settings startup remains unavailable when configuration fails", async ({
+  page,
+  isMobile,
+}) => {
+  await page.route("**/api/config", (route) =>
+    route.fulfill({
+      status: 503,
+      json: { error: "Configuration unavailable" },
+    }),
+  );
+  await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await expect(page.locator(".error-banner")).toContainText(
+    "Configuration unavailable",
+  );
+  if (isMobile) {
+    await page
+      .getByRole("button", { name: "Workspace actions", exact: true })
+      .tap();
+    await expect(
+      page.getByRole("menuitem", { name: "Reload app", exact: true }),
+    ).toBeEnabled();
+  }
+  await expect(
+    page.getByRole(isMobile ? "menuitem" : "button", {
+      name: "Settings",
+      exact: true,
+    }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("dialog", { name: "Settings", exact: true }),
+  ).toHaveCount(0);
+});
+
+test("Settings accepts keyboard input after startup", async ({
+  page,
+  isMobile,
+}) => {
+  await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  const entry = page.getByRole("button", {
+    name: isMobile ? "Workspace actions" : "Settings",
+    exact: true,
+  });
+  await expect(entry).toBeEnabled();
+  await entry.focus();
+  await entry.press("Enter");
+  if (isMobile) {
+    const settings = page.getByRole("menuitem", {
+      name: "Settings",
+      exact: true,
+    });
+    await expect(settings).toBeEnabled();
+    await settings.focus();
+    await settings.press("Enter");
+  }
+  await expect(
+    page.getByRole("dialog", { name: "Settings", exact: true }),
+  ).toBeVisible();
 });
 
 test("Settings uses the available space and finds controls across keyboard-accessible tabs", async ({
