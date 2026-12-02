@@ -82,6 +82,7 @@ async function fixture(selectedRepository: ForgeRepository) {
     preparePublication: vi.fn(async () => ({ headSha, retainedPaths: [] })),
     verifyPublicationBranch: vi.fn(async () => {}),
     verifyPublishedWorkspace: vi.fn(async () => {}), syncPublishedBranch: vi.fn(async () => {}), updateIssueBranch: vi.fn(async () => headSha), publishBranch: vi.fn(async () => headSha),
+    publishCompletedRewrite: vi.fn(async () => headSha),
     prepareIssueRebase: vi.fn(async () => ({ targetHeadSha: headSha, originalHeadSha: headSha })),
     completeIssueRebase: vi.fn(async () => headSha),
   } satisfies ForgeWorkflowDependencies["runtime"];

@@ -254,6 +254,27 @@ If a legacy tab has no durable execution binding, preserve the hold until the
 original termination evidence is restored or a host reboot changes the boot
 identity. Restarting only CloudX cannot prove that its descendants stopped.
 
+After Forge publishes a branch, normal continuations preserve that published
+history. The worker commits further changes on the same branch and merges the
+current target branch when integration is needed. It must not independently
+rebase, amend or reset published commits. Use **Rebase and resolve conflicts**
+for Forge-recorded conflict recovery.
+
+If a completed continuation has already rewritten its published history,
+**Resume** checks its ancestry and retains the exact completed handoff. The
+card shows the original published commit and the completed commit. Select
+**Publish completed rewrite** to authorize publication of that saved result.
+Forge checks the owned repository and branch, completed attempt, unchanged
+local head and original remote head before replacing the branch with an exact
+source lease. Changed identities or working files remain blocked. The report,
+validation evidence and local files remain available.
+
+If the publication outcome is uncertain, select **Reconcile rewrite
+publication**. Forge checks the saved intent before it publishes again. A
+restart preserves that intent. The new commit requires fresh Forge review and
+passing hosted CI. This recovery does not consume or reset the CI repair budget
+and does not start another implementation turn.
+
 If a completed issue worker has pushed its commit but has no PR/MR,
 select **Check publication**. Forge checks the saved repository, owned
 head branch, target branch, pushed commit and completed handoff. It

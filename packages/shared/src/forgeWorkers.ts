@@ -276,6 +276,16 @@ export interface ForgeWorker {
   publicationState?: "creating" | "uncertain" | "created" | "not_started" | "rejected";
   publicationFailure?: ForgePublicationFailure;
   publicationRecovery?: ForgePublicationRecovery;
+  completedRewrite?: {
+    repository: ForgeRepository;
+    branch: string;
+    changeNumber: number;
+    attemptId: string;
+    previousHeadSha: string;
+    headSha: string;
+    handoffDigest: string;
+    phase: "blocked" | "publishing" | "reviewing";
+  };
   mergeConflict?: {
     headSha: string;
     targetHeadSha: string;

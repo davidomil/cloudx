@@ -42,8 +42,8 @@ import type {
 import { ForgeDiscussionReplyNotStartedError, ForgeHeadChangedError, ForgeMergeNotStartedError, ForgeMergeRejectedError, ForgeProviderError, ForgeProviderUnavailableError, type ForgeProvider } from "./providers/ForgeProvider.js";
 import { previewBatchRecovery } from "./ForgeBatchRecovery.js";
 import { forgeWorkerReportInstructions } from "./ForgeWorkerReportProducer.js";
-import { MAX_FORGE_WORKFLOW_TEXT_LENGTH, parseReview, parseScopedReview, parseWorkerReport } from "./ForgeWorkflowValidation.js";
-import { ForgeBranchConflictError, ForgeHandoffError, type ForgeBatchSubsetCheckpoint, type ForgePublicationLease } from "./ForgeRuntime.js";
+import { completedRewriteHandoffDigest, MAX_FORGE_WORKFLOW_TEXT_LENGTH, parseReview, parseScopedReview, parseWorkerReport } from "./ForgeWorkflowValidation.js";
+import { ForgeBranchConflictError, ForgeCompletedRewriteError, ForgeHandoffError, type ForgeBatchSubsetCheckpoint, type ForgePublicationLease, type ForgeContinuationPublication } from "./ForgeRuntime.js";
 import { directoryOwnershipAvailability } from "../directoryOwnershipReconciliation.js";
 import { ForgeWorkQueue } from "./ForgeWorkQueue.js";
 import { ForgeMergeQueue } from "./ForgeMergeQueue.js";
@@ -201,6 +201,13 @@ interface Runtime {
     signal?: AbortSignal,
     expectedHeadSha?: string,
     lease?: ForgePublicationLease,
+    continuation?: ForgeContinuationPublication,
+  ): Promise<string>;
+  publishCompletedRewrite(
+    workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string },
+    continuation: ForgeContinuationPublication,
+    expectedHeadSha: string,
+    signal?: AbortSignal,
   ): Promise<string>;
   prepareIssueRebase(
     workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string },
@@ -1213,6 +1220,59 @@ export class ForgeWorkflowService {
       return structuredClone(worker);
     });
   }
+  recoverCompletedRewrite(
+    id: string,
+    input: { attemptId: string; previousHeadSha: string; headSha: string },
+    placement: ForgePlacement,
+  ): Promise<ForgeWorker> {
+    return this.workerAction(id, "Recovering completed rewrite", async () => {
+      const worker = this.requireWorker(id);
+      if (!["failed", "paused", "stopped"].includes(worker.status))
+        throw new Error("Stop the issue worker before recovering its completed rewrite.");
+      const rewrite = this.requireCompletedRewrite(worker);
+      if (input.attemptId !== rewrite.attemptId || input.previousHeadSha !== rewrite.previousHeadSha || input.headSha !== rewrite.headSha)
+        throw new Error("The selected completed rewrite changed. Refresh Forge before authorizing publication.");
+      this.requireIdleReviewers(worker, "publishing the completed rewrite");
+      if (this.workers.some(member => (member === worker || member.kind === "review" && member.number === worker.changeNumber && sameRepository(member.repository, worker.repository)) &&
+          member.tabId && this.deps.runtime.isActive(member.tabId)))
+        throw new Error("Stop the issue and reviewer execution before recovering the completed rewrite.");
+      const controller = new AbortController();
+      this.operations.set(worker.id, controller);
+      worker.placement = placement;
+      if (worker.autoReview) worker.autoReview.placement = placement;
+      this.cancelProviderRecovery(worker);
+      try {
+        await this.recoverResources(worker);
+        this.requireCompletedRewrite(worker);
+        await this.quiesce(worker, { retainReport: true });
+        // Persist authorization before dispatch. Resume can reconcile only this saved intent.
+        rewrite.phase = "publishing";
+        await this.persist();
+        await this.deps.refreshPublicationCredentials(worker.repository, controller.signal);
+        await this.issueReady(worker);
+      } catch (error) {
+        await this.fail(worker, error, { retainReport: true, retryProvider: false });
+      }
+      return structuredClone(worker);
+    });
+  }
+  private requireCompletedRewrite(worker: ForgeWorker): NonNullable<ForgeWorker["completedRewrite"]> {
+    const rewrite = worker.completedRewrite;
+    const publication = worker.pendingPublication;
+    const completion = worker.completion;
+    if (!rewrite || !["blocked", "publishing"].includes(rewrite.phase) || worker.kind !== "issue" ||
+        !sameRepository(worker.repository, this.deps.settings().repository) || !sameRepository(rewrite.repository, worker.repository) ||
+        !worker.repositoryPath || !worker.worktreePath || rewrite.branch !== worker.branch || rewrite.changeNumber !== worker.changeNumber ||
+        worker.mergeAttempted || publication?.baseUpdate || this.isCiRepairPublication(worker) ||
+        worker.rebaseRecovery && worker.rebaseRecovery.phase !== "reviewing" ||
+        !completion?.readyAt || completion.turn?.status !== "completed" || completion.report?.kind !== "issue" ||
+        completion.reportError || completion.continuationRequired || completion.attemptId !== rewrite.attemptId ||
+        publication?.handoff?.headSha !== rewrite.headSha || publication.previousHeadSha !== rewrite.previousHeadSha ||
+        !publication.headSha && JSON.stringify(parseWorkerReport(publication.report)) !== JSON.stringify(parseWorkerReport(completion.report)) ||
+        publication.headSha && publication.headSha !== rewrite.headSha || rewrite.handoffDigest !== completedRewriteHandoffDigest(worker))
+      throw new Error("Completed rewrite recovery requires the unchanged repository, owned branch, original published head and saved successful completion handoff.");
+    return rewrite;
+  }
   ownershipAvailability(id: string): Promise<DirectoryOwnershipAvailability> {
     return directoryOwnershipAvailability(() => this.previewOwnership(id));
   }
@@ -1705,6 +1765,8 @@ export class ForgeWorkflowService {
           throw new Error("Review the rewritten commit and publish that review before resuming this issue. The previous commit's approval cannot merge the rebase.");
         worker.rebaseRecovery = undefined;
       }
+      if (worker.completedRewrite?.phase === "reviewing" && !this.hasPublishedHeadReview(worker))
+        throw new Error("Run and publish a fresh Forge review of this exact rewritten commit before resuming. Approval of the previous head cannot authorize this work.");
       await this.launch(worker, placement, { item, change, issue }, modelCapacityRecovery);
     } catch (error) {
       await this.fail(worker, error, { retainReport, retryProvider: !refreshingPublicationCredentials,
@@ -2296,7 +2358,7 @@ export class ForgeWorkflowService {
     this.operations.get(worker.id)?.signal.throwIfAborted();
     if (report.kind === "issue") {
       if (worker.batch) await this.validateBatchPublication(worker, report);
-      await this.preparePublication(worker, worker.pendingPublication ?? { report, repliedDiscussionIds: [] });
+      await this.preparePublication(worker, worker.pendingPublication ?? { report: structuredClone(report), repliedDiscussionIds: [] });
       if (worker.ciRepair?.phase === "repairing" && !await this.acceptCiRepairReport(worker)) return true;
       if (worker.attemptId) {
         await this.deps.reports.remove(worker.attemptId);
@@ -2663,7 +2725,7 @@ export class ForgeWorkflowService {
     const ciWait = worker.autoReview?.ciWait;
     const ciRecovery = worker.ciRecovery?.actions.at(-1);
     const awaitingCi = ["pending", "failed"].includes(change.checks?.state ?? "") ||
-      worker.ciRepair?.phase === "reviewing" && change.checks?.state !== "passed" ||
+      this.requiresFreshCi(worker) && change.checks?.state !== "passed" ||
       ciRecovery && ciRecovery.diagnostic.sourceHeadSha === change.headSha && ciRecovery.diagnostic.targetHeadSha === change.targetHeadSha &&
         (ciRecovery.phase !== "observed" || change.checks?.state !== "passed");
     if (ciWait && (ciWait.headSha !== change.headSha || ciWait.targetHeadSha !== change.targetHeadSha || !awaitingCi))
@@ -2852,7 +2914,7 @@ export class ForgeWorkflowService {
       if (worker.headSha !== head || worker.pendingPublication || worker.status !== "awaiting_merge" || loop.ciWait) return;
     }
     if (!context.change.mergeable || context.change.checks?.state === "pending" ||
-        worker.ciRepair?.phase === "reviewing" && context.change.checks?.state !== "passed") {
+        this.requiresFreshCi(worker) && context.change.checks?.state !== "passed") {
       await this.waitForMergeRequirements(worker, context.change);
       return;
     }
@@ -2875,7 +2937,7 @@ export class ForgeWorkflowService {
     }
     if (!latest.change.reviewReady || !latest.change.approved || !latest.change.mergeable || latest.change.draft || latest.change.unresolvedDiscussions ||
       latest.change.checks?.state === "pending" || latest.change.checks?.state === "failed" ||
-      worker.ciRepair?.phase === "reviewing" && latest.change.checks?.state !== "passed") {
+      this.requiresFreshCi(worker) && latest.change.checks?.state !== "passed") {
       await this.waitForMergeRequirements(worker, latest.change);
       return;
     }
@@ -2938,9 +3000,9 @@ export class ForgeWorkflowService {
       change.checks?.state === "pending" ? `Waiting for CI checks to finish. ${change.checks.url}` :
       change.checks?.state === "failed" ? `CI checks failed. Inspect ${change.checks.url}, resolve the failure, then Resume the issue loop.` :
       change.checks?.admission && change.checks.admission.state !== "eligible" ? `${change.checks.admission.reason} ${change.checks.admission.action}` :
-      worker.ciRepair?.phase === "reviewing" && change.checks?.state !== "passed" ? `Waiting for fresh passing CI on the repaired commit. Inspect ${change.checks?.url ?? change.url}.` :
+      this.requiresFreshCi(worker) && change.checks?.state !== "passed" ? `Waiting for fresh passing CI on the published commit. Inspect ${change.checks?.url ?? change.url}.` :
       `Waiting for the provider's merge requirements. Inspect ${worker.changeUrl ?? change.url}.`;
-    if (change.checks?.state === "pending" || worker.ciRepair?.phase === "reviewing" && change.checks?.state !== "passed" && change.checks?.state !== "failed") {
+    if (change.checks?.state === "pending" || this.requiresFreshCi(worker) && change.checks?.state !== "passed" && change.checks?.state !== "failed") {
       await this.waitForCi(worker, change, worker.error);
       return;
     }
@@ -2961,6 +3023,13 @@ export class ForgeWorkflowService {
       throw new Error("Merging requires a published issue request and commit.");
     const signal = this.operations.get(worker.id)?.signal;
     signal?.throwIfAborted();
+    if (worker.completedRewrite) {
+      const current = await provider.getChangeRequest(worker.changeNumber);
+      signal?.throwIfAborted();
+      requirePublicationRequest(worker, current);
+      if (current.headSha !== worker.headSha || current.checks?.state !== "passed" || !this.hasPublishedHeadReview(worker, current, true))
+        throw new Error("The rewritten publication requires a fresh posted Forge approval and full passing hosted CI on the exact current head before merging.");
+    }
     this.mergeQueue.phase(worker, "merging");
     if (worker.mergeQueue) worker.mergeQueue.outcome = "uncertain";
     worker.mergeAttempted = true;
@@ -3044,11 +3113,22 @@ export class ForgeWorkflowService {
     await this.persist();
     await this.issueReady(worker);
   }
-  private requireIdleReviewers(worker: ForgeWorker): void {
+  private requireIdleReviewers(worker: ForgeWorker, operation = "rebasing this issue branch"): void {
     if (this.workers.some(candidate => candidate.kind === "review" && candidate.number === worker.changeNumber &&
       sameRepository(candidate.repository, worker.repository) && (candidate.status !== "completed" ||
         candidate.draft && ["posting", "post_failed"].includes(candidate.draft.status))))
-      throw new Error("Finish the existing review and reconcile any uncertain submission before rebasing this issue branch. Then Resume the issue worker.");
+      throw new Error(`Finish the existing review and reconcile any uncertain submission before ${operation}. Then Resume the issue worker.`);
+  }
+  private requiresFreshCi(worker: ForgeWorker): boolean {
+    return worker.ciRepair?.phase === "reviewing" || Boolean(worker.completedRewrite);
+  }
+  private hasPublishedHeadReview(worker: ForgeWorker, change?: ForgeChangeRequest, approval = false): boolean {
+    return this.workers.some(review => review.kind === "review" && review.number === worker.changeNumber &&
+      sameRepository(review.repository, worker.repository) && review.status === "completed" && review.headSha === worker.headSha &&
+      Boolean(worker.headSha) && !!review.draft && review.draft.headSha === worker.headSha && review.draft.status === "posted" && Boolean(review.draft.publication) &&
+      review.draft.event !== "comment" && (!approval || review.draft.event === "approve" && !review.draft.comments.length) &&
+      review.reviewBaseline?.reviewId === review.draft.id && review.reviewBaseline.revision.headSha === worker.headSha &&
+      (!change || review.reviewBaseline.revision.baseSha === change.baseSha));
   }
   private currentLocalReview(worker: ForgeWorker, change: ForgeChangeRequest): WorkerContext["localReview"] {
     const review = this.autoReviewer(worker);
@@ -3420,6 +3500,8 @@ export class ForgeWorkflowService {
     if (!publication) throw new Error("Issue completion report is missing.");
     if (!publication.baseUpdate && (!worker.completion?.readyAt || worker.completion.turn?.status !== "completed"))
       throw new Error("Publication requires the saved successful native turn completion. Its work and report were preserved.");
+    if (!sameRepository(worker.repository, this.deps.settings().repository))
+      throw new Error("The configured repository changed. Restore it before publishing this worker.");
     const { report } = publication;
     if (worker.batch && !publication.baseUpdate) await this.validateBatchPublication(worker, report);
     await this.preparePublication(worker);
@@ -3449,8 +3531,11 @@ export class ForgeWorkflowService {
         const rebase = worker.rebaseRecovery;
         if (rebase?.phase === "publishing" && previous.headSha !== rebase.expectedHeadSha && previous.headSha !== rebase.headSha)
           throw new Error("The published branch changed during rebase recovery. The completed resolution is retained; inspect the remote update before resuming.");
-        publication.previousHeadSha = this.isCiRepairPublication(worker) ? worker.ciRepair!.diagnostic!.sourceHeadSha :
-          rebase?.phase === "publishing" ? rebase.expectedHeadSha : publication.baseUpdate?.expectedHeadSha ?? previous.headSha;
+        publication.previousHeadSha ??= this.isCiRepairPublication(worker) ? worker.ciRepair!.diagnostic!.sourceHeadSha :
+          rebase?.phase === "publishing" ? rebase.expectedHeadSha : publication.baseUpdate?.expectedHeadSha ?? worker.headSha ?? previous.headSha;
+        if (previous.headSha !== publication.previousHeadSha && previous.headSha !== publication.handoff?.headSha && previous.headSha !== publication.baseUpdate?.headSha &&
+            !(rebase?.phase === "publishing" && previous.headSha === rebase.headSha))
+          throw new Error("The published branch changed from the saved publication source. Inspect the concurrent update; the completed handoff and original source were preserved.");
         await this.persist();
       }
       if (publication.baseUpdate) {
@@ -3521,13 +3606,35 @@ export class ForgeWorkflowService {
         publication.headSha = await this.deps.runtime.publishBranch(workspace, signal, rebase.headSha, { purpose: "rebase", expectedRemoteHeadSha: rebase.expectedHeadSha });
         if (publication.headSha !== rebase.headSha)
           throw new Error("The published rebase does not match its saved completed commit.");
+      } else if (worker.completedRewrite && worker.completedRewrite.phase !== "reviewing") {
+        const rewrite = this.requireCompletedRewrite(worker);
+        this.requireIdleReviewers(worker, "publishing the completed rewrite");
+        if (rewrite.phase === "blocked")
+          throw new Error("The completed handoff rewrites published history. Use Publish completed rewrite to authorize its exact saved source lease. Work and validation evidence were preserved.");
+        publication.headSha = await this.deps.runtime.publishCompletedRewrite(workspace, {
+          repository: rewrite.repository, branch: rewrite.branch, attemptId: rewrite.attemptId, previousHeadSha: rewrite.previousHeadSha,
+        }, rewrite.headSha, signal);
+        if (publication.headSha !== rewrite.headSha)
+          throw new Error("The published rewrite does not match its saved completed handoff.");
       } else {
         let headSha: string;
         try {
           headSha = this.isCiRepairPublication(worker)
             ? await this.deps.runtime.publishBranch(workspace, signal, publication.handoff!.headSha, { purpose: "ci_repair", expectedRemoteHeadSha: worker.ciRepair!.diagnostic!.sourceHeadSha })
-            : await this.deps.runtime.publishBranch(workspace, signal, publication.handoff!.headSha);
+            : worker.changeNumber
+              ? await this.deps.runtime.publishBranch(workspace, signal, publication.handoff!.headSha, undefined,
+                { repository: worker.repository, branch: worker.branch!, attemptId: worker.completion!.attemptId, previousHeadSha: publication.previousHeadSha! })
+              : await this.deps.runtime.publishBranch(workspace, signal, publication.handoff!.headSha);
         } catch (error) {
+          if (error instanceof ForgeCompletedRewriteError && worker.changeNumber && publication.previousHeadSha === error.previousHeadSha &&
+              publication.handoff?.headSha === error.headSha && !this.isCiRepairPublication(worker)) {
+            worker.completedRewrite = {
+              repository: { ...worker.repository }, branch: worker.branch!, changeNumber: worker.changeNumber,
+              attemptId: worker.completion!.attemptId, previousHeadSha: error.previousHeadSha, headSha: error.headSha,
+              handoffDigest: completedRewriteHandoffDigest(worker), phase: "blocked",
+            };
+            await this.persist();
+          }
           if (error instanceof ForgeHandoffError && error.publicationNotStarted)
             await this.requireHandoffContinuation(worker, error);
           throw error;
@@ -3639,7 +3746,7 @@ export class ForgeWorkflowService {
       worker.feedbackDigest === feedbackDigest({ item: currentIssue, issues: await this.batchIssues(worker), change });
     await this.respondToReview(worker, change, provider);
     if (
-      worker.rebaseRecovery?.phase !== "publishing" && !worker.autoReview?.enabled && feedbackUnchanged &&
+      worker.rebaseRecovery?.phase !== "publishing" && worker.completedRewrite?.phase !== "publishing" && !worker.autoReview?.enabled && feedbackUnchanged &&
       change.approved &&
       !change.draft &&
       change.state === "open"
@@ -3702,6 +3809,7 @@ export class ForgeWorkflowService {
     worker.pendingPublication = undefined;
     worker.recoveryContext = undefined;
     if (worker.rebaseRecovery?.phase === "publishing") worker.rebaseRecovery.phase = "reviewing";
+    if (worker.completedRewrite?.phase === "publishing") worker.completedRewrite.phase = "reviewing";
     worker.error = undefined;
     if (worker.autoReview) {
       worker.autoReview.phase = "reviewing";
@@ -3966,6 +4074,8 @@ export class ForgeWorkflowService {
         : "Review the exact checked-out commit using the supplied review scope and local Git checkout. Do not alter the checkout or publish anything. The comments array contains actionable findings only, with file path and new line for inline findings. Set event to approve when the implementation satisfies the issue and review feedback and no issues remain; an issue-free review must explicitly approve. Set event to request_changes when actionable findings remain. Use comment only when human clarification or a decision is required. Write the completion report when finished.";
     if (worker.kind === "issue")
       instructions += " Include handoff with headSha set to the full intended commit from git rev-parse HEAD, status ready only when all intended implementation is committed and validated, retainedPaths listing every deliberately uncommitted tracked or untracked file, and details explaining their retention and validation of the committed content. Inventory files with git --no-optional-locks status --porcelain=v1 -z --untracked-files=all --no-renames; list each path separately, including deletions and both paths of a rename. Ignored files do not belong in retainedPaths. Optionally name valuable ignored files or directories in retainedEvidencePaths: use existing repository-relative paths without .git or symbolic-link parents. Reproducible ignored dependency/build trees are disposable; name the specific evidence file or subtree to preserve while generated siblings are removed. Optionally declare existing ignored generated coverage output paths in disposableGeneratedPaths, for example test-results/committed-focused-coverage. Use repository-relative paths without .git, control characters or symbolic-link parents. This authorizes cleanup of only the exact selected content after worker ownership, attempt and committed-source validation. Disposable generated paths must not overlap each other, retainedPaths or retainedEvidencePaths, including parent or child paths. Working files are supported: do not commit diagnostics or unrelated edits just to make the checkout clean. Validate the intended commit independently if retained edits affect tests. If implementation is unfinished, use status needs_work and explain the remaining action in details. Leave all files intact; CloudX publishes only the recorded commit and preserves valuable leftover contents in this checkout.";
+    if (worker.kind === "issue" && worker.changeNumber && worker.headSha && worker.rebaseRecovery?.phase !== "resolving")
+      instructions += ` This branch is already published at ${worker.headSha}. Preserve that commit as an ancestor of the completed handoff. Add commits for review fixes. If current ${JSON.stringify(worker.baseBranch)} must be integrated, merge it into this branch and validate the result. Do not independently rebase, amend or reset published history. A retained completed rewrite requires the separate Publish completed rewrite control and its exact saved source lease; ordinary publication does not authorize replacement.`;
     if (owner?.batch)
       instructions += worker.kind === "issue"
         ? " This is one named batch. Read every issue in the context, plan their combined requirements, dependencies and overlapping changes, and preserve all member identities. Include exactly one issueResults entry per member with number, status (completed, blocked or unfinished), changes and actual validation. For blocked or unfinished issues include a concrete blocker and required action, and mark handoff needs_work. A blocked or unfinished member keeps the whole batch incomplete."

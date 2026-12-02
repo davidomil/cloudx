@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
 import type { ForgeCiDiagnostic, ForgeCiRepair, ForgeIssueCompletionReport, ForgeReviewScope, ForgeWorker } from "@cloudx/shared";
-import { parseReview, parseScopedReview, parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
+import { completedRewriteHandoffDigest, parseReview, parseScopedReview, parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
 import { reviewScopeSummary } from "./ForgeReviewScope.js";
 
 const report: ForgeIssueCompletionReport = {
@@ -1494,5 +1494,60 @@ describe("Persisted publication recovery evidence", () => {
     { dispatchedAt: "bad date" }, { repository: { ...worker.repository, apiUrl: "https://other.example" } },
   ])("rejects malformed saved recovery decisions %#", patch => {
     expect(() => parseWorkers([{ ...worker, publicationRecovery: { ...recovery, ...patch } }])).toThrow();
+  });
+});
+
+describe("Completed rewrite recovery checkpoints", () => {
+  function checkpoint(phase: "blocked" | "publishing" | "reviewing" = "blocked"): ForgeWorker {
+    const attemptId = reviewWorkerId;
+    const handoff = { headSha: "c".repeat(40), retainedPaths: [] };
+    const completionReport: ForgeIssueCompletionReport = { ...report, handoff: { ...handoff, status: "ready", details: "Focused regression passed." } };
+    const completed: ForgeWorker = { ...worker, branch: "cloudx/forge/7", changeNumber: 12,
+      headSha, repositoryPath: "/owned/checkout", worktreePath: "/owned/checkout",
+      completion: { attemptId, deadlineAt: "2026-09-08T01:00:00.000Z", readyAt: "2026-09-08T00:01:00.000Z", report: completionReport,
+        turn: { workerId: worker.id, attemptId, threadId: "thread", turnId: "turn", status: "completed" } },
+      pendingPublication: { report: completionReport, handoff, previousHeadSha: headSha, repliedDiscussionIds: [] } };
+    completed.completedRewrite = { repository: { ...worker.repository }, branch: completed.branch!, changeNumber: 12, attemptId,
+      previousHeadSha: headSha, headSha: handoff.headSha, phase,
+      handoffDigest: completedRewriteHandoffDigest(completed) };
+    return completed;
+  }
+
+  it.each(["blocked", "publishing", "reviewing"] as const)("retains the exact %s selection through restart", phase => {
+    const saved = checkpoint(phase);
+    const parsed = parseWorkers([saved]);
+    expect(parsed[0].completedRewrite).toEqual(saved.completedRewrite);
+    expect(parseWorkers(parsed)).toEqual(parsed);
+  });
+
+  it.each(["repository", "branch", "changeNumber", "attemptId", "previousHeadSha", "headSha", "phase", "handoffDigest"] as const)("rejects changed selection %s", key => {
+    const saved = checkpoint();
+    const rewrite = saved.completedRewrite!;
+    const invalid = { repository: { ...worker.repository, projectPath: "other/repository" }, branch: "other", changeNumber: 13,
+      attemptId: worker.id, previousHeadSha: "d".repeat(40), headSha: "d".repeat(40), phase: "unknown", handoffDigest: "f".repeat(64) };
+    Object.assign(rewrite, { [key]: invalid[key] });
+    expect(() => parseWorkers([saved])).toThrow(/rewrite|repository/);
+  });
+
+  it.each(["missing handoff", "missing completion", "unfinished turn", "changed report", "missing checkout", "base update"])("rejects %s", missing => {
+    const saved = checkpoint();
+    if (missing === "missing handoff") saved.pendingPublication!.handoff = undefined;
+    if (missing === "missing completion") saved.completion = undefined;
+    if (missing === "unfinished turn") { saved.completion!.readyAt = undefined; saved.completion!.turn!.status = "running"; }
+    if (missing === "changed report") saved.pendingPublication!.report = { ...report, body: "Unvalidated replacement" };
+    if (missing === "missing checkout") saved.worktreePath = undefined;
+    if (missing === "base update") saved.pendingPublication!.baseUpdate = { expectedHeadSha: headSha, baseBranch: "main" };
+    expect(() => parseWorkers([saved])).toThrow(/rewrite|handoff/);
+  });
+
+  it("keeps the original recovery evidence during later review-fix attempts and retained cleanup", () => {
+    const saved = checkpoint("reviewing");
+    saved.completion = undefined;
+    saved.pendingPublication = undefined;
+    saved.headSha = "d".repeat(40);
+    saved.worktreePath = undefined;
+    saved.branch = undefined;
+    saved.status = "completed";
+    expect(parseWorkers([saved])[0].completedRewrite).toEqual(saved.completedRewrite);
   });
 });
