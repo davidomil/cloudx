@@ -1405,6 +1405,7 @@ export class ForgeWorkflowService {
     worker.status = "starting";
     await this.persist();
     const retainReport = true;
+    const previousLaunchFailure = worker.executionFailures?.launch;
     let refreshingPublicationCredentials = false;
     try {
       const provider = this.providerFor(worker);
@@ -1506,7 +1507,8 @@ export class ForgeWorkflowService {
       }
       await this.launch(worker, placement, { item, change, issue }, modelCapacityRecovery);
     } catch (error) {
-      await this.fail(worker, error, { retainReport, retryProvider: !refreshingPublicationCredentials });
+      await this.fail(worker, error, { retainReport, retryProvider: !refreshingPublicationCredentials,
+        launchFailed: worker.executionFailures?.launch !== previousLaunchFailure });
     }
     return structuredClone(worker);
   }
@@ -4166,7 +4168,7 @@ export class ForgeWorkflowService {
     draft.status = "posted";
     await this.persist();
   }
-  private async fail(worker: ForgeWorker, error: unknown, { retainReport = true, retryProvider = true }: { retainReport?: boolean; retryProvider?: boolean } = {}): Promise<void> {
+  private async fail(worker: ForgeWorker, error: unknown, { retainReport = true, retryProvider = true, launchFailed = true }: { retainReport?: boolean; retryProvider?: boolean; launchFailed?: boolean } = {}): Promise<void> {
     this.log(worker, "warn", "worker_interrupted", { ...forgeErrorFields(error), retainReport });
     if (retryProvider && await this.scheduleProviderReset(worker, error)) return;
     worker.modelCapacityRecovery = undefined;
@@ -4183,7 +4185,7 @@ export class ForgeWorkflowService {
     }
     if (!wasCleanupFailure && worker.status !== "cleanup_failed")
       worker.status = "failed";
-    worker.error = worker.executionFailures?.launch
+    worker.error = worker.executionFailures?.launch && (launchFailed || worker.status === "cleanup_failed")
       ? worker.status === "cleanup_failed" || worker.executionFailures.launch.recovery ? `Worker launch failed. ${forgeExecutionRecoveryMessage(worker.executionFailures.cleanup ?? worker.executionFailures.launch)}` : "Worker launch failed. Inspect the retained launch diagnostic, then Resume."
       : message(error);
     for (const member of this.controlGroup(worker.id)) {

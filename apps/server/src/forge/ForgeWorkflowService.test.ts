@@ -10180,6 +10180,48 @@ describe("Forge issue auto review", () => {
 describe("Forge worker diagnostics", () => {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+  it.each([false, true])("shows the current Resume action while retaining the earlier launch cause (restart: %s)", async restart => {
+    const f = fixture();
+    f.runtime.launch.mockRejectedValueOnce(Object.assign(new TypeError("private preparation failure"), { code: "ENOENT" }));
+    const failed = await f.service.startReview(f.deps.settings().repository, 7, false, placement);
+    expect(failed.status).toBe("failed");
+    expect(failed.executionFailures?.launch).toMatchObject({ attemptId: failed.attemptId, causes: [{ type: "TypeError", code: "ENOENT" }] });
+    const originalFailures = structuredClone(failed.executionFailures);
+    const service = restart ? new ForgeWorkflowService(f.deps) : f.service;
+    if (restart) await f.service.dispose();
+    onTestFinished(() => service.dispose());
+    f.change.state = "closed";
+
+    const resumed = await service.resume(failed.id, placement);
+
+    expect(resumed).toMatchObject({ id: failed.id, status: "failed", attemptId: failed.attemptId,
+      worktreePath: failed.worktreePath, headSha: failed.headSha,
+      error: "The change request is closed without merging. Reopen it before resuming." });
+    expect(resumed.executionFailures).toEqual(originalFailures);
+    expect(f.stored()[0]).toMatchObject({ error: resumed.error, executionFailures: originalFailures });
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    expect(f.runtime.prepareWorkspace).toHaveBeenCalledOnce();
+    expect(vi.mocked(f.deps.notify)).toHaveBeenLastCalledWith("Forge worker needs attention", expect.stringContaining("Reopen it before resuming."));
+    expect(JSON.stringify(f.stored())).not.toContain("private preparation failure");
+  });
+
+  it("uses the new launch diagnostic when Resume reaches a fresh launch", async () => {
+    const f = fixture();
+    f.runtime.launch.mockRejectedValueOnce(Object.assign(new TypeError("private first launch"), { code: "ENOENT" }));
+    const failed = await f.service.startReview(f.deps.settings().repository, 7, false, placement);
+    f.runtime.launch.mockRejectedValueOnce(new ForgeExecutionOwnershipError("private new launch", "repository_settings"));
+    onTestFinished(() => f.service.dispose());
+
+    const resumed = await f.service.resume(failed.id, placement);
+
+    expect(resumed.status).toBe("failed");
+    expect(resumed.attemptId).not.toBe(failed.attemptId);
+    expect(resumed.error).toContain("Restore its repository settings");
+    expect(resumed.executionFailures?.launch).toMatchObject({ attemptId: resumed.attemptId, recovery: "repository_settings" });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(f.stored())).not.toContain("private ");
+  });
+
   it("retains a launch cleanup failure separately even when subsequent reconciliation succeeds", async () => {
     const f = fixture();
     const primary = Object.assign(new TypeError("private launch"), { code: "EIO" });
