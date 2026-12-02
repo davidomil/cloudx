@@ -74,6 +74,31 @@ export interface ForgeChangeRequestStatus {
   linkedIssues: ForgeLinkedIssue[];
 }
 
+export interface ForgeCiAdmissionRun {
+  runId: string;
+  runAttempt: number;
+  event: string;
+  headSha: string;
+  status: string;
+  conclusion?: string;
+  url: string;
+  checkSuiteId: string;
+  createdAt: string;
+  eligible: boolean;
+  pullRequestNumber?: number;
+  targetHeadSha?: string;
+}
+
+export interface ForgeCiAdmission {
+  state: "missing" | "validation_only" | "eligible" | "unknown";
+  reason: string;
+  action: string;
+  sourceHeadSha: string;
+  targetHeadSha: string;
+  gates: Array<{ context: string; appId?: number; state: "missing" | "eligible" | "unknown" }>;
+  runs: ForgeCiAdmissionRun[];
+}
+
 export interface ForgeChangeRequest extends ForgeChangeRequestSummary, ForgeChangeRequestStatus {
   reviewReady: boolean;
   mergeable: boolean;
@@ -83,6 +108,7 @@ export interface ForgeChangeRequest extends ForgeChangeRequestSummary, ForgeChan
     state: "passed" | "pending" | "failed" | "unknown";
     url: string;
     reason?: "superseded_merge_identity" | "pending_merge_identity";
+    admission?: ForgeCiAdmission;
   };
   approved: boolean;
   unresolvedDiscussions: number;

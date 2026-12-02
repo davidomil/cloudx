@@ -35,6 +35,7 @@ async function fixture() {
     rebaseAndResolve: vi.fn(async () => ({ id: "worker" })),
     continueWorker: vi.fn(async () => ({ id: "worker" })),
     cancelContinuation: vi.fn(async () => ({ id: "worker" })),
+    recoverCiAdmission: vi.fn(async () => ({ id: "worker" })),
     recoverPublication: vi.fn(async () => ({ id: "worker" })),
     omitDiscussionReply: vi.fn(async () => ({ id: "worker" })),
     dashboard: vi.fn(async () => ({ workers: [] })),
@@ -108,6 +109,18 @@ describe("Forge plugin boundary", () => {
     ]) await expect(hooks.call("forge.worker.recoverPublication", invalid, { caller: { kind: "ui" } })).rejects.toThrow(/invalid input/);
     await expect(hooks.call("forge.worker.recoverPublication", input, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
     expect(workflow.recoverPublication).not.toHaveBeenCalled();
+  });
+
+  it.each(["ui", "http"] as const)("admits only explicit CI admission recovery through %s", async kind => {
+    const { hooks, workflow } = await fixture();
+    const input = { id: "worker", action: "recover", headSha: "a".repeat(40), targetHeadSha: "b".repeat(40) };
+    await expect(hooks.call("forge.worker.recoverCiAdmission", input, { caller: { kind } })).resolves.toEqual({ worker: { id: "worker" } });
+    expect(workflow.recoverCiAdmission).toHaveBeenCalledWith("worker", { action: "recover", headSha: input.headSha, targetHeadSha: input.targetHeadSha });
+    await hooks.call("forge.worker.recoverCiAdmission", { ...input, action: "reconcile" }, { caller: { kind } });
+    for (const invalid of [{ ...input, headSha: "invalid" }, { ...input, targetHeadSha: undefined }, { ...input, action: "retry" }, { ...input, force: true }])
+      await expect(hooks.call("forge.worker.recoverCiAdmission", invalid, { caller: { kind } })).rejects.toThrow(/invalid input/);
+    await expect(hooks.call("forge.worker.recoverCiAdmission", input, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
+    expect(workflow.recoverCiAdmission).toHaveBeenCalledTimes(2);
   });
 
   it("saves bounded batch membership and starts the saved worker once per request", async () => {

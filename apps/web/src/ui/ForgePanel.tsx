@@ -1,3 +1,4 @@
+import { ForgeCiAdmissionPanel } from "./ForgeCiAdmissionPanel.js";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Check, ExternalLink, GitPullRequest, MessageSquare, Pause, Play, RefreshCw, Settings, Square, Monitor, Terminal, Trash2 } from "lucide-react";
 import { forgeWorkerIssueNumbers, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH } from "@cloudx/shared";
@@ -730,6 +731,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     {!archivedDraft && worker.status === "awaiting_publication" ? <p role="status">{worker.error ?? `The commit was pushed. Waiting for ${worker.repository.provider === "github" ? "GitHub to confirm the pull" : "GitLab to confirm the merge"} request update; work continues automatically.`}</p> : null}
     {!archivedDraft && conflict ? <p role="status" className="forge-notice">Merge conflicts block this request. Rebase {conflict.headSha.slice(0, 8)} onto {worker.baseBranch} ({conflict.targetHeadSha.slice(0, 8)}) and resolve conflicts.</p> : null}
     {!archivedDraft ? <MergeQueueStatus worker={worker} workers={workers} /> : null}
+    {!archivedDraft ? <ForgeCiAdmissionPanel worker={worker} disabled={busy || controlling} onRecover={(action, headSha, targetHeadSha) => void runAction(() => request("forge.worker.recoverCiAdmission", { id: worker.id, action, headSha, targetHeadSha }))} /> : null}
     {!archivedDraft && worker.ciRepair ? <CiRepairStatus worker={worker} disabled={busy} blocker={ciRepairBlocker} onContinue={() => void runAction(() => request("forge.worker.continue", {
       id: worker.id, message: "Continue CI repair using the current pinned failure evidence and actionable review findings.", ciRepair: true, ...placement,
     }))} /> : null}

@@ -98,6 +98,8 @@ async function workers(
     tabId: string;
   }> = [];
   const historyRequests: string[] = [];
+  const admissions: Array<{ input: Record<string, unknown>; tabId: string }> =
+    [];
   const resumes: Array<{ input: Record<string, unknown>; tabId: string }> = [];
   const cancellations: Array<{
     input: Record<string, unknown>;
@@ -144,6 +146,41 @@ async function workers(
             },
           },
         });
+      case "forge.worker.recoverCiAdmission": {
+        admissions.push(body);
+        const worker = entries.find((entry) => entry.id === body.input.id)!;
+        if (body.input.action === "recover") {
+          worker.ciAdmissionRecovery = {
+            id: "11111111-1111-4111-8111-111111111111",
+            requestedAt: new Date().toISOString(),
+            quiescentAt: new Date().toISOString(),
+            lease: {
+              repository,
+              changeNumber: worker.changeNumber!,
+              headSha: body.input.headSha,
+              targetHeadSha: body.input.targetHeadSha,
+              headBranch: worker.branch!,
+              baseBranch: worker.baseBranch,
+            },
+            bindingsDigest: "a".repeat(64),
+            reviewsDigest: "b".repeat(64),
+            baselineRunIds: [],
+            phase: "waiting",
+            close: {
+              outcome: "confirmed",
+              completedAt: new Date().toISOString(),
+            },
+            reopen: {
+              outcome: "confirmed",
+              completedAt: new Date().toISOString(),
+            },
+            runs: [],
+            reason:
+              "The reopen was confirmed. Waiting for a new PR-associated CI run.",
+          };
+        }
+        return route.fulfill({ json: { worker } });
+      }
       case "forge.worker.resume": {
         resumes.push(body);
         const worker = entries.find((entry) => entry.id === body.input.id);
@@ -208,6 +245,7 @@ async function workers(
   await page.getByRole("button", { name: "Workers (2)", exact: true }).click();
   return {
     entries,
+    admissions,
     resumes,
     cancellations,
     continuations,
@@ -2863,5 +2901,97 @@ test("durable cleared secure prompt recovery reissues native input without stori
       "test-results/issue-305/review-secure-prompt",
       `${testInfo.project.name}-reissued.png`,
     ),
+  });
+});
+
+test("missing PR CI recovery needs explicit approval and pins reconciliation to one recorded operation", async ({
+  page,
+}, testInfo) => {
+  const source = "a".repeat(40);
+  const target = "b".repeat(40);
+  const f = await workers(page, {
+    issueWorker: {
+      status: "paused",
+      changeNumber: 12,
+      headSha: source,
+      branch: "cloudx/forge/issue-worker",
+      worktreePath: "/fixture/repository/worker",
+      ciAdmission: {
+        state: "validation_only",
+        sourceHeadSha: source,
+        targetHeadSha: target,
+        reason:
+          "Required PR-eligible CI is missing for CI aggregate. Manual validation passed.",
+        action: "Pause the loop and request owned PR CI recovery.",
+        gates: [{ context: "CI aggregate", appId: 15368, state: "missing" }],
+        runs: [
+          {
+            runId: "100",
+            runAttempt: 1,
+            event: "workflow_dispatch",
+            headSha: source,
+            status: "completed",
+            conclusion: "success",
+            url: "https://github.com/cloudx/example/actions/runs/100",
+            checkSuiteId: "101",
+            createdAt: "2026-12-02T00:00:00Z",
+            eligible: false,
+          },
+        ],
+      },
+      pendingContinuation: {
+        id: "22222222-2222-4222-8222-222222222222",
+        message: "Keep this saved continuation.",
+      },
+    },
+  });
+  const section = page.getByRole("region", { name: "PR CI admission" });
+  await expect(section).toContainText("CI aggregate");
+  await expect(section).toContainText("workflow_dispatch");
+  await expect(section).toContainText(
+    "Validation-only runs cannot satisfy the required PR gate.",
+  );
+  const recover = section.getByRole("button", {
+    name: "Close and reopen PR for CI",
+    exact: true,
+  });
+  await expect(recover).toBeDisabled();
+  await section.getByRole("checkbox").check();
+  await recover.click();
+  await expect(section).toContainText("Recorded recovery · waiting");
+  await expect(recover).toHaveCount(0);
+  expect(f.admissions).toEqual([
+    {
+      input: {
+        id: "issue-worker",
+        action: "recover",
+        headSha: source,
+        targetHeadSha: target,
+      },
+      tabId: "forge-tab",
+    },
+  ]);
+  await section
+    .getByRole("button", { name: "Reconcile CI admission", exact: true })
+    .click();
+  await expect.poll(() => f.admissions.length).toBe(2);
+  expect(f.admissions[1].input).toEqual({
+    id: "issue-worker",
+    action: "reconcile",
+    headSha: source,
+    targetHeadSha: target,
+  });
+  expect(f.continuations).toEqual([]);
+  expect(f.resumes).toEqual([]);
+  await expect(
+    page.getByText("Keep this saved continuation.", { exact: true }),
+  ).toBeVisible();
+  await page.screenshot({
+    path: path.join(
+      repoRoot,
+      "test-results/issue-352",
+      `${testInfo.project.name}-ci-admission.png`,
+    ),
+    fullPage: true,
   });
 });

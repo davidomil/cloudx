@@ -47,7 +47,7 @@ const hubRequest = {
   ...hubIssue,
   draft: false,
   merged: false,
-  head: { sha: headSha, ref: "fix-race" },
+  head: { sha: headSha, ref: "fix-race", repo: { full_name: "owner/repo" } },
   base: { ref: "main", sha: previousSha },
 };
 const hubStatus = {
@@ -177,6 +177,7 @@ function hubFixture(
     if (path.startsWith("/repos/owner/repo/rulesets/"))
       return response(overrides.rulesets?.[Number(path.split("/").at(-1))] ?? {});
     if (path.endsWith("/check-runs")) return response({ check_runs: overrides.checks ?? [] });
+    if (path === "/repos/owner/repo/actions/runs") return response({ workflow_runs: [] });
     if (options.method === "PUT" && path.endsWith("/merge"))
       return response({ merged: true, sha: "c".repeat(40) });
     if (path === "/graphql")
@@ -187,6 +188,7 @@ function hubFixture(
               name: overrides.graphql?.baseRefName ?? "main",
               prefix: "refs/heads/",
               refUpdateRule: overrides.classicRule ?? null,
+              branchProtectionRule: hubAdmissionProtection(overrides.classicRule),
             },
             pullRequest: {
               ...hubStatus,
@@ -207,6 +209,10 @@ function hubFixture(
                 pageInfo: { hasNextPage: false, endCursor: null },
               },
               ...overrides.graphql,
+              ...(String(options.body).includes("query ForgeCiAdmission") ? {
+                headRef: hubAdmissionHeadRef(overrides.graphql && Object.hasOwn(overrides.graphql, "headRef")
+                  ? overrides.graphql.headRef : { target: { oid: headSha, statusCheckRollup: { state: "SUCCESS" } } }, overrides.rules ?? [], overrides.classicRule),
+              } : {}),
             },
           },
         },
@@ -223,6 +229,31 @@ function hubFixture(
       );
     return response({ ...hubRequest, ...overrides.request });
   });
+}
+
+function hubAdmissionProtection(rule: unknown): unknown {
+  if (rule == null) return null;
+  if (typeof rule !== "object" || Array.isArray(rule)) return { requiredStatusChecks: [] };
+  const protection = rule as Record<string, unknown>;
+  return { requiredStatusChecks: protection.requiredStatusChecks ??
+    (Array.isArray(protection.requiredStatusCheckContexts) ? protection.requiredStatusCheckContexts : []).map(context => ({ context, app: null })) };
+}
+
+function hubAdmissionHeadRef(value: unknown, rules: unknown[], classic: unknown): unknown {
+  const head = structuredClone(value) as { target?: { statusCheckRollup?: { contexts?: unknown } | null } } | null;
+  if (head?.target?.statusCheckRollup && head.target.statusCheckRollup.contexts === undefined) {
+    const required = rules.flatMap(value => {
+      const rule = value as { type?: string; parameters?: { required_status_checks?: Array<{ context: string }> } } | null;
+      return rule?.type === "required_status_checks" ? rule.parameters?.required_status_checks ?? [] : [];
+    });
+    const protection = classic as { requiredStatusCheckContexts?: string[] } | undefined;
+    required.push(...(protection?.requiredStatusCheckContexts ?? []).map(context => ({ context })));
+    head.target.statusCheckRollup.contexts = {
+      nodes: required.map(check => ({ __typename: "StatusContext", context: check.context, isRequired: true, state: "SUCCESS" })),
+      pageInfo: { hasNextPage: false },
+    };
+  }
+  return head;
 }
 
 function labFixture(
@@ -1488,7 +1519,7 @@ describe("GitHub merge method selection", () => {
     { errors: [{ type: "FORBIDDEN" }], data: { repository: { ref: { name: "main", prefix: "refs/heads/", refUpdateRule: null } } } },
   ])("requires complete classic branch protection evidence before merging: %j", async protection => {
     const base = hubFixture();
-    const { provider, calls } = harness(github, (url, options) => String(options.body).includes("refUpdateRule")
+    const { provider, calls } = harness(github, (url, options) => String(options.body).includes("requiresLinearHistory")
       ? response(protection) : base.fetcher(url, options));
     const error = await provider.merge(7, headSha).catch(error => error);
     expect(error).toBeInstanceOf(ForgeMergeNotStartedError);
@@ -1500,7 +1531,7 @@ describe("GitHub merge method selection", () => {
     const base = hubFixture({ request: { base: { ref: "release/v1", sha: previousSha } }, graphql: { baseRefName: "release/v1" }, classicRule: { requiresLinearHistory: true } });
     const { provider, calls } = harness(github, base.fetcher, "reviewer");
     await provider.merge(7, headSha);
-    const protections = calls.filter(call => String(call.options.body).includes("refUpdateRule"));
+    const protections = calls.filter(call => String(call.options.body).includes("requiresLinearHistory"));
     expect(protections).toHaveLength(1);
     expect(protections[0].url.pathname).toBe("/graphql");
     expect(JSON.parse(String(protections[0].options.body)).variables).toEqual({ owner: "owner", name: "repo", qualifiedName: "refs/heads/release/v1" });
@@ -1509,7 +1540,7 @@ describe("GitHub merge method selection", () => {
 
   it.each([403, 404, 500])("keeps a failed classic protection read inside merge preflight (HTTP %s)", async status => {
     const base = hubFixture();
-    const { provider, calls } = harness(github, (url, options) => String(options.body).includes("refUpdateRule")
+    const { provider, calls } = harness(github, (url, options) => String(options.body).includes("requiresLinearHistory")
       ? new Response(null, { status }) : base.fetcher(url, options));
     const error = await provider.merge(7, headSha).catch(error => error);
     expect(error).toBeInstanceOf(ForgeMergeNotStartedError);
@@ -1526,7 +1557,7 @@ describe("GitHub merge method selection", () => {
     { name: "excludes merge commits when linear history is required", repository: { allow_squash_merge: false }, rules: [{ type: "required_linear_history" }], method: "rebase" },
     { name: "intersects every applicable pull request rule", repository: {}, rules: [{ type: "pull_request", parameters: { allowed_merge_methods: ["squash", "merge"] } }, { type: "pull_request", parameters: { allowed_merge_methods: ["merge", "rebase"] } }], method: "merge" },
     { name: "permits squash with linear history and a squash-only rule", repository: { allow_merge_commit: false, allow_rebase_merge: false }, rules: [{ type: "required_linear_history" }, { type: "pull_request", parameters: { allowed_merge_methods: ["squash"] } }], method: "squash" },
-    { name: "accepts rules with no optional method restriction", repository: {}, rules: [{ type: "pull_request", parameters: {} }, { type: "required_status_checks", parameters: {} }], method: "squash" },
+    { name: "accepts rules with no optional method restriction", repository: {}, rules: [{ type: "pull_request", parameters: {} }, { type: "required_status_checks", parameters: { required_status_checks: [] } }], method: "squash" },
   ])("$name", async ({ repository, rules, method }) => {
     const { provider, calls } = hubFixture({ repository, rules });
     await expect(provider.merge(7, headSha)).resolves.toMatchObject({ merged: true });
@@ -1572,7 +1603,7 @@ describe("GitHub merge method selection", () => {
     const { provider, calls } = hubFixture({ rules: [rule] });
     const error = await provider.merge(7, headSha).catch(error => error);
     expect(error).toBeInstanceOf(ForgeMergeNotStartedError);
-    expect(error.statusCode).toBe(502);
+    expect(error.statusCode).toBe(rule === null ? 409 : 502);
     expect(calls.some(call => call.options.method === "PUT")).toBe(false);
   });
 
@@ -1583,7 +1614,7 @@ describe("GitHub merge method selection", () => {
       : base.fetcher(url, options));
     await provider.merge(7, headSha);
     const rules = calls.filter(call => call.url.pathname.includes("/rules/branches/"));
-    expect(rules.map(call => call.url.pathname)).toEqual(Array(2).fill("/repos/owner/repo/rules/branches/release%2Fv1"));
+    expect(rules.map(call => call.url.pathname)).toEqual(Array(4).fill("/repos/owner/repo/rules/branches/release%2Fv1"));
     expect(JSON.parse(String(calls.at(-1)!.options.body))).toEqual({ sha: headSha, merge_method: "merge" });
   });
 
@@ -1592,7 +1623,8 @@ describe("GitHub merge method selection", () => {
     const { provider, calls } = harness(github, (url, options) => url.pathname === failedPath ? new Response(null, { status: 403 }) : base.fetcher(url, options));
     const error = await provider.merge(7, headSha).catch(error => error);
     expect(error).toBeInstanceOf(ForgeMergeNotStartedError);
-    expect(error).toMatchObject({ statusCode: 403, change: { headSha } });
+    expect(error).toMatchObject({ statusCode: failedPath.includes("/rules/") ? 409 : 403, change: { headSha } });
+    if (failedPath.includes("/rules/")) expect(error.change.checks.admission).toMatchObject({ state: "unknown", reason: expect.stringContaining("HTTP 403") });
     expect(calls.some(call => call.options.method === "PUT")).toBe(false);
   });
 });
