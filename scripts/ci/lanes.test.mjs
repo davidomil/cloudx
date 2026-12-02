@@ -14,6 +14,29 @@ import { readReport, reportBytes } from "../../containers/ci/reports.mjs";
 const sha = "a".repeat(40);
 const tree = "b".repeat(64);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+function executionReport(overrides = {}) {
+  const body = JSON.stringify({
+    schema_version: 1,
+    reason: "passed",
+    files: [
+      {
+        project: "",
+        path: "example.test.ts",
+        state: "passed",
+        tests: { passed: 1, failed: 0, skipped: 0, pending: 0 },
+        pendingTests: [],
+      },
+    ],
+    unhandled_errors: [],
+    ...overrides,
+  });
+  return {
+    name: "execution.json",
+    sha256: digest(body),
+    base64: Buffer.from(body).toString("base64"),
+  };
+}
+
 function evidence() {
   return verificationLanes.map((lane) => ({
     kind: "managed-container-verification",
@@ -30,6 +53,7 @@ function evidence() {
     })),
     ...(coverageLanes.includes(lane)
       ? {
+          execution_report: executionReport(),
           coverage_report: {
             name: `blob-${lane.slice(-1)}-4.json`,
             sha256: digest("{}"),
@@ -58,6 +82,9 @@ it.each([
   "wrong-command",
   "wrong-report",
   "changed-report",
+  "missing-execution",
+  "incomplete-execution",
+  "unhandled-error",
 ])("rejects %s shard evidence", (scenario) => {
   const items = evidence();
   if (scenario === "missing") items.pop();
@@ -73,6 +100,13 @@ it.each([
   if (scenario === "wrong-report")
     items[0].coverage_report.name = "blob-2-4.json";
   if (scenario === "changed-report") items[0].coverage_report.base64 = "YQ==";
+  if (scenario === "missing-execution") delete items[0].execution_report;
+  if (scenario === "incomplete-execution")
+    items[0].execution_report = executionReport({ reason: null });
+  if (scenario === "unhandled-error")
+    items[0].execution_report = executionReport({
+      unhandled_errors: [{ message: "Unexpected exit" }],
+    });
   expect(() => validateLanes(items, sha)).toThrow();
 });
 

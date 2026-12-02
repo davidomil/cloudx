@@ -182,6 +182,9 @@ function fixture(issueNumber = 1) {
 }
 const placement = { windowId: "window", paneId: "pane" };
 
+// Vitest retains standalone mock histories; restoring spies does not clear them.
+afterEach(() => vi.clearAllMocks());
+
 describe("Saved continuation identity migration", () => {
   async function savedContinuation(patch: (worker: ForgeWorker) => ForgeWorker = worker => worker) {
     const f = fixture();

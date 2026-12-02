@@ -7,7 +7,7 @@ import {
   requireCompleteEvidence,
   verificationLanes,
 } from "./lanes.mjs";
-import { reportBytes } from "./reports.mjs";
+import { reportBytes, vitestExecution } from "./reports.mjs";
 
 export function validateLanes(
   evidence,
@@ -32,6 +32,8 @@ export function validateLanes(
       if (item.coverage_report?.name !== `blob-${item.lane.slice(-1)}-4.json`)
         throw new Error("Wrong coverage shard report.");
       reportBytes(item.coverage_report);
+      if (!vitestExecution(item.execution_report).complete)
+        throw new Error(`Incomplete Vitest execution in ${item.lane}.`);
     }
   }
   return identity;

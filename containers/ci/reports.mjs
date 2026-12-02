@@ -182,3 +182,51 @@ export function reportBytes(report) {
     throw new Error("Report digest mismatch.");
   return data;
 }
+
+export function vitestExecution(report) {
+  const execution = JSON.parse(reportBytes(report));
+  if (
+    execution?.schema_version !== 1 ||
+    ![null, "passed", "failed", "interrupted"].includes(execution.reason) ||
+    !Array.isArray(execution.files) ||
+    !Array.isArray(execution.unhandled_errors)
+  )
+    throw new Error("Invalid Vitest execution report.");
+  const seen = new Set();
+  for (const file of execution.files) {
+    const key = JSON.stringify([file?.project, file?.path]);
+    if (
+      typeof file?.project !== "string" ||
+      typeof file.path !== "string" ||
+      file.path.length === 0 ||
+      seen.has(key) ||
+      !["missing", "queued", "pending", "passed", "failed", "skipped"].includes(
+        file.state,
+      ) ||
+      !["passed", "failed", "skipped", "pending"].every(
+        (state) =>
+          Number.isSafeInteger(file.tests?.[state]) && file.tests[state] >= 0,
+      ) ||
+      !Array.isArray(file.pendingTests) ||
+      file.pendingTests.length !== file.tests.pending ||
+      file.pendingTests.some((name) => typeof name !== "string")
+    )
+      throw new Error("Invalid Vitest file execution report.");
+    seen.add(key);
+  }
+  return {
+    complete:
+      execution.reason === "passed" &&
+      execution.files.length > 0 &&
+      execution.unhandled_errors.length === 0 &&
+      execution.files.every(
+        (file) =>
+          ["passed", "skipped"].includes(file.state) &&
+          file.tests.pending === 0 &&
+          file.tests.failed === 0,
+      ),
+    reason: execution.reason,
+    unhandled_error_count: execution.unhandled_errors.length,
+    files: execution.files,
+  };
+}

@@ -25,7 +25,27 @@ async function fixture() {
     path.join(root, "test-results/timings/vitest.json"),
     JSON.stringify({ tests: 1 }),
   );
+  await fs.writeFile(
+    path.join(root, "test-results/timings/execution.json"),
+    JSON.stringify({
+      schema_version: 1,
+      reason: "passed",
+      files: [fileExecution()],
+      unhandled_errors: [],
+    }),
+  );
   return root;
+}
+
+function fileExecution(overrides = {}) {
+  return {
+    project: "",
+    path: "apps/server/src/forge/ForgeWorkflowService.test.ts",
+    state: "passed",
+    tests: { passed: 919, failed: 0, skipped: 0, pending: 0 },
+    pendingTests: [],
+    ...overrides,
+  };
 }
 
 it("does not export outside reports from a replaced root even when source mutation already failed verification", async () => {
@@ -163,4 +183,81 @@ it("accepts complete reports only after quiescence and rejects missing success e
   });
   expect(missing.verdict).toBe("failed");
   expect(missing.report_error).toContain("ENOENT");
+});
+
+it.each([
+  "unfinished-tests",
+  "missing-file",
+  "unhandled-error",
+  "nonzero-exit",
+])(
+  "rejects %s execution despite a successful JSON reporter",
+  async (scenario) => {
+    const root = await fixture();
+    await fs.mkdir(path.join(root, ".vitest-reports"));
+    await fs.writeFile(path.join(root, ".vitest-reports/blob-1-4.json"), "{}");
+    await fs.writeFile(
+      path.join(root, "test-results/timings/vitest.json"),
+      JSON.stringify({ success: true, testResults: [{ status: "passed" }] }),
+    );
+    const pending = scenario === "unfinished-tests";
+    const unfinished = fileExecution({
+      state: scenario === "missing-file" ? "missing" : "passed",
+      tests: {
+        passed: pending ? 864 : 919,
+        failed: 0,
+        skipped: 0,
+        pending: pending ? 55 : 0,
+      },
+      pendingTests: pending
+        ? Array.from(
+            { length: 55 },
+            (_, index) => `Forge scoped human waits > unfinished case ${index}`,
+          )
+        : [],
+    });
+    await fs.writeFile(
+      path.join(root, "test-results/timings/execution.json"),
+      JSON.stringify({
+        schema_version: 1,
+        reason: "passed",
+        files: [unfinished],
+        unhandled_errors:
+          scenario === "unhandled-error"
+            ? [{ message: "Worker exited unexpectedly" }]
+            : [],
+      }),
+    );
+
+    const result = await completeVerificationEvidence({
+      root,
+      lane: "coverage-1",
+      evidence: {
+        verdict: "passed",
+        commands: [{ exit_code: scenario === "nonzero-exit" ? 1 : 0 }],
+      },
+      settleCandidates: async () => {},
+    });
+
+    expect(result.verdict).toBe("failed");
+    expect(JSON.parse(reportBytes(result.timing_report)).success).toBe(true);
+    expect(result.test_execution.files).toEqual([unfinished]);
+    expect(
+      JSON.parse(reportBytes(result.execution_report)).unhandled_errors,
+    ).toHaveLength(scenario === "unhandled-error" ? 1 : 0);
+  },
+);
+
+it("keeps a failed command verdict after every test result is terminal", async () => {
+  const root = await fixture();
+  await fs.mkdir(path.join(root, ".vitest-reports"));
+  await fs.writeFile(path.join(root, ".vitest-reports/blob-1-4.json"), "{}");
+  const result = await completeVerificationEvidence({
+    root,
+    lane: "coverage-1",
+    evidence: { verdict: "failed", commands: [{ exit_code: 1 }] },
+    settleCandidates: async () => {},
+  });
+  expect(result.test_execution.complete).toBe(true);
+  expect(result.verdict).toBe("failed");
 });

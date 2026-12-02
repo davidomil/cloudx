@@ -47,27 +47,28 @@ export function verificationShards(files, durations) {
   ];
 }
 
+export function selectVerificationShard(specifications, { root, shard }) {
+  if (!shard) return specifications;
+  if (shard.count !== 4)
+    throw new Error(
+      "CloudX CI requires four coverage shards (two integration, two unit).",
+    );
+  const durations = JSON.parse(
+    fs.readFileSync(path.join(root, "scripts/ci/test-durations.json"), "utf8"),
+  ).files;
+  const files = specifications.map((spec) =>
+    path.relative(root, spec.moduleId),
+  );
+  const selected = new Set(
+    verificationShards(files, durations)[shard.index - 1],
+  );
+  return specifications.filter((spec) =>
+    selected.has(path.relative(root, spec.moduleId)),
+  );
+}
+
 export default class MeasuredSequencer extends BaseSequencer {
   async shard(specifications) {
-    const { root, shard } = this.ctx.config;
-    if (shard.count !== 4)
-      throw new Error(
-        "CloudX CI requires four coverage shards (two integration, two unit).",
-      );
-    const durations = JSON.parse(
-      fs.readFileSync(
-        path.join(root, "scripts/ci/test-durations.json"),
-        "utf8",
-      ),
-    ).files;
-    const files = specifications.map((spec) =>
-      path.relative(root, spec.moduleId),
-    );
-    const selected = new Set(
-      verificationShards(files, durations)[shard.index - 1],
-    );
-    return specifications.filter((spec) =>
-      selected.has(path.relative(root, spec.moduleId)),
-    );
+    return selectVerificationShard(specifications, this.ctx.config);
   }
 }

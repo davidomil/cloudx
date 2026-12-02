@@ -25,6 +25,12 @@ Run from the repository root with the documented dependencies installed.
 | ASR                         | `services/asr/.venv/bin/python -m pytest services/asr/tests`                                     | ASR API, backend, validation, and streaming                     |
 | Documentation indexer       | `services/documentation-indexer/.venv/bin/python -m pytest services/documentation-indexer/tests` | Archive, extraction, indexing, API, import/export, and recovery |
 
+Coverage lanes retain `test-results/timings/execution.json` with the scheduled
+files, case counts, pending case names, and unhandled errors. The verifier and
+coverage aggregation require terminal results for every scheduled file, no
+pending or failed cases, no unhandled errors, and successful command exits.
+The Vitest JSON reporter's `success` flag cannot establish complete execution.
+
 Browser setup is defined in `playwright.config.ts`; service setup is described
 in `docs/SETUP.md`. Missing environments and skipped checks are verification gaps,
 not passes. Actual supported-host checks are needed for platform-specific claims.
