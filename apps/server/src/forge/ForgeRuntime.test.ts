@@ -2254,10 +2254,10 @@ describe("ForgeRuntime publication handoff", () => {
     expect(await fs.readFile(path.join(workspace.worktreePath, "notes.txt"), "utf8")).toBe("Keep notes\n");
   });
 
-  it.each(["MERGE_HEAD", "rebase-merge", "index.lock"])("requires worker continuation for a ready report with unfinished %s state", async state => {
+  it.each(["MERGE_HEAD", "rebase-merge", "sequencer", "index.lock"])("requires worker continuation for a ready report with unfinished %s state", async state => {
     const workspace = await prepare();
     const pendingPath = path.join(workspace.worktreePath, ".git", state);
-    if (state === "rebase-merge") await fs.mkdir(pendingPath);
+    if (state === "rebase-merge" || state === "sequencer") await fs.mkdir(pendingPath);
     else await fs.writeFile(pendingPath, state === "MERGE_HEAD" ? headSha : "Lock ownership");
     await expect(runtime.preparePublication(workspace, "attempt", ready(headSha, []))).rejects.toBeInstanceOf(ForgeHandoffError);
     await expect(runtime.publishBranch(workspace)).rejects.toThrow("Git operation is already in progress");
@@ -2509,6 +2509,40 @@ describe("ForgeRuntime owned branch updates", () => {
     expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["reset", "push"].includes(args[0]!))).toBe(false);
     expect(await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all")).toBe("");
     expect(await git(origin, "rev-parse", workspace.branch)).toBe(nextHead);
+  });
+
+  it("preserves a pending cherry-pick sequence instead of adopting its clean published intermediate head", async () => {
+    const { workspace, publishedHead } = await publishedIssue(true);
+    const firstPick = await advanceTarget("README.md", "Picked first change\n");
+    const pendingPick = await advanceTarget("pending.txt", "Remaining sequence work\n");
+    await git(workspace.worktreePath, "fetch", origin, "main");
+    await expect(git(workspace.worktreePath, "cherry-pick", firstPick, pendingPick)).rejects.toThrow();
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Published issue work\nPicked first change\n");
+    await git(workspace.worktreePath, "add", "README.md");
+    await git(workspace.worktreePath, "commit", "-m", "TEST: resolve first pick manually");
+    const intermediateHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    await git(workspace.worktreePath, "push", origin, `HEAD:refs/heads/${workspace.branch}`);
+
+    const gitDirectory = path.join(workspace.worktreePath, ".git");
+    await expect(fs.lstat(path.join(gitDirectory, "CHERRY_PICK_HEAD"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all")).toBe("");
+    const index = await fs.readFile(path.join(gitDirectory, "index"));
+    const sequence = path.join(gitDirectory, "sequencer");
+    const readSequence = async () => Object.fromEntries(await Promise.all((await fs.readdir(sequence)).sort()
+      .map(async name => [name, await fs.readFile(path.join(sequence, name))])));
+    const pendingSequence = await readSequence();
+    expect(pendingSequence.todo!.toString()).toContain(await git(workspace.worktreePath, "rev-parse", "--short", pendingPick));
+    await expect(fs.lstat(path.join(workspace.worktreePath, "pending.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) runtime = new ForgeRuntime(dependencies());
+      await expect(runtime.syncPublishedBranch(workspace, publishedHead, intermediateHead)).rejects.toThrow("Git operation is already in progress");
+      expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(intermediateHead);
+      expect(await fs.readFile(path.join(gitDirectory, "index"))).toEqual(index);
+      expect(await readSequence()).toEqual(pendingSequence);
+      expect((await ownership(workspace.id)).value.publishedSync).toBeUndefined();
+      expect(await git(origin, "rev-parse", workspace.branch)).toBe(intermediateHead);
+    }
   });
 
   it.each(["dirty", "staged", "deleted", "untracked", "unpublished commit", "wrong branch", "changed origin", "changed access", "pending git", "uncertain publication", "replaced checkout"])("refuses already-published adoption with %s", async condition => {

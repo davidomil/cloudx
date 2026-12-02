@@ -1958,7 +1958,7 @@ export class ForgeRuntime {
   }
 
   private async requireNoGitOperation(owned: OwnedWorkspace, { ownedMerge = false, ownedRebase = false } = {}): Promise<void> {
-    const names = ["MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock", "HEAD.lock"];
+    const names = ["MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "index.lock", "HEAD.lock"];
     for (const name of names) {
       if (ownedMerge && name === "MERGE_HEAD" || ownedRebase && ["rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD"].includes(name)) continue;
       try {
