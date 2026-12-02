@@ -8,7 +8,7 @@ import path from "node:path";
 import Fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ForgeWorker } from "@cloudx/shared";
-import { ContainerCreationRejectedError, ForgeDisposableResources, validateContainerInput, type ContainerIdentity, type DisposableContainerHost, type DisposableContainerInput } from "./ForgeDisposableResources.js";
+import { ContainerCreationRejectedError, ForgeDisposableResources, ForgeEvidenceCompletenessError, validateContainerInput, type ContainerIdentity, type DisposableContainerHost, type DisposableContainerInput } from "./ForgeDisposableResources.js";
 import { registerForgeDisposableResourceRoutes } from "./ForgeDisposableResourceRoutes.js";
 import type { ForgeWorkflowService } from "./ForgeWorkflowService.js";
 import { PathPolicy } from "../pathPolicy.js";
@@ -75,6 +75,115 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     await expect(service().records()).rejects.toThrow("Disposable resource ownership journal is invalid");
     expect(host.removed).toEqual([]);
     expect(host.stopped).toEqual([]);
+  });
+
+  async function interruptedEvidenceCreation() {
+    host.evidence.set("work/evidence/log", Buffer.from("retained validation output\n"));
+    const actualCreate = host.create.bind(host);
+    vi.spyOn(host, "create").mockImplementation(async (input, labels) => {
+      await actualCreate(input, labels);
+      throw new Error("Docker create timed out after creating the container");
+    });
+    await expect(create("interrupted-evidence", { evidencePaths: ["/work/evidence/log"], commitSha: "b".repeat(40) })).rejects.toThrow("timed out");
+    const resource = (await service().records())[0]!;
+    expect(resource).toMatchObject({ state: "creating", evidence: { state: "pending" } });
+    expect(resource.containerId).toBeUndefined();
+    return resource;
+  }
+  async function evidenceAction(action: "handoff" | "selection", resourceId: string) {
+    return action === "handoff" ? service().validateEvidenceHandoff(workers[0]!)
+      : service().updateEvidenceSelection(workers[0]!, resourceId, { evidencePaths: ["/work/evidence/log"] });
+  }
+  describe.each(["handoff", "selection"] as const)("Interrupted creation at evidence %s", action => {
+    it("reconciles the original stopped container across restart and continuation without taking ownership", async () => {
+      const resource = await interruptedEvidenceCreation();
+      const original = structuredClone([...host.containers.values()][0]!);
+      workers[0]!.attemptId = randomUUID();
+      workers[0]!.headSha = "c".repeat(40);
+      const find = vi.spyOn(host, "find");
+      await evidenceAction(action, resource.id);
+      expect((await service().records())[0]).toMatchObject({ state: "owned", engineId: resource.engineId,
+        owner: resource.owner, consumers: resource.consumers, containerId: original.id, created: original.created,
+        evidence: { state: "pending", paths: resource.evidence!.paths, commitSha: "b".repeat(40), commitSource: "declared" } });
+      await evidenceAction(action, resource.id);
+      expect(find).toHaveBeenCalledExactlyOnceWith(resource.id);
+      expect(host.create).toHaveBeenCalledOnce();
+      expect(host.containers.get(original.id)).toEqual(original);
+      expect((await service().remove(resource.id)).reason).toContain("Active or unfinished");
+      expect(host.stopped).toEqual([]);
+      expect(host.removed).toEqual([]);
+    });
+    it("completes a partial receipt with a known container ID without searching for another container", async () => {
+      host.afterCreate = () => { host.failure = "inspect"; };
+      await expect(create("partial-receipt", { evidencePaths: ["/work/evidence/log"] })).rejects.toThrow("scan unavailable");
+      const resource = (await service().records())[0]!;
+      expect(resource.containerId).toBe([...host.containers.keys()][0]);
+      expect(resource.created).toBeUndefined();
+      host.failure = undefined;
+      host.evidence.set("work/evidence/log", Buffer.from("partial receipt evidence"));
+      const find = vi.spyOn(host, "find");
+      await evidenceAction(action, resource.id);
+      expect(find).not.toHaveBeenCalled();
+      expect((await service().records())[0]).toMatchObject({ containerId: resource.containerId, created: [...host.containers.values()][0]!.created });
+    });
+    it.each(["absent", "ambiguous", "engine", "engine during scan", "resource label", "worker label", "attempt label", "scan unavailable", "inspect unavailable"])("preserves the hold for %s", async scenario => {
+      const resource = await interruptedEvidenceCreation();
+      const original = [...host.containers.values()][0]!;
+      let reason = /ownership|identity/u;
+      if (scenario === "absent") { host.containers.clear(); reason = /0 matching resources/u; }
+      if (scenario === "ambiguous") { host.containers.set("d".repeat(64), { ...original, id: "d".repeat(64) }); reason = /2 matching resources/u; }
+      if (scenario === "engine") host.engine = "replacement-engine";
+      if (scenario === "engine during scan") vi.spyOn(host, "inspect").mockImplementation(async () => { host.engine = "replacement-engine"; return structuredClone(original); });
+      if (scenario.endsWith(" label")) original.labels[`cloudx.forge.${scenario.split(" ")[0]}`] = randomUUID();
+      if (scenario === "scan unavailable") { vi.spyOn(host, "find").mockRejectedValue(new Error("scan unavailable")); reason = /scan unavailable/u; }
+      if (scenario === "inspect unavailable") { vi.spyOn(host, "inspect").mockResolvedValue(undefined); reason = /container is unavailable/u; }
+      const readEvidence = vi.spyOn(host, "readEvidence");
+      await expect(evidenceAction(action, resource.id)).rejects.toThrow(reason);
+      expect(await service().records()).toEqual([resource]);
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(host.create).toHaveBeenCalledOnce();
+      expect(host.stopped).toEqual([]);
+      expect(host.removed).toEqual([]);
+    });
+    it("fails before evidence access when the reconciled identity cannot be persisted, then recovers after restart", async () => {
+      const resource = await interruptedEvidenceCreation();
+      const readEvidence = vi.spyOn(host, "readEvidence");
+      const rename = vi.spyOn(fs, "rename").mockRejectedValueOnce(new Error("identity receipt write denied"));
+      try { await expect(evidenceAction(action, resource.id)).rejects.toThrow("identity receipt write denied"); }
+      finally { rename.mockRestore(); }
+      expect(await service().records()).toEqual([resource]);
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(host.removed).toEqual([]);
+      await evidenceAction(action, resource.id);
+      expect((await service().records())[0]?.containerId).toBe([...host.containers.keys()][0]);
+    });
+    it.each(["id", "creation", "worker label"])("rejects a replaced %s after reconciliation without rediscovering a replacement", async change => {
+      const resource = await interruptedEvidenceCreation();
+      await evidenceAction(action, resource.id);
+      const saved = await service().records();
+      const original = [...host.containers.values()][0]!;
+      if (change === "id") original.id = "e".repeat(64);
+      if (change === "creation") original.created = new Date(0).toISOString();
+      if (change === "worker label") original.labels["cloudx.forge.worker"] = randomUUID();
+      const find = vi.spyOn(host, "find");
+      await expect(evidenceAction(action, resource.id)).rejects.toThrow("identity or ownership changed");
+      expect(find).not.toHaveBeenCalled();
+      expect(await service().records()).toEqual(saved);
+      expect(host.removed).toEqual([]);
+    });
+  });
+  it.each(["missing evidence", "export unavailable"])("persists reconciliation before %s blocks handoff", async scenario => {
+    const resource = await interruptedEvidenceCreation();
+    const readEvidence = vi.spyOn(host, "readEvidence").mockRejectedValueOnce(scenario === "missing evidence"
+      ? new ForgeEvidenceCompletenessError(["/work/evidence/log"]) : new Error("export unavailable"));
+    await expect(service().validateEvidenceHandoff(workers[0]!)).rejects.toThrow(scenario === "missing evidence" ? "Required container evidence is missing" : "export unavailable");
+    expect((await service().records())[0]).toMatchObject({ containerId: [...host.containers.keys()][0], owner: resource.owner,
+      evidence: { paths: resource.evidence!.paths, commitSha: "b".repeat(40) } });
+    readEvidence.mockRestore();
+    const find = vi.spyOn(host, "find");
+    await service().validateEvidenceHandoff(workers[0]!);
+    expect(find).not.toHaveBeenCalled();
+    expect(host.removed).toEqual([]);
   });
 
   it("reclaims only exact receipt-owned stopped containers after closure and persists measured writable bytes", async () => {

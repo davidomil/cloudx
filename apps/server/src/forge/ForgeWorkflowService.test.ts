@@ -352,6 +352,81 @@ describe("Forge archive lifecycle integration", () => {
 });
 
 describe("Container evidence completion handoff", () => {
+  it.each([false, true])("reconciles lost Docker creation receipts and publishes once without a cleanup preview (restart: %s)", async restarted => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-interrupted-creation-"));
+    const f = fixture();
+    let store = new ForgeWorkflowStore(new PluginDataStore(directory));
+    const reports = new ForgeWorkerReports(directory);
+    const containers = new Map<string, ContainerIdentity>();
+    const activeTabs = new Set<string>();
+    const host: DisposableContainerHost = {
+      engineId: async () => "original-engine",
+      create: vi.fn(async (_input, labels) => {
+        const id = "b".repeat(64);
+        containers.set(id, { id, labels, created: new Date().toISOString(), running: false, writableBytes: 8192 });
+        throw new Error("Docker create timed out after the side effect");
+      }),
+      find: vi.fn(async resourceId => [...containers.values()].filter(item => item.labels["cloudx.forge.resource"] === resourceId).map(item => item.id)),
+      inspect: async id => structuredClone(containers.get(id)),
+      stop: vi.fn(async () => {}),
+      remove: vi.fn(async id => {
+        expect(await resources.readEvidence(resource.id)).toMatchObject({ containerId: id, owner: resource.owner, commitSha: f.change.headSha });
+        expect(await streamText(await resources.evidenceFile(resource.id, "evidence/validation.log"))).toBe("retained fixture evidence\n");
+        containers.delete(id);
+      }),
+      readEvidence: async (_id, _paths, write) => {
+        const data = Buffer.from("retained fixture evidence\n");
+        await write("evidence/validation.log", Readable.from([data]), data.length);
+      },
+    };
+    let resources = new ForgeDisposableResources(directory, () => store.read(), host);
+    let workflow = f.service;
+    f.deps.store = store;
+    f.deps.reports = reports;
+    f.deps.validateEvidenceHandoff = current => resources.validateEvidenceHandoff(current);
+    f.deps.cleanupDisposableResources = current => resources.retire(current);
+    f.runtime.launch.mockImplementation(async input => { const tab = `tab-${input.attemptId}`; activeTabs.add(tab); return tab; });
+    f.deps.runtime.isActive = tab => activeTabs.has(tab);
+    f.deps.runtime.close = async tab => { activeTabs.delete(tab); };
+    f.runtime.finish.mockImplementation(async tab => { activeTabs.delete(tab); });
+    f.runtime.readTurnCompletion.mockImplementation(async (workerId, attemptId) => ({ workerId, attemptId, threadId: `thread-${workerId}`, turnId: `turn-${attemptId}`,
+      status: await reports.read(attemptId) ? "completed" : "running" }));
+    onTestFinished(async () => { await workflow.dispose(); await fs.rm(directory, { recursive: true, force: true }); });
+    const worker = await workflow.startIssue(f.deps.settings().repository, 1, placement);
+    await expect(resources.create(worker, { image: "fixture", name: "interrupted-create", command: ["true"],
+      evidencePaths: ["/evidence/validation.log"], commitSha: f.change.headSha })).rejects.toThrow("timed out");
+    const resource = (await resources.records())[0]!;
+    const originalContainer = structuredClone([...containers.values()][0]!);
+    expect(resource.containerId).toBeUndefined();
+    await fs.writeFile(path.join(directory, "forge-reports", `${worker.attemptId}.json`), JSON.stringify({ kind: "issue", title: "Fix", body: "Fixture validation completed" }));
+    if (restarted) {
+      await workflow.dispose();
+      store = new ForgeWorkflowStore(new PluginDataStore(directory));
+      f.deps.store = store;
+      resources = new ForgeDisposableResources(directory, () => store.read(), host);
+      workflow = new ForgeWorkflowService(f.deps);
+    }
+    const preview = vi.spyOn(resources, "preview");
+    if (restarted) await workflow.resume(worker.id, placement);
+    else await workflow.poll();
+    await workflow.poll();
+    expect((await store.read())[0]).toMatchObject({ status: "awaiting_review" });
+    expect(f.runtime.publishBranch).toHaveBeenCalledOnce();
+    expect(f.runtime.finish).toHaveBeenCalledTimes(restarted ? 0 : 1);
+    expect(host.create).toHaveBeenCalledOnce();
+    expect(host.find).toHaveBeenCalledExactlyOnceWith(resource.id);
+    expect(preview).not.toHaveBeenCalled();
+    expect(host.stop).not.toHaveBeenCalled();
+    expect(host.remove).not.toHaveBeenCalled();
+    expect(containers.get(originalContainer.id)).toEqual(originalContainer);
+    expect((await resources.records())[0]).toMatchObject({ state: "owned", engineId: resource.engineId, owner: resource.owner, consumers: resource.consumers,
+      containerId: originalContainer.id, created: originalContainer.created, evidence: resource.evidence });
+    f.issue.state = "closed";
+    await workflow.reconcileResourceCleanup();
+    expect(host.remove).toHaveBeenCalledOnce();
+    expect((await resources.records())[0]).toMatchObject({ state: "deleted", evidence: { state: "verified", commitSha: f.change.headSha } });
+  });
+
   it.each(["issue", "review"] as const)("keeps a %s report recoverable when required evidence is missing before tab finish", async kind => {
     const f = fixture();
     const validate = vi.fn(async () => { throw new Error("Required container evidence is missing: /work/evidence/focused-tests.log. Produce the required artifacts or explicitly correct the evidence selection."); });

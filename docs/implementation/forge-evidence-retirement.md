@@ -53,6 +53,41 @@ archives live under `forge-evidence/<resourceId>`. Container creation requires
 specific evidence paths when evidence retention is requested. Legacy unnamed or
 explicitly kept holds are not silently discarded.
 
+## Interrupted container creation
+
+Docker can create a container and time out before returning its ID. In issue
+[#341](https://github.com/davidomil/cloudx/issues/341), the #334 worker's report
+was blocked by `Container creation identity is unresolved. An explicit ownership
+review is required.` Its journal still contained the original engine, resource,
+worker and attempt intent. One stopped container matched that intent. The
+operator's cleanup preview reconciled its identity and unblocked recovery.
+That container exited with code 137; it was not a passed validation workload.
+The issue records separate operator validation evidence.
+
+Completion handoff and active-owner evidence selection now reconcile that same
+recorded creation intent through the resource lifecycle owner. They save the
+exact container ID and creation time before reading evidence or changing its
+selection. They preserve the original engine, owner attempt, shared consumers
+and declared commit provenance. A continuation can correct its worker's selection
+without taking ownership from the original attempt. No cleanup preview or second
+container creation is required.
+
+Reconciliation requires one matching container on the recorded engine and all
+three original resource, worker and attempt labels. Unknown creation outcomes
+with zero or multiple matches, changed engines, mismatched identities and failed
+receipt writes block handoff. Missing evidence still blocks completion after
+identity recovery. Recovery does not authorize deletion: unfinished consumers
+remain protected, and retirement still verifies the evidence archive after
+authoritative completion.
+
+The resource service regressions cover these holds, selection correction,
+replacement identities and persistence failure. The workflow regression creates
+one stopped fixture container and loses its creation receipt, completes a worker
+report, and verifies one publication without a preview call. The restart variant
+uses supported Resume. Both variants preserve the container until issue closure
+and verify its archived evidence before removal. These are controlled host
+fixtures, not claims about the original #334 workload.
+
 ## Diagnostic copies have a separate lifecycle
 
 Create diagnostic copies with the installed `scripts/forge-snapshot.mjs`
