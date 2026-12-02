@@ -16,6 +16,7 @@ import type { AgentOwner, DirectoryOwnershipPreview, DirectoryOwnershipReconcili
 
 import { PathPolicy } from "../pathPolicy.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
+import { RetainedSnapshotFixture } from "./fixtures/RetainedSnapshotFixture.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { WorkspaceCleanupService } from "../workspace/WorkspaceCleanupService.js";
 import * as filesystemEvidence from "../filesystemIdentity.js";
@@ -44,6 +45,8 @@ let repositoryPath: string;
 let origin: string;
 let headSha: string;
 let runtime: ForgeRuntime;
+let retainedSnapshotFixture: RetainedSnapshotFixture | undefined;
+let fixtureProofTeardown: (() => Promise<void>) | undefined;
 const codingModel = { model: "gpt-6-astra", reasoningEffort: "xhigh" as const };
 const expectedRepository = {
   provider: "github" as const,
@@ -70,6 +73,8 @@ async function gitWithEnvironment(cwd: string, args: string[], environment?: Nod
 }
 
 function dependencies({ trustRepository = true } = {}): ForgeRuntimeDependencies {
+  const fixtureRoot = root;
+  const fixtureOrigin = origin;
   return {
     isRepositoryTrusted: vi.fn(() => trustRepository),
     gitAccess: vi.fn(async () => ({
@@ -82,13 +87,13 @@ function dependencies({ trustRepository = true } = {}): ForgeRuntimeDependencies
         args.map((argument) =>
           argument === "https://github.com/cloudx/test.git" &&
           ["fetch", "push", "ls-remote"].includes(args[0]!)
-            ? origin
+            ? fixtureOrigin
             : argument,
         ),
         environment,
       ),
-    dataDir: path.join(root, "data"),
-    pathPolicy: new PathPolicy([root]),
+    dataDir: path.join(fixtureRoot, "data"),
+    pathPolicy: new PathPolicy([fixtureRoot]),
     sessions: {
       getTab: vi.fn(),
       getSession: vi.fn(() => ({ attachTerminal: async () => ({ screen: { data: "Saved terminal output", cols: 100, rows: 30 }, dispose() {} }) }) as unknown as ReturnType<ForgeRuntimeDependencies["sessions"]["getSession"]>),
@@ -234,9 +239,18 @@ beforeEach(async () => {
   runtime = new ForgeRuntime(dependencies());
 });
 
-afterEach(async () => {
-  vi.unstubAllEnvs();
-  await fs.rm(root, { recursive: true, force: true });
+afterEach(async ({ task }) => {
+  const owned = retainedSnapshotFixture;
+  const proofTeardown = fixtureProofTeardown;
+  retainedSnapshotFixture = undefined;
+  fixtureProofTeardown = undefined;
+  try {
+    await proofTeardown?.();
+    if (owned) await owned.close(task.result?.state);
+    else await fs.rm(root, { recursive: true, force: true });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 function captureRuntimeLogs() {
@@ -245,6 +259,195 @@ function captureRuntimeLogs() {
   const logger: ForgeLogger = { debug: vi.fn(write), info: vi.fn(write), warn: vi.fn(write), error: vi.fn(write) };
   return { logger, records };
 }
+
+describe("Retained snapshot fixture lifecycle", () => {
+  const releaseGates: (() => void)[] = [];
+
+  function gate() {
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    releaseGates.push(release);
+    return { waiting, release };
+  }
+
+  async function fixture(options: { drainMs?: number } = {}) {
+    const directory = path.join(root, "owned-fixture");
+    await fs.mkdir(directory);
+    const cancellation = new AbortController();
+    const owned = new RetainedSnapshotFixture(directory, cancellation.signal, { ...options, name: "Controlled lifecycle regression" });
+    const report = async () => JSON.parse(await fs.readFile(owned.diagnosticFile, "utf8"));
+    const pending: Promise<unknown>[] = [];
+    const run = (body: () => Promise<void>) => { const result = owned.run(body); pending.push(result); return result; };
+    const close = (state?: string) => { const result = owned.close(state); pending.push(result); return result; };
+    fixtureProofTeardown = async () => {
+      for (const release of releaseGates.splice(0)) release();
+      close("controlled proof teardown");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        // Some proofs expect body/cleanup rejection. Join those results too.
+        // If a gate cannot drain, throw before the outer hook removes root.
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Controlled fixture work is still active; preserve ${directory}.`)), 6_000);
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+    };
+    return { owned, cancellation, directory, report, run, close };
+  }
+
+  it.each(["snapshot setup", "archive verification"])("joins a cancelled %s writer before root removal and rejects later work", async phase => {
+    const f = await fixture();
+    const entered = gate();
+    const writer = gate();
+    const lateWork = vi.fn();
+    let writers = 0;
+    const body = f.run(async () => {
+      await f.owned.phase(phase, async () => {
+        writers++;
+        entered.release();
+        await writer.waiting;
+        await fs.writeFile(path.join(f.directory, "last-write"), "Settled before removal");
+        writers--;
+      });
+      await f.owned.phase("must not start", lateWork);
+    });
+    await entered.waiting;
+    const timeout = new Error("Test timed out in 5000ms.");
+    f.cancellation.abort(timeout);
+    const closing = f.close("fail");
+    expect(f.close("fail")).toBe(closing);
+    await fs.access(f.directory);
+    expect(writers).toBe(1);
+    writer.release();
+    await expect(body).rejects.toBe(timeout);
+    await closing;
+    expect(writers).toBe(0);
+    expect(lateWork).not.toHaveBeenCalled();
+    await expect(f.owned.phase("late phase", lateWork)).rejects.toThrow();
+    expect(() => f.owned.service(lateWork)).toThrow();
+    expect(lateWork).not.toHaveBeenCalled();
+    await expect(fs.access(f.directory)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await f.report()).toMatchObject({
+      bodyState: "fail", primaryFailure: { message: timeout.message },
+      cleanup: { state: "passed", directoryRemoved: true },
+      ownedWork: { bodySettled: true, activePhases: [], disposalStates: [] },
+    });
+  });
+
+  it("drains workflow polling and service disposal before removing the root", async () => {
+    const f = await fixture();
+    const polling = gate();
+    const writer = gate();
+    const disposing = gate();
+    const disposed = gate();
+    const dispose = vi.fn(async () => {
+      disposing.release();
+      writer.release();
+      await disposed.waiting;
+    });
+    f.owned.service(() => ({ dispose }));
+    const body = f.run(() => f.owned.phase("workflow polling", async () => {
+      polling.release();
+      await writer.waiting;
+      await fs.writeFile(path.join(f.directory, "poll-result"), "Polling settled");
+    }));
+    await polling.waiting;
+    f.cancellation.abort(new Error("Run cancelled."));
+    const closing = f.close("fail");
+    await disposing.waiting;
+    await expect(body).rejects.toThrow("Run cancelled.");
+    await fs.access(f.directory);
+    disposed.release();
+    await closing;
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(await f.report()).toMatchObject({ cleanup: { state: "passed" }, ownedWork: { bodySettled: true, activePhases: [], disposalStates: ["fulfilled"] } });
+    await expect(fs.access(f.directory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("retains an undrained writer and records the timeout without attempting removal", async () => {
+    const f = await fixture({ drainMs: 20 });
+    const entered = gate();
+    const writer = gate();
+    const body = f.run(() => f.owned.phase("gated snapshot", async () => {
+      entered.release();
+      await writer.waiting;
+      await fs.writeFile(path.join(f.directory, "retained-write"), "Preserved owned work");
+    }));
+    await entered.waiting;
+    f.cancellation.abort(new Error("Test timed out in 5000ms."));
+    try {
+      await expect(f.close("fail")).rejects.toThrow("cleanup incomplete");
+      await fs.access(f.directory);
+      expect(await f.report()).toMatchObject({
+        primaryFailure: { message: "Test timed out in 5000ms." },
+        cleanup: { state: "incomplete", directoryRemoved: false, error: { message: "Fixture drain deadline exceeded." } },
+        ownedWork: { bodySettled: false, activePhases: ["gated snapshot"] },
+      });
+    } finally {
+      writer.release();
+      await expect(body).rejects.toThrow("Test timed out");
+    }
+    expect(await fs.readFile(path.join(f.directory, "retained-write"), "utf8")).toBe("Preserved owned work");
+  });
+
+  it("removes a settled failed body without replacing its assertion failure", async () => {
+    const f = await fixture();
+    const assertion = new Error("Original snapshot assertion failed.");
+    await expect(f.run(() => f.owned.phase("assert recovered object", async () => { throw assertion; }))).rejects.toBe(assertion);
+    await f.close("fail");
+    await expect(fs.access(f.directory)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await f.report()).toMatchObject({ primaryFailure: { message: assertion.message }, cleanup: { state: "passed", directoryRemoved: true }, ownedWork: { bodySettled: true, activePhases: [] } });
+  });
+
+  it("records incomplete removal separately from the primary assertion failure", async () => {
+    const f = await fixture();
+    const assertion = new Error("Original snapshot assertion failed.");
+    await expect(f.run(async () => { throw assertion; })).rejects.toBe(assertion);
+    const remove = fs.rm;
+    const removal = vi.spyOn(fs, "rm").mockImplementation(async (directory, options) => {
+      if (directory === f.directory) throw Object.assign(new Error("Directory is not empty."), { code: "ENOTEMPTY" });
+      return remove(directory, options);
+    });
+    try {
+      await expect(f.close("fail")).rejects.toThrow("cleanup incomplete");
+      await fs.access(f.directory);
+      expect(await f.report()).toMatchObject({
+        primaryFailure: { message: assertion.message },
+        cleanup: { state: "incomplete", directoryRemoved: false, error: { code: "ENOTEMPTY" } },
+        ownedWork: { bodySettled: true, activePhases: [] },
+      });
+      expect(removal).toHaveBeenCalledOnce();
+    } finally { removal.mockRestore(); }
+  });
+
+  it("preserves the assertion failure and the root when owned service shutdown fails", async () => {
+    const f = await fixture();
+    const assertion = new Error("Original snapshot assertion failed.");
+    f.owned.service(() => ({ dispose: async () => { throw new Error("Shutdown was not confirmed."); } }));
+    await expect(f.run(async () => { throw assertion; })).rejects.toBe(assertion);
+    await expect(f.close("fail")).rejects.toThrow("cleanup incomplete");
+    await fs.access(f.directory);
+    expect(await f.report()).toMatchObject({
+      primaryFailure: { message: assertion.message },
+      cleanup: { state: "incomplete", directoryRemoved: false, error: { message: "Owned service disposal failed." } },
+      ownedWork: { bodySettled: true, activePhases: [], disposalStates: ["rejected"] },
+    });
+  });
+
+  it("keeps large failure evidence within the verifier's 64 KiB fixture limit", async () => {
+    const f = await fixture();
+    const detail = new Error("\u0001".repeat(50_000));
+    detail.stack = "\u0001".repeat(50_000);
+    const assertion = new AggregateError(Array(20).fill(detail), detail.message);
+    await expect(f.run(async () => { throw assertion; })).rejects.toBe(assertion);
+    await f.close("fail");
+    const evidence = await fs.readFile(f.owned.diagnosticFile);
+    expect(evidence.byteLength).toBeLessThan(64 * 1024);
+    expect(JSON.parse(evidence.toString()).primaryFailure).toMatchObject({ truncated: true, causes: Array(3).fill(expect.objectContaining({ truncated: true })) });
+  });
+});
 
 describe("ForgeRuntime diagnostics", () => {
   it("correlates preparation, launch and cleanup without logging prompts or Git secrets", async () => {
@@ -5290,8 +5493,11 @@ describe("Forge completed retained checkout reconciliation", () => {
     return { manifest, owned };
   }
 
-  async function completedWorkflow(workspace: ForgeWorkspace, retainedPaths: string[], review = false) {
-    const dataDir = path.join(root, "data");
+  async function completedWorkflow(workspace: ForgeWorkspace, retainedPaths: string[], review = false, scope?: { root: string; headSha: string; runtime: ForgeRuntime; owner: RetainedSnapshotFixture }) {
+    const fixtureRoot = scope?.root ?? root;
+    const fixtureHead = scope?.headSha ?? headSha;
+    const fixtureRuntime = scope?.runtime ?? runtime;
+    const dataDir = path.join(fixtureRoot, "data");
     const store = new ForgeWorkflowStore(new PluginDataStore(dataDir));
     const reports = new ForgeWorkerReports(dataDir);
     const attemptId = randomUUID();
@@ -5302,19 +5508,19 @@ describe("Forge completed retained checkout reconciliation", () => {
     await new ForgeWorkerHistoryStore(dataDir).write(workspace.id, history);
     const worker: ForgeWorker = { id: workspace.id, kind: review ? "review" : "issue", number: review ? 7 : 178,
       title: "Preexisting retained checkout", repository: expectedRepository, repositoryPath: workspace.repositoryPath,
-      baseBranch: "main", templateId: "worker", status: "completed", headSha, attemptId,
+      baseBranch: "main", templateId: "worker", status: "completed", headSha: fixtureHead, attemptId,
       retainedWorkspace: { worktreePath: workspace.worktreePath, retainedPaths }, autoPost: false,
       startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     await store.write([worker]);
     const provider = { getIssue: vi.fn(async (number: number) => ({ number, state: "closed" })),
-      getChangeRequestStatus: vi.fn(async (number: number) => ({ number, state: "merged", merged: true, headSha,
+      getChangeRequestStatus: vi.fn(async (number: number) => ({ number, state: "merged", merged: true, headSha: fixtureHead,
         headBranch: workspace.branch, baseBranch: "main", linkedIssues: [] })) };
     const deps: ForgeWorkflowDependencies = {
       settings: () => ({ repository: expectedRepository, baseBranch: "main", workerTemplateId: "worker", reviewTemplateId: "worker", workerModel: "gpt-6-astra", workerReasoningEffort: "xhigh", reviewModel: "gpt-6-astra", reviewReasoningEffort: "xhigh", maxRunMinutes: 60 }),
-      refreshPublicationCredentials: async () => {}, runtime, store, reports, notify: vi.fn(),
+      refreshPublicationCredentials: async () => {}, runtime: fixtureRuntime, store, reports, notify: vi.fn(),
       provider: () => provider as unknown as ReturnType<ForgeWorkflowDependencies["provider"]>,
     };
-    return { service: new ForgeWorkflowService(deps), deps, store, reports, provider, attemptId, report, history };
+    return { service: scope ? scope.owner.service(() => new ForgeWorkflowService(deps)) : new ForgeWorkflowService(deps), deps, store, reports, provider, attemptId, report, history };
   }
 
   async function legacyDiagnosticSnapshot(kind: "source-only" | "repository" = "source-only", state: "ready" | "removing" | "removed" = "ready") {
@@ -5560,76 +5766,120 @@ describe("Forge completed retained checkout reconciliation", () => {
     } finally { await f.service.dispose(); }
   });
 
-  it.each([false, true])("retires every registered snapshot across attempts after authoritative completion (review: %s)", async review => {
-    const workspace = await prepare(randomUUID(), review);
-    const manifestPath = path.join(root, "data", "forge-workers", "workspaces", `${workspace.id}.json`);
-    await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
-    await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\nnode_modules/\n");
-    const attempts = [randomUUID(), randomUUID()];
-    const sourceOnly = await runtime.createDiagnosticSnapshot(workspace, attempts[0]!, { kind: "source-only", commitSha: headSha });
-    const dependencyPath = path.join(workspace.worktreePath, "node_modules");
-    await fs.mkdir(dependencyPath);
-    await fs.writeFile(path.join(dependencyPath, "generated.bin"), "Disposable installed dependencies");
-    await fs.symlink(dependencyPath, path.join(workspace.worktreePath, sourceOnly.path, "node_modules"));
-    const repositoryCopies: { path: string; object: string; bytes: Buffer; ref: string; refreshedIndex?: Buffer }[] = [];
-    for (let index = 0; index < 3; index++) {
-      const objectFile = path.join(root, `diagnostic-object-${index}`);
-      await fs.writeFile(objectFile, `Unpublished object unique to diagnostic copy ${index}\n`);
-      const object = await git(workspace.worktreePath, "hash-object", "-w", objectFile);
-      const ref = `refs/diagnostic/object-${index}`;
-      await git(workspace.worktreePath, "update-ref", ref, object);
-      const snapshot = await runtime.createDiagnosticSnapshot(workspace, attempts[index % 2]!, { kind: "repository", commitSha: headSha });
-      const relativeObject = path.join(".git", "objects", object.slice(0, 2), object.slice(2));
-      const source = path.join(workspace.worktreePath, snapshot.path);
-      let refreshedIndex: Buffer | undefined;
-      if (index < 2) {
-        const originalIndex = await fs.readFile(path.join(source, ".git/index"));
-        expect(await gitWithEnvironment(source, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], { GIT_OPTIONAL_LOCKS: "1" })).toBe("");
-        refreshedIndex = await fs.readFile(path.join(source, ".git/index"));
-        expect(refreshedIndex).not.toEqual(originalIndex);
-      }
-      repositoryCopies.push({ path: snapshot.path, object, bytes: await fs.readFile(path.join(source, relativeObject)), ref, refreshedIndex });
-      await git(workspace.worktreePath, "update-ref", "-d", ref);
-    }
-    const reportPath = ".cloudx/validation/snapshot-completion.log";
-    await fs.mkdir(path.dirname(path.join(workspace.worktreePath, reportPath)), { recursive: true });
-    await fs.writeFile(path.join(workspace.worktreePath, reportPath), "All diagnostic attempts validated");
-    const f = await completedWorkflow(workspace, [".cloudx", "node_modules"], review);
-    try {
-      await f.service.dispose();
-      runtime = new ForgeRuntime(dependencies());
-      f.deps.runtime = runtime;
-      f.service = new ForgeWorkflowService(f.deps);
-      await f.service.poll();
-      expect(await f.store.read()).toEqual([]);
-      await expect(fs.lstat(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
-      const owned = JSON.parse(await fs.readFile(manifestPath, "utf8"));
-      expect(owned.diagnosticSnapshots).toHaveLength(4);
-      expect(owned.diagnosticSnapshots.every((snapshot: { state: string }) => snapshot.state === "removed")).toBe(true);
-      for (const [index, copy] of repositoryCopies.entries()) {
-        const snapshot = owned.diagnosticSnapshots.find((entry: { path: string }) => entry.path === copy.path);
-        expect(snapshot).toMatchObject({ attemptId: attempts[index % 2], recovery: { state: "verified" } });
-        expect(snapshot.recovery.archivePath.startsWith(`${workspace.worktreePath}/`)).toBe(false);
-        const restored = path.join(root, `verified-attempt-${index}`);
-        await fs.mkdir(restored);
-        await extractTar({ file: snapshot.recovery.archivePath, cwd: restored, strict: true });
-        const relativeObject = path.join(".git", "objects", copy.object.slice(0, 2), copy.object.slice(2));
-        expect(await fs.readFile(path.join(restored, relativeObject))).toEqual(copy.bytes);
-        expect(await fs.readFile(path.join(restored, ".git", copy.ref), "utf8")).toBe(`${copy.object}\n`);
-        if (copy.refreshedIndex) expect(await fs.readFile(path.join(restored, ".git/index"))).toEqual(copy.refreshedIndex);
-        expect(await git(restored, `--git-dir=${restored}/.git`, "rev-parse", "HEAD")).toBe(headSha);
-      }
-      const evidence = new ForgeCheckoutEvidence(path.join(root, "data"));
-      const [archive] = await evidence.list();
-      const chunks: Buffer[] = [];
-      for await (const chunk of await evidence.fileStream(archive!.archiveId, reportPath)) chunks.push(chunk);
-      expect(Buffer.concat(chunks).toString()).toBe("All diagnostic attempts validated");
-      expect(await f.reports.read(f.attemptId)).toEqual(f.report);
-      expect(await f.service.workerHistory(workspace.id)).toEqual(f.history);
-      await f.service.poll();
-      expect(await f.store.read()).toEqual([]);
-    } finally { await f.service.dispose(); }
-  });
+  it.for([false, true])(
+    "retires every registered snapshot across attempts after authoritative completion (review: %s)",
+    // Real four-snapshot integration: see the measured bounds in testing-map.md.
+    { timeout: 10_000 },
+    async (review, { signal }) => {
+      const fixtureRoot = root;
+      const fixtureHead = headSha;
+      const fixtureDependencies = dependencies();
+      const snapshotRuntime = runtime;
+      const fixture = (retainedSnapshotFixture = new RetainedSnapshotFixture(fixtureRoot, signal, { name: `Snapshot retirement (review: ${review})` }));
+      await fixture.run(async () => {
+        const workspace = await fixture.phase("prepare workspace", () => prepare(randomUUID(), review));
+        const manifestPath = path.join(fixtureRoot, "data", "forge-workers", "workspaces", `${workspace.id}.json`);
+        const attempts = [randomUUID(), randomUUID()];
+        await fixture.phase("source-only snapshot and dependencies", async () => {
+          await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
+          await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\nnode_modules/\n");
+          const sourceOnly = await snapshotRuntime.createDiagnosticSnapshot(workspace, attempts[0]!, {
+            kind: "source-only",
+            commitSha: fixtureHead,
+          });
+          const dependencyPath = path.join(workspace.worktreePath, "node_modules");
+          await fs.mkdir(dependencyPath);
+          await fs.writeFile(path.join(dependencyPath, "generated.bin"), "Disposable installed dependencies");
+          await fs.symlink(dependencyPath, path.join(workspace.worktreePath, sourceOnly.path, "node_modules"));
+        });
+        const repositoryCopies: { path: string; object: string; bytes: Buffer; ref: string; refreshedIndex?: Buffer }[] =
+          [];
+        for (let index = 0; index < 3; index++)
+          await fixture.phase(`repository snapshot ${index + 1}`, async () => {
+            const objectFile = path.join(fixtureRoot, `diagnostic-object-${index}`);
+            await fs.writeFile(objectFile, `Unpublished object unique to diagnostic copy ${index}\n`);
+            const object = await git(workspace.worktreePath, "hash-object", "-w", objectFile);
+            const ref = `refs/diagnostic/object-${index}`;
+            await git(workspace.worktreePath, "update-ref", ref, object);
+            const snapshot = await snapshotRuntime.createDiagnosticSnapshot(workspace, attempts[index % 2]!, {
+              kind: "repository",
+              commitSha: fixtureHead,
+            });
+            const relativeObject = path.join(".git", "objects", object.slice(0, 2), object.slice(2));
+            const source = path.join(workspace.worktreePath, snapshot.path);
+            let refreshedIndex: Buffer | undefined;
+            if (index < 2) {
+              const originalIndex = await fs.readFile(path.join(source, ".git/index"));
+              expect(
+                await gitWithEnvironment(
+                  source,
+                  ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+                  { GIT_OPTIONAL_LOCKS: "1" },
+                ),
+              ).toBe("");
+              refreshedIndex = await fs.readFile(path.join(source, ".git/index"));
+              expect(refreshedIndex).not.toEqual(originalIndex);
+            }
+            repositoryCopies.push({
+              path: snapshot.path,
+              object,
+              bytes: await fs.readFile(path.join(source, relativeObject)),
+              ref,
+              refreshedIndex,
+            });
+            await git(workspace.worktreePath, "update-ref", "-d", ref);
+          });
+        const reportPath = ".cloudx/validation/snapshot-completion.log";
+        const f = await fixture.phase("completed workflow setup", async () => {
+          await fs.mkdir(path.dirname(path.join(workspace.worktreePath, reportPath)), { recursive: true });
+          await fs.writeFile(path.join(workspace.worktreePath, reportPath), "All diagnostic attempts validated");
+          return completedWorkflow(workspace, [".cloudx", "node_modules"], review, { root: fixtureRoot, headSha: fixtureHead, runtime: snapshotRuntime, owner: fixture });
+        });
+        await fixture.phase("authoritative completion after restart", async () => {
+          await f.service.dispose();
+          f.deps.runtime = new ForgeRuntime(fixtureDependencies);
+          f.service = fixture.service(() => new ForgeWorkflowService(f.deps));
+          await f.service.poll();
+          expect(await f.store.read()).toEqual([]);
+          await expect(fs.lstat(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+        });
+        const owned = await fixture.phase("retirement receipt", async () => {
+          const owned = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+          expect(owned.diagnosticSnapshots).toHaveLength(4);
+          expect(owned.diagnosticSnapshots.every((snapshot: { state: string }) => snapshot.state === "removed")).toBe(
+            true,
+          );
+          return owned;
+        });
+        for (const [index, copy] of repositoryCopies.entries())
+          await fixture.phase(`verify recovered repository ${index + 1}`, async () => {
+            const snapshot = owned.diagnosticSnapshots.find((entry: { path: string }) => entry.path === copy.path);
+            expect(snapshot).toMatchObject({ attemptId: attempts[index % 2], recovery: { state: "verified" } });
+            expect(snapshot.recovery.archivePath.startsWith(`${workspace.worktreePath}/`)).toBe(false);
+            const restored = path.join(fixtureRoot, `verified-attempt-${index}`);
+            await fs.mkdir(restored);
+            await extractTar({ file: snapshot.recovery.archivePath, cwd: restored, strict: true });
+            const relativeObject = path.join(".git", "objects", copy.object.slice(0, 2), copy.object.slice(2));
+            expect(await fs.readFile(path.join(restored, relativeObject))).toEqual(copy.bytes);
+            expect(await fs.readFile(path.join(restored, ".git", copy.ref), "utf8")).toBe(`${copy.object}\n`);
+            if (copy.refreshedIndex)
+              expect(await fs.readFile(path.join(restored, ".git/index"))).toEqual(copy.refreshedIndex);
+            expect(await git(restored, `--git-dir=${restored}/.git`, "rev-parse", "HEAD")).toBe(fixtureHead);
+          });
+        await fixture.phase("evidence history and repeated completion", async () => {
+          const evidence = new ForgeCheckoutEvidence(path.join(fixtureRoot, "data"));
+          const [archive] = await evidence.list();
+          const chunks: Buffer[] = [];
+          for await (const chunk of await evidence.fileStream(archive!.archiveId, reportPath)) chunks.push(chunk);
+          expect(Buffer.concat(chunks).toString()).toBe("All diagnostic attempts validated");
+          expect(await f.reports.read(f.attemptId)).toEqual(f.report);
+          expect(await f.service.workerHistory(workspace.id)).toEqual(f.history);
+          await f.service.poll();
+          expect(await f.store.read()).toEqual([]);
+        });
+      });
+    },
+  );
 
   it("reports all changed diagnostic copies while preserving other repositories and retiring verified source", async () => {
     const workspace = await prepare(randomUUID());
