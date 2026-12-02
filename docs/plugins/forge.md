@@ -135,6 +135,8 @@ While recovery is unresolved, auto review settings and related review drafts sta
 fixed. An observed or superseded operation becomes a historical receipt. Normal
 workflow actions can then change saved work without invalidating that receipt.
 The receipt retains its original refs after checkout cleanup and across restarts.
+Unresolved recovery preserves prepared human-answer checkpoints during Pause and
+Stop. Answer delivery stays on hold until CI recovery is reconciled.
 
 The loop stays paused after recovery. Inspect the new checks, then select
 **Resume**. Admission does not establish passing CI or bypass the separate

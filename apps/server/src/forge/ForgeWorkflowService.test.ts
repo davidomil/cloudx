@@ -8,7 +8,7 @@ import Fastify from "fastify";
 import { Readable } from "node:stream";
 import { text as streamText } from "node:stream/consumers";
 import { forgeWorkerContinuationCancellationBlocker, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY } from "@cloudx/shared";
-import type { ForgeCiDiagnostic, ForgeIssueCompletionReport, ForgeIssueDetail, ForgeChangeRequest, ForgeReviewPublication, ForgeReviewRevision, ForgeReviewScope, ForgeReviewSubmission, ForgeTurnCompletion, ForgeWorker, ForgeWorkerHistory } from "@cloudx/shared";
+import type { ForgeCiDiagnostic, ForgeIssueCompletionReport, ForgeIssueDetail, ForgeChangeRequest, ForgeReviewPublication, ForgeReviewRevision, ForgeReviewScope, ForgeReviewSubmission, ForgeTurnCompletion, ForgeWorker, ForgeWorkerHistory, HumanRequest } from "@cloudx/shared";
 import {
   ForgeWorkflowService,
   type ForgeWorkflowDependencies,
@@ -12018,6 +12018,94 @@ describe("Owned PR CI admission recovery", () => {
     expect(observed.ciRepair).toEqual(waiting.ciRepair);
     expect(f.setState).toHaveBeenCalledTimes(2);
     expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it.each(["pause", "stop"] as const)("preserves a prepared human answer through %s during CI recovery and delivers it once after reconciliation", async control => {
+    const f = await recoveryFixture({ pendingContinuation: undefined, autoReview: { enabled: false, phase: "merging", placement } });
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-ci-prepared-answer-"));
+    let store = new ForgeWorkflowStore(new PluginDataStore(root));
+    await store.write(f.stored());
+    f.deps.store = store;
+    let service = f.service;
+    const requestOptions = { dataDir: root, validateScope: (item: HumanRequest) => service.validateHumanRequest(item),
+      continueRequest: (item: HumanRequest) => service.continueHumanRequest(item) };
+    let requests = new HumanRequestService(requestOptions);
+    await requests.initialize();
+    f.deps.humanRequests = requests;
+    f.deps.runtime.humanRequestHead = vi.fn(async () => f.change.headSha);
+    f.runtime.isActive.mockReturnValue(true);
+    const readTurn = f.runtime.readTurnCompletion.getMockImplementation()!;
+    f.runtime.readTurnCompletion.mockImplementation((id, attempt) => f.runtime.launch.mock.calls.some(([input]) => input.attemptId === attempt)
+      ? readTurn(id, attempt) : Promise.resolve(undefined));
+    onTestFinished(async () => { requests.close(); await service.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+    const restart = async () => {
+      await service.dispose(); requests.close();
+      store = new ForgeWorkflowStore(new PluginDataStore(root));
+      requests = new HumanRequestService(requestOptions);
+      await requests.initialize();
+      f.deps.store = store; f.deps.humanRequests = requests;
+      service = new ForgeWorkflowService(f.deps);
+      await service.dashboard();
+    };
+    const running = await service.continueWorker(f.worker.id, "Inspect the published integration.", placement);
+    await service.poll();
+    const request = await service.requestHumanInput(f.worker.id, running.attemptId!, { id: "integration-decision", kind: "approval",
+      title: "Approve the integration", question: "Proceed with this integration?", reason: "The worker needs the integration decision.",
+      action: "Continue the published integration at this source commit." });
+    f.reports.prepare.mockRejectedValueOnce(new Error("Report directory unavailable"));
+    await requests.answer(request.id, { revision: request.revision, scopeKey: request.scope.key,
+      submissionId: "accepted-integration", answers: {}, decision: "approve" });
+    f.runtime.isActive.mockReturnValue(false);
+    expect(requests.list()[0]).toMatchObject({ status: "answered", delivery: { state: "unavailable" } });
+    expect((await store.read())[0].humanContinuation).toMatchObject({ state: "preparing", originAttemptId: running.attemptId });
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    await restart();
+    expect((await store.read())[0].status).toBe("paused");
+    const waiting = await service.recoverCiAdmission(f.worker.id, f.input);
+    expect(waiting.ciAdmissionRecovery?.phase).toBe("waiting");
+    const savedRequests = requests.list();
+    const controlled = await service[control](f.worker.id);
+    expect(controlled.status).toBe(control === "pause" ? "paused" : "stopped");
+    expect(controlled.pendingContinuation).toEqual(waiting.pendingContinuation);
+    expect(controlled.humanContinuation).toEqual(waiting.humanContinuation);
+    expect(controlled.ciAdmissionRecovery).toEqual(waiting.ciAdmissionRecovery);
+    expect(controlled.ciRepair).toEqual(waiting.ciRepair);
+    expect(requests.list()).toEqual(savedRequests);
+    const prepareCalls = f.reports.prepare.mock.calls.length;
+    f.runtime.readTurnCompletion.mockClear();
+    const held = await requests.retryDelivery(request.id, { revision: savedRequests[0].revision, scopeKey: request.scope.key });
+    expect(held).toMatchObject({ status: "answered", answer: savedRequests[0].answer,
+      delivery: { state: "unavailable", reason: expect.stringContaining("Reconcile") } });
+    expect((await store.read())[0]).toMatchObject({ status: controlled.status, pendingContinuation: waiting.pendingContinuation, humanContinuation: waiting.humanContinuation,
+      ciAdmissionRecovery: waiting.ciAdmissionRecovery, ciRepair: waiting.ciRepair });
+    expect(f.reports.prepare).toHaveBeenCalledTimes(prepareCalls);
+    expect(f.runtime.readTurnCompletion).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    vi.mocked(f.deps.runtime.humanRequestHead!).mockResolvedValueOnce("f".repeat(40));
+    expect(await service.validateHumanRequest(held)).toBe(false);
+    expect(await service.validateHumanRequest({ ...held, scope: { ...held.scope, issueNumbers: [99] } })).toBe(false);
+    await restart();
+    if (control === "stop") await service.pause(f.worker.id);
+    f.addRun();
+    const observed = await service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(observed.pendingContinuation).toEqual(waiting.pendingContinuation);
+    expect(observed.humanContinuation).toEqual(waiting.humanContinuation);
+    expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    await expect(service.resume(f.worker.id, placement)).rejects.toThrow("Use Retry continuation");
+    const saved = requests.list()[0];
+    const delivered = await requests.retryDelivery(saved.id, { revision: saved.revision, scopeKey: saved.scope.key });
+    expect(delivered).toMatchObject({ status: "answered", answer: savedRequests[0].answer, delivery: { state: "delivered" } });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    const continuation = f.reports.prepare.mock.calls.at(-1)![1] as { manualContinuation: { message: string } };
+    expect(continuation.manualContinuation.message).toContain('"decision":"approve"');
+    expect(continuation.manualContinuation.message).toContain('"submissionId":"accepted-integration"');
+    const final = await service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(final.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect(final.ciRepair).toEqual(waiting.ciRepair);
+    await requests.resumePending();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.setState.mock.calls.map(([, state]) => state)).toEqual(["closed", "open"]);
   });
 
   it("retains a settled receipt across cancellation and a real store restart without depending on the original bindings", async () => {

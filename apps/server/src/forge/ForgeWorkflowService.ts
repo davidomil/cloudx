@@ -889,15 +889,18 @@ export class ForgeWorkflowService {
           throw new Error(
             "This worker cannot be paused or stopped in its current state.",
           );
-        await this.deps.humanRequests?.cancelOwner("forge", worker.id);
-        if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
-          worker.pendingContinuation = undefined;
-          worker.humanContinuation = undefined;
+        const preserveSavedWork = this.unsettledCiAdmission(worker);
+        if (!preserveSavedWork) {
+          await this.deps.humanRequests?.cancelOwner("forge", worker.id);
+          if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
+            worker.pendingContinuation = undefined;
+            worker.humanContinuation = undefined;
+          }
         }
         worker.humanWait = undefined;
         await this.quiesce(worker, { closeTab: false, retainReport: true });
         this.cancelProviderRecovery(worker);
-        if (!this.unsettledCiAdmission(worker)) worker.modelCapacityRecovery = undefined;
+        if (!preserveSavedWork) worker.modelCapacityRecovery = undefined;
         worker.status = status;
         await this.persist();
         this.operations.delete(worker.id);
@@ -1789,7 +1792,8 @@ export class ForgeWorkflowService {
         continuation.originAttemptId === request.scope.attemptId) {
       if (continuation.deliveryAttemptId === worker.attemptId && continuation.deliveryAttemptId) return true;
       if (continuation.state === "preparing" && !continuation.deliveryAttemptId &&
-          ["paused", "starting", "waiting_for_answer", "failed"].includes(worker.status) && this.deps.runtime.humanRequestHead) {
+          (["paused", "starting", "waiting_for_answer", "failed"].includes(worker.status) ||
+            worker.status === "stopped" && this.unsettledCiAdmission(worker)) && this.deps.runtime.humanRequestHead) {
         return await this.deps.runtime.humanRequestHead(workerWorkspace(worker)) === request.scope.headSha &&
           JSON.stringify(forgeWorkerIssueNumbers(this.issueOwner(worker) ?? worker)) === JSON.stringify(request.scope.issueNumbers);
       }
@@ -1835,6 +1839,8 @@ export class ForgeWorkflowService {
   continueHumanRequest(request: HumanRequest): Promise<HumanRequestDelivery> {
     return this.workerAction(request.owner.id, "Delivering user answer", async () => {
       const worker = this.requireWorker(request.owner.id);
+      if (this.unsettledCiAdmission(worker))
+        return { state: "unavailable", reason: "Reconcile the saved PR CI admission recovery before delivering this answer. The saved continuation remains undelivered." };
       const submissionId = request.answer?.submissionId ?? request.recovery?.submissionId;
       if (!submissionId || !await this.validateHumanRequest(request)) throw new Error("The worker request scope changed before continuation.");
       const prior = worker.humanContinuation;
