@@ -9,7 +9,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import type { RawData, WebSocket } from "ws";
 
-import { AGENT_ACCOUNT_ID_PATTERN, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot } from "@cloudx/shared";
+import { AGENT_ACCOUNT_ID_PATTERN, HUMAN_REQUEST_ID_MAX_LENGTH, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot } from "@cloudx/shared";
 import type { HookCallContext } from "@cloudx/plugin-api";
 import type {
   ApplyWorkspaceLayoutTemplateRequest,
@@ -241,6 +241,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   await fs.promises.mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const logs = services?.logs ?? new CloudxLogService();
   const app = Fastify({
+    routerOptions: { maxParamLength: HUMAN_REQUEST_ID_MAX_LENGTH },
     logger: {
       level: config.logLevel,
       stream: { write(message: string) {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { HUMAN_REQUEST_ID_MAX_LENGTH } from "@cloudx/shared";
 import type { HumanRequest, HumanRequestAnswerInput, HumanRequestCreate, HumanRequestDelivery, HumanRequestRecoveryInput, HumanRequestScope } from "@cloudx/shared";
 import type { NativeAgentFeedbackPort, NativeHumanRequestObservation } from "../cooperationAgent/NativeAgentFeedbackPort.js";
 
@@ -322,7 +323,7 @@ function validateCreate(value: HumanRequestCreate): void {
   if (!record(value) || !record(value.owner) || !["forge", "hardware"].includes(value.owner.kind) || !bounded(value.owner.id, 512) || !bounded(value.owner.label, 1024) ||
     !record(value.scope) || !bounded(value.scope.key, 4096) || !bounded(value.scope.action) || !Array.isArray(value.scope.issueNumbers) || value.scope.issueNumbers.length > 100 || value.scope.issueNumbers.some(number => !Number.isSafeInteger(number) || number < 1) ||
     new Set(value.scope.issueNumbers).size !== value.scope.issueNumbers.length ||
-    !["question", "approval", "setup", "review"].includes(value.kind) || !bounded(value.title, 1024) || !bounded(value.question) || !bounded(value.reason) || value.id !== undefined && !bounded(value.id, 512)) invalid("The human request scope and question are required.");
+    !["question", "approval", "setup", "review"].includes(value.kind) || !bounded(value.title, 1024) || !bounded(value.question) || !bounded(value.reason) || value.id !== undefined && !bounded(value.id, HUMAN_REQUEST_ID_MAX_LENGTH)) invalid("The human request scope and question are required.");
   for (const key of ["tabId", "executionId", "attemptId"] as const) if (value.scope[key] !== undefined && !bounded(value.scope[key], 512)) invalid("The human request execution scope is invalid.");
   if (value.scope.headSha !== undefined && (typeof value.scope.headSha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.scope.headSha))) invalid("The human request head must be an exact commit SHA.");
   if (value.scope.artifact !== undefined && (!record(value.scope.artifact) || !bounded(value.scope.artifact.path, 4096) || path.isAbsolute(value.scope.artifact.path) || value.scope.artifact.path.split(/[\\/]/).includes("..") ||
@@ -342,7 +343,7 @@ function validateCreate(value: HumanRequestCreate): void {
 }
 function validateStored(value: HumanRequest): void {
   validateCreate(value);
-  if (!bounded(value.id, 512) || !Number.isSafeInteger(value.revision) || value.revision < 1 || !["waiting", "answered", "cancelled", "superseded"].includes(value.status) ||
+  if (!bounded(value.id, HUMAN_REQUEST_ID_MAX_LENGTH) || !Number.isSafeInteger(value.revision) || value.revision < 1 || !["waiting", "answered", "cancelled", "superseded"].includes(value.status) ||
     !Array.isArray(value.transitions) || value.transitions.some(transition => !record(transition) || !bounded(transition.at, 128) || !bounded(transition.action, 512)) ||
     !record(value.delivery) || !["pending", "delivering", "delivered", "unknown", "unavailable"].includes(value.delivery.state) || !bounded(value.createdAt, 128) || !bounded(value.updatedAt, 128) ||
     !Number.isFinite(Date.parse(value.createdAt)) || !Number.isFinite(Date.parse(value.updatedAt)) ||

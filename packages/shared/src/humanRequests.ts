@@ -1,3 +1,6 @@
+/** Maximum decoded request ID length in UTF-16 code units, for storage and HTTP routing. */
+export const HUMAN_REQUEST_ID_MAX_LENGTH = 512;
+
 /** One scoped human decision, owned by a workflow rather than a terminal modal. */
 export interface HumanRequestOwner { kind: "forge" | "hardware"; id: string; label: string }
 export interface HumanRequestScope {
