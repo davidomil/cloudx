@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { PreparedAgentLaunch } from "@cloudx/plugin-api";
 import { readCodexVersion } from "../../../../scripts/codex-updater.mjs";
 import { AgentLaunchRecords } from "../agents/AgentLaunchRecords.js";
@@ -56,7 +56,7 @@ async function fixture(providerUrl = "http://127.0.0.1:9/v1") {
     return response.thread;
   };
   const bind = async (threadId: string): Promise<ReviewConversationBinding> => ({ source: await sources.resolve(), sqliteHome: await readDirectoryIdentity(home, "Native source"), sqliteHomeVerified: true, originView: await readDirectoryIdentity(view, "Native view"), creating: false, threadId });
-  const maintenance = new CodexHistoryMaintenance(data, env);
+  const maintenance = new CodexHistoryMaintenance(data);
   return { root, data, home, version, env, launch, native, sources, connect, createThread, bind, maintenance };
 }
 
@@ -87,7 +87,7 @@ it.skipIf(!binary)("retains owned native history and projections while native el
     await fs.writeFile(path.join(f.home, "config.toml"), `sqlite_home = ${JSON.stringify(foreign)}\n${originalConfig}`);
   }
   const result = await f.maintenance.retire("native-worker", binding, async () => {}, admit);
-  expect(result).toMatchObject({ state: "retained", selectedVersion: f.version });
+  expect(result).toMatchObject({ state: "retained", selectedVersion: null });
   expect(result.reason).toMatch(/atomic/);
   expect(result.reclaimedBytes).toBeUndefined();
   expect((await fs.stat(owned.path)).size).toBeGreaterThan(0);
@@ -165,12 +165,12 @@ it.skipIf(!binary)("retains roots with native spawned descendants, including arc
   await f.native.close();
   const binding = await f.bind(root.id);
   const result = await f.maintenance.retire("descendant-worker", binding, async () => {}, admit);
-  expect(result).toMatchObject({ state: "retained", reason: expect.stringContaining("atomically") });
+  expect(result).toMatchObject({ state: "retained", reason: expect.stringContaining("atomic") });
   const archiver = await f.connect();
   await archiver.client.request("thread/archive", { threadId: child.id });
   await archiver.transport.finish(); await archiver.close();
   const archived = await f.maintenance.retire("descendant-worker", binding, async () => {}, admit);
-  expect(archived).toMatchObject({ state: "retained", reason: expect.stringContaining("atomically") });
+  expect(archived).toMatchObject({ state: "retained", reason: expect.stringContaining("atomic") });
   expect((await fs.stat(root.path)).size).toBeGreaterThan(0);
 }, 45_000);
 
@@ -187,10 +187,10 @@ it.skipIf(!binary)("preserves native history when another process still holds it
   const result = await f.maintenance.retire("live-native-worker", await f.bind(owned.id), async () => {}, admit);
   expect(result.state).not.toBe("removed");
   expect((await fs.stat(owned.path)).size).toBeGreaterThan(0);
-  if (f.version === "0.166.0") expect(result.reason).toContain("atomically");
+  expect(result.reason).toContain("atomic");
 }, 45_000);
 
-it.skipIf(!binary)("preserves an attachment acknowledged by another native client during maintenance eligibility", async () => {
+it.skipIf(!binary)("preserves an attachment acknowledged by another native client between unsupported retirement polls", async () => {
   const f = await fixture();
   const owned = await f.createThread("A terminal Forge conversation is still accessible to native attachment clients.");
   if (f.version !== "0.166.0") {
@@ -200,22 +200,15 @@ it.skipIf(!binary)("preserves an attachment acknowledged by another native clien
   await f.native.client.request("thread/unsubscribe", { threadId: owned.id });
   await f.native.transport.finish(); await f.native.close();
   const external = await f.connect();
-  let entered!: () => void;
-  let release!: () => void;
-  const checking = new Promise<void>(resolve => { entered = resolve; });
-  const attached = new Promise<void>(resolve => { release = resolve; });
-  const pending = f.maintenance.retire("attachment-worker", await f.bind(owned.id), async () => {
-    entered(); await attached;
-  }, admit);
-  await checking;
-  const payload = { review: "User attachment created during maintenance eligibility." };
-  try {
-    await external.client.request("thread/attachment/add", {
-      threadId: owned.id, attachmentType: "review", identityKey: "late-user-attachment", payload,
-    });
-  } finally { release(); }
-  const result = await pending;
-  expect(result).toMatchObject({ state: "retained", reason: expect.stringContaining("atomically") });
+  const binding = await f.bind(owned.id);
+  const eligibility = vi.fn(async () => { throw new Error("Unsupported maintenance must not inspect eligibility"); });
+  const first = await f.maintenance.retire("attachment-worker", binding, eligibility, admit);
+  const payload = { review: "User attachment created between unsupported retirement polls." };
+  await external.client.request("thread/attachment/add", {
+    threadId: owned.id, attachmentType: "review", identityKey: "late-user-attachment", payload,
+  });
+  expect(await f.maintenance.retire("attachment-worker", binding, eligibility, admit)).toEqual(first);
+  expect(eligibility).not.toHaveBeenCalled();
   expect((await fs.stat(owned.path)).size).toBeGreaterThan(0);
   const attachments = await external.client.request("thread/attachment/list", { threadId: owned.id }) as { data: Array<{ payload: unknown }> };
   expect(attachments.data.map(item => item.payload)).toContainEqual(payload);

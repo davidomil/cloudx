@@ -80,6 +80,10 @@ interface Candidate {
   verify(): Promise<unknown>;
 }
 export interface ForgeArchiveRetirementResult { eligible: boolean; eligibleWorkerIds: string[]; reclaimedBytes: number; heldPaths: string[] }
+export interface ForgeArchiveRetirementLifecycle {
+  workers(): ForgeWorker[];
+  withWorkers<T>(workerIds: string[], operation: () => Promise<T>): Promise<T>;
+}
 
 /** Only authoritative closed-work lifecycle receipts permit payload removal. */
 export class ForgeArchiveRetirement {
@@ -89,7 +93,7 @@ export class ForgeArchiveRetirement {
     this.file = new JsonStateFile(dataDir, "forge-archive-retirement.json", "Forge archive retirement", 0o600);
   }
 
-  retire(worker: ForgeWorker, workers: ForgeWorker[], resources: DisposableResource[]): Promise<ForgeArchiveRetirementResult> {
+  retire(worker: ForgeWorker, lifecycle: ForgeArchiveRetirementLifecycle, resources: () => Promise<DisposableResource[]>): Promise<ForgeArchiveRetirementResult> {
     return this.serial(async () => {
       if (worker.status !== "completed" || worker.tabId || worker.worktreePath || worker.retainedWorkspace || worker.pendingPublication ||
           worker.rebaseRecovery || worker.recoveryContext || worker.error)
@@ -107,17 +111,17 @@ export class ForgeArchiveRetirement {
       owner.references = [...new Set([...(owner.references ?? []), ...archiveReferences(worker)])];
       delete owner.discovered;
       await this.save(journal);
-      await this.discover(owner, journal, resources);
-      await this.reclaim(journal, workers, resources);
+      await this.discover(owner, journal, await resources());
+      await this.reclaim(journal, lifecycle, resources);
       return this.result(journal, worker.id);
     });
   }
 
-  reconcile(workers: ForgeWorker[], resources: DisposableResource[]): Promise<ForgeArchiveRetirementResult> {
+  reconcile(lifecycle: ForgeArchiveRetirementLifecycle, resources: () => Promise<DisposableResource[]>): Promise<ForgeArchiveRetirementResult> {
     return this.serial(async () => {
       const journal = await this.read();
-      for (const owner of journal.owners.filter(owner => !owner.discovered)) await this.discover(owner, journal, resources);
-      await this.reclaim(journal, workers, resources);
+      for (const owner of journal.owners.filter(owner => !owner.discovered)) await this.discover(owner, journal, await resources());
+      await this.reclaim(journal, lifecycle, resources);
       return this.result(journal);
     });
   }
@@ -230,8 +234,7 @@ export class ForgeArchiveRetirement {
     await this.save(journal);
   }
 
-  private async reclaim(journal: Journal, workers: ForgeWorker[], resources: DisposableResource[]): Promise<void> {
-    const terminal = new Set(journal.owners.map(owner => owner.workerId));
+  private async reclaim(journal: Journal, lifecycle: ForgeArchiveRetirementLifecycle, resources: () => Promise<DisposableResource[]>): Promise<void> {
     for (const payload of journal.payloads.filter(payload => payload.state !== "retired" && !payload.retained)) {
       if (journal.owners.some(owner => owner.references?.some(reference => refersToArchive(reference, payload.path)))) {
         payload.retained = true;
@@ -239,34 +242,34 @@ export class ForgeArchiveRetirement {
         await this.save(journal);
         continue;
       }
-      const consumer = workers.find(worker => payload.consumers.includes(worker.id) &&
-        (worker.status !== "completed" || worker.tabId || worker.worktreePath || worker.retainedWorkspace || worker.pendingPublication || worker.error));
-      const reference = workers.find(worker => !payload.consumers.includes(worker.id) &&
-        (JSON.stringify(worker).includes(payload.path) || JSON.stringify(worker).includes(path.posix.basename(payload.path))));
-      const environment = resources.find(resource => resource.owner.workerId === payload.workerId && resource.evidence?.archivePath &&
-        path.posix.dirname(resource.evidence.archivePath) === payload.path && resource.state !== "deleted");
-      const hold = consumer ? "An active or recoverable worker still consumes this archive." : reference ? "A current worker references this archive." :
-        environment ? "The owned evidence environment still needs this archive." :
-        payload.consumers.some(consumer => !terminal.has(consumer)) ? "A shared consumer has no authoritative terminal lifecycle receipt." : undefined;
-      if (hold) { payload.hold = hold; await this.save(journal); continue; }
       try {
         const target = path.join(this.dataDir, payload.path);
-        await retireForgeArchive(target, async () => {
-          if (!payload.inventory || payload.inventorySha256 !== digest(JSON.stringify(payload.inventory))) throw new Error("Retirement inventory is missing or changed.");
-          payload.state = "retiring";
-          payload.hold = undefined;
-          await this.save(journal);
-          const before = await inventory(this.dataDir, target, true);
-          assertRemaining(payload.inventory, before);
-          await removeInventory(this.dataDir, target, payload.inventory, payload.identity);
-          const after = await inventory(this.dataDir, target, true);
-          if (after.length) throw new Error("Forge archive removal is incomplete.");
-          payload.reclaimedBytes = payload.allocatedBytes;
-          payload.state = "retired";
-          payload.retiredAt = new Date().toISOString();
-          delete payload.inventory;
-          delete payload.identity;
-          await this.save(journal);
+        const consumers = archiveConsumers(payload, await resources());
+        await lifecycle.withWorkers([...new Set([payload.workerId, ...consumers])], async () => {
+          const initialResources = await resources();
+          assertRetirementAllowed(payload, journal, lifecycle.workers(), initialResources, consumers);
+          await retireForgeArchive(target, async () => {
+            if (!payload.inventory || payload.inventorySha256 !== digest(JSON.stringify(payload.inventory))) throw new Error("Retirement inventory is missing or changed.");
+            const before = await inventory(this.dataDir, target, true);
+            assertRemaining(payload.inventory, before);
+            const currentResources = await resources();
+            assertRetirementAllowed(payload, journal, lifecycle.workers(), currentResources, consumers);
+            payload.state = "retiring";
+            payload.hold = undefined;
+            await this.save(journal);
+            await removeInventory(this.dataDir, target, payload.inventory, async () => {
+              const currentResources = await resources();
+              return () => assertRetirementAllowed(payload, journal, lifecycle.workers(), currentResources, consumers);
+            }, payload.identity);
+            const after = await inventory(this.dataDir, target, true);
+            if (after.length) throw new Error("Forge archive removal is incomplete.");
+            payload.reclaimedBytes = payload.allocatedBytes;
+            payload.state = "retired";
+            payload.retiredAt = new Date().toISOString();
+            delete payload.inventory;
+            delete payload.identity;
+            await this.save(journal);
+          });
         });
       } catch (error) { payload.hold = message(error); await this.save(journal); }
     }
@@ -294,6 +297,37 @@ export class ForgeArchiveRetirement {
     this.tail = job.then(() => {}, () => {});
     return job;
   }
+}
+
+function archiveResource(payload: Payload, resources: DisposableResource[]): DisposableResource | undefined {
+  return payload.path.startsWith("forge-evidence/")
+    ? resources.find(resource => resource.id === path.posix.basename(payload.path).replace(/\.json$/u, "")) : undefined;
+}
+function archiveConsumers(payload: Payload, resources: DisposableResource[]): string[] {
+  return [...new Set([...payload.consumers, ...archiveResource(payload, resources)?.consumers.map(consumer => consumer.workerId) ?? []])];
+}
+function assertRetirementAllowed(payload: Payload, journal: Journal, workers: ForgeWorker[], resources: DisposableResource[], reserved: string[]): void {
+  const resource = archiveResource(payload, resources);
+  const consumers = archiveConsumers(payload, resources);
+  if (consumers.some(consumer => !reserved.includes(consumer))) throw new Error("Archive consumers changed during retirement; its payload was preserved.");
+  if (workers.some(worker => consumers.includes(worker.id) &&
+      (worker.status !== "completed" || worker.tabId || worker.worktreePath || worker.retainedWorkspace || worker.pendingPublication ||
+        worker.rebaseRecovery || worker.recoveryContext || worker.error)))
+    throw new Error("An active or recoverable worker still consumes this archive.");
+  if (workers.some(worker => JSON.stringify(worker).includes(payload.path) || JSON.stringify(worker).includes(path.posix.basename(payload.path))))
+    throw new Error("A current worker references this archive.");
+  if (payload.path.startsWith("forge-evidence/")) {
+    const archive = resource?.evidence?.archivePath;
+    if (!resource || resource.owner.workerId !== payload.workerId || resource.owner.attemptId !== payload.attemptId ||
+        !archive || (archive.endsWith("/manifest.json") ? path.posix.dirname(archive) : archive) !== payload.path)
+      throw new Error("The owned evidence environment archive binding changed; its payload was preserved.");
+    if (resource.state !== "deleted" || resource.evidence?.state !== "verified")
+      throw new Error("The owned evidence environment still needs this archive.");
+    if (resource.consumers.some(consumer => !journal.owners.some(owner => owner.workerId === consumer.workerId && owner.attempts.includes(consumer.attemptId))))
+      throw new Error("A shared consumer attempt has no authoritative terminal lifecycle receipt.");
+  }
+  if (consumers.some(consumer => !journal.owners.some(owner => owner.workerId === consumer)))
+    throw new Error("A shared consumer has no authoritative terminal lifecycle receipt.");
 }
 
 async function inventory(dataDir: string, target: string, allowMissing = false): Promise<FileInventory[]> {
@@ -330,7 +364,7 @@ async function inventory(dataDir: string, target: string, allowMissing = false):
   return entries;
 }
 
-async function removeInventory(dataDir: string, target: string, expected: FileInventory[], identity?: DirectoryIdentity): Promise<void> {
+async function removeInventory(dataDir: string, target: string, expected: FileInventory[], prepareMutation: () => Promise<() => void>, identity?: DirectoryIdentity): Promise<void> {
   if (!await optionalStat(target)) return;
   if (!await requireSafeDirectory(dataDir, path.dirname(target), { create: false, label: "Forge archive removal parent" })) return;
   if (await fs.realpath(path.dirname(target)) !== path.dirname(target)) throw new Error("Forge archive parents must not contain symbolic links.");
@@ -346,7 +380,9 @@ async function removeInventory(dataDir: string, target: string, expected: FileIn
         assertFile(entry, await directory.stat({ bigint: true }));
         for (const name of (await fs.readdir(`/proc/self/fd/${directory.fd}`)).sort())
           await remove(`/proc/self/fd/${directory.fd}/${name}`, relative ? `${relative}/${name}` : name);
+        const assertDisposable = await prepareMutation();
         assertFile(entry, await fs.lstat(location, { bigint: true }));
+        assertDisposable();
         await fs.rmdir(location);
       } finally { await directory.close(); }
     } else {
@@ -354,7 +390,9 @@ async function removeInventory(dataDir: string, target: string, expected: FileIn
       try {
         assertFile(entry, await file.stat({ bigint: true }));
         if (await fileDigest(file) !== entry.sha256) throw new Error("Forge archive content changed; its replacement was preserved.");
+        const assertDisposable = await prepareMutation();
         assertFile(entry, await fs.lstat(location, { bigint: true }));
+        assertDisposable();
         await fs.unlink(location);
       } finally { await file.close(); }
     }

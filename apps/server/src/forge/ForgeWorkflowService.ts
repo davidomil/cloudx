@@ -45,6 +45,7 @@ import { directoryOwnershipAvailability } from "../directoryOwnershipReconciliat
 import { ForgeWorkQueue } from "./ForgeWorkQueue.js";
 import { ForgeMergeQueue } from "./ForgeMergeQueue.js";
 import { ForgeDisposableCleanupError } from "./ForgeDisposableResources.js";
+import type { ForgeArchiveRetirementLifecycle } from "./ForgeArchiveRetirement.js";
 import { reviewScopeInstructions } from "./ForgeReviewScope.js";
 import { rejectQuickActions, validateRequestText, validateReview } from "./providers/reviewValidation.js";
 import { forgeErrorFields, forgeLog, forgeWorkerContext, type ForgeLogger, type ForgeWorkerLogContext } from "./ForgeLog.js";
@@ -249,8 +250,8 @@ export interface ForgeWorkflowDependencies {
   };
   notify(title: string, body: string): void;
   cleanupDisposableResources?(worker: ForgeWorker): Promise<void>;
-  retireArchives?(worker: ForgeWorker, workers: ForgeWorker[]): Promise<void>;
-  reconcileArchives?(workers: ForgeWorker[]): Promise<void>;
+  retireArchives?(worker: ForgeWorker, lifecycle: ForgeArchiveRetirementLifecycle): Promise<void>;
+  reconcileArchives?(lifecycle: ForgeArchiveRetirementLifecycle): Promise<void>;
   validateEvidenceHandoff?(worker: ForgeWorker): Promise<void>;
 }
 
@@ -1590,8 +1591,21 @@ export class ForgeWorkflowService {
     const workers = [...this.workers].sort((a, b) => Number(b.status === "running") - Number(a.status === "running"));
     const recovering = new Set(this.workers.filter(worker => this.providerRecoveries.has(worker.id) || worker.providerRetryAt).map(worker => worker.id));
     const jobs = workers.map(worker => this.pollJob(worker.id, () => this.pollWorker(worker, completionChecks, recovering)));
-    if (completionChecks && this.deps.reconcileArchives) jobs.push(this.pollJob("archive-retirement", () => this.deps.reconcileArchives!(structuredClone(this.workers))));
+    if (completionChecks && this.deps.reconcileArchives) jobs.push(this.pollJob("archive-retirement", () => this.reconcileArchives()));
     return jobs;
+  }
+  private async reconcileArchives(): Promise<void> {
+    const lifecycle = this.archiveRetirementLifecycle();
+    const { queuedAt, startedAt } = this.operationTimes.get(this.queue.current()!)!;
+    const fields = { phase: "Retiring archived work", startedAt: new Date(startedAt).toISOString(), queueDelayMs: Math.max(0, startedAt - queuedAt) };
+    forgeLog(this.deps.logger, "info", "archive_reconciliation_started", fields);
+    try {
+      await this.queue.yieldFor(() => this.deps.reconcileArchives!(lifecycle));
+      forgeLog(this.deps.logger, "info", "archive_reconciliation_completed", { ...fields, elapsedMs: Math.max(0, Date.now() - startedAt) });
+    } catch (error) {
+      forgeLog(this.deps.logger, "error", "archive_reconciliation_failed", { ...forgeErrorFields(error), ...fields, elapsedMs: Math.max(0, Date.now() - startedAt) });
+      throw error;
+    }
   }
   private pollJob(key: string, operation: () => Promise<void>): Promise<void> {
     const pending = this.pollJobs.get(key);
@@ -4019,7 +4033,10 @@ export class ForgeWorkflowService {
           this.deps.notify("Forge files retained", `${worker.title}: recover working files from ${worker.retainedWorkspace.worktreePath}. ${worker.retainedWorkspace.reason ?? "The checkout and Git index were kept intact."}`);
         return;
       }
-      await this.deps.retireArchives?.(structuredClone(worker), structuredClone(this.workers));
+      if (this.deps.retireArchives) {
+        const lifecycle = this.archiveRetirementLifecycle();
+        await this.waitForWorkerIO(worker, "Retiring archived work", () => this.deps.retireArchives!(structuredClone(worker), lifecycle));
+      }
       const index = this.workers.indexOf(worker);
       const parent = this.autoReviewParent(worker);
       if (parent?.autoReview) parent.autoReview.reviewWorkerId = undefined;
@@ -4235,13 +4252,14 @@ export class ForgeWorkflowService {
     const reservation = this.reservationFor(worker);
     return !!reservation && reservation.owner !== this.queue.current();
   }
-  private assertAvailable(worker: ForgeWorker): void {
-    if (!this.isReserved(worker)) return;
-    const reservation = this.reservationFor(worker)!;
+  private assertAvailable(worker: ForgeWorker, inheritedOwner?: object): void {
+    const reservation = this.relatedWorkers(worker).map(member => this.reservations.get(member.id))
+      .find(reservation => reservation && reservation.owner !== this.queue.current() && reservation.owner !== inheritedOwner);
+    if (!reservation) return;
     throw new Error(`${reservation.phase} (${Math.floor((Date.now() - reservation.since) / 1000)}s). This worker's action is already in progress; refresh before trying again.`);
   }
-  private reserveWorker(worker: ForgeWorker): void {
-    this.assertAvailable(worker);
+  private reserveWorker(worker: ForgeWorker, inheritedOwner?: object): void {
+    this.assertAvailable(worker, inheritedOwner);
     const owner = this.queue.current();
     if (!owner) throw new Error("Worker mutation requires the workflow queue.");
     const times = this.operationTimes.get(owner)!;
@@ -4287,6 +4305,30 @@ export class ForgeWorkflowService {
         reservation.since = Date.now();
       }
     }
+  }
+  private archiveRetirementLifecycle(): ForgeArchiveRetirementLifecycle {
+    const inheritedOwner = this.queue.current();
+    return {
+      workers: () => structuredClone(this.workers),
+      withWorkers: (ids, operation) => this.exclusive(async () => {
+        if (this.disposed) throw new Error("Forge Workers is shutting down.");
+        const workers = this.workers.filter(worker => ids.includes(worker.id));
+        // Do not wait for a foreign lifecycle while holding the archive journal.
+        for (const worker of workers) this.assertAvailable(worker, inheritedOwner);
+        for (const worker of workers) this.reserveWorker(worker, inheritedOwner);
+        const members = [...new Set(workers.flatMap(worker => this.relatedWorkers(worker)))];
+        const previous = members.map(member => {
+          const reservation = this.reservations.get(member.id)!;
+          const { phase, since, waiting } = reservation;
+          Object.assign(reservation, { phase: "Retiring archived work", since: Date.now(), waiting: true });
+          return { reservation, phase, since, waiting };
+        });
+        try { return await this.queue.yieldFor(operation); }
+        finally {
+          for (const { reservation, phase, since, waiting } of previous) Object.assign(reservation, { phase, since, waiting });
+        }
+      }),
+    };
   }
   private workerSnapshots(): ForgeWorker[] {
     return this.workers.map(worker => {

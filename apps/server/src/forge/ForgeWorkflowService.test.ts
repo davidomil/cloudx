@@ -16,6 +16,7 @@ import { HumanRequestService } from "../requests/HumanRequestService.js";
 import { parseWorkers } from "./ForgeWorkflowValidation.js";
 import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 import { ForgeDisposableResources, ForgeEvidenceCompletenessError, type ContainerIdentity, type DisposableContainerHost } from "./ForgeDisposableResources.js";
+import { ForgeArchiveRetirement, type ForgeArchiveRetirementLifecycle } from "./ForgeArchiveRetirement.js";
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { ForgeBranchConflictError, ForgeHandoffError } from "./ForgeRuntime.js";
@@ -299,7 +300,7 @@ describe("Forge archive lifecycle integration", () => {
   it("records report ownership and retires archives only after issue closure and successful checkout cleanup", async () => {
     const f = fixture();
     const recordOwner = vi.fn(async (_attemptId: string, _workerId: string) => {});
-    const retireArchives = vi.fn(async (_worker: ForgeWorker, _workers: ForgeWorker[]) => {});
+    const retireArchives = vi.fn(async (_worker: ForgeWorker, _lifecycle: ForgeArchiveRetirementLifecycle) => {});
     f.deps.reports.recordOwner = recordOwner;
     f.deps.retireArchives = retireArchives;
     const worker = await f.service.startIssue(f.deps.settings().repository, 1, placement);
@@ -308,13 +309,13 @@ describe("Forge archive lifecycle integration", () => {
     expect(retireArchives).not.toHaveBeenCalled();
     f.issue.state = "closed";
     await f.service.reconcileResourceCleanup();
-    expect(retireArchives).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: worker.id, status: "completed", worktreePath: undefined, tabId: undefined }), expect.any(Array));
+    expect(retireArchives).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: worker.id, status: "completed", worktreePath: undefined, tabId: undefined }), expect.objectContaining({ workers: expect.any(Function), withWorkers: expect.any(Function) }));
     expect(f.stored()).toEqual([]);
   });
 
   it("keeps archive retirement behind workspace recovery holds", async () => {
     const f = fixture();
-    const retireArchives = vi.fn(async (_worker: ForgeWorker, _workers: ForgeWorker[]) => {});
+    const retireArchives = vi.fn(async (_worker: ForgeWorker, _lifecycle: ForgeArchiveRetirementLifecycle) => {});
     f.deps.retireArchives = retireArchives;
     const worker = await f.service.startIssue(f.deps.settings().repository, 1, placement);
     f.runtime.cleanup.mockResolvedValueOnce({ worktreePath: worker.worktreePath!,
@@ -336,15 +337,227 @@ describe("Forge archive lifecycle integration", () => {
 
   it("reconciles archive journals after restart even when there are no worker cards", async () => {
     const f = fixture();
-    const reconcileArchives = vi.fn(async (_workers: ForgeWorker[]) => {});
+    const reconcileArchives = vi.fn(async (lifecycle: ForgeArchiveRetirementLifecycle) => { expect(lifecycle.workers()).toEqual([]); });
     f.deps.reconcileArchives = reconcileArchives;
     await f.service.poll();
-    expect(reconcileArchives).toHaveBeenCalledExactlyOnceWith([]);
+    expect(reconcileArchives).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workers: expect.any(Function), withWorkers: expect.any(Function) }));
     await f.service.dispose();
     const restart = new ForgeWorkflowService(f.deps);
     await restart.poll();
     expect(reconcileArchives).toHaveBeenCalledTimes(2);
     await restart.dispose();
+  });
+
+  it.each(["completed", "failed"])("records %s no-card archive reconciliation and drains nested work before releasing its writer", async outcome => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = fixture();
+    const startedAt = Date.now();
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    const releaseWriter = vi.fn(async () => {});
+    f.deps.store.releaseWriter = releaseWriter;
+    f.deps.reconcileArchives = lifecycle => lifecycle.withWorkers([], async () => {
+      entered.resolve();
+      await finish.promise;
+      if (outcome === "failed") throw new Error("private archive failure");
+    });
+    const poll = f.service.poll().then(() => undefined, error => error);
+    await entered.promise;
+    let shutdown: Promise<void> | undefined;
+    try {
+      expect(f.logger.info).toHaveBeenCalledWith(expect.objectContaining({ event: "archive_reconciliation_started",
+        phase: "Retiring archived work", startedAt: new Date(startedAt).toISOString(), queueDelayMs: 0 }), expect.any(String));
+      vi.setSystemTime(startedAt + 2500);
+      shutdown = f.service.dispose();
+      await Promise.resolve();
+      expect(releaseWriter).not.toHaveBeenCalled();
+    } finally {
+      finish.resolve();
+      await Promise.all([poll, shutdown ?? f.service.dispose()]);
+      vi.useRealTimers();
+    }
+    const log = outcome === "completed" ? f.logger.info : f.logger.error;
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ event: `archive_reconciliation_${outcome}`,
+      phase: "Retiring archived work", startedAt: new Date(startedAt).toISOString(), queueDelayMs: 0, elapsedMs: 2500 }), expect.any(String));
+    expect(JSON.stringify(f.logger.error.mock.calls)).not.toContain("private archive failure");
+    expect(await poll).toEqual(outcome === "failed" ? new Error("private archive failure") : undefined);
+    expect(releaseWriter).toHaveBeenCalledOnce();
+    const finalLog = log.mock.calls.findIndex(([fields]) => fields.event === `archive_reconciliation_${outcome}`);
+    expect(log.mock.invocationCallOrder[finalLog]).toBeLessThan(releaseWriter.mock.invocationCallOrder[0]!);
+  });
+
+  it.each(["reconciliation", "finalization"].flatMap(retirement => ["continue", "resume"].map(action => ({ retirement, action }))))
+  ("allows unrelated $action, environments and review/merge completion during slow native archive $retirement", async ({ retirement, action }) => {
+    const f = fixture();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-archive-queue-"));
+    const archives = new ForgeArchiveRetirement(directory);
+    onTestFinished(() => fs.rm(directory, { recursive: true, force: true }));
+    f.runtime.launch.mockImplementation(async input => `tab-${input.id}`);
+    f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number! }));
+    f.provider.getChangeRequest.mockImplementation(async (number?: number) => ({ ...f.change, number: number ?? 7 }));
+    let merged = false;
+    f.provider.getChangeRequestStatus.mockImplementation(async (number?: number) => ({ ...f.change,
+      number: number ?? 7, merged: number === 7 && merged, state: number === 7 && merged ? "merged" : "open" }));
+    const repository = f.deps.settings().repository;
+    const merging = await f.service.startIssue(repository, 4, placement);
+    f.reports.read.mockImplementation(async id => id === merging.attemptId ? { kind: "issue", title: "Fix", body: "Validated" } : undefined);
+    await f.service.poll();
+    f.reports.read.mockReset();
+    const retiring = await f.service.startIssue(repository, 1, placement);
+    const paused = await f.service.startIssue(repository, 2, placement);
+    await f.service.pause(paused.id);
+    const environment = await f.service.startIssue(repository, 3, placement);
+    const reviewing = await f.service.startReview(repository, 8, false, placement);
+    f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number!,
+      state: number === 1 || number === 4 && merged ? "closed" : "open" }));
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    let scope!: ForgeArchiveRetirementLifecycle;
+    const slowRetirement = vi.fn(async (lifecycle: ForgeArchiveRetirementLifecycle) => {
+      scope = lifecycle;
+      await lifecycle.withWorkers([retiring.id], async () => { entered.resolve(); await finish.promise; });
+    });
+    f.deps.retireArchives = async (worker, lifecycle) => {
+      const result = await archives.retire(worker, lifecycle, async () => []);
+      if (result.eligible && worker.id === retiring.id && retirement === "finalization") await slowRetirement(lifecycle);
+    };
+    if (retirement === "reconciliation") {
+      await f.service.reconcileResourceCleanup();
+      expect(f.stored().find(worker => worker.id === retiring.id)).toBeUndefined();
+      f.deps.reconcileArchives = async lifecycle => {
+        const result = await archives.reconcile(lifecycle, async () => []);
+        if (result.eligibleWorkerIds.includes(retiring.id)) await slowRetirement(lifecycle);
+      };
+    }
+    const firstPoll = f.service.reconcileResourceCleanup();
+    await entered.promise;
+    let completionPoll: Promise<void> | undefined;
+    try {
+      const snapshot = (await f.service.dashboard()).workers.find(worker => worker.id === retiring.id);
+      if (retirement === "finalization") expect(snapshot?.activity).toMatchObject({
+        phase: "Retiring archived work", elapsedMs: expect.any(Number), queueDelayMs: expect.any(Number),
+      });
+      else {
+        expect(snapshot).toBeUndefined();
+        expect(f.logger.info).toHaveBeenCalledWith(expect.objectContaining({ event: "archive_reconciliation_started", phase: "Retiring archived work" }), expect.any(String));
+      }
+      const controls = new HookRegistry();
+      new ForgePlugin(() => ({ workflow: f.service, settings: {} as ForgeSettingsService })).hooks.forEach(hook => controls.register(hook));
+      await expect(controls.call(`forge.worker.${action}`, { id: paused.id, ...placement,
+        ...(action === "continue" ? { message: "Complete the requested correction." } : {}),
+      }, { caller: { kind: "ui" } })).resolves.toMatchObject({ worker: { id: paused.id, status: "running" } });
+      const manageEnvironment = vi.fn(async (worker: ForgeWorker) => ({ workerId: worker.id, attemptId: worker.attemptId }));
+      await expect(f.service.withRunningWorkerResources(environment.id, environment.attemptId!, manageEnvironment))
+        .resolves.toEqual({ workerId: environment.id, attemptId: environment.attemptId });
+      expect(manageEnvironment).toHaveBeenCalledOnce();
+      expect(scope.workers().find(worker => worker.id === paused.id)).toMatchObject({ status: "running" });
+      const freshWorkers = scope.workers();
+      freshWorkers.length = 0;
+      expect(scope.workers()).not.toEqual([]);
+      merged = true;
+      f.reports.read.mockImplementation(async id => id === reviewing.attemptId
+        ? { kind: "review", headSha: f.change.headSha, event: "approve", body: "Reviewed", comments: [] } : undefined);
+      completionPoll = f.service.reconcileResourceCleanup();
+      await vi.waitFor(() => {
+        expect(f.stored().find(worker => worker.id === reviewing.id)).toMatchObject({ status: "completed", draft: { body: expect.stringContaining("Reviewed") } });
+        expect(f.stored().find(worker => worker.id === merging.id)).toBeUndefined();
+      });
+      if (retirement === "finalization") {
+        await expect(f.service.resume(retiring.id, placement)).rejects.toThrow("Retiring archived work");
+        await expect(f.service.continueWorker(retiring.id, "Duplicate", placement)).rejects.toThrow("already in progress");
+      }
+      expect(slowRetirement).toHaveBeenCalledOnce();
+      expect(f.runtime.launch.mock.calls.filter(([input]) => input.id === retiring.id)).toHaveLength(1);
+      expect(f.runtime.launch.mock.calls.filter(([input]) => input.id === paused.id)).toHaveLength(2);
+      expect(f.runtime.finish.mock.calls.filter(([tabId]) => tabId === reviewing.tabId)).toHaveLength(1);
+    } finally {
+      finish.resolve();
+      await Promise.all([firstPoll, completionPoll]);
+      await f.service.dispose();
+    }
+  });
+
+  it("advances live controls and completion state during serialized archive filesystem I/O", async () => {
+    const f = fixture();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-archive-filesystem-"));
+    const archives = new ForgeArchiveRetirement(directory);
+    const journal = path.join(directory, "forge-archive-retirement.json");
+    await fs.writeFile(journal, JSON.stringify({ version: 1, owners: [], payloads: [] }));
+    f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number! }));
+    const repository = f.deps.settings().repository;
+    const paused = await f.service.startIssue(repository, 1, placement);
+    await f.service.pause(paused.id);
+    const completing = await f.service.startIssue(repository, 2, placement);
+    const reviewing = await f.service.startReview(repository, 8, false, placement);
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    const open = fs.open.bind(fs);
+    let held = false;
+    const filesystem = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      if (String(args[0]) === journal && !held) {
+        held = true;
+        entered.resolve();
+        await finish.promise;
+      }
+      return open(...args);
+    });
+    f.deps.retireArchives = async (worker, lifecycle) => { await archives.retire(worker, lifecycle, async () => []); };
+    f.deps.reconcileArchives = async lifecycle => { await archives.reconcile(lifecycle, async () => []); };
+    const firstPoll = f.service.poll();
+    await entered.promise;
+    let completionPoll: Promise<void> | undefined;
+    try {
+      await expect(f.service.resume(paused.id, placement)).resolves.toMatchObject({ status: "running" });
+      f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number!, state: number === 2 ? "closed" : "open" }));
+      f.reports.read.mockImplementation(async id => id === reviewing.attemptId
+        ? { kind: "review", headSha: f.change.headSha, event: "approve", body: "Reviewed", comments: [] } : undefined);
+      completionPoll = f.service.reconcileResourceCleanup();
+      await vi.waitFor(async () => {
+        const workers = (await f.service.dashboard()).workers;
+        expect(workers.find(worker => worker.id === completing.id)).toMatchObject({ status: "completed", worktreePath: undefined,
+          activity: { phase: "Retiring archived work" } });
+        expect(f.stored().find(worker => worker.id === reviewing.id)).toMatchObject({ status: "completed" });
+      });
+      expect(f.runtime.cleanup.mock.calls.filter(([worker]) => worker.id === completing.id)).toHaveLength(1);
+      expect(f.runtime.launch.mock.calls.filter(([worker]) => worker.id === paused.id)).toHaveLength(2);
+    } finally {
+      finish.resolve();
+      await Promise.all([firstPoll, completionPoll]);
+      filesystem.mockRestore();
+      await f.service.dispose();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+    expect(f.stored().find(worker => worker.id === completing.id)).toBeUndefined();
+  });
+
+  it("holds archive mutation owned by another lifecycle instead of waiting with the journal locked", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(f.deps.settings().repository, 1, placement);
+    await f.service.pause(worker.id);
+    const scopeReady = deferred<ForgeArchiveRetirementLifecycle>();
+    const releaseReconciliation = deferred<void>();
+    f.deps.reconcileArchives = async lifecycle => { scopeReady.resolve(lifecycle); await releaseReconciliation.promise; };
+    const poll = f.service.poll();
+    const lifecycle = await scopeReady.promise;
+    const actionEntered = deferred<void>();
+    const finishAction = deferred<void>();
+    f.runtime.recover.mockImplementation(async () => {
+      actionEntered.resolve();
+      await finishAction.promise;
+      return { workspace: undefined, tabIds: [] };
+    });
+    const action = f.service.continueWorker(worker.id, "Finish the current correction.", placement);
+    await actionEntered.promise;
+    const remove = vi.fn(async () => {});
+    try {
+      await expect(lifecycle.withWorkers([worker.id], remove)).rejects.toThrow("already in progress");
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      finishAction.resolve();
+      releaseReconciliation.resolve();
+      await Promise.all([poll, action]);
+      await f.service.dispose();
+    }
   });
 });
 
