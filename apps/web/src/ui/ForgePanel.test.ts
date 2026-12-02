@@ -1404,6 +1404,42 @@ describe("ForgePanel", () => {
     expect(testFixture.calls.some(call => call.hook === "forge.worker.autoReview")).toBe(false);
   });
 
+  it.each(["waiting", "observed"] as const)("reconciles a stopped saved-answer worker through the supported action and leaves %s recovery paused", async phase => {
+    const recovery: ForgeCiAdmissionRecovery = {
+      id: "ci-recovery", requestedAt: worker.startedAt, quiescentAt: worker.startedAt,
+      lease: { repository, changeNumber: change.number, headSha: change.headSha, targetHeadSha: change.targetHeadSha, headBranch: change.headBranch, baseBranch: change.baseBranch },
+      bindingsDigest: "d".repeat(64), reviewsDigest: "e".repeat(64), baselineRunIds: [], phase: "waiting",
+      close: { outcome: "confirmed" }, reopen: { outcome: "confirmed" }, runs: [],
+    };
+    const stopped: ForgeWorker = { ...worker, status: "stopped", changeNumber: change.number, headSha: change.headSha, branch: change.headBranch, ciAdmissionRecovery: recovery,
+      pendingContinuation: { message: "Saved answer", humanRequests: [{ requestId: "question", submissionId: "answer", scopeKey: "scope" }] },
+      humanContinuation: { requestId: "question", submissionId: "answer", originAttemptId: "original-attempt", answers: [{ requestId: "question", submissionId: "answer" }], state: "preparing" },
+    };
+    let testFixture: ReturnType<typeof fixture>;
+    testFixture = fixture({ workers: [stopped] }, hook => {
+      if (hook === "forge.dashboard") return structuredClone(testFixture.dashboard);
+      if (hook === "forge.worker.recoverCiAdmission") {
+        testFixture.dashboard.workers = [{ ...stopped, status: "paused", ciAdmissionRecovery: { ...recovery, phase } }];
+        return { worker: testFixture.dashboard.workers[0] };
+      }
+    });
+    const panel = await renderPanel(testFixture);
+    const card = panel.querySelector('[aria-label="issue worker #7"]')!;
+    expect([...card.querySelectorAll("button")].some(button => button.textContent?.trim() === "Pause")).toBe(false);
+    expect(button(card, "Reconcile CI admission").disabled).toBe(false);
+    expect(card.textContent).toContain("Reconciliation leaves the loop paused.");
+    expect(card.textContent).toContain("Saved answers require an explicit Retry continuation after recovery settles.");
+    await click(card, "Reconcile CI admission");
+    expect(testFixture.calls.filter(call => call.hook.startsWith("forge.worker.") && call.hook !== "forge.worker.ownershipAvailability")).toEqual([
+      { hook: "forge.worker.recoverCiAdmission", input: { id: stopped.id, action: "reconcile", headSha: recovery.lease.headSha, targetHeadSha: recovery.lease.targetHeadSha }, tabId: tab.id },
+    ]);
+    const reconciled = panel.querySelector('[aria-label="issue worker #7"]')!;
+    expect(reconciled.querySelector(".forge-status")?.textContent).toBe("paused");
+    expect(testFixture.dashboard.workers[0].pendingContinuation).toEqual(stopped.pendingContinuation);
+    expect(testFixture.dashboard.workers[0].humanContinuation).toEqual(stopped.humanContinuation);
+    expect([...reconciled.querySelectorAll("button")].some(button => button.textContent === "Reconcile CI admission")).toBe(phase === "waiting");
+  });
+
   it("keeps an in-flight auto review setting targeted to its original worker and prevents duplicate saves", async () => {
     const saved = deferred<unknown>();
     const another = { ...issue, number: 8, title: "Fix uploads" };

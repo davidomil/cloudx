@@ -46,11 +46,11 @@ function CiAdmissionDetails({ worker, disabled, onRecover }: ForgeCiAdmissionPan
       <p>Close: {recovery.close.outcome} · Reopen: {recovery.reopen?.outcome ?? "not requested"}</p>
       <p className="forge-muted">{recovery.lease.repository.projectPath} · PR #{recovery.lease.changeNumber}</p>
       <p className="forge-muted">Source {recovery.lease.headBranch} <code>{recovery.lease.headSha}</code> · Target {recovery.lease.baseBranch} <code>{recovery.lease.targetHeadSha}</code></p>
-      <p>{isSettledCiAdmissionRecovery(recovery) ? "Reviews and saved continuations were verified during recovery. This receipt is retained as historical evidence." : "Forge verifies that reviews and saved continuations stay unchanged. Keep the loop paused."}</p>
+      <p>{isSettledCiAdmissionRecovery(recovery) ? "Reviews and saved continuations were verified during recovery. This receipt is retained as historical evidence." : "Forge verifies that reviews and saved continuations stay unchanged. Reconciliation leaves the loop paused. Saved answers require an explicit Retry continuation after recovery settles."}</p>
       {recovery.supersededBy ? <p className="forge-muted">Current source <code>{recovery.supersededBy.headSha}</code> · Current target <code>{recovery.supersededBy.targetHeadSha}</code></p> : null}
       {recovery.reason ? <p className="forge-notice">{recovery.reason}</p> : null}
       <AdmissionRuns runs={recovery.runs} />
-      {isSettledCiAdmissionRecovery(recovery) ? <p>{recovery.phase === "superseded" ? "The original operation is retained. Inspect and sync or re-review the current request." : "PR-associated CI was observed. Normal workflow actions are available."}</p> : issue && worker.status === "paused" ? <>
+      {isSettledCiAdmissionRecovery(recovery) ? <p>{recovery.phase === "superseded" ? "The original operation is retained. Inspect and sync or re-review the current request." : "PR-associated CI was observed. Normal workflow actions are available."}</p> : issue && ["paused", "stopped"].includes(worker.status) ? <>
         {worker.pendingPublication || worker.mergeAttempted ? <p>Finish pending publication or merge work before reconciling CI admission.</p> : null}
         <ControlButton size="compact" disabled={disabled || Boolean(worker.pendingPublication || worker.mergeAttempted)} onClick={() => onRecover("reconcile", recovery.lease.headSha, recovery.lease.targetHeadSha)}>Reconcile CI admission</ControlButton>
       </> : <p>Pause the issue worker before reconciling CI admission.</p>}

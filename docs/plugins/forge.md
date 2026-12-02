@@ -137,6 +137,10 @@ workflow actions can then change saved work without invalidating that receipt.
 The receipt retains its original refs after checkout cleanup and across restarts.
 Unresolved recovery preserves prepared human-answer checkpoints during Pause and
 Stop. Answer delivery stays on hold until CI recovery is reconciled.
+After Stop, select **Reconcile CI admission** on the recorded recovery. Successful
+reconciliation leaves the worker paused without delivering a saved answer. When
+recovery settles, use **Retry continuation** on the original request to deliver
+its accepted answer.
 
 The loop stays paused after recovery. Inspect the new checks, then select
 **Resume**. Admission does not establish passing CI or bypass the separate

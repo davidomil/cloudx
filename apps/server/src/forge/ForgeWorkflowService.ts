@@ -976,8 +976,9 @@ export class ForgeWorkflowService {
           throw new Error("The selected CI recovery receipt changed. Refresh before inspecting it.");
         return structuredClone(worker);
       }
+      const reconcilingStopped = input.action === "reconcile" && worker.status === "stopped" && Boolean(recovery);
       if (worker.kind !== "issue" || worker.repository.provider !== "github" || !worker.changeNumber || !worker.headSha ||
-          worker.pendingPublication || worker.mergeAttempted || worker.mergeRejectionPending || worker.status !== "paused")
+          worker.pendingPublication || worker.mergeAttempted || worker.mergeRejectionPending || worker.status !== "paused" && !reconcilingStopped)
         throw new Error("Pause the published GitHub issue loop before recovering PR CI admission.");
       if (input.headSha !== worker.headSha || worker.ciAdmissionRecovery &&
           (input.headSha !== worker.ciAdmissionRecovery.lease.headSha || input.targetHeadSha !== worker.ciAdmissionRecovery.lease.targetHeadSha))
@@ -998,12 +999,13 @@ export class ForgeWorkflowService {
           throw new Error("The provider does not support controlled PR CI admission recovery.");
         const operation = new ForgeCiAdmissionOperation(worker, provider, () => ciAdmissionBindings(this.relatedWorkers(worker)), async () => this.queue.runWhileYielded(async () => {
           worker.error = worker.ciAdmissionRecovery?.reason;
+          if (reconcilingStopped) worker.status = "paused";
           await this.persist();
         }), controller.signal);
-        if (input.action === "reconcile" && await this.waitForWorkerIO(worker, "Checking the retained recovery identity", () => operation.reconcileSuperseded()))
-          return structuredClone(worker);
-        await this.waitForWorkerIO(worker, "Holding the paused CI source lease", () => runtime.withCiAdmissionLease!(workerWorkspace(worker), worker.headSha!,
-          () => input.action === "recover" ? operation.start(input.headSha, input.targetHeadSha) : operation.reconcile()));
+        const superseded = input.action === "reconcile" && await this.waitForWorkerIO(worker, "Checking the retained recovery identity", () => operation.reconcileSuperseded());
+        if (!superseded)
+          await this.waitForWorkerIO(worker, "Holding the paused CI source lease", () => runtime.withCiAdmissionLease!(workerWorkspace(worker), worker.headSha!,
+            () => input.action === "recover" ? operation.start(input.headSha, input.targetHeadSha) : operation.reconcile()));
       } catch (error) {
         if (!worker.ciAdmissionRecovery) throw error;
         if (["observed", "waiting"].includes(worker.ciAdmissionRecovery.phase)) worker.ciAdmissionRecovery.phase = "blocked";

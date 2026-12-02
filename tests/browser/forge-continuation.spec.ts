@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import type {
+  ForgeCiAdmissionRun,
   ForgeWorker,
   ForgeWorkerHistory,
   HumanRequest,
@@ -3109,3 +3110,237 @@ for (const phase of ["waiting", "observed"] as const) {
     });
   });
 }
+
+test("stopped CI recovery reconciles before one explicit saved-answer delivery", async ({
+  page,
+}, testInfo) => {
+  const source = "a".repeat(40),
+    target = "b".repeat(40);
+  const repository = {
+    provider: "github" as const,
+    apiUrl: "https://api.github.com",
+    projectPath: "cloudx/example",
+  };
+  const saved = {
+    requestId: "integration-answer",
+    submissionId: "accepted-integration",
+    scopeKey: "integration-scope",
+  };
+  let request: HumanRequest = {
+    id: saved.requestId,
+    revision: 3,
+    owner: { kind: "forge", id: "issue-worker", label: "Repair deployment" },
+    kind: "approval",
+    title: "Approve the integration",
+    question: "Proceed with this integration?",
+    reason: "The worker needs the integration decision.",
+    questions: [],
+    scope: {
+      key: saved.scopeKey,
+      issueNumbers: [7],
+      headSha: source,
+      attemptId: "original-attempt",
+      action: "Continue the published integration at this source commit.",
+    },
+    status: "answered",
+    answer: {
+      revision: 1,
+      scopeKey: saved.scopeKey,
+      submissionId: saved.submissionId,
+      answers: {},
+      decision: "approve",
+      answeredAt: "2026-12-02T00:00:00Z",
+      provenance: "cloudx",
+    },
+    delivery: {
+      state: "unavailable",
+      reason: "Reconcile CI admission before delivering the saved answer.",
+    },
+    createdAt: "2026-12-02T00:00:00Z",
+    updatedAt: "2026-12-02T00:00:00Z",
+    transitions: [],
+  };
+  await page.route("**/api/requests", (route) =>
+    route.fulfill({ json: { requests: [request] } }),
+  );
+  const recovery: NonNullable<ForgeWorker["ciAdmissionRecovery"]> = {
+    id: "11111111-1111-4111-8111-111111111111",
+    requestedAt: "2026-12-02T00:00:00Z",
+    quiescentAt: "2026-12-02T00:00:00Z",
+    lease: {
+      repository,
+      changeNumber: 12,
+      headSha: source,
+      targetHeadSha: target,
+      headBranch: "cloudx/forge/issue-worker",
+      baseBranch: "main",
+    },
+    bindingsDigest: "c".repeat(64),
+    reviewsDigest: "d".repeat(64),
+    baselineRunIds: [],
+    phase: "waiting",
+    close: { outcome: "confirmed", completedAt: "2026-12-02T00:00:00Z" },
+    reopen: { outcome: "confirmed", completedAt: "2026-12-02T00:00:00Z" },
+    runs: [],
+  };
+  const f = await workers(page, {
+    issueWorker: {
+      status: "paused",
+      changeNumber: 12,
+      headSha: source,
+      branch: recovery.lease.headBranch,
+      ciAdmissionRecovery: recovery,
+      pendingContinuation: {
+        id: "22222222-2222-4222-8222-222222222222",
+        message: "Deliver only the saved integration answer.",
+        humanRequests: [saved],
+      },
+      humanContinuation: {
+        requestId: saved.requestId,
+        submissionId: saved.submissionId,
+        originAttemptId: "original-attempt",
+        state: "preparing",
+        answers: [
+          { requestId: saved.requestId, submissionId: saved.submissionId },
+        ],
+      },
+      ciRepair: { phase: "blocked", attempts: 1, attemptedHeads: [source] },
+    },
+  });
+  const original = structuredClone(f.entries[0]);
+  const answer = structuredClone(request.answer);
+  const actions: string[] = [];
+  const deliveries: unknown[] = [];
+  await page.route("**/fixture-hooks/forge.worker.stop", async (route) => {
+    actions.push("stop");
+    expect(route.request().postDataJSON().input).toEqual({
+      id: "issue-worker",
+    });
+    f.entries[0].status = "stopped";
+    await route.fulfill({ json: { worker: f.entries[0] } });
+  });
+  await page.route(
+    "**/fixture-hooks/forge.worker.recoverCiAdmission",
+    async (route) => {
+      actions.push("reconcile");
+      const body = route.request().postDataJSON();
+      f.admissions.push(body);
+      expect(body.input).toEqual({
+        id: "issue-worker",
+        action: "reconcile",
+        headSha: source,
+        targetHeadSha: target,
+      });
+      expect(f.entries[0].status).toBe("stopped");
+      f.entries[0].status = "paused";
+      f.entries[0].ciAdmissionRecovery = {
+        ...recovery,
+        phase: "observed",
+        runs: f.entries[0].ciAdmission!.runs,
+      };
+      await route.fulfill({ json: { worker: f.entries[0] } });
+    },
+  );
+  await page.route(
+    `**/api/requests/${saved.requestId}/continue`,
+    async (route) => {
+      const body = route.request().postDataJSON();
+      deliveries.push(body);
+      expect(body).toEqual({
+        revision: request.revision,
+        scopeKey: saved.scopeKey,
+      });
+      expect(f.entries[0]).toMatchObject({
+        status: "paused",
+        ciAdmissionRecovery: { phase: "observed" },
+      });
+      request = {
+        ...request,
+        delivery: { state: "delivered", continuationId: "successor-attempt" },
+      };
+      f.entries[0].status = "running";
+      await route.fulfill({ json: { request } });
+    },
+  );
+  const worker = page.getByRole("article", { name: "issue worker #7" });
+  const receipt = worker.getByRole("region", { name: "PR CI admission" });
+  await worker.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(page.getByRole("tab", { name: /Issue #7/ })).toContainText(
+    "stopped",
+  );
+  const reconcile = receipt.getByRole("button", {
+    name: "Reconcile CI admission",
+    exact: true,
+  });
+  await expect(reconcile).toBeEnabled();
+  await expect(receipt).toContainText("leaves the loop paused");
+  expect(f.entries[0].pendingContinuation).toEqual(
+    original.pendingContinuation,
+  );
+  expect(f.entries[0].humanContinuation).toEqual(original.humanContinuation);
+  expect(deliveries).toHaveLength(0);
+  await page.screenshot({
+    path: testInfo.outputPath("stopped-ci-recovery.png"),
+    fullPage: true,
+  });
+  const admittedRun: ForgeCiAdmissionRun = {
+    runId: "200",
+    runAttempt: 1,
+    event: "pull_request",
+    headSha: source,
+    targetHeadSha: target,
+    pullRequestNumber: 12,
+    status: "queued",
+    url: "https://github.com/cloudx/example/actions/runs/200",
+    checkSuiteId: "201",
+    createdAt: "2026-12-02T00:00:01Z",
+    eligible: true,
+  };
+  f.entries[0].ciAdmission = {
+    state: "eligible",
+    sourceHeadSha: source,
+    targetHeadSha: target,
+    reason: "PR CI is queued.",
+    action: "Wait for current CI.",
+    gates: [{ context: "CI", state: "eligible" }],
+    runs: [admittedRun],
+  };
+  await reconcile.click();
+  await expect(receipt).toContainText("Recorded recovery · observed");
+  await expect(reconcile).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /Issue #7/ })).toContainText(
+    "paused",
+  );
+  expect(deliveries).toHaveLength(0);
+  expect(f.entries[0].pendingContinuation).toEqual(
+    original.pendingContinuation,
+  );
+  expect(f.entries[0].humanContinuation).toEqual(original.humanContinuation);
+  expect(f.entries[0].ciRepair).toEqual(original.ciRepair);
+  await page
+    .getByRole("button", { name: "View requests", exact: true })
+    .click();
+  const requests = page.getByRole("region", {
+    name: "Human requests",
+    exact: true,
+  });
+  await expect(requests).toContainText("Recorded answer");
+  await expect(requests).toContainText("Approve");
+  await requests
+    .getByRole("button", { name: "Retry continuation", exact: true })
+    .click();
+  await expect(requests).toContainText("Answer delivered");
+  await expect(
+    requests.getByRole("button", { name: "Retry continuation", exact: true }),
+  ).toHaveCount(0);
+  expect(request.answer).toEqual(answer);
+  expect(deliveries).toHaveLength(1);
+  expect(actions).toEqual(["stop", "reconcile"]);
+  expect(f.resumes).toEqual([]);
+  expect(f.continuations).toEqual([]);
+  expect(f.cancellations).toEqual([]);
+  await page.screenshot({
+    path: testInfo.outputPath("ci-recovery-answer-delivered.png"),
+    fullPage: true,
+  });
+});

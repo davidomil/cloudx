@@ -12010,12 +12010,66 @@ describe("Owned PR CI admission recovery", () => {
     const controlled = await f.service[control](f.worker.id);
     expect(controlled.modelCapacityRecovery).toEqual(modelCapacityRecovery);
     expect(controlled.ciAdmissionRecovery).toEqual(waiting.ciAdmissionRecovery);
-    if (control === "stop") await f.service.pause(f.worker.id);
     f.addRun();
     const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.status).toBe("paused");
     expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
     expect(observed.modelCapacityRecovery).toEqual(modelCapacityRecovery);
     expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it.each(["recover", "reconcile"] as const)("does not %s a stopped worker without a saved CI recovery", async action => {
+    const f = await recoveryFixture({ status: "stopped" });
+    await expect(f.service.recoverCiAdmission(f.worker.id, { ...f.input, action })).rejects.toThrow("Pause the published");
+    expect((await f.service.dashboard()).workers[0].status).toBe("stopped");
+    expect(f.lease).not.toHaveBeenCalled();
+    expect(f.setState).not.toHaveBeenCalled();
+  });
+
+  it("reconciles a stopped recovery without eligible CI and leaves its saved work paused", async () => {
+    const f = await recoveryFixture();
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await f.service.stop(f.worker.id);
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.status).toBe("paused");
+    expect(result.ciAdmissionRecovery?.phase).toBe("waiting");
+    expect(result.pendingContinuation).toEqual(waiting.pendingContinuation);
+    expect(result.ciRepair).toEqual(waiting.ciRepair);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("Reconcile");
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it("retains a stopped recovery when its source lease fails, then reconciles it after the lease is restored", async () => {
+    const f = await recoveryFixture();
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await f.service.stop(f.worker.id);
+    f.lease.mockRejectedValueOnce(new Error("Source lease changed during reconciliation"));
+    const failed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(failed).toMatchObject({ status: "stopped", ciAdmissionRecovery: { phase: "blocked", reason: "Source lease changed during reconciliation" } });
+    expect(failed.pendingContinuation).toEqual(waiting.pendingContinuation);
+    f.addRun();
+    const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed).toMatchObject({ status: "paused", ciAdmissionRecovery: { phase: "observed" } });
+    expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it("supersedes a stopped recovery after target movement and retains its history in the paused loop", async () => {
+    const f = await recoveryFixture();
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await f.service.stop(f.worker.id);
+    f.change.targetHeadSha = "e".repeat(40);
+    f.lease.mockClear();
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result).toMatchObject({ status: "paused", ciAdmissionRecovery: { phase: "superseded", lease: waiting.ciAdmissionRecovery!.lease,
+      supersededBy: { headSha: f.change.headSha, targetHeadSha: f.change.targetHeadSha } } });
+    expect(result.pendingContinuation).toEqual(waiting.pendingContinuation);
+    expect(result.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.lease).not.toHaveBeenCalled();
     expect(f.setState).toHaveBeenCalledTimes(2);
     expect(f.runtime.launch).not.toHaveBeenCalled();
   });
@@ -12084,14 +12138,23 @@ describe("Owned PR CI admission recovery", () => {
     vi.mocked(f.deps.runtime.humanRequestHead!).mockResolvedValueOnce("f".repeat(40));
     expect(await service.validateHumanRequest(held)).toBe(false);
     expect(await service.validateHumanRequest({ ...held, scope: { ...held.scope, issueNumbers: [99] } })).toBe(false);
-    await restart();
-    if (control === "stop") await service.pause(f.worker.id);
     f.addRun();
+    const savedReceiptStatuses: ForgeWorker["status"][] = [];
+    const write = store.write.bind(store);
+    vi.spyOn(store, "write").mockImplementation(async workers => {
+      const current = workers.find(worker => worker.id === f.worker.id)!;
+      if (current.ciAdmissionRecovery?.phase === "observed") savedReceiptStatuses.push(current.status);
+      await write(workers);
+    });
     const observed = await service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.status).toBe("paused");
     expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(savedReceiptStatuses.length).toBeGreaterThan(0);
+    expect(savedReceiptStatuses.every(status => status === "paused")).toBe(true);
     expect(observed.pendingContinuation).toEqual(waiting.pendingContinuation);
     expect(observed.humanContinuation).toEqual(waiting.humanContinuation);
     expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
     await expect(service.resume(f.worker.id, placement)).rejects.toThrow("Use Retry continuation");
     const saved = requests.list()[0];
     const delivered = await requests.retryDelivery(saved.id, { revision: saved.revision, scopeKey: saved.scope.key });

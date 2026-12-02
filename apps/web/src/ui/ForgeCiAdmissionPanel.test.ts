@@ -113,6 +113,7 @@ describe("PR CI admission", () => {
     { label: "review worker", current: { ...worker, kind: "review" as const } },
     { label: "GitLab worker", current: { ...worker, repository: { ...repository, provider: "gitlab" as const } } },
     { label: "running loop", current: { ...worker, status: "running" as const } },
+    { label: "stopped loop", current: { ...worker, status: "stopped" as const } },
     { label: "missing PR", current: { ...worker, changeNumber: undefined } },
     { label: "missing source", current: { ...worker, headSha: undefined } },
     { label: "moved source", current: { ...worker, headSha: other } },
@@ -167,12 +168,27 @@ describe("PR CI admission", () => {
     expect(onRecover).toHaveBeenCalledExactlyOnceWith("reconcile", source, target);
   });
 
-  it("retains an observed CI event as historical evidence after normal work changes without reconciliation", async () => {
+  it.each([true, false])("reconciles a stopped waiting recovery at its original lease without delivering saved answers (live admission=%s)", async liveAdmission => {
+    await render({ ...worker, status: "stopped", headSha: other,
+      ciAdmission: liveAdmission ? { ...admission, state: "unknown", sourceHeadSha: other } : undefined,
+      ciAdmissionRecovery: { ...recovery, phase: "waiting", close: { outcome: "confirmed" }, reopen: { outcome: "confirmed" }, runs: [] },
+      pendingContinuation: { message: "Saved answer", humanRequests: [{ requestId: "question", submissionId: "answer", scopeKey: "scope" }] },
+    });
+    expect(button("Reconcile CI admission")?.disabled).toBe(false);
+    expect(container.textContent).toContain("Reconciliation leaves the loop paused.");
+    expect(container.textContent).toContain("Saved answers require an explicit Retry continuation after recovery settles.");
+    expect(button()).toBeUndefined();
+    expect(container.querySelector("input")).toBeNull();
+    await act(async () => button("Reconcile CI admission")!.click());
+    expect(onRecover).toHaveBeenCalledExactlyOnceWith("reconcile", source, target);
+  });
+
+  it.each(["paused", "stopped"] as const)("retains an observed CI event as historical evidence for a %s worker after normal work changes without reconciliation", async status => {
     const observed: ForgeCiAdmissionRecovery = { ...recovery, phase: "observed", close: { outcome: "confirmed" }, reopen: { outcome: "confirmed" }, reason: undefined,
       runs: [{ ...admission.runs[0], event: "pull_request", eligible: true, targetHeadSha: target, pullRequestNumber: 350 }],
     };
-    await render({ ...worker, ciAdmissionRecovery: observed, pendingContinuation: { message: "Saved follow-up" } });
-    await render({ ...worker, ciAdmissionRecovery: observed, pendingContinuation: undefined });
+    await render({ ...worker, status, ciAdmissionRecovery: observed, pendingContinuation: { message: "Saved follow-up" } });
+    await render({ ...worker, status, ciAdmissionRecovery: observed, pendingContinuation: undefined });
     expect(container.textContent).toContain("Recorded recovery · observed");
     expect(container.textContent).toContain("historical evidence");
     expect(container.textContent).toContain("Normal workflow actions are available.");
@@ -197,8 +213,8 @@ describe("PR CI admission", () => {
     expect(button("Reconcile CI admission")).toBeDefined();
   });
 
-  it("disables recorded reconciliation when busy and requires a paused issue loop", async () => {
-    await render({ ...worker, ciAdmissionRecovery: recovery }, true);
+  it.each(["paused", "stopped"] as const)("disables recorded reconciliation when busy in a %s issue loop", async status => {
+    await render({ ...worker, status, ciAdmissionRecovery: recovery }, true);
     expect(button("Reconcile CI admission")?.disabled).toBe(true);
     await render({ ...worker, ciAdmissionRecovery: recovery, status: "awaiting_review" });
     expect(button("Reconcile CI admission")).toBeUndefined();
@@ -208,8 +224,10 @@ describe("PR CI admission", () => {
   });
 
   it.each([
-    { mergeAttempted: true as const },
-    { pendingPublication: { repliedDiscussionIds: [], report: { kind: "issue" as const, title: "Change", body: "Summary", resolvedDiscussionIds: [], discussionReplies: [] } } },
+    { status: "paused" as const, mergeAttempted: true as const },
+    { status: "stopped" as const, mergeAttempted: true as const },
+    { status: "paused" as const, pendingPublication: { repliedDiscussionIds: [], report: { kind: "issue" as const, title: "Change", body: "Summary", resolvedDiscussionIds: [], discussionReplies: [] } } },
+    { status: "stopped" as const, pendingPublication: { repliedDiscussionIds: [], report: { kind: "issue" as const, title: "Change", body: "Summary", resolvedDiscussionIds: [], discussionReplies: [] } } },
   ])("blocks reconciliation while publication or merge work is pending: %j", async pending => {
     await render({ ...worker, ciAdmissionRecovery: recovery, ...pending });
     expect(button("Reconcile CI admission")?.disabled).toBe(true);
@@ -217,8 +235,8 @@ describe("PR CI admission", () => {
     await act(async () => button("Reconcile CI admission")!.click());
     expect(onRecover).not.toHaveBeenCalled();
   });
-  it("shows the superseding source and target while retaining the original operation without offering another mutation", async () => {
-    await render({ ...worker, ciAdmissionRecovery: { ...recovery, phase: "superseded", supersededBy: { headSha: source, targetHeadSha: other, observedAt: recovery.requestedAt } } });
+  it.each(["paused", "stopped"] as const)("shows the superseding source and target for a %s worker while retaining the original operation without offering another mutation", async status => {
+    await render({ ...worker, status, ciAdmissionRecovery: { ...recovery, phase: "superseded", supersededBy: { headSha: source, targetHeadSha: other, observedAt: recovery.requestedAt } } });
     expect(container.textContent).toContain("Recorded recovery · superseded");
     expect(container.textContent).toContain("Current source");
     expect(container.textContent).toContain("Current target");
