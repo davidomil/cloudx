@@ -307,7 +307,8 @@ class CiAssertionComparison {
   add(line: string, raw: string, clean: string): boolean {
     const content = ciLogContent(raw).trimEnd();
     const scalarRow = /^ {2}(?!\s*[{\[])\s*\S/.test(content);
-    if (this.unifiedDiff && this.valueKind === "scalar" && scalarRow) return true;
+    const changedRow = /^\s*[-+](?:\s|$)/.test(content);
+    if (this.unifiedDiff && this.valueKind === "scalar" && (scalarRow || changedRow)) return true;
     if (!this.quote && renderedCiAssertion.test(line)) {
       this.finish();
       this.assertion = true;
@@ -337,7 +338,6 @@ class CiAssertionComparison {
       }
     }
     const root = /^(?:(?:Map|Set|Error)\s+)?[{\[]$/.test(data);
-    const changedRow = /^\s*[-+](?:\s|$)/.test(content);
     if (this.rootClosed && !heading && !changedRow) {
       this.finish();
       return false;

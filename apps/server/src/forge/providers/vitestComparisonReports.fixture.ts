@@ -6,7 +6,8 @@ import path from "node:path";
 import { fixtureSetupTimeout } from "./vitestAssertion.fixture.js";
 
 export const vitestComparisonKinds = ["scalar", "scalarQuote", "scalarBraces", "scalarExpectedBrace", "scalarRoot", "scalarCommon",
-  "scalarRUN", "scalarLeadingRUN", "scalarTests", "toContain", "notToContain", "toMatch", "toMatchSlashClass", "toHaveLength", "toHaveProperty", "Map", "Set", "Error"] as const;
+  "scalarRUN", "scalarLeadingRUN", "scalarTests", "scalarExpectedLabel", "scalarReceivedLabel", "scalarStatusLabel", "scalarQuotedExpectedLabel", "scalarQuotedReceivedLabel",
+  "toContain", "notToContain", "toMatch", "toMatchSlashClass", "toHaveLength", "toHaveProperty", "Map", "Set", "Error"] as const;
 export type VitestComparisonKind = typeof vitestComparisonKinds[number];
 const scalarComparisons: Partial<Record<VitestComparisonKind, { actual: string; expected: string; matcher: string }>> = {
   scalar: { actual: "can't connect\nline", expected: "expected\nline", matcher: "toBe" },
@@ -18,6 +19,11 @@ const scalarComparisons: Partial<Record<VitestComparisonKind, { actual: string; 
   scalarRUN: { actual: `RUN v4.1.11 /fixture\n${fixtureSetupTimeout}\nlast line`, expected: "RUN v4.1.11 /fixture\nsuccess\nlast line", matcher: "toBe" },
   scalarLeadingRUN: { actual: `  RUN v4.1.11 /fixture\n${fixtureSetupTimeout}\nlast line`, expected: "  RUN v4.1.11 /fixture\nsuccess\nlast line", matcher: "toBe" },
   scalarTests: { actual: `Tests 1 failed\n${fixtureSetupTimeout}\nlast line`, expected: "Tests 1 failed\nsuccess\nlast line", matcher: "toBe" },
+  scalarExpectedLabel: { actual: `common\nExpected: ready\nRUN v4.1.11 /fixture\n${fixtureSetupTimeout}\nlast line`, expected: "common\nExpected: old\nRUN v4.1.11 /fixture\nsuccess\nlast line", matcher: "toBe" },
+  scalarReceivedLabel: { actual: `common\nReceived: ready\nRUN v4.1.11 /fixture\n${fixtureSetupTimeout}\nlast line`, expected: "common\nReceived: old\nRUN v4.1.11 /fixture\nsuccess\nlast line", matcher: "toBe" },
+  scalarStatusLabel: { actual: `common\nStatus: ready\nRUN v4.1.11 /fixture\n${fixtureSetupTimeout}\nlast line`, expected: "common\nStatus: old\nRUN v4.1.11 /fixture\nsuccess\nlast line", matcher: "toBe" },
+  scalarQuotedExpectedLabel: { actual: `common\nExpected: 'ready\nRUN v4.1.11 /fixture\n${fixtureSetupTimeout}\nlast line`, expected: "common\nExpected: old\nRUN v4.1.11 /fixture\nsuccess\nlast line", matcher: "toBe" },
+  scalarQuotedReceivedLabel: { actual: `common\nReceived: 'ready\nRUN v4.1.11 /fixture\n${fixtureSetupTimeout}\nlast line`, expected: "common\nReceived: old\nRUN v4.1.11 /fixture\nsuccess\nlast line", matcher: "toBe" },
   toContain: { actual: "runner offline", expected: "ready", matcher: "toContain" },
   notToContain: { actual: "runner offline", expected: "offline", matcher: "notToContain" },
   toMatch: { actual: "runner offline", expected: "^ready$", matcher: "toMatch" },
