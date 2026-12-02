@@ -382,14 +382,11 @@ export async function createCiIdentityArtifact({
       "The GitHub test merge tree must match the exact checked-out commit tree.",
     );
   }
-  const differences = mergeIdentityDifferences(tested, current);
-  if (differences.length) {
-    throw new SupersededMergeIdentityError("identity_moved", {
-      tested,
-      current,
-      differences,
-    });
-  }
+  const { equivalentMergeSha } = await verifyCiMergeIdentity({
+    api,
+    tested,
+    current,
+  });
   return {
     artifact: ciIdentityArtifact({
       repository: api.repository,
@@ -402,6 +399,7 @@ export async function createCiIdentityArtifact({
       eventBaseSha,
       testedBaseSha: tested.baseSha,
       eventBaseReconciled: eventBaseSha !== tested.baseSha,
+      ...(equivalentMergeSha ? { equivalentMergeSha, tested, current } : {}),
     },
   };
 }
@@ -512,6 +510,79 @@ export function mergeIdentityDifferences(expected, actual) {
   const left = validateMergeIdentity(expected);
   const right = validateMergeIdentity(actual);
   return identityFields.filter((field) => left[field] !== right[field]);
+}
+
+export async function verifyCiMergeIdentity({ api, tested, current }) {
+  tested = validateMergeIdentity(tested);
+  current = validateMergeIdentity(current);
+  const differences = mergeIdentityDifferences(tested, current);
+  if (
+    differences.length &&
+    !(differences.length === 1 && differences[0] === "testMergeSha")
+  ) {
+    throw new SupersededMergeIdentityError("identity_moved", {
+      tested,
+      current,
+      differences,
+    });
+  }
+  // The artifact is a claim. Obtain Git proof independently in this repository.
+  const revisions = [...new Set([tested.testMergeSha, current.testMergeSha])];
+  const commits = await Promise.all(
+    revisions.map((sha) =>
+      api.get(repoRoute(api.repository, `/git/commits/${sha}`)),
+    ),
+  );
+  for (const [index, commit] of commits.entries()) {
+    const parents = Array.isArray(commit?.parents)
+      ? commit.parents.map((parent) => parent?.sha)
+      : [];
+    if (
+      commit?.sha !== revisions[index] ||
+      commit?.tree?.sha !== tested.testMergeTreeSha ||
+      parents.length !== 2 ||
+      parents[0] !== tested.baseSha ||
+      parents[1] !== tested.headSha
+    ) {
+      throw new Error(
+        "CI merge equivalence requires independently verified commits with the exact tree and ordered base/head parents.",
+      );
+    }
+  }
+  return {
+    tested,
+    current,
+    equivalentMergeSha: differences.length ? current.testMergeSha : null,
+  };
+}
+
+export async function verifyCiIdentityArtifact({ api, artifact, expected }) {
+  if (api.repository !== validateRepository(expected.repository)) {
+    throw new Error(
+      "CI identity verification requires the expected repository.",
+    );
+  }
+  const validated = validateCiIdentityArtifact(artifact, expected);
+  const expectedIdentity = validateMergeIdentity(expected.identity);
+  const pullRequest = await api.get(
+    repoRoute(api.repository, `/pulls/${expectedIdentity.pullRequest}`),
+  );
+  if (pullRequest?.number !== expectedIdentity.pullRequest)
+    throw new Error("GitHub returned the wrong pull request.");
+  const currentIdentity = await mergeIdentityForPullRequest(
+    api,
+    pullRequest,
+    expectedIdentity.policySha256,
+  );
+  if (mergeIdentityDifferences(expectedIdentity, currentIdentity).length) {
+    throw new Error("Current merge identity changed during CI verification.");
+  }
+  const { equivalentMergeSha } = await verifyCiMergeIdentity({
+    api,
+    tested: validated.identity,
+    current: currentIdentity,
+  });
+  return { ...validated, currentIdentity, equivalentMergeSha };
 }
 
 export function ciIdentityArtifact(input) {
