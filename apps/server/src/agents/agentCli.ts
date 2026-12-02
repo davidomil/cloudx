@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { PluginSessionOwnershipError, type CreatePluginSessionInput, type TerminalExecutionBinding } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError, type CreatePluginSessionInput, type TerminalExecutionBinding } from "@cloudx/plugin-api";
 
 import { TerminalSupervisor } from "../terminal/TerminalSupervisor.js";
 
@@ -107,11 +107,11 @@ async function runSupervisedAgentCli(command: string, args: string[], options: A
         await readiness?.catch(() => undefined);
         await supervisor.terminate();
       } catch (cleanupError) {
-        throw new PluginSessionOwnershipError("Provider preparation failed and process ownership is unresolved. Local resources were preserved.", { cause: new AggregateError([error, cleanupError]) });
+        throw new PluginSessionLaunchCleanupError(error, cleanupError, "Provider preparation failed and process ownership is unresolved. Local resources were preserved.");
       }
     } else if (notDispatched && recordNotDispatched) {
       try { await recordNotDispatched(); } catch (cleanupError) {
-        throw new PluginSessionOwnershipError("Provider preparation was not dispatched, but its durable ownership proof could not be saved.", { cause: new AggregateError([error, cleanupError]) });
+        throw new PluginSessionLaunchCleanupError(error, cleanupError, "Provider preparation was not dispatched, but its durable ownership proof could not be saved.");
       }
     }
     throw error;

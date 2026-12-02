@@ -1,7 +1,8 @@
+import { PluginSessionPreconditionError } from "@cloudx/plugin-api";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
+import { FORGE_EXECUTION_PRECONDITION_REASONS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
 import type { ForgeExecutionFailure, ForgeWorker } from "@cloudx/shared";
 import { ForgeExecutionOwnershipError } from "./ForgeExecution.js";
 import { ForgeMutationUncertainError, ForgeMergeNotStartedError, ForgeProviderError, ForgeProviderUnavailableError } from "./providers/ForgeProvider.js";
@@ -63,6 +64,9 @@ export function forgeExecutionFailure(error: unknown, attemptId?: string): Forge
         ...(frames.length ? { frames } : {}) });
       const recovery = value instanceof ForgeExecutionOwnershipError ? ownValue(value, "recovery") : undefined;
       if (recovery === "wait" || recovery === "restore_evidence" || recovery === "host_reboot" || recovery === "repository_settings") result.recovery ??= recovery;
+      const precondition = value instanceof PluginSessionPreconditionError ? ownValue(value, "reason") : undefined;
+      if (FORGE_EXECUTION_PRECONDITION_REASONS.includes(precondition as NonNullable<ForgeExecutionFailure["precondition"]>))
+        result.precondition ??= precondition as ForgeExecutionFailure["precondition"];
       const cause = ownValue(value, "cause");
       if (cause !== undefined) pending.push({ value: cause, parent, relation: "cause" });
       const errors = ownValue(value, "errors");
@@ -82,6 +86,12 @@ export function forgeExecutionFailure(error: unknown, attemptId?: string): Forge
 }
 
 export function forgeExecutionRecoveryMessage(failure: ForgeExecutionFailure): string {
+  if (!failure.recovery && failure.precondition === "claude_bypass_consent")
+    return "Accept Claude Code’s bypass-permissions warning in Settings → Claude, then Resume the worker.";
+  if (!failure.recovery && failure.precondition === "claude_bypass_disabled")
+    return "Your Claude policy disables bypass permissions. Change the policy in Settings → Claude before resuming the worker.";
+  if (!failure.recovery && failure.precondition === "personality_template_missing")
+    return "Restore the worker’s missing personality template in Rules / Skills, then Resume.";
   if (failure.recovery === "repository_settings")
     return "The worker repository must match the current Forge settings. Restore its repository settings, then Resume the retained worker.";
   if (failure.recovery === "wait")

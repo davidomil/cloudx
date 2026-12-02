@@ -207,6 +207,8 @@ it("preserves the spawn failure and a failed no-dispatch proof write as separate
   expect(failure).toBeInstanceOf(PluginSessionOwnershipError);
   expect(failure.cause.errors[0].cause).toMatchObject({ code: "ENOENT" });
   expect(failure.cause.errors[1]).toBe(proofFailure);
+  expect(failure.launchError).toMatchObject({ cause: { code: "ENOENT" } });
+  expect(failure.cleanupError).toBe(proofFailure);
   expect(await fs.readdir(execution.directory)).toEqual([]);
 });
 

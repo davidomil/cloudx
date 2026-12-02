@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { PluginSessionNotStartedError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionPreconditionError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
 
 import {
   AGENT_TERMINAL_PLUGIN_ID,
@@ -53,7 +53,7 @@ import type { WorkspaceLayoutStore } from "../workspace/WorkspaceLayoutStore.js"
 import { forgeLog, type ForgeLogger } from "./ForgeLog.js";
 import { validateRepository } from "./providers/ForgeCredentials.js";
 import { ForgeReviewConversation, forgeConversationContext, isReviewConversationBinding, retireReviewSessionView, type ReviewConversationBinding } from "./ForgeReviewConversation.js";
-import { ForgeExecutionOwnershipError, ForgeExecutionRecovery, ForgeLaunchCleanupError, executionEnvironment, isUuid, type ForgeExecution } from "./ForgeExecution.js";
+import { ForgeExecutionOwnershipError, ForgeExecutionRecovery, ForgeDiagnosticPersistenceError, executionEnvironment, isUuid, type ForgeExecution } from "./ForgeExecution.js";
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
 import { cleanupIgnoredForgePath } from "./ForgeGeneratedCleanup.js";
 import { isGeneratedForgeLink, isGeneratedForgePath } from "./ForgeGeneratedArtifacts.js";
@@ -739,6 +739,7 @@ export class ForgeRuntime {
       claudeLaunchMode?: ClaudeLaunchMode;
       preserveConversation?: true;
       cooperationContinuationOf?: string;
+      recordFailure?: (error: unknown) => Promise<void>;
       prompt: string;
       windowId: string;
       paneId: string;
@@ -782,9 +783,7 @@ export class ForgeRuntime {
     this.dependencies.pathPolicy.resolve(owned.worktreePath);
     const catalog = await this.dependencies.rulesSkills.list();
     if (!catalog.templates.some((template) => template.id === input.templateId))
-      throw new Error(
-        `Unknown worker personality template: ${input.templateId}`,
-      );
+      throw new PluginSessionPreconditionError("personality_template_missing");
     const authorizeProjectTrust = this.dependencies.isRepositoryTrusted?.(owned.expectedRepository)
       ? () => this.authorizeProjectTrust(owned)
       : undefined;
@@ -910,6 +909,10 @@ export class ForgeRuntime {
         },
       }, signal);
     } : undefined;
+    const recordFailureBeforeCleanup = async (error: unknown): Promise<void> => {
+      try { await input.recordFailure?.(error); }
+      catch (diagnosticError) { throw new ForgeDiagnosticPersistenceError(error, diagnosticError); }
+    };
     const { tab } = await this.dependencies.workspaceCommands.createTab({
       pluginId: AGENT_TERMINAL_PLUGIN_ID,
       cwd: owned.worktreePath,
@@ -937,13 +940,14 @@ export class ForgeRuntime {
       prepareTerminalExecution: tabId => prepareExecution(tabId, true),
       ...(prepareAgentSession ? { prepareAgentSession } : {}),
     }).finally(async () => { acceptingExecutions = false; await registration; }).catch(async error => {
+      await recordFailureBeforeCleanup(error);
       try {
         if (preparingTabId && this.ownedTabs.has(preparingTabId)) await this.closeOwnedTab(preparingTabId);
         owned.launchPending = false;
         owned.launchPreparation = undefined;
         await this.manifest(owned.id).write(owned);
       } catch (cleanupError) {
-        throw new ForgeLaunchCleanupError(error, cleanupError, "Worker launch failed and preparation cleanup is incomplete.");
+        throw new PluginSessionLaunchCleanupError(error, cleanupError, "Worker launch failed and preparation cleanup is incomplete.");
       }
       throw error;
     });
@@ -965,10 +969,11 @@ export class ForgeRuntime {
       signal?.throwIfAborted();
       return tab.id;
     } catch (error) {
+      await recordFailureBeforeCleanup(error);
       try {
         await this.closeOwnedTab(tab.id);
       } catch (cleanupError) {
-        throw new ForgeLaunchCleanupError(
+        throw new PluginSessionLaunchCleanupError(
           error, cleanupError,
           "Worker launch failed and tab cleanup is incomplete.",
         );

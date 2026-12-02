@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { PluginSessionOwnershipError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
 
 import { TerminalSupervisor } from "../terminal/TerminalSupervisor.js";
 import { StdioAppServerTransport } from "./AppServerClient.js";
@@ -76,11 +76,11 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
     } catch (error) {
       if (supervisor) {
         try { await supervisor.terminate(); } catch (cleanupError) {
-          throw new AppServerOwnershipError("Codex conversation preparation failed and process ownership is unresolved.", { cause: new AggregateError([error, cleanupError]) });
+          throw new PluginSessionLaunchCleanupError(error, cleanupError, "Codex conversation preparation failed and process ownership is unresolved.");
         }
       } else if (execution && notDispatched && launch.recordExecutionNotDispatched) {
         try { await launch.recordExecutionNotDispatched(execution.executionId); } catch (cleanupError) {
-          throw new AppServerOwnershipError("Codex conversation was not dispatched, but its durable ownership proof could not be saved.", { cause: new AggregateError([error, cleanupError]) });
+          throw new PluginSessionLaunchCleanupError(error, cleanupError, "Codex conversation was not dispatched, but its durable ownership proof could not be saved.");
         }
       } else if (!execution) await fs.rm(directory, { recursive: true, force: true });
       throw error;

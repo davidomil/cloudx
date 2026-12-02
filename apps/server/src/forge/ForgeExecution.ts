@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { PluginSessionOwnershipError } from "@cloudx/plugin-api";
 
 import { isDurableDirectoryIdentity } from "../directoryIdentity.js";
 import { JsonStateFile, openOwnedDirectoryNoFollow, requireSafeDirectory, type OwnedDirectoryIdentity } from "../jsonStateFile.js";
@@ -20,9 +21,10 @@ export class ForgeExecutionOwnershipError extends Error {
   }
 }
 
-export class ForgeLaunchCleanupError extends AggregateError {
-  constructor(readonly launchError: unknown, readonly cleanupError: unknown, message: string) {
-    super([launchError, cleanupError], message);
+export class ForgeDiagnosticPersistenceError extends PluginSessionOwnershipError {
+  constructor(readonly launchError: unknown, readonly diagnosticError: unknown) {
+    super("The original worker launch diagnostic could not be saved. Process ownership was retained for recovery.", { cause: new AggregateError([launchError, diagnosticError]) });
+    this.name = "ForgeDiagnosticPersistenceError";
   }
 }
 

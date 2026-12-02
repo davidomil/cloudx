@@ -7,6 +7,7 @@ import type { WorkspaceTab } from "@cloudx/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ForgeExecutionRecovery } from "../forge/ForgeExecution.js";
+import { TerminalSupervisor } from "../terminal/TerminalSupervisor.js";
 import { preparationAgentCli, readAgentProviderStatus, runAgentCli } from "./agentCli.js";
 
 const roots: string[] = [];
@@ -175,7 +176,28 @@ describe("durable preparation commands", () => {
     expect(failure).toBeInstanceOf(PluginSessionOwnershipError);
     expect(failure.cause.errors[0]).toMatchObject({ code: "ENOENT" });
     expect(failure.cause.errors[1]).toBe(proofFailure);
+    expect(failure.launchError).toMatchObject({ code: "ENOENT" });
+    expect(failure.cleanupError).toBe(proofFailure);
     await expect(f.recovery.assertEnded(f.executions[0]!)).rejects.toThrow("launch receipt is missing");
+  });
+
+  it("keeps the real command failure separate from its first failed supervisor termination", async () => {
+    const f = await preparation();
+    const cleanup = Object.assign(new Error("First supervisor termination failed."), { code: "EIO" });
+    const terminate = TerminalSupervisor.prototype.terminate;
+    const stop = vi.spyOn(TerminalSupervisor.prototype, "terminate").mockImplementationOnce(async function(this: TerminalSupervisor) {
+      await terminate.call(this);
+      throw cleanup;
+    });
+    try {
+      const failure = await f.run(process.execPath, ["-e", "process.stdout.write('x'.repeat(2048)); setInterval(() => {}, 1000)"], {
+        cwd: f.root, maxOutputBytes: 32,
+      }).catch(error => error);
+      expect(failure).toBeInstanceOf(PluginSessionOwnershipError);
+      expect(failure.launchError).toMatchObject({ message: expect.stringContaining("more than 32") });
+      expect(failure.cleanupError).toBe(cleanup);
+      await expect(f.recovery.assertEnded(f.executions[0]!)).resolves.toBeUndefined();
+    } finally { stop.mockRestore(); }
   });
 
   it("does not replace failed owned preparation with an unavailable provider status", async () => {

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { PluginSessionNotStartedError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
 
 import { CodexStateSources } from "../plugins/CodexStateSources.js";
 import { AppServerOwnershipError } from "../appServer/OwnedAppServerTransport.js";
@@ -212,13 +212,42 @@ it.each(["conversation creation", "writer shutdown"])("preserves the original %s
 
   const failure = await new ForgeReviewConversation(dataDir, async () => transport).prepare(launch, options()).catch(error => error);
 
-  expect(failure).toBeInstanceOf(AppServerOwnershipError);
+  expect(failure).toBeInstanceOf(PluginSessionLaunchCleanupError);
   expect(failure.cause).toBeInstanceOf(AggregateError);
   expect(failure.cause.errors).toHaveLength(2);
   expect(failure.cause.errors[0]).toBeInstanceOf(PluginSessionNotStartedError);
   expect(failure.cause.errors[0].cause).toBe(original);
   expect(failure.cause.errors[1]).toBe(cleanup);
+  expect(failure.launchError).toMatchObject({ cause: original });
+  expect(failure.cleanupError).toBe(cleanup);
   expect(transport.terminate).toHaveBeenCalledOnce();
+});
+
+it("preserves a preparation adapter's declared failure phases under the ownership marker", async () => {
+  const original = new Error("Native preparation failed.");
+  const cleanup = new Error("First native cleanup failed.");
+  const failure = new PluginSessionLaunchCleanupError(original, cleanup, "Preparation ownership is unresolved.");
+
+  await expect(new ForgeReviewConversation(dataDir, async () => { throw failure; }).prepare(launch, options())).rejects.toBe(failure);
+});
+
+it("retains the first cleanup phase when conversation disposal also fails", async () => {
+  const original = new Error("Native preparation failed.");
+  const firstCleanup = new Error("First native cleanup failed.");
+  const laterCleanup = new Error("Conversation source disposal failed.");
+  const first = new PluginSessionLaunchCleanupError(original, firstCleanup, "Preparation ownership is unresolved.");
+  const dispose = CodexStateSources.prototype.dispose;
+  const cleanup = vi.spyOn(CodexStateSources.prototype, "dispose").mockImplementationOnce(async function(this: CodexStateSources) {
+    await dispose.call(this);
+    throw laterCleanup;
+  });
+  try {
+    const failure = await new ForgeReviewConversation(dataDir, async () => { throw first; }).prepare(launch, options()).catch(error => error);
+    expect(failure).toBeInstanceOf(PluginSessionLaunchCleanupError);
+    expect(failure.launchError).toBe(original);
+    expect(failure.cleanupError).toBe(firstCleanup);
+    expect(failure.cause.errors).toEqual([first, laterCleanup]);
+  } finally { cleanup.mockRestore(); }
 });
 
 it("rejects changed shared storage before starting another app-server", async () => {

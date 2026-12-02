@@ -49,6 +49,7 @@ describe("Persisted execution failures", () => {
   it.each([
     null, {}, { ...failure, message: "private" }, { ...failure, stack: "private" }, { ...failure, truncated: 1 },
     { ...failure, attemptId: "private" }, { ...failure, attemptId: [reviewWorkerId] }, { ...failure, attemptId: "-".repeat(36) },
+    { ...failure, precondition: "private action" }, { ...failure, precondition: ["claude_bypass_consent"] },
     { ...failure, occurredAt: "tomorrow" }, { ...failure, recovery: "ignore_ownership" }, { ...failure, recovery: ["wait"] },
     { ...failure, causes: [] }, { ...failure, causes: Array(MAX_FORGE_EXECUTION_FAILURE_CAUSES + 1).fill({ type: "Error" }) },
     { ...failure, causes: [{ type: "PrivateToken" }] }, { ...failure, causes: [{ type: "Error", code: "PRIVATE_TOKEN" }] },
@@ -62,6 +63,11 @@ describe("Persisted execution failures", () => {
     ...[0, -1, 1.5, 10_000_000].map(line => ({ ...failure, causes: [{ type: "Error", frames: [{ ...failure.causes[0].frames![0], line }] }] })),
   ])("rejects unbounded, unsafe or malformed failure evidence %#", launch => {
     expect(() => parseWorkers([{ ...worker, executionFailures: { launch } }])).toThrow();
+  });
+
+  it.each(["claude_bypass_consent", "claude_bypass_disabled", "personality_template_missing"] as const)("preserves bounded %s preconditions", precondition => {
+    const saved = { ...worker, executionFailures: { launch: { ...failure, precondition } } };
+    expect(parseWorkers([saved])).toEqual([saved]);
   });
 
   it("rejects arbitrary fields outside the phase records", () => {

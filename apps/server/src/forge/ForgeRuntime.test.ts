@@ -11,11 +11,12 @@ import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PluginSessionNotStartedError } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
 import type { AgentOwner, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, ForgeChangeRequest, ForgeReviewRevision, ForgeTurnCompletion, ForgeWorker, WorkspaceTab } from "@cloudx/shared";
 
 import { PathPolicy } from "../pathPolicy.js";
 import { JsonStateFile } from "../jsonStateFile.js";
+import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
 import { RetainedSnapshotFixture } from "./fixtures/RetainedSnapshotFixture.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
@@ -4625,9 +4626,7 @@ describe("ForgeRuntime Codex tabs", () => {
       windowId: "window-1",
       paneId: "pane-1",
     };
-    await expect(runtime.launch(request)).rejects.toThrow(
-      "Unknown worker personality template",
-    );
+    await expect(runtime.launch(request)).rejects.toMatchObject({ reason: "personality_template_missing" });
     expect(deps.workspaceCommands.createTab).not.toHaveBeenCalled();
     const tab = workerTab(workspace);
     vi.mocked(deps.workspaceCommands.createTab).mockResolvedValue({
@@ -4826,9 +4825,9 @@ describe("ForgeRuntime Codex tabs", () => {
       expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({ closed: true, quiescent: true });
     } else {
       const failure = await runtime.launch(request).catch(error => error);
-      expect(failure).toBeInstanceOf(AggregateError);
-      expect(failure.errors[0].message).toBe("Original preparation exception");
-      expect(failure.errors[1].message).toMatch(/ownership is unresolved/);
+      expect(failure).toBeInstanceOf(PluginSessionLaunchCleanupError);
+      expect(failure.launchError.message).toBe("Original preparation exception");
+      expect(failure.cleanupError.message).toMatch(/ownership is unresolved/);
       runtime = new ForgeRuntime(deps);
       expect((await runtime.recover(workspace.id)).tabIds).toEqual([tab.id]);
       await expect(runtime.close(tab.id)).rejects.toThrow("ownership is unresolved");
@@ -4874,6 +4873,43 @@ describe("ForgeRuntime Codex tabs", () => {
       expect((await new ForgeRuntime(deps).recover(workspace.id)).tabIds).toEqual([]);
       await expect(fs.stat(record.preparationExecutions[0].directory)).rejects.toMatchObject({ code: "ENOENT" });
     } finally { write.mockRestore(); }
+  });
+
+  it.each(["preparation", "launch acknowledgement"])("retains the exact %s execution when its original diagnostic cannot be persisted", async boundary => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const launchError = new Error("Original failure must stay separate from diagnostic persistence.");
+    const diagnosticError = Object.assign(new Error("Diagnostic storage is unavailable."), { code: "EIO" });
+    const recordFailure = vi.fn(async () => { throw diagnosticError; });
+    const controller = new AbortController();
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      execution = await options!.prepareExecution!(tab.id);
+      if (boundary === "preparation") throw launchError;
+      controller.abort(launchError);
+      return { tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>;
+    });
+    const request = { id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane", recordFailure };
+
+    const error = await runtime.launch(request, controller.signal).catch(error => error);
+
+    expect(error).toBeInstanceOf(PluginSessionOwnershipError);
+    expect(error).toBeInstanceOf(ForgeDiagnosticPersistenceError);
+    expect(error.launchError).toBe(launchError);
+    expect(error.diagnosticError).toBe(diagnosticError);
+    expect(recordFailure).toHaveBeenCalledExactlyOnceWith(launchError);
+    expect(deps.sessions.executePluginAction).not.toHaveBeenCalled();
+    expect(deps.sessions.discardPreparedTab).not.toHaveBeenCalled();
+    const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`), "utf8"));
+    expect(record).toMatchObject({ workerId: workspace.id, attemptId: "attempt-1", closed: false, quiescent: false, preparationExecutions: [execution] });
+    expect(record.preparationExecutions[0].notDispatched).toBeUndefined();
+    expect((await fs.stat(execution.directory)).isDirectory()).toBe(true);
+    await expect(new ForgeRuntime(deps).close(tab.id)).rejects.toThrow("launch receipt is missing");
+    await expect(new ForgeRuntime(deps).launch(request)).rejects.toThrow(/launch is unresolved|Stop the worker process/);
+    expect(deps.workspaceCommands.createTab).toHaveBeenCalledOnce();
   });
 
   it("persists consumer no-dispatch evidence for the exact handed-off execution and rejects retired callbacks", async () => {

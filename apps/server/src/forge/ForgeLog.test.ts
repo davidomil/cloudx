@@ -1,3 +1,4 @@
+import { PluginSessionPreconditionError, PluginSessionNotStartedError } from "@cloudx/plugin-api";
 import { describe, expect, it } from "vitest";
 import { MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
 import { fileURLToPath } from "node:url";
@@ -74,6 +75,22 @@ describe("Forge execution failure diagnostics", () => {
     expect(diagnostic.causes[0]).not.toHaveProperty("code");
     expect(JSON.stringify(diagnostic)).not.toContain("private");
     expect(forgeExecutionFailure(new Proxy({}, { getOwnPropertyDescriptor: getter })).truncated).toBe(true);
+  });
+
+  it.each(["claude_bypass_consent", "claude_bypass_disabled", "personality_template_missing"] as const)("retains only the trusted %s precondition and bounded action", reason => {
+    const failure = forgeExecutionFailure(new PluginSessionNotStartedError(new PluginSessionPreconditionError(reason)));
+    expect(failure.precondition).toBe(reason);
+    expect(forgeExecutionRecoveryMessage(failure)).toMatch(/Claude|personality template/);
+    const forged = Object.assign(new Error("private setup action"), { reason });
+    expect(forgeExecutionFailure(forged).precondition).toBeUndefined();
+    expect(forgeExecutionFailure(Object.assign(new PluginSessionPreconditionError(reason), { reason: "private" })).precondition).toBeUndefined();
+    expect(JSON.stringify(forgeExecutionFailure(forged))).not.toContain("private");
+  });
+
+  it("keeps ownership recovery ahead of setup advice in a combined diagnostic", () => {
+    const failure = forgeExecutionFailure(new ForgeExecutionOwnershipError("private", "host_reboot"));
+    failure.precondition = "claude_bypass_consent";
+    expect(forgeExecutionRecoveryMessage(failure)).toContain("Reboot the host");
   });
 
   it("keeps the trusted repository-settings action without copying exception text", () => {

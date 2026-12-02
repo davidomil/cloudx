@@ -8,6 +8,7 @@ import {
   type DirectoryOwnershipAvailability,
   type DirectoryOwnershipPreview,
   type DirectoryOwnershipReconciliation,
+  type ForgeExecutionPreconditionReason,
   type CloudxRule,
   type CloudxSkill,
   type HookDescriptor,
@@ -212,6 +213,25 @@ export class PluginSessionNotStartedError extends Error {
 }
 
 export class PluginSessionOwnershipError extends Error {}
+
+export class PluginSessionPreconditionError extends Error {
+  constructor(readonly reason: ForgeExecutionPreconditionReason) {
+    super("Worker launch requires a configuration change.");
+    this.name = "PluginSessionPreconditionError";
+  }
+}
+
+export class PluginSessionLaunchCleanupError extends PluginSessionOwnershipError {
+  readonly launchError: unknown;
+  readonly cleanupError: unknown;
+
+  constructor(launchError: unknown, cleanupError: unknown, message: string) {
+    super(message, { cause: new AggregateError([launchError, cleanupError]) });
+    this.name = "PluginSessionLaunchCleanupError";
+    this.launchError = launchError instanceof PluginSessionLaunchCleanupError ? launchError.launchError : launchError;
+    this.cleanupError = launchError instanceof PluginSessionLaunchCleanupError ? launchError.cleanupError : cleanupError;
+  }
+}
 
 export class PluginSessionMissingError extends Error {}
 

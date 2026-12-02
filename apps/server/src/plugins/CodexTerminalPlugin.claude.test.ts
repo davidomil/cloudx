@@ -15,7 +15,7 @@ import { ClaudeSettingsService } from "../agents/claude/ClaudeSettingsService.js
 import { AgentLaunchRecords } from "../agents/AgentLaunchRecords.js";
 import { ClaudeConversationPolicies } from "../agents/claude/ClaudeConversationPolicies.js";
 import { runAgentCli } from "../agents/agentCli.js";
-import { PluginSessionNotStartedError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionOwnershipError, PluginSessionPreconditionError } from "@cloudx/plugin-api";
 import { hardwareLaunchEnv } from "../hardware/AgentHardwareContext.js";
 import { ForgeExecutionRecovery } from "../forge/ForgeExecution.js";
 import { verifyClaudeNativeAccount } from "../agents/claude/ClaudeNativeSettings.js";
@@ -280,9 +280,12 @@ describe("CodexTerminalPlugin on Claude", () => {
         initialInput: { agent: { providerId: "claude" }, prompt: "Never submit this work" },
       }).catch(error => error);
       expect(failure).toBeInstanceOf(PluginSessionOwnershipError);
+      expect(failure).toBeInstanceOf(PluginSessionLaunchCleanupError);
       expect(failure.cause).toBeInstanceOf(AggregateError);
       expect(failure.cause.errors[0].message).toContain("No worker prompt was submitted");
       expect(failure.cause.errors[1]).toBe(cleanup);
+      expect(failure.launchError.message).toContain("No worker prompt was submitted");
+      expect(failure.cleanupError).toBe(cleanup);
       expect(f.factory.last.process.written).toBe("");
     } finally { terminate.mockRestore(); await fs.rm(f.root, { recursive: true, force: true }); }
   });
@@ -330,7 +333,8 @@ describe("CodexTerminalPlugin on Claude", () => {
       initialInput: { agent: { providerId: "claude" }, prompt: "Work" }
     });
     await expect(launch(configured)).rejects.toBeInstanceOf(PluginSessionNotStartedError);
-    await expect(launch(configured)).rejects.toThrow("Accept Claude Code's bypass-permissions warning");
+    await expect(launch(configured)).rejects.toMatchObject({ cause: expect.any(PluginSessionPreconditionError) });
+    await expect(launch(configured)).rejects.toMatchObject({ cause: { reason: "claude_bypass_consent" } });
     expect(factory.launches).toHaveLength(0);
 
     await claudeSettings.acceptBypass();
@@ -342,6 +346,8 @@ describe("CodexTerminalPlugin on Claude", () => {
     expect(factory.lastCommandLine).toContain("--permission-mode acceptEdits");
     await fs.writeFile(path.join(env.HOME, ".claude", "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true, permissions: { disableBypassPermissionsMode: "disable" } }));
     const before = factory.launches.length;
+    await expect(launch(configured)).rejects.toMatchObject({ cause: { reason: "claude_bypass_disabled" } });
+    expect(factory.launches).toHaveLength(before);
     await expect(plugin.createSession({ tab, cwd, controls, initialInput: { agent: { providerId: "claude" } } })).rejects.toThrow("disable bypass permissions mode");
     await configured.createSession({ tab, cwd, controls, initialInput: { agent: { providerId: "claude" } } });
     expect(factory.launches).toHaveLength(before + 1);

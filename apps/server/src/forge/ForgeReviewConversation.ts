@@ -1,10 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { PluginSessionNotStartedError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionOwnershipError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
 import { isRecord, type CodexReasoningEffort } from "@cloudx/shared";
 
 import { AppServerClient, type AppServerTransport } from "../appServer/AppServerClient.js";
-import { AppServerOwnershipError, OwnedAppServerTransport } from "../appServer/OwnedAppServerTransport.js";
+import { OwnedAppServerTransport } from "../appServer/OwnedAppServerTransport.js";
 import { readDirectoryIdentity, sameDirectoryIdentity, isDurableDirectoryIdentity, type DirectoryIdentity } from "../directoryIdentity.js";
 import { openOwnedDirectoryNoFollow, type OwnedDirectoryIdentity } from "../jsonStateFile.js";
 import { CodexStateSources, sameCodexSource, type ResolvedCodexStateSource } from "../plugins/CodexStateSources.js";
@@ -131,7 +131,7 @@ export class ForgeReviewConversation {
       const cause = signal?.aborted && signal.reason !== error
         ? new AggregateError([error, signal.reason], signal.reason instanceof Error ? signal.reason.message : "Worker conversation preparation was cancelled.")
         : error;
-      preparationError = error instanceof AppServerOwnershipError ? error : new PluginSessionNotStartedError(cause);
+      preparationError = error instanceof PluginSessionOwnershipError ? error : new PluginSessionNotStartedError(cause);
       throw preparationError;
     } finally {
       signal?.removeEventListener("abort", abort);
@@ -139,8 +139,12 @@ export class ForgeReviewConversation {
       try { client?.close(); } catch (error) { errors.push(error); }
       try { await transport?.terminate(); } catch (error) { errors.push(error); }
       try { await sources.dispose(); } catch (error) { errors.push(error); }
-      if (!preparationError && errors.length === 1 && errors[0] instanceof AppServerOwnershipError) throw errors[0];
-      if (errors.length) throw new AppServerOwnershipError("Worker conversation cleanup is incomplete. Local resources were preserved.", { cause: new AggregateError(preparationError ? [preparationError, ...errors] : errors) });
+      if (errors.length) {
+        const cleanupError = errors.length === 1 ? errors[0] : new AggregateError(errors);
+        if (preparationError) throw new PluginSessionLaunchCleanupError(preparationError, cleanupError, "Worker conversation cleanup is incomplete. Local resources were preserved.");
+        if (cleanupError instanceof PluginSessionOwnershipError) throw cleanupError;
+        throw new PluginSessionOwnershipError("Worker conversation cleanup is incomplete. Local resources were preserved.", { cause: cleanupError });
+      }
     }
   }
 

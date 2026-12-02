@@ -1,3 +1,4 @@
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -22,7 +23,7 @@ import { ForgeDisposableResources, ForgeEvidenceCompletenessError, type Containe
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { ForgeBranchConflictError, ForgeHandoffError } from "./ForgeRuntime.js";
-import { ForgeExecutionOwnershipError, ForgeLaunchCleanupError } from "./ForgeExecution.js";
+import { ForgeExecutionOwnershipError, ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 import { GitHubProvider } from "./providers/GitHubProvider.js";
 import { GitLabProvider } from "./providers/GitLabProvider.js";
 import { ForgeHttpClient } from "./providers/ForgeHttpClient.js";
@@ -10222,11 +10223,85 @@ describe("Forge worker diagnostics", () => {
     expect(JSON.stringify(f.stored())).not.toContain("private ");
   });
 
+  it("holds ownership explicitly when the diagnostic write fails before Runtime cleanup", async () => {
+    const f = fixture();
+    const launchError = Object.assign(new TypeError("private launch"), { code: "ENOENT" });
+    const writeError = Object.assign(new Error("private storage"), { code: "ENOSPC" });
+    const write = f.deps.store.write;
+    let rejected = false;
+    vi.spyOn(f.deps.store, "write").mockImplementation(async workers => {
+      if (!rejected && workers.some(worker => worker.executionFailures?.launch)) {
+        rejected = true;
+        throw writeError;
+      }
+      await write(workers);
+    });
+    f.runtime.launch.mockImplementationOnce(async input => {
+      try { await input.recordFailure!(launchError); }
+      catch (error) { throw new ForgeDiagnosticPersistenceError(launchError, error); }
+      throw new Error("Diagnostic write unexpectedly succeeded");
+    });
+    onTestFinished(() => f.service.dispose());
+
+    const worker = await f.service.startReview(f.deps.settings().repository, 7, false, placement);
+
+    expect(rejected).toBe(true);
+    expect(worker).toMatchObject({ status: "cleanup_failed", executionFailures: {
+      launch: { causes: [{ type: "TypeError", code: "ENOENT" }] },
+      cleanup: { causes: [{ type: "Error", code: "ENOSPC" }] },
+    } });
+    expect(worker.error).toContain("Restore workflow storage");
+    expect(worker.error).toContain("Local resources remain owned");
+    expect(f.runtime.recover).not.toHaveBeenCalled();
+    expect(f.runtime.close).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    expect(f.stored()[0]).toEqual(worker);
+    expect(JSON.stringify(f.stored())).not.toContain("private");
+  });
+
+  it("keeps a persistent diagnostic storage failure explicit without releasing ownership", async () => {
+    const f = fixture();
+    const launchError = Object.assign(new Error("private native"), { code: "ENOENT" });
+    const writeError = Object.assign(new Error("private storage"), { code: "ENOSPC" });
+    const write = f.deps.store.write;
+    vi.spyOn(f.deps.store, "write").mockImplementation(async workers => {
+      if (workers.some(worker => worker.executionFailures?.launch)) throw writeError;
+      await write(workers);
+    });
+    f.runtime.launch.mockImplementationOnce(async input => {
+      try { await input.recordFailure!(launchError); }
+      catch (error) { throw new ForgeDiagnosticPersistenceError(launchError, error); }
+      throw new Error("Diagnostic write unexpectedly succeeded");
+    });
+    onTestFinished(() => f.service.dispose());
+
+    await expect(f.service.startReview(f.deps.settings().repository, 7, false, placement))
+      .rejects.toBeInstanceOf(ForgeDiagnosticPersistenceError);
+    const held = (await f.service.dashboard()).workers[0];
+    expect(held.status).toBe("cleanup_failed");
+    expect(held.error).toContain("Restore workflow storage");
+    expect(f.runtime.recover).not.toHaveBeenCalled();
+    expect(f.runtime.close).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+  });
+
+  it("does not infer cleanup phases from arbitrary aggregate causes", async () => {
+    const f = fixture();
+    f.runtime.launch.mockRejectedValueOnce(new AggregateError([
+      Object.assign(new Error("private launch"), { code: "ENOENT" }),
+      Object.assign(new Error("private second cause"), { code: "EIO" }),
+    ]));
+    onTestFinished(() => f.service.dispose());
+    const worker = await f.service.startReview(f.deps.settings().repository, 7, false, placement);
+    expect(worker.executionFailures?.launch?.causes.map(cause => cause.code)).toEqual([undefined, "ENOENT", "EIO"]);
+    expect(worker.executionFailures?.cleanup).toBeUndefined();
+  });
+
   it("retains a launch cleanup failure separately even when subsequent reconciliation succeeds", async () => {
     const f = fixture();
     const primary = Object.assign(new TypeError("private launch"), { code: "EIO" });
     const cleanup = Object.assign(new Error("private cleanup"), { code: "ENOSPC" });
-    f.runtime.launch.mockRejectedValueOnce(new ForgeLaunchCleanupError(primary, cleanup, "Launch cleanup failed"));
+    f.runtime.launch.mockRejectedValueOnce(new PluginSessionLaunchCleanupError(primary, cleanup, "Launch cleanup failed"));
     const worker = await f.service.startReview(f.deps.settings().repository, 7, false, placement);
     expect(worker.status).toBe("failed");
     expect(worker.executionFailures).toMatchObject({

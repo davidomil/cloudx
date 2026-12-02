@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
-import { PluginSessionNotStartedError, PluginSessionOwnershipError, type CreatePluginSessionInput, type PluginSession, type PluginSessionLaunchOptions, type PluginTabControls } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionOwnershipError, PluginSessionPreconditionError, type CreatePluginSessionInput, type PluginSession, type PluginSessionLaunchOptions, type PluginTabControls } from "@cloudx/plugin-api";
 import { isForgeTurnCompletion, readAgentSelection, type ClaudeLaunchMode, type AgentSelection, type TabIndicatorUpdate } from "@cloudx/shared";
 
 import {
@@ -104,10 +104,12 @@ export class ClaudeTerminal {
       skillSelections = current.skills.map(skill => ({ name: skill.name, source: skill.origin, selected: skill.allowed, available: skill.available }));
       // Forge workers run unattended, like Codex workers with approvals off.
       settings = { permissionMode: input.agentTurn ? "bypassPermissions" : current.permissionMode, autoTrustWorkspace: current.autoTrustWorkspace };
-      if (settings.permissionMode === "bypassPermissions" && current.bypassDisabled)
+      if (settings.permissionMode === "bypassPermissions" && current.bypassDisabled) {
+        if (input.agentTurn) throw new PluginSessionPreconditionError("claude_bypass_disabled");
         throw new Error("Your Claude settings disable bypass permissions mode. Choose another permission mode in Settings → Claude, or change the policy.");
+      }
       if (input.agentTurn && !current.bypassAccepted)
-        throw new Error("Forge workers on Claude run without permission prompts. Accept Claude Code's bypass-permissions warning in Settings → Claude, then resume the worker.");
+        throw new PluginSessionPreconditionError("claude_bypass_consent");
       account = await accounts.resolve("claude", agent.accountId);
       accountLaunch = claudeAccountLaunch(buildToolEnv(this.env), configDir, await accounts.launchEnv(account));
       env = { ...accountLaunch.env, ...cooperationLaunchEnv(input.runtimeContext), ...hardwareLaunchEnv(input.runtimeContext, executionId) };
@@ -223,7 +225,7 @@ export class ClaudeTerminal {
         }
       } catch (error) {
         try { await session.terminate(); } catch (cleanupError) {
-          throw new PluginSessionOwnershipError("Claude launch failed and process ownership is unresolved. Local resources were preserved.", { cause: new AggregateError([error, cleanupError]) });
+          throw new PluginSessionLaunchCleanupError(error, cleanupError, "Claude launch failed and process ownership is unresolved. Local resources were preserved.");
         }
         throw new PluginSessionNotStartedError(error);
       }

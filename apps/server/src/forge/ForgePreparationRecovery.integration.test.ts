@@ -22,13 +22,13 @@ import { WorkspaceCommandService } from "../workspace/WorkspaceCommandService.js
 import { WorkspaceLayoutStore } from "../workspace/WorkspaceLayoutStore.js";
 import type { ForgeProvider } from "./providers/ForgeProvider.js";
 import { ForgeReviewConversation } from "./ForgeReviewConversation.js";
-import { ForgeRuntime } from "./ForgeRuntime.js";
+import { ForgeRuntime, type ForgeRuntimeDependencies } from "./ForgeRuntime.js";
 import { ForgeWorkflowService } from "./ForgeWorkflowService.js";
 import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 
 const execute = promisify(execFile);
 const repository = { provider: "github" as const, apiUrl: "https://api.github.com", projectPath: "fixture/preparation" };
-type Failure = "app-server cancellation" | "app-server missing Python" | "app-server rejected Python" | "CLI missing Python" | "CLI rejected Python" | "uncertain dispatch";
+type Failure = "app-server cancellation" | "app-server missing Python" | "app-server rejected Python" | "CLI missing Python" | "CLI rejected Python" | "uncertain dispatch" | "app-server cleanup failure";
 type TabOwnership = { tabId: string; workerId: string; attemptId: string; closed: boolean; quiescent: boolean; preparationExecutions: Array<{ executionId: string; notDispatched?: true; directory: string }>; execution?: { executionId: string; directory: string } };
 const fixtures: Awaited<ReturnType<typeof preparationFixture>>[] = [];
 
@@ -72,6 +72,102 @@ describe.skipIf(process.platform !== "linux")("Reviewer preparation recovery thr
     expect((await f.workflow.dashboard()).workers.find(worker => worker.id === control.id)).toMatchObject({ status: "running", attemptId: control.attemptId, tabId: control.tabId });
     await f.workflow.pause(resumed.id);
     expect(await f.tab(control.tabId!)).toEqual(controlBefore);
+  }, 15_000);
+
+  it("persists the original native preparation diagnostic before the first Runtime cleanup and after reconstruction", async () => {
+    const f = await preparationFixture();
+    fixtures.push(f);
+    f.failNextPreparation("app-server missing Python");
+    const enteredCleanup = deferred();
+    const releaseCleanup = deferred();
+    const cleanupRuntime = f.runtime as unknown as { closeOwnedTab(tabId: string): Promise<void> };
+    const close = cleanupRuntime.closeOwnedTab.bind(f.runtime);
+    const cleanup = vi.spyOn(cleanupRuntime, "closeOwnedTab").mockImplementationOnce(async tabId => {
+      enteredCleanup.resolve();
+      await releaseCleanup.promise;
+      return close(tabId);
+    });
+    const launching = f.workflow.startReview(repository, 7, false, f.placement);
+    let original;
+    try {
+      await Promise.race([enteredCleanup.promise, launching.then(() => { throw new Error("Expected the first Runtime cleanup boundary."); })]);
+      const [persisted] = await f.store.read();
+      original = persisted!.executionFailures?.launch;
+      const records = await f.durableRecords();
+      const diagnosticRecords = records.filter(record => record.content.includes('"ENOENT"')).map(record => record.path);
+      expect(original, JSON.stringify({ inspectedRecords: records.map(record => record.path), diagnosticRecords })).toMatchObject({
+        attemptId: persisted!.attemptId,
+        causes: expect.arrayContaining([expect.objectContaining({ code: "ENOENT" })]),
+      });
+      expect(diagnosticRecords).toHaveLength(1);
+      expect(diagnosticRecords[0]).toMatch(/^data\/plugin-data\/forge-/u);
+    } finally {
+      releaseCleanup.resolve();
+      await launching;
+      cleanup.mockRestore();
+    }
+    const [reconstructed] = (await f.reconstruct()).workers;
+    expect(reconstructed!.executionFailures?.launch).toEqual(original);
+    expect(f.terminals).toHaveLength(0);
+  }, 15_000);
+
+  it("holds the failed launch when its first diagnostic write fails and permits explicit Resume after storage recovers", async () => {
+    const f = await preparationFixture();
+    fixtures.push(f);
+    f.failNextPreparation("app-server missing Python");
+    const cleanup = vi.spyOn(f.runtime as unknown as { closeOwnedTab(tabId: string): Promise<void> }, "closeOwnedTab");
+    const save = f.store.write.bind(f.store);
+    let rejectedDiagnostic = false;
+    const write = vi.spyOn(f.store, "write").mockImplementation(async workers => {
+      if (!rejectedDiagnostic && workers.some(worker => worker.executionFailures?.launch)) {
+        rejectedDiagnostic = true;
+        throw Object.assign(new Error("private-diagnostic-storage-canary"), { code: "EIO" });
+      }
+      await save(workers);
+    });
+    let failed;
+    try { failed = await f.workflow.startReview(repository, 7, false, f.placement); }
+    finally { write.mockRestore(); }
+
+    expect(rejectedDiagnostic).toBe(true);
+    expect(failed.status).toBe("cleanup_failed");
+    expect(failed.error).toMatch(/diagnostic.*could not be saved.*Restore workflow storage/su);
+    expect(cleanup).not.toHaveBeenCalled();
+    const held = (await f.tabs()).find(tab => tab.workerId === failed.id)!;
+    expect(held).toMatchObject({ attemptId: failed.attemptId, closed: false, quiescent: false });
+    expect((await f.store.read())[0]!.executionFailures).toEqual(failed.executionFailures);
+    expect(failed.executionFailures?.launch?.causes).toEqual(expect.arrayContaining([expect.objectContaining({ code: "ENOENT" })]));
+    expect(failed.executionFailures?.cleanup?.causes).toEqual(expect.arrayContaining([expect.objectContaining({ code: "EIO" })]));
+    expect(JSON.stringify(await f.durableRecords())).not.toContain("private-diagnostic-storage-canary");
+    expect(f.terminals).toHaveLength(0);
+    const currentHead = await f.advanceHead();
+
+    const resumed = await f.workflow.resume(failed.id, f.placement);
+
+    expect(resumed).toMatchObject({ id: failed.id, status: "running", worktreePath: failed.worktreePath, headSha: currentHead });
+    expect(resumed.attemptId).not.toBe(failed.attemptId);
+    expect(await git(resumed.worktreePath!, ["rev-parse", "HEAD"])).toBe(currentHead);
+    expect(await f.tab(held.tabId)).toMatchObject({ closed: true, quiescent: true });
+    expect(f.terminals).toHaveLength(1);
+  }, 15_000);
+
+  it("retains a native preparation failure and its first supervisor cleanup failure as separate phases after later Runtime cleanup succeeds", async () => {
+    const f = await preparationFixture();
+    fixtures.push(f);
+    f.failNextPreparation("app-server cleanup failure");
+
+    const failed = await f.workflow.startReview(repository, 7, false, f.placement);
+
+    expect(failed.status, failed.error).toBe("failed");
+    const retired = (await f.tabs()).find(tab => tab.workerId === failed.id)!;
+    expect(retired).toMatchObject({ closed: true, quiescent: true });
+    expect(failed.executionFailures?.launch?.causes).toEqual(expect.arrayContaining([expect.objectContaining({ code: "ENOENT" })]));
+    expect(failed.executionFailures?.launch?.causes.some(cause => cause.code === "EIO")).toBe(false);
+    expect(failed.executionFailures?.cleanup?.causes).toEqual(expect.arrayContaining([expect.objectContaining({ code: "EIO" })]));
+    const [reconstructed] = (await f.reconstruct()).workers;
+    expect(reconstructed!.executionFailures).toEqual(failed.executionFailures);
+    expect(JSON.stringify(await f.durableRecords())).not.toMatch(/private-(?:launch|cleanup)-canary/u);
+    expect(f.terminals).toHaveLength(0);
   }, 15_000);
 
   it("keeps uncertain dispatch protected during Resume without retiring another reviewer", async () => {
@@ -161,7 +257,7 @@ async function createPreparationFixture(root: string) {
   let nextFailure: Failure | undefined;
   let uncertainFailure: unknown;
   const uncertainPidPath = path.join(root, "uncertain-helper.pid");
-  const runtime = new ForgeRuntime({
+  const runtimeDependencies: ForgeRuntimeDependencies = {
     sessions, workspace, workspaceCommands: new WorkspaceCommandService(sessions, workspace), rulesSkills: catalog, dataDir, pathPolicy: paths,
     isRepositoryTrusted: () => true,
     gitAccess: async () => ({ cloneUrl: "https://github.com/fixture/preparation.git", authorization: "Basic fixture-only" }),
@@ -169,6 +265,20 @@ async function createPreparationFixture(root: string) {
     reviewConversations: { prepare: async (launch, options, signal) => {
       const failure = nextFailure;
       nextFailure = undefined;
+      if (failure === "app-server cleanup failure") {
+        const original = fs.readFile;
+        let rejectedCompletion = false;
+        const receipt = vi.spyOn(fs, "readFile").mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
+          const content = await original(...args);
+          if (!rejectedCompletion && String(args[0]).startsWith(path.join(dataDir, "forge-workers", "executions") + path.sep) && path.basename(String(args[0])) === "complete.json") {
+            rejectedCompletion = true;
+            throw Object.assign(new Error("private-cleanup-canary"), { code: "EIO" });
+          }
+          return content;
+        }) as typeof fs.readFile);
+        try { return await conversations.prepare({ ...launch, env: { ...launch.env, CLOUDX_FIXTURE_BAD_SQLITE: path.join(root, "private-launch-canary") } }, options, signal); }
+        finally { receipt.mockRestore(); }
+      }
       if (failure === "app-server cancellation") {
         const controller = new AbortController();
         const original = fs.readdir;
@@ -195,14 +305,24 @@ async function createPreparationFixture(root: string) {
       if (failure?.startsWith("CLI")) Object.assign(launch.env, failedEnv);
       return thread;
     } },
-  });
-  const store = new ForgeWorkflowStore(new PluginDataStore(dataDir));
-  const workflow = new ForgeWorkflowService({ runtime, store, reports: new ForgeWorkerReports(dataDir), provider: () => provider, settings: () => ({ repository, baseBranch: "main", workerTemplateId: "reviewer", reviewTemplateId: "reviewer", workerModel: "gpt-6-astra", workerReasoningEffort: "xhigh", reviewModel: "gpt-6-astra", reviewReasoningEffort: "max", maxRunMinutes: 1 }), notify: () => undefined, refreshPublicationCredentials: async () => undefined });
+  };
+  let runtime = new ForgeRuntime(runtimeDependencies);
+  let store = new ForgeWorkflowStore(new PluginDataStore(dataDir));
+  const createWorkflow = () => new ForgeWorkflowService({ runtime, store, reports: new ForgeWorkerReports(dataDir), provider: () => provider, settings: () => ({ repository, baseBranch: "main", workerTemplateId: "reviewer", reviewTemplateId: "reviewer", workerModel: "gpt-6-astra", workerReasoningEffort: "xhigh", reviewModel: "gpt-6-astra", reviewReasoningEffort: "max", maxRunMinutes: 1 }), notify: () => undefined, refreshPublicationCredentials: async () => undefined });
+  let workflow = createWorkflow();
   const window = workspace.getActiveWindow();
   const placement = { windowId: window.id, paneId: window.layout.activePaneId };
   const tab = async (id: string): Promise<TabOwnership> => JSON.parse(await fs.readFile(path.join(dataDir, "forge-workers", "tabs", `${id}.json`), "utf8"));
   return {
-    workflow, placement, terminals, tab,
+    get workflow() { return workflow; }, get runtime() { return runtime; }, get store() { return store; }, placement, terminals, tab,
+    durableRecords: async () => [...await durableRecords(dataDir, root), ...await durableRecords(home, root)],
+    reconstruct: async () => {
+      await workflow.dispose();
+      store = new ForgeWorkflowStore(new PluginDataStore(dataDir));
+      runtime = new ForgeRuntime(runtimeDependencies);
+      workflow = createWorkflow();
+      return workflow.dashboard();
+    },
     tabs: async () => Promise.all((await fs.readdir(path.join(dataDir, "forge-workers", "tabs"))).map(file => tab(path.basename(file, ".json")))),
     failNextPreparation: (failure: Failure) => { nextFailure = failure; },
     advanceHead: async () => {
@@ -232,6 +352,22 @@ async function createPreparationFixture(root: string) {
   };
 }
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function durableRecords(directory: string, root: string): Promise<Array<{ path: string; content: string }>> {
+  const records: Array<{ path: string; content: string }> = [];
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) records.push(...await durableRecords(file, root));
+    else if (entry.isFile()) records.push({ path: path.relative(root, file), content: await fs.readFile(file, "utf8") });
+  }
+  return records;
+}
+
 async function git(cwd: string, args: string[], environment?: NodeJS.ProcessEnv): Promise<string> {
   const { stdout } = await execute("git", args, { cwd, env: { ...process.env, ...environment, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull }, timeout: 5_000 });
   return args.includes("-z") ? stdout : stdout.trim();
@@ -248,7 +384,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   if (request.id === undefined) continue;
   let result = {};
-  if (request.method === 'config/read') result = { config: { sqlite_home: process.env.CODEX_SQLITE_HOME } };
+  if (request.method === 'config/read') result = { config: { sqlite_home: process.env.CLOUDX_FIXTURE_BAD_SQLITE || process.env.CODEX_SQLITE_HOME } };
   else if (request.method === 'thread/start') {
     const thread = { id: randomUUID(), cwd: request.params.cwd, ephemeral: false };
     fs.mkdirSync(path.dirname(saved(thread.id)), { recursive: true });

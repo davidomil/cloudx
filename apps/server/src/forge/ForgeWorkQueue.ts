@@ -51,6 +51,16 @@ export class ForgeWorkQueue {
     }
   }
 
+  /** Saves state from owned I/O without changing its reservation identity. */
+  async runWhileYielded<T>(operation: () => Promise<T>): Promise<T> {
+    const lease = this.context.getStore();
+    if (!lease?.active || lease.release)
+      throw new Error("Forge I/O state updates require a yielded state operation.");
+    const release = await this.acquire();
+    try { return await operation(); }
+    finally { release(); }
+  }
+
   async drain(): Promise<void> {
     while (this.pending.size) await Promise.allSettled([...this.pending]);
   }

@@ -16,13 +16,15 @@ export const MAX_FORGE_EXECUTION_FAILURE_CAUSES = 8;
 export const MAX_FORGE_EXECUTION_FAILURE_FRAMES = 4;
 export const FORGE_EXECUTION_ERROR_TYPES = [
   "Error", "AggregateError", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError",
-  "AbortError", "TimeoutError", "PluginSessionNotStartedError", "PluginSessionOwnershipError", "AppServerOwnershipError", "ForgeExecutionOwnershipError", "unknown",
+  "AbortError", "TimeoutError", "PluginSessionNotStartedError", "PluginSessionOwnershipError", "AppServerOwnershipError", "ForgeExecutionOwnershipError", "PluginSessionLaunchCleanupError", "PluginSessionPreconditionError", "ForgeDiagnosticPersistenceError", "unknown",
 ] as const;
 export const FORGE_EXECUTION_ERROR_CODES = [
   "EACCES", "EADDRINUSE", "ECONNREFUSED", "ECONNRESET", "EEXIST", "EIO", "EISDIR", "EMFILE", "ENOENT",
   "ENOSPC", "ENOTDIR", "ENOTEMPTY", "ENOTFOUND", "EPERM", "EPIPE", "ETIMEDOUT", "ABORT_ERR",
   "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", "ERR_INVALID_ARG_TYPE", "ERR_INVALID_ARG_VALUE", "ERR_STREAM_DESTROYED",
 ] as const;
+export const FORGE_EXECUTION_PRECONDITION_REASONS = ["claude_bypass_consent", "claude_bypass_disabled", "personality_template_missing"] as const;
+export type ForgeExecutionPreconditionReason = typeof FORGE_EXECUTION_PRECONDITION_REASONS[number];
 export interface ForgeExecutionFailure {
   attemptId?: string;
   occurredAt: string;
@@ -35,6 +37,7 @@ export interface ForgeExecutionFailure {
   }>;
   truncated: boolean;
   recovery?: "wait" | "restore_evidence" | "host_reboot" | "repository_settings";
+  precondition?: ForgeExecutionPreconditionReason;
 }
 export interface ForgeCiDiagnostic {
   repository: ForgeRepository;
