@@ -7,7 +7,10 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { terminalSocketPath } from "../apps/server/src/terminal/TerminalBrokerProtocol.js";
 import { startTerminalBroker } from "./test-terminal-broker.mjs";
-import { cleanupTerminalRecovery } from "./test-terminal-recovery.mjs";
+import {
+  cleanupTerminalRecovery,
+  TerminalRecoveryOperations,
+} from "./test-terminal-recovery.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const children = [];
@@ -161,4 +164,55 @@ it("attaches diagnostics before removing an otherwise released fixture", async (
 
   expect(attachLogs).toHaveBeenCalledOnce();
   await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("settles a cancelled restart before cleanup can capture its server", async () => {
+  const owner = new TerminalRecoveryOperations();
+  const stopping = Promise.withResolvers();
+  const events = [];
+  const restart = owner.run("restart", async () => {
+    await stopping.promise;
+    owner.signal.throwIfAborted();
+    events.push("replacement spawned");
+  });
+  const failed = expect(restart).rejects.toThrow("fixture is closing");
+  await Promise.resolve();
+  const closing = owner.cancelAndDrain(async () => {
+    events.push("browser closed");
+    stopping.resolve();
+  });
+  await closing;
+  await failed;
+  events.push("resources stopped");
+  expect(events).toEqual(["browser closed", "resources stopped"]);
+  expect(owner.pending.size).toBe(0);
+  expect(() => owner.run("late spawn", () => {})).toThrow("fixture is closing");
+});
+
+it("drains callbacks even when browser cancellation fails and bounds phase history", async () => {
+  const owner = new TerminalRecoveryOperations();
+  const settled = [];
+  const task = owner.run("pending host wait", async (signal) => {
+    try {
+      await new Promise((resolve) =>
+        signal.addEventListener("abort", resolve, { once: true }),
+      );
+    } finally {
+      await new Promise((resolve) => setImmediate(resolve));
+      settled.push("host settled");
+    }
+  });
+  await Promise.resolve();
+  const closeFailure = new Error("browser close failed");
+  await expect(
+    owner.cancelAndDrain(async () => {
+      throw closeFailure;
+    }),
+  ).rejects.toBe(closeFailure);
+  await task;
+  expect(settled).toEqual(["host settled"]);
+  expect(owner.pending.size).toBe(0);
+  for (let i = 0; i < 100; i++) owner.record(`phase ${i}`);
+  expect(owner.events).toHaveLength(64);
+  expect(owner.events.at(-1).phase).toBe("phase 99");
 });
