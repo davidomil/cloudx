@@ -1550,4 +1550,48 @@ describe("Completed rewrite recovery checkpoints", () => {
     saved.status = "completed";
     expect(parseWorkers([saved])[0].completedRewrite).toEqual(saved.completedRewrite);
   });
+
+  function retiredCheckpoint(status: "completed" | "cleanup_failed" = "completed"): ForgeWorker {
+    const saved = checkpoint();
+    saved.completedRewrite!.phase = "retired";
+    saved.status = status;
+    saved.retainedWorkspace = { worktreePath: saved.worktreePath!, retainedPaths: [".git", "validation.log"] };
+    saved.worktreePath = undefined;
+    saved.branch = undefined;
+    saved.pendingPublication = undefined;
+    return saved;
+  }
+
+  it.each(["completed", "cleanup_failed"] as const)("reloads retired identities and retained work during %s", status => {
+    const saved = retiredCheckpoint(status);
+    expect(parseWorkers(parseWorkers([saved]))[0]).toMatchObject({
+      status, completedRewrite: saved.completedRewrite, retainedWorkspace: saved.retainedWorkspace,
+    });
+  });
+
+  it("accepts the exact retained workspace while terminal cleanup is retried", () => {
+    const saved = retiredCheckpoint("cleanup_failed");
+    saved.branch = saved.completedRewrite!.branch;
+    saved.worktreePath = saved.retainedWorkspace!.worktreePath;
+    expect(parseWorkers([saved])[0]).toMatchObject({ completedRewrite: saved.completedRewrite, worktreePath: saved.worktreePath });
+  });
+
+  it("retains historical identities after all checkout evidence has been archived", () => {
+    const saved = retiredCheckpoint();
+    saved.retainedWorkspace = undefined;
+    saved.repositoryPath = undefined;
+    expect(parseWorkers([saved])[0].completedRewrite).toEqual(saved.completedRewrite);
+  });
+
+  it.each(["live status", "publication", "branch", "workspace", "partial attachment"])("rejects a retired checkpoint with %s", changed => {
+    const saved = retiredCheckpoint("cleanup_failed");
+    if (changed === "live status") saved.status = "starting";
+    if (changed === "publication") saved.pendingPublication = checkpoint().pendingPublication;
+    if (changed === "branch" || changed === "workspace") {
+      saved.branch = changed === "branch" ? "other" : saved.completedRewrite!.branch;
+      saved.worktreePath = changed === "workspace" ? "/other/checkout" : saved.retainedWorkspace!.worktreePath;
+    }
+    if (changed === "partial attachment") saved.branch = saved.completedRewrite!.branch;
+    expect(() => parseWorkers([saved])).toThrow(/retired|retained checkout/i);
+  });
 });

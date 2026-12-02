@@ -1239,10 +1239,16 @@ function parseCompletedRewrite(value: unknown, worker: ForgeWorker): NonNullable
   const headSha = commitSha(input.headSha, "completed rewrite handoff head");
   const handoffDigest = nonblankText(input.handoffDigest, "completed rewrite handoff digest", 64);
   if (worker.kind !== "issue" || !Number.isSafeInteger(input.changeNumber) || Number(input.changeNumber) < 1 ||
-      input.changeNumber !== worker.changeNumber || !["blocked", "publishing", "reviewing"].includes(String(phase)) ||
+      input.changeNumber !== worker.changeNumber || !["blocked", "publishing", "reviewing", "retired"].includes(String(phase)) ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(attemptId) || !/^[a-f0-9]{64}$/.test(handoffDigest) || headSha === previousHeadSha)
     throw new Error("Invalid completed rewrite recovery identity.");
-  if (phase !== "reviewing") {
+  if (phase === "retired") {
+    const attached = worker.worktreePath !== undefined || worker.branch !== undefined;
+    if (!["completed", "cleanup_failed"].includes(worker.status) || worker.pendingPublication ||
+        attached && (!worker.repositoryPath || worker.branch !== branch ||
+          !worker.worktreePath || worker.worktreePath !== worker.retainedWorkspace?.worktreePath))
+      throw new Error("A retired completed rewrite can only retain historical evidence or its matching workspace for terminal cleanup.");
+  } else if (phase !== "reviewing") {
     const publication = worker.pendingPublication;
     const completion = worker.completion;
     const digest = completedRewriteHandoffDigest(worker);

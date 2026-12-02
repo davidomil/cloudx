@@ -2250,6 +2250,20 @@ describe("ForgePanel", () => {
     ]);
   });
 
+  it("shows a retired rewrite as retained history without publication controls", async () => {
+    const selected: ForgeWorker = { ...completedRewriteWorker, status: "completed", error: undefined,
+      branch: undefined, worktreePath: undefined, pendingPublication: undefined,
+      retainedWorkspace: { worktreePath: "/repo/worker", retainedPaths: [".git", "validation.log"] },
+      completedRewrite: { ...completedRewriteWorker.completedRewrite!, phase: "retired" } };
+    const panel = await renderPanel(fixture({ workers: [selected] }));
+    const recovery = panel.querySelector('[aria-label="Completed rewrite recovery"]')!;
+    expect(recovery.textContent).toContain("The issue closed and this rewrite was retired");
+    expect(recovery.textContent).toContain("Start a new worker if the issue reopens");
+    expect(recovery.textContent).toContain(`Original published commit: ${change.headSha}`);
+    expect(recovery.textContent).toContain(`Completed commit: ${completedRewriteReport.handoff.headSha}`);
+    expect(recovery.querySelector("button")).toBeNull();
+  });
+
   it("reconciles an uncertain rewrite with the saved selection and prevents concurrent actions", async () => {
     const selected = { ...completedRewriteWorker, completedRewrite: { ...completedRewriteWorker.completedRewrite!, phase: "publishing" as const } };
     const pending = deferred<unknown>();

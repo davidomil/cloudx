@@ -284,7 +284,7 @@ export interface ForgeWorker {
     previousHeadSha: string;
     headSha: string;
     handoffDigest: string;
-    phase: "blocked" | "publishing" | "reviewing";
+    phase: "blocked" | "publishing" | "reviewing" | "retired";
   };
   mergeConflict?: {
     headSha: string;

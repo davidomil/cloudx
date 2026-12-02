@@ -275,6 +275,17 @@ restart preserves that intent. The new commit requires fresh Forge review and
 passing hosted CI. This recovery does not consume or reset the CI repair budget
 and does not start another implementation turn.
 
+If the server stops before the leased push is sent, Forge keeps its original
+source and completed handoff. Reconciliation can release the pending execution
+after its process ownership proves it ended. The unchanged source can then be
+published with the same lease. A delivered push is confirmed without another
+push. An active or unproven execution remains blocked.
+
+Closing the issue retires the rewrite's publication authority. Forge keeps its
+original and completed commit identities with any retained files and Git
+history. Saved evidence remains available after restart. If the issue reopens,
+recover the retained files and start a new worker.
+
 If a completed issue worker has pushed its commit but has no PR/MR,
 select **Check publication**. Forge checks the saved repository, owned
 head branch, target branch, pushed commit and completed handoff. It

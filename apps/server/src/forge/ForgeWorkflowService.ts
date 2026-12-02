@@ -1054,6 +1054,10 @@ export class ForgeWorkflowService {
   resume(id: string, placement: ForgePlacement): Promise<ForgeWorker> {
     return this.workerAction(id, "Resuming worker", async () => {
       const worker = this.requireWorker(id);
+      if (worker.completedRewrite?.phase === "retired") {
+        if (worker.status === "cleanup_failed" && await this.reconcileClosedIssues(worker)) return structuredClone(worker);
+        this.requireUnretiredRewrite(worker);
+      }
       this.requireSettledCiAdmission(worker);
       await this.prepareRecoveredSubset(worker);
       for (const member of this.controlGroup(id)) await this.retireStoppedHumanContinuation(member);
@@ -1273,6 +1277,10 @@ export class ForgeWorkflowService {
       throw new Error("Completed rewrite recovery requires the unchanged repository, owned branch, original published head and saved successful completion handoff.");
     return rewrite;
   }
+  private requireUnretiredRewrite(worker: ForgeWorker): void {
+    if (worker.completedRewrite?.phase === "retired")
+      throw new Error("This completed rewrite was retired when its issue closed. Recover the retained files and start a new worker for reopened work.");
+  }
   ownershipAvailability(id: string): Promise<DirectoryOwnershipAvailability> {
     return directoryOwnershipAvailability(() => this.previewOwnership(id));
   }
@@ -1330,6 +1338,7 @@ export class ForgeWorkflowService {
   private async continueWorkerTurn(worker: ForgeWorker, input: string, placement: ForgePlacement, options: { ciRepair?: true; humanRequestDispatch?: true } = {}): Promise<ForgeWorker> {
     this.requireSettledCiAdmission(worker);
     if (this.disposed) throw new Error("Forge Workers is shutting down.");
+    this.requireUnretiredRewrite(worker);
     if (typeof input !== "string" || !input.trim() || input.length > MAX_FORGE_CONTINUATION_MESSAGE_LENGTH)
       throw new Error(`A continuation message must contain 1 to ${MAX_FORGE_CONTINUATION_MESSAGE_LENGTH} characters.`);
     await this.requireAcceptedContinuationRequests(worker);
@@ -1609,6 +1618,7 @@ export class ForgeWorkflowService {
   }
   private async resumeWorker(id: string, placement: ForgePlacement, { refreshPublicationCredentials = false, modelCapacityRecovery }: { refreshPublicationCredentials?: boolean; modelCapacityRecovery?: "automatic" | "manual" | "continuation" } = {}): Promise<ForgeWorker> {
     const worker = this.requireWorker(id);
+    this.requireUnretiredRewrite(worker);
     this.requireSettledCiAdmission(worker);
     if (worker.ciRepair?.phase === "launching")
       throw new Error("The CI repair launch outcome is uncertain. Inspect the retained native turn evidence and terminal ownership before continuing; Forge will not launch a duplicate repair.");
@@ -2514,6 +2524,7 @@ export class ForgeWorkflowService {
       review.number === worker.changeNumber && review.changeNumber === worker.changeNumber;
   }
   private async resumeAutoReview(worker: ForgeWorker, placement: ForgePlacement, recovery?: ProviderRecovery): Promise<ForgeWorker> {
+    this.requireUnretiredRewrite(worker);
     if (await this.waitForHumanAnswer(worker))
       throw new Error("Answer the pending CloudX request before resuming this issue loop.");
     if (!["paused", "stopped", "failed", "cleanup_failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
@@ -4507,6 +4518,7 @@ export class ForgeWorkflowService {
       worker.worktreePath = undefined;
       worker.branch = undefined;
       worker.pendingPublication = undefined;
+      if (worker.completedRewrite) worker.completedRewrite.phase = "retired";
     } catch (error) {
       worker.status = "cleanup_failed";
       throw error;

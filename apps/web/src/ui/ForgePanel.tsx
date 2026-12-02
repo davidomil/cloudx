@@ -786,7 +786,9 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
       <p><strong>Completed rewrite recovery</strong> · {worker.completedRewrite.phase}</p>
       <p>Original published commit: <code>{worker.completedRewrite.previousHeadSha}</code></p>
       <p>Completed commit: <code>{worker.completedRewrite.headSha}</code></p>
-      <p>Forge preserves the completed report, validation and local files. Publication replaces only the unchanged original head on this owned branch. The new commit requires fresh Forge review and passing hosted CI.</p>
+      {worker.completedRewrite.phase === "retired"
+        ? <p>The issue closed and this rewrite was retired. Recover any retained files from Saved evidence. Start a new worker if the issue reopens.</p>
+        : <p>Forge preserves the completed report, validation and local files. Publication replaces only the unchanged original head on this owned branch. The new commit requires fresh Forge review and passing hosted CI.</p>}
       {worker.completedRewrite.phase === "publishing" ? <p role="status">Publication may have reached the remote. Reconcile the saved publication before authorizing further work.</p> : null}
       {recoverRewrite ? <ControlButton size="compact" disabled={busy || controlling} onClick={() => void runAction(() => request("forge.worker.recoverCompletedRewrite", {
         workerId: worker.id, attemptId: completedRewrite.attemptId,

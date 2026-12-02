@@ -12919,4 +12919,72 @@ describe("Completed continuation rewrite recovery", () => {
     expect(f.provider.resolveDiscussion).not.toHaveBeenCalled();
     expect(f.runtime.publishCompletedRewrite).toHaveBeenCalledOnce();
   });
+
+  it.each(["blocked", "publishing"] as const)("retires a closed issue's %s checkpoint without invalidating the worker store", async phase => {
+    const f = await retainedRewrite();
+    if (phase === "publishing") {
+      f.deps.refreshPublicationCredentials = vi.fn().mockRejectedValue(new Error("Worker credentials unavailable"));
+      await f.service.recoverCompletedRewrite(f.worker.id, f.input, placement);
+    }
+    const rewrite = structuredClone(f.stored()[0].completedRewrite);
+    const retained = { worktreePath: f.worker.worktreePath!, retainedPaths: [".git", "validation.log"] };
+    f.runtime.cleanup.mockResolvedValue(retained);
+    const write = f.deps.store.write;
+    f.deps.store.write = workers => write(parseWorkers(workers));
+    f.issue.state = "closed";
+    await f.service.dispose();
+    const restarted = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => restarted.dispose());
+    await restarted.poll();
+
+    expect(f.stored()[0]).toMatchObject({ status: "completed", completedRewrite: { ...rewrite, phase: "retired" }, retainedWorkspace: retained });
+    expect(f.stored()[0].branch).toBeUndefined();
+    expect(f.stored()[0].worktreePath).toBeUndefined();
+    expect(f.stored()[0].pendingPublication).toBeUndefined();
+    f.runtime.recover.mockResolvedValue({ workspace: { id: f.worker.id, repositoryPath: f.worker.repositoryPath!,
+      worktreePath: retained.worktreePath, branch: f.worker.branch! }, tabIds: [] });
+    const reloaded = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => reloaded.dispose());
+    await reloaded.poll();
+    expect(parseWorkers(f.stored())[0]).toMatchObject({ status: "completed", completedRewrite: { ...rewrite, phase: "retired" }, retainedWorkspace: retained });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+  });
+
+  it.each(["closed", "reopened"] as const)("keeps retired cleanup recoverable when the issue is %s", async issueState => {
+    const f = await retainedRewrite();
+    const retained = { worktreePath: f.worker.worktreePath!, retainedPaths: [".git"] };
+    f.runtime.cleanup.mockResolvedValue(retained);
+    const write = f.deps.store.write;
+    let interrupted = false;
+    f.deps.store.write = async workers => {
+      const parsed = parseWorkers(workers);
+      if (!interrupted && parsed.some(worker => worker.status === "completed" && worker.completedRewrite?.phase === "retired")) {
+        interrupted = true;
+        throw new Error("Terminal checkpoint storage interrupted");
+      }
+      await write(parsed);
+    };
+    f.issue.state = "closed";
+    await f.service.dispose();
+    const retiring = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => retiring.dispose());
+    await retiring.poll();
+    expect(f.stored()[0]).toMatchObject({ status: "cleanup_failed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    f.runtime.recover.mockResolvedValue({ workspace: { id: f.worker.id, repositoryPath: f.worker.repositoryPath!,
+      worktreePath: retained.worktreePath, branch: f.worker.branch! }, tabIds: [] });
+    f.issue.state = issueState === "closed" ? "closed" : "open";
+    const restarted = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => restarted.dispose());
+    if (issueState === "closed") {
+      expect(await restarted.resume(f.worker.id, placement)).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" } });
+      expect(f.runtime.cleanup).toHaveBeenCalledTimes(2);
+    } else {
+      await expect(restarted.resume(f.worker.id, placement)).rejects.toThrow(/retired/);
+      await expect(restarted.continueWorker(f.worker.id, "Continue reopened work", placement)).rejects.toThrow(/retired/);
+      expect(parseWorkers(f.stored())[0]).toMatchObject({ status: "cleanup_failed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    }
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+  });
 });
