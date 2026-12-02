@@ -89,7 +89,7 @@ export function forgeExecutionRecoveryMessage(failure: ForgeExecutionFailure): s
   if (!failure.recovery && failure.precondition === "claude_bypass_consent")
     return "Accept Claude Code’s bypass-permissions warning in Settings → Claude, then Resume the worker.";
   if (!failure.recovery && failure.precondition === "claude_bypass_disabled")
-    return "Your Claude policy disables bypass permissions. Change the policy in Settings → Claude before resuming the worker.";
+    return "Your native Claude policy disables bypass permissions. Ask its owner to change permissions.disableBypassPermissionsMode in Claude Code’s settings.json, then Resume the worker.";
   if (!failure.recovery && failure.precondition === "personality_template_missing")
     return "Restore the worker’s missing personality template in Rules / Skills, then Resume.";
   if (failure.recovery === "repository_settings")

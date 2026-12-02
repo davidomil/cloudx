@@ -51,7 +51,7 @@ describe.skipIf(process.platform !== "linux")("First Forge launch precondition a
 
   it.each([
     { label: "unaccepted bypass warning", reason: "claude_bypass_consent", native: {}, action: /Accept.*bypass.*warning.*Settings.*Claude/iu },
-    { label: "disabled bypass policy", reason: "claude_bypass_disabled", native: { skipDangerousModePermissionPrompt: true, permissions: { disableBypassPermissionsMode: "disable" } }, action: /bypass.*policy/iu },
+    { label: "disabled bypass policy", reason: "claude_bypass_disabled", native: { skipDangerousModePermissionPrompt: true, permissions: { disableBypassPermissionsMode: "disable" } }, action: /native Claude policy.*owner.*permissions\.disableBypassPermissionsMode.*settings\.json.*Resume/iu },
   ])("preserves the first-launch action for Claude's $label without starting Claude", async ({ native, action, reason }) => {
     const f = await fixture();
     await fs.writeFile(f.claudeSettingsPath, JSON.stringify(native));
@@ -74,6 +74,34 @@ describe.skipIf(process.platform !== "linux")("First Forge launch precondition a
     expect(retained.error).toBe(failed.error);
     expect(retained.executionFailures).toEqual(failed.executionFailures);
     expect((await f.store.read())[0]!.error).toBe(failed.error);
+  });
+
+  it("directs disabled-bypass recovery to the native policy owner after CloudX preference changes leave it blocked", async () => {
+    const f = await fixture();
+    const native = { skipDangerousModePermissionPrompt: false, permissions: { disableBypassPermissionsMode: "disable" } };
+    await fs.writeFile(f.claudeSettingsPath, JSON.stringify(native));
+    const current = await f.claudeSettings.read();
+    const saved = await f.claudeSettings.update({ expectedRevision: current.revision, permissionMode: "manual" });
+    expect(saved).toMatchObject({ permissionMode: "manual", bypassDisabled: true });
+    await expect(f.claudeSettings.update({ expectedRevision: saved.revision, permissions: {} } as never))
+      .rejects.toThrow("Invalid Claude settings update");
+
+    const failed = await f.workflow.startReview(repository, 7, false, f.placement);
+    expect(failed.executionFailures?.launch?.precondition).toBe("claude_bypass_disabled");
+    expect(f.spawn).not.toHaveBeenCalled();
+
+    await fs.writeFile(f.claudeSettingsPath, JSON.stringify({ ...native, permissions: {} }));
+    expect((await f.claudeSettings.read()).bypassDisabled).toBe(false);
+    const resumed = await f.workflow.resume(failed.id, f.placement);
+
+    expect(resumed).toMatchObject({ id: failed.id, worktreePath: failed.worktreePath });
+    expect(resumed.attemptId).not.toBe(failed.attemptId);
+    expect(resumed.executionFailures?.launch?.precondition).toBe("claude_bypass_consent");
+    expect(resumed.error).toMatch(/Accept.*bypass.*warning.*Settings.*Claude/iu);
+    expect(f.spawn).not.toHaveBeenCalled();
+    expect(failed.error).toMatch(/native Claude policy.*owner.*permissions\.disableBypassPermissionsMode.*settings\.json.*Resume/iu);
+    expect(failed.error).not.toContain("Settings → Claude");
+    expect(failed.error).not.toContain(f.claudeSettingsPath);
   });
 
   it("preserves a bounded action when the selected personality template was removed before the first launch", async () => {
@@ -107,7 +135,7 @@ describe.skipIf(process.platform !== "linux")("First Forge launch precondition a
 
   it("redacts an unknown first-launch preparation error instead of treating it as a known action", async () => {
     const f = await fixture();
-    f.claudeSettings.read.mockRejectedValueOnce(Object.assign(new Error("private token from arbitrary settings failure"), { reason: "claude_bypass_consent" }));
+    f.readClaudeSettings.mockRejectedValueOnce(Object.assign(new Error("private token from arbitrary settings failure"), { reason: "claude_bypass_consent" }));
 
     const failed = await f.workflow.startReview(repository, 7, false, f.placement);
 
@@ -178,7 +206,7 @@ async function preconditionFixture() {
   const workflows = [new ForgeWorkflowService(dependencies)];
   const window = workspace.getActiveWindow();
   return {
-    workflow: workflows[0]!, store, configuration, provider, spawn, launch, claudeSettings: { read },
+    workflow: workflows[0]!, store, configuration, provider, spawn, launch, claudeSettings, readClaudeSettings: read,
     claudeSettingsPath: path.join(providerHome, "settings.json"),
     placement: { windowId: window.id, paneId: window.layout.activePaneId },
     restoreTemplate: (id: string) => catalog.saveTemplate({ id, name: "Restored reviewer", color: "green", ruleIds: [], skillIds: [] }),
