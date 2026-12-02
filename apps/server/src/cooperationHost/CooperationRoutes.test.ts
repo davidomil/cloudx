@@ -189,7 +189,10 @@ describe("cooperation HTTP and live boundary", () => {
   it("streams real committed snapshots and refuses websocket mutation", async () => {
     const board = await create();
     const messages: Array<{ type: string; board: CooperationBoard }> = [];
-    const socket = await app.injectWS(`/ws/cooperation/${board.boardId}`, {}, { onInit: ws => ws.on("message", bytes => messages.push(JSON.parse(bytes.toString()))) });
+    const address = await app.listen({ port: 0, host: "127.0.0.1" });
+    const socket = new WebSocket(`${address.replace(/^http/, "ws")}/ws/cooperation/${board.boardId}`);
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    await once(socket, "open");
     await expect.poll(() => messages.length).toBe(1);
     expect(messages[0]?.board.revision).toBe(board.revision);
     const response = await app.inject({ method: "POST", url: `/api/cooperation/boards/${board.boardId}/transactions`, payload: transaction(board) });
@@ -203,7 +206,10 @@ describe("cooperation HTTP and live boundary", () => {
 
   it("updates the manager after committed board changes and refuses manager mutation", async () => {
     const messages: Array<{ type: string; boards: Array<{ boardId: string; title: string }> }> = [];
-    const socket = await app.injectWS("/ws/cooperation", {}, { onInit: ws => ws.on("message", bytes => messages.push(JSON.parse(bytes.toString()))) });
+    const address = await app.listen({ port: 0, host: "127.0.0.1" });
+    const socket = new WebSocket(`${address.replace(/^http/, "ws")}/ws/cooperation`);
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    await once(socket, "open");
     await expect.poll(() => messages.length).toBe(1);
     expect(messages[0]).toEqual({ type: "boards", boards: [] });
     const board = await create();

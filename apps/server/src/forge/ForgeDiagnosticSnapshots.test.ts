@@ -110,6 +110,24 @@ describe("Owned Forge diagnostic snapshots", () => {
     expect(await fs.readdir(path.dirname(snapshot.identity.path))).toEqual(["source"]);
   });
 
+  it("verifies committed binary files across archive read chunks and empty files", async () => {
+    const state = await fixture();
+    const binary = Buffer.alloc(17 * 1024 ** 2 + 37, 0xa5);
+    binary[binary.length - 1] = 0xff;
+    await fs.writeFile(path.join(state.checkout, "binary.dat"), binary);
+    await fs.writeFile(path.join(state.checkout, "empty.dat"), Buffer.alloc(0));
+    await state.git(["add", "binary.dat", "empty.dat"]);
+    await state.git(["commit", "-m", "Binary and empty diagnostic input"]);
+    const commitSha = (await state.git(["rev-parse", "HEAD"])).trim();
+    const snapshot = await state.snapshots.create(state.checkoutIdentity, state.gitDirectory, url, workerId, attemptId,
+      { kind: "source-only", commitSha }, state.git, state.save);
+    expect(snapshot.state).toBe("ready");
+    expect((await fs.readFile(path.join(snapshot.identity.path, "binary.dat"))).equals(binary)).toBe(true);
+    expect((await fs.stat(path.join(snapshot.identity.path, "empty.dat"))).size).toBe(0);
+    await state.retire(snapshot);
+    expect(snapshot.state).toBe("removed");
+  });
+
   it("exports executable mode and committed dangling link bytes before retiring only the copy", async () => {
     const state = await fixture();
     const linkTarget = "missing-source.txt";

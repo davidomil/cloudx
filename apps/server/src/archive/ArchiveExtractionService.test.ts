@@ -2,8 +2,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
-import { create as createTar } from "tar";
+import { describe, expect, it, onTestFinished } from "vitest";
+import { create as createTar, extractSync, Header } from "tar";
 
 import { ArchiveExtractionService } from "./ArchiveExtractionService.js";
 
@@ -158,6 +158,37 @@ describe("ArchiveExtractionService", () => {
 
     await expect(fs.access(path.join(root, "bundle"))).rejects.toThrow();
     await expectTemporaryExtractionDirectoriesRemoved(root);
+  });
+
+  it("rejects a failing tar entry and removes partial extraction before publishing files", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-archive-entry-error-"));
+    onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
+    const archivePath = path.join(root, "bundle.tar");
+    const entries = ["parent", "parent/child", "later"].flatMap(entryPath => {
+      const header = new Header({ path: entryPath, type: "File", size: 0, mode: 0o600 });
+      header.encode();
+      return [header.block!];
+    });
+    await fs.writeFile(archivePath, Buffer.concat([...entries, Buffer.alloc(1024)]));
+
+    await expect(new ArchiveExtractionService().extract({ cwd: root, archivePath, destination: "folder" })).rejects.toMatchObject({ code: "EEXIST", syscall: "mkdir" });
+
+    expect(await fs.readdir(root)).toEqual(["bundle.tar"]);
+    await expectTemporaryExtractionDirectoriesRemoved(root);
+  });
+
+  it("settles synchronous extraction after a missing hardlink target and reads the following entry", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-archive-sync-entry-error-"));
+    onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
+    const link = new Header({ path: "link", type: "Link", linkpath: "missing", size: 0, mode: 0o600 });
+    const file = new Header({ path: "after", type: "File", size: 0, mode: 0o600 });
+    link.encode(); file.encode();
+    const warnings: string[] = [];
+
+    extractSync({ cwd: root, input: Buffer.concat([link.block!, file.block!, Buffer.alloc(1024)]), onwarn: code => { warnings.push(code); } });
+
+    expect(warnings).toContain("TAR_ENTRY_ERROR");
+    expect(await fs.readdir(root)).toEqual(["after"]);
   });
 
   it("rejects folder destinations already occupied by dangling symlinks before extraction", async () => {
