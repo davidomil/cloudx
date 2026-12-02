@@ -1146,7 +1146,8 @@ describe("Named issue batches", () => {
     await f.service.pause(worker.id);
     const restarted = new ForgeWorkflowService(f.deps);
     const resumed = await restarted.resume(worker.id, placement);
-    expect(resumed).toMatchObject({ id: worker.id, rebaseRecovery: resolving.rebaseRecovery, batch: resolving.batch });
+    expect(resumed).toMatchObject({ id: worker.id, rebaseRecovery: { ...resolving.rebaseRecovery,
+      launch: { ...resolving.rebaseRecovery!.launch, attemptId: resumed.attemptId } }, batch: resolving.batch });
     expect(f.runtime.prepareWorkspace).toHaveBeenCalledTimes(1);
     expect(f.provider.createChangeRequest).toHaveBeenCalledTimes(1);
     expect(f.runtime.cleanup).not.toHaveBeenCalled();
@@ -2028,7 +2029,7 @@ describe("Manual worker continuation", () => {
     const message = "Keep the new null-input validation when resolving the conflict.";
     const continued = await service.continueWorker(f.issue.id, message, placement);
     expect(continued).toMatchObject({ status: "running", rebaseRecovery: recovery, autoReview: { phase: "implementing" } });
-    expect(f.reports.prepare).toHaveBeenLastCalledWith(continued.attemptId, expect.objectContaining({ rebaseRecovery: recovery, manualContinuation: expect.objectContaining({ message }) }));
+    expect(f.reports.prepare).toHaveBeenLastCalledWith(continued.attemptId, expect.objectContaining({ rebaseRecovery: expect.objectContaining(recovery), manualContinuation: expect.objectContaining({ message }) }));
     expect(f.runtime.launch.mock.calls.at(-1)![0].prompt).toContain("This is conflict recovery");
     expect(f.runtime.launch.mock.calls.at(-1)![0].prompt).toContain("manualContinuation from the user");
     expect(f.runtime.publishBranch).toHaveBeenCalledOnce();
@@ -7388,7 +7389,8 @@ describe("Forge issue auto review", () => {
           content: workflow.toString("base64"), sha: createHash("sha1").update(`blob ${workflow.length}\0`).update(workflow).digest("hex") };
       }
       else if (pathname.endsWith("/jobs/10/logs")) return new Response("INSTALLED_UPGRADE_RESULT: failure\n");
-      else if (pathname === "/repos/a/b/pulls/7") body = { number: 7, state: "open", merged: false, mergeable: true, head: { sha: sourceHead }, base: { sha: targetHead, repo: { full_name: "a/b" } } };
+      else if (pathname === "/repos/a/b/pulls/7") body = { number: 7, state: "open", merged: false, mergeable: true, head: { sha: sourceHead, ref: f.change.headBranch }, base: { sha: targetHead, ref: "main", repo: { full_name: "a/b" } } };
+      else if (pathname === "/repos/a/b/git/ref/heads/main") body = { ref: "refs/heads/main", object: { type: "commit", sha: targetHead } };
       else if (pathname === "/repos/a/b/git/ref/pull/7/merge") body = { ref: "refs/pull/7/merge", object: { type: "commit", sha: testedMerge } };
       else if (pathname === `/repos/a/b/git/commits/${testedMerge}`) body = { sha: testedMerge, parents: [{ sha: targetHead }, { sha: sourceHead }] };
       else if (pathname === "/api/v4/projects/a/b/merge_requests/7") body = { iid: 7, state: "opened", sha: sourceHead, source_branch: f.change.headBranch, target_branch: "main", target_project_id: 1, head_pipeline: pipeline };
@@ -8530,15 +8532,218 @@ describe("Forge issue auto review", () => {
     expect(f.runtime.prepareIssueRebase).toHaveBeenCalledOnce();
   });
 
-  it("rejects a target that changes between provider observation and rebase preparation", async () => {
+  it("fences genuine target movement between the authoritative observation and Git fetch even if it then stabilizes", async () => {
+    const f = await approvedIssue();
+    f.change.hasConflicts = true;
+    const target = "d".repeat(40);
+    f.runtime.prepareIssueRebase.mockImplementation(async () => {
+      f.change.targetHeadSha = target;
+      return { targetHeadSha: target, originalHeadSha: f.change.headSha };
+    });
+    f.reports.read.mockResolvedValue(undefined);
+    await f.poll();
+    expect(f.currentIssue()).toMatchObject({ status: "paused", rebaseRecovery: {
+      targetHeadSha: target, launch: { state: "prepared" },
+    } });
+    expect(f.currentIssue().error).toContain(`previously observed ${"b".repeat(40)}; observed ${target}`);
+    await f.poll(); await f.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
+  it("fences target movement after the fetched target is pinned", async () => {
     const f = await approvedIssue();
     f.change.hasConflicts = true;
     f.runtime.prepareIssueRebase.mockResolvedValue({ targetHeadSha: "d".repeat(40), originalHeadSha: f.change.headSha });
     f.reports.read.mockResolvedValue(undefined);
     await f.poll();
-    expect(f.currentIssue()).toMatchObject({ status: "failed", error: expect.stringContaining("target branch changed") });
+    expect(f.currentIssue()).toMatchObject({ status: "paused", error: expect.stringContaining("target branch changed") });
     expect(f.runtime.launch).toHaveBeenCalledTimes(2);
     expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
+  it.each(["head", "branch", "request", "repository", "configured target", "missing ref", "denied", "uncertain"] as const)("fences a fresh %s mismatch after checkpoint persistence", async mismatch => {
+    const f = await approvedIssue();
+    f.change.hasConflicts = true;
+    f.reports.read.mockResolvedValue(undefined);
+    const settings = f.deps.settings();
+    f.runtime.prepareIssueRebase.mockImplementation(async () => {
+      const snapshot = { ...f.change };
+      if (mismatch === "head") snapshot.headSha = "d".repeat(40);
+      if (mismatch === "branch") snapshot.baseBranch = "different";
+      if (mismatch === "request") snapshot.number++;
+      if (mismatch === "missing ref") snapshot.targetHeadSha = "";
+      if (mismatch === "repository") f.deps.settings = () => ({ ...settings, repository: { ...settings.repository, projectPath: "other/repo" } });
+      if (mismatch === "configured target") f.deps.settings = () => ({ ...settings, baseBranch: "other" });
+      if (mismatch === "denied") f.provider.getChangeRequest.mockRejectedValueOnce(new ForgeProviderError("Ref access denied", 403));
+      else if (mismatch === "uncertain") f.provider.getChangeRequest.mockRejectedValueOnce(new ForgeProviderUnavailableError("timeout"));
+      else f.provider.getChangeRequest.mockResolvedValueOnce(snapshot);
+      return { targetHeadSha: f.change.targetHeadSha!, originalHeadSha: f.change.headSha };
+    });
+    await f.poll();
+    expect(f.currentIssue()).toMatchObject({ status: "paused", rebaseRecovery: { launch: { state: "prepared" } },
+      error: expect.stringContaining(`expected target ${f.change.targetHeadSha}`) });
+    expect(f.currentIssue().error).toContain("unconfirmed");
+    const reads = f.provider.getChangeRequest.mock.calls.length;
+    await f.poll(); await f.poll();
+    expect(f.provider.getChangeRequest).toHaveBeenCalledTimes(reads);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
+  async function savedPreparedRecovery() {
+    const f = await approvedIssue();
+    f.change.hasConflicts = true;
+    f.reports.read.mockResolvedValue(undefined);
+    const workers = f.stored();
+    const issue = workers.find(worker => worker.id === f.issue.id)!;
+    issue.status = "starting";
+    issue.tabId = undefined;
+    issue.attemptId = undefined;
+    issue.completion = undefined;
+    issue.autoReview!.phase = "implementing";
+    issue.placement = placement;
+    issue.pendingContinuation = { id: randomUUID(), message: "Preserve my original continuation." };
+    issue.rebaseRecovery = { branch: issue.branch!, baseBranch: issue.baseBranch, expectedHeadSha: issue.headSha!,
+      originalHeadSha: issue.headSha!, targetHeadSha: f.change.targetHeadSha!, phase: "resolving",
+      launch: { repository: { ...issue.repository }, changeNumber: issue.changeNumber!, state: "prepared" } };
+    await f.deps.store.write(parseWorkers(workers));
+    return { ...f, service: new ForgeWorkflowService(f.deps) };
+  }
+
+  it.each([false, true])("automatically recovers a positively undispatched checkpoint after restart (auto review: %s)", async automatic => {
+    const f = await savedPreparedRecovery();
+    if (!automatic) {
+      const workers = f.stored();
+      workers.find(worker => worker.id === f.issue.id)!.autoReview = undefined;
+      await f.deps.store.write(workers);
+    }
+    await Promise.all([f.service.poll(), f.service.poll()]);
+    expect(f.currentIssue()).toMatchObject({ status: "running", rebaseRecovery: { launch: { state: "dispatched" } } });
+    expect(f.reports.prepare).toHaveBeenLastCalledWith(f.currentIssue().attemptId, expect.objectContaining({
+      manualContinuation: { message: "Preserve my original continuation." },
+    }));
+    await f.service.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.runtime.prepareWorkspace).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject({ id: f.issue.id, worktreePath: f.issue.worktreePath, preserveConversation: true });
+  });
+
+  it.each(["pause", "stop", "cancel"] as const)("honors %s before recovering a saved prepared checkpoint", async action => {
+    const f = await savedPreparedRecovery();
+    await f.service.dashboard();
+    const checkpoint = f.currentIssue().rebaseRecovery;
+    if (action === "cancel") await f.service.cancelContinuation(f.issue.id, f.currentIssue().pendingContinuation!.id!);
+    else await f.service[action](f.issue.id);
+    const restarted = new ForgeWorkflowService(f.deps);
+    await restarted.poll(); await restarted.poll();
+    expect(f.currentIssue()).toMatchObject({ status: action === "stop" ? "stopped" : "paused", rebaseRecovery: checkpoint });
+    if (action === "cancel") {
+      expect(f.currentIssue().pendingContinuation).toBeUndefined();
+      expect(f.currentIssue().cancelledContinuations?.[0].continuation.message).toBe("Preserve my original continuation.");
+    } else expect(f.currentIssue().pendingContinuation?.message).toBe("Preserve my original continuation.");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.prepareIssueRebase).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("preserves model capacity settings and counts through prepared-checkpoint restart (attempt allocated: %s)", async allocated => {
+    const f = await savedPreparedRecovery();
+    const workers = f.stored();
+    const worker = workers.find(worker => worker.id === f.issue.id)!;
+    const failedAttemptId = randomUUID();
+    const attemptId = allocated ? randomUUID() : failedAttemptId;
+    worker.attemptId = attemptId;
+    worker.completion = { attemptId, deadlineAt: new Date(Date.now() + 3_600_000).toISOString(),
+      ...(allocated ? {} : { turn: { workerId: worker.id, attemptId, threadId: "original-thread", turnId: "failed-turn",
+        executionId: "original-execution", status: "failed" as const, nativeError: { code: "serverOverloaded" } } }) };
+    worker.executionSettings = { model: "original-model", reasoningEffort: "high" };
+    worker.modelCapacityRecovery = { retries: allocated ? 3 : 2, failedAttemptId, threadId: "original-thread", turnId: "failed-turn",
+      executionId: "original-execution", ...(allocated ? {} : { retryAt: new Date(Date.now() - 1).toISOString() }) };
+    worker.rebaseRecovery!.launch!.modelCapacityRecovery = allocated ? "continuation" : "automatic";
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-rebase-capacity-restart-"));
+    const store = new ForgeWorkflowStore(new PluginDataStore(root));
+    await store.write(workers);
+    const service = new ForgeWorkflowService({ ...f.deps, store });
+    onTestFinished(async () => { await service.dispose(); await store.releaseWriter(); await fs.rm(root, { recursive: true, force: true }); });
+    await service.poll();
+    const running = (await service.dashboard()).workers.find(worker => worker.id === f.issue.id)!;
+    expect(running).toMatchObject({ status: "running", executionSettings: worker.executionSettings,
+      modelCapacityRecovery: { retries: 3, failedAttemptId }, rebaseRecovery: { launch: { state: "dispatched", modelCapacityRecovery: "continuation" } } });
+    expect(running.modelCapacityRecovery?.retryAt).toBeUndefined();
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject(worker.executionSettings!);
+    await service.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps a failed prepared checkpoint fenced instead of treating its missing tab as launch proof", async () => {
+    const f = await savedPreparedRecovery();
+    const workers = f.stored();
+    workers.find(worker => worker.id === f.issue.id)!.status = "failed";
+    await f.deps.store.write(workers);
+    await f.service.poll(); await f.service.poll();
+    expect(f.currentIssue().status).toBe("failed");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["resume", "continue"] as const)("holds an uncertain conflict launch across restart and %s despite a missing tab", async action => {
+    const f = await savedPreparedRecovery();
+    f.runtime.launch.mockRejectedValueOnce(new Error("Lost launch acknowledgement"));
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    await f.service.poll();
+    const unknown = f.currentIssue();
+    expect(unknown).toMatchObject({ status: "failed", rebaseRecovery: { launch: { state: "dispatching", attemptId: unknown.attemptId } } });
+    expect(unknown.tabId).toBeUndefined();
+    const restarted = new ForgeWorkflowService(f.deps);
+    await restarted.poll(); await restarted.poll();
+    const resume = () => action === "resume" ? restarted.resume(f.issue.id, placement)
+      : restarted.continueWorker(f.issue.id, "Preserve my original continuation.", placement);
+    await expect(resume()).rejects.toThrow(/uncertain/);
+    f.runtime.readTurnCompletion.mockResolvedValue({ workerId: randomUUID(), attemptId: unknown.attemptId!, threadId: "thread", turnId: "turn", status: "running" });
+    await expect(resume()).rejects.toThrow(/uncertain/);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    f.runtime.readTurnCompletion.mockResolvedValue({ workerId: unknown.id, attemptId: unknown.attemptId!, threadId: "thread", turnId: "turn", status: "running" });
+    await resume();
+    expect(f.currentIssue()).toMatchObject({ status: "running", attemptId: unknown.attemptId, rebaseRecovery: { launch: { state: "dispatched" } } });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps a changed native identity fenced and rejects a different Continue message after positive acknowledgement", async () => {
+    const f = await savedPreparedRecovery();
+    f.runtime.launch.mockRejectedValueOnce(new Error("Lost acknowledgement"));
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    await f.service.poll();
+    const workers = f.stored();
+    const worker = workers.find(worker => worker.id === f.issue.id)!;
+    const turn = { workerId: worker.id, attemptId: worker.attemptId!, threadId: "thread", turnId: "turn", executionId: "execution", status: "running" as const };
+    worker.completion!.turn = turn;
+    await f.deps.store.write(workers);
+    const service = new ForgeWorkflowService(f.deps);
+    for (const mismatch of [{ threadId: "other" }, { turnId: "other" }, { executionId: "other" }]) {
+      f.runtime.readTurnCompletion.mockResolvedValue({ ...turn, ...mismatch });
+      await expect(service.resume(worker.id, placement)).rejects.toThrow(/uncertain/);
+    }
+    f.runtime.readTurnCompletion.mockResolvedValue(turn);
+    await expect(service.continueWorker(worker.id, "Different instructions", placement)).rejects.toThrow(/Pause/);
+    expect(f.currentIssue()).toMatchObject({ status: "running", completion: { turn } });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["resume", "continue"] as const)("does not infer an undispatched old checkpoint from failed status through %s", async action => {
+    const f = await savedPreparedRecovery();
+    const workers = f.stored();
+    const worker = workers.find(worker => worker.id === f.issue.id)!;
+    worker.status = "failed";
+    worker.attemptId = randomUUID();
+    worker.completion = { attemptId: worker.attemptId, deadlineAt: new Date(Date.now() + 3_600_000).toISOString() };
+    delete worker.rebaseRecovery!.launch;
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    await f.deps.store.write(workers);
+    const service = new ForgeWorkflowService(f.deps);
+    await expect(action === "resume" ? service.resume(worker.id, placement)
+      : service.continueWorker(worker.id, worker.pendingContinuation!.message, placement)).rejects.toThrow(/uncertain/);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.currentIssue()).toMatchObject({ attemptId: worker.attemptId, rebaseRecovery: worker.rebaseRecovery });
   });
 
   it.each([false, true])("resumes the retained local conflict after target advancement (restart: %s)", async restart => {
@@ -8555,7 +8760,7 @@ describe("Forge issue auto review", () => {
     await f.poll();
 
     expect(f.currentIssue()).toMatchObject({
-      status: "failed", error: expect.stringContaining("target branch changed"),
+      status: "paused", error: expect.stringContaining("target branch changed"),
       autoReview: { phase: "implementing" },
       rebaseRecovery: { targetHeadSha, originalHeadSha: publishedHeadSha, expectedHeadSha: publishedHeadSha, phase: "resolving" },
     });
@@ -8593,6 +8798,29 @@ describe("Forge issue auto review", () => {
     });
     return { ...f, oldReview, resolvedReport, publishRebase };
   }
+
+  it("acknowledges a dispatched native turn after restart before publishing its completed resolution", async () => {
+    const f = await resolvingIssue();
+    const workers = f.stored();
+    const issue = workers.find(worker => worker.id === f.issue.id)!;
+    issue.status = "starting";
+    issue.rebaseRecovery!.launch!.state = "dispatching";
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-rebase-dispatch-restart-"));
+    const store = new ForgeWorkflowStore(new PluginDataStore(root));
+    await store.write(workers);
+    const service = new ForgeWorkflowService({ ...f.deps, store });
+    onTestFinished(async () => { await service.dispose(); await store.releaseWriter(); await fs.rm(root, { recursive: true, force: true }); });
+    f.resolvedReport();
+    f.publishRebase();
+    await service.poll();
+    const published = (await service.dashboard()).workers.find(worker => worker.id === issue.id)!;
+    expect(published).toMatchObject({ headSha: "c".repeat(40), status: "awaiting_review",
+      rebaseRecovery: { phase: "reviewing", launch: { state: "dispatched", attemptId: issue.attemptId } } });
+    expect(f.runtime.launch.mock.calls.filter(([input]) => input.id === issue.id)).toHaveLength(2);
+    expect(f.runtime.publishBranch).toHaveBeenLastCalledWith(expect.objectContaining({ id: issue.id }), expect.any(AbortSignal),
+      "c".repeat(40), { purpose: "rebase", expectedRemoteHeadSha: issue.headSha });
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
 
   describe("merged publication revision persistence", () => {
     it.each([
@@ -8771,7 +8999,8 @@ describe("Forge issue auto review", () => {
     expect(f.runtime.launch).toHaveBeenCalledTimes(3);
     f.reports.read.mockResolvedValue(undefined);
     await f.service.resume(f.issue.id, placement);
-    expect(f.currentIssue()).toMatchObject({ status: "running", rebaseRecovery: checkpoint });
+    expect(f.currentIssue()).toMatchObject({ status: "running", rebaseRecovery: { ...checkpoint,
+      launch: { ...checkpoint!.launch, attemptId: f.currentIssue().attemptId } } });
     expect(f.runtime.launch).toHaveBeenCalledTimes(4);
   });
 
@@ -8795,7 +9024,8 @@ describe("Forge issue auto review", () => {
     expect(f.currentIssue()).toMatchObject({ status: "paused", rebaseRecovery: checkpoint });
     expect(f.runtime.launch).toHaveBeenCalledTimes(3);
     await restarted.resume(f.issue.id, placement);
-    expect(f.currentIssue()).toMatchObject({ status: "running", rebaseRecovery: checkpoint });
+    expect(f.currentIssue()).toMatchObject({ status: "running", rebaseRecovery: { ...checkpoint,
+      launch: { ...checkpoint!.launch, attemptId: f.currentIssue().attemptId } } });
     expect(f.runtime.launch.mock.calls.at(-1)![0].prompt).toContain(checkpoint!.targetHeadSha);
     expect(f.runtime.publishBranch).toHaveBeenCalledOnce();
   });
@@ -8994,6 +9224,27 @@ describe("Forge issue auto review", () => {
     expect(f.runtime.launch).not.toHaveBeenCalled();
     expect(f.runtime.publishBranch).toHaveBeenCalledTimes(2);
     expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse a completed capacity episode when a later target requires a new rebase", async () => {
+    const f = await resolvingIssue();
+    f.resolvedReport(); f.publishRebase(); await f.poll();
+    f.report({ kind: "review", headSha: f.change.headSha, event: "approve", body: "Resolution preserves both changes", comments: [] });
+    await f.poll();
+    const workers = f.stored();
+    const issue = workers.find(worker => worker.id === f.issue.id)!;
+    issue.executionSettings = { model: "old-model", reasoningEffort: "high" };
+    issue.rebaseRecovery!.launch!.modelCapacityRecovery = "continuation";
+    await f.deps.store.write(parseWorkers(workers));
+    const service = new ForgeWorkflowService(f.deps);
+    f.change.targetHeadSha = "d".repeat(40);
+    f.change.hasConflicts = true;
+    f.reports.read.mockResolvedValue(undefined);
+    f.runtime.prepareIssueRebase.mockResolvedValue({ targetHeadSha: f.change.targetHeadSha, originalHeadSha: f.change.headSha });
+    await service.resume(issue.id, placement);
+    expect(f.currentIssue()).toMatchObject({ status: "running", rebaseRecovery: { targetHeadSha: f.change.targetHeadSha } });
+    expect(f.currentIssue().rebaseRecovery?.launch?.modelCapacityRecovery).toBeUndefined();
+    expect(f.runtime.launch.mock.calls.at(-1)![0].model).toBe(f.deps.settings().workerModel);
   });
 
   it.each(["running", "post_failed"])("blocks recovery while a reviewer is %s", async state => {

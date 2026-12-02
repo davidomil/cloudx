@@ -3,6 +3,7 @@ import { ForgeHttpClient, hasNextPage } from "./ForgeHttpClient.js";
 import { ForgeProviderError, ForgeProviderUnavailableError } from "./ForgeProvider.js";
 import { boolean, list, record, string } from "./validation.js";
 import { ciId, ciSha, ciUrl } from "./ciEvidence.js";
+import { readGitHubTargetHead } from "./githubTargetRef.js";
 
 interface RequestIdentity {
   number: number;
@@ -37,6 +38,7 @@ export class GitHubCiAdmission {
     try {
       if (!identity.sourceRepository || !/^[^/\s]+\/[^/\s]+$/.test(identity.sourceRepository))
         throw new ForgeProviderError("The pull request has no verified source repository.");
+      await this.requireCurrentTarget(identity);
       const evidence = await this.readEvidence(identity);
       const gates = await this.requiredGates(identity, evidence.classic);
       admission.gates = gates.map(gate => ({ ...gate, state: "unknown" }));
@@ -98,7 +100,7 @@ export class GitHubCiAdmission {
     const response = record((await this.http.request("/graphql", {
       method: "POST", graphql: true,
       body: {
-        query: `query ForgeCiAdmission($owner:String!,$name:String!,$number:Int!,$base:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$base){name prefix refUpdateRule{requiredStatusCheckContexts} branchProtectionRule{requiredStatusChecks{context app{databaseId}}}} pullRequest(number:$number){headRefOid baseRefOid headRefName baseRefName state headRef{target{... on Commit{...AdmissionCommit}}} potentialMergeCommit{...AdmissionCommit}}}}
+        query: `query ForgeCiAdmission($owner:String!,$name:String!,$number:Int!,$base:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$base){name prefix refUpdateRule{requiredStatusCheckContexts} branchProtectionRule{requiredStatusChecks{context app{databaseId}}}} pullRequest(number:$number){headRefOid headRefName baseRefName state headRef{target{... on Commit{...AdmissionCommit}}} potentialMergeCommit{...AdmissionCommit}}}}
           fragment AdmissionCommit on Commit{oid parents(first:3){nodes{oid}} statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{databaseId name status conclusion isRequired(pullRequestNumber:$number) checkSuite{databaseId app{databaseId slug} workflowRun{databaseId runAttempt}}} ... on StatusContext{context state isRequired(pullRequestNumber:$number)}} pageInfo{hasNextPage}}}}`,
         variables: { owner, name, number: identity.number, base: `refs/heads/${identity.baseBranch}` },
       },
@@ -109,7 +111,7 @@ export class GitHubCiAdmission {
     if (ref.name !== identity.baseBranch || ref.prefix !== "refs/heads/")
       throw new ForgeProviderError("The target branch CI policy is not bound to this request.");
     const request = record(repository.pullRequest);
-    if (request.headRefOid !== identity.headSha || request.baseRefOid !== identity.targetHeadSha ||
+    if (request.headRefOid !== identity.headSha ||
         request.headRefName !== identity.headBranch || request.baseRefName !== identity.baseBranch || request.state !== "OPEN")
       throw new ForgeProviderError("The source or target changed during CI admission inspection.", 409);
     const sourceCommit = record(record(request.headRef).target);
@@ -240,9 +242,18 @@ export class GitHubCiAdmission {
   private async requireCurrentRequest(identity: RequestIdentity): Promise<void> {
     const request = record((await this.http.request(`${this.path}/pulls/${identity.number}`)).body);
     if (request.number !== identity.number || request.state !== "open" || request.merged !== false ||
-        record(request.head).sha !== identity.headSha || record(request.base).sha !== identity.targetHeadSha ||
-        record(request.head).ref !== identity.headBranch || record(request.base).ref !== identity.baseBranch)
+        record(request.head).sha !== identity.headSha ||
+        record(request.head).ref !== identity.headBranch || record(request.base).ref !== identity.baseBranch ||
+        record(record(request.head).repo).full_name !== identity.sourceRepository ||
+        record(record(request.base).repo).full_name !== this.http.repository.projectPath)
       throw new ForgeProviderError("The source or target changed during CI admission inspection.", 409);
+    await this.requireCurrentTarget(identity);
+  }
+
+  private async requireCurrentTarget(identity: RequestIdentity): Promise<void> {
+    const observed = await readGitHubTargetHead(this.http, identity.baseBranch);
+    if (observed !== identity.targetHeadSha)
+      throw new ForgeProviderError(`The target refs/heads/${identity.baseBranch} changed during CI admission: expected ${identity.targetHeadSha}, observed ${observed}.`, 409);
   }
 
   private async requireCurrentMerge(identity: RequestIdentity, mergeSha: string): Promise<void> {

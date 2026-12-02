@@ -470,7 +470,27 @@ function parseRebaseRecovery(value: unknown, worker: ForgeWorker): NonNullable<F
     worker.branch !== branch || worker.baseBranch !== baseBranch ||
     !worker.headSha || ![expectedHeadSha.toLowerCase(), headSha?.toLowerCase()].includes(worker.headSha.toLowerCase()))
     throw new Error("Rebase recovery requires the matching owned issue checkout, published request, and commit.");
-  return { branch, baseBranch, expectedHeadSha, originalHeadSha, targetHeadSha, phase, ...(headSha ? { headSha } : {}) };
+  let launch: NonNullable<ForgeWorker["rebaseRecovery"]>["launch"];
+  if (input.launch !== undefined) {
+    const saved = object(input.launch);
+    const repository = object(saved.repository);
+    if (repository.provider !== worker.repository.provider || repository.apiUrl !== worker.repository.apiUrl ||
+        repository.projectPath !== worker.repository.projectPath || saved.changeNumber !== worker.changeNumber ||
+        !["prepared", "dispatching", "dispatched"].includes(String(saved.state)) ||
+        saved.state !== "dispatched" && phase !== "resolving" ||
+        saved.state === "prepared" && (saved.attemptId !== undefined || worker.tabId !== undefined || worker.pendingContinuation?.deliveryAttemptId !== undefined) ||
+        saved.state === "dispatching" && (saved.attemptId !== worker.attemptId || saved.attemptId !== worker.completion?.attemptId) ||
+        saved.modelCapacityRecovery !== undefined && !["automatic", "manual", "continuation"].includes(String(saved.modelCapacityRecovery)) ||
+        saved.state !== "prepared" && (typeof saved.attemptId !== "string" ||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(saved.attemptId)))
+      throw new Error("Invalid rebase recovery launch identity.");
+    launch = { repository: { ...worker.repository }, changeNumber: worker.changeNumber,
+      state: saved.state as NonNullable<typeof launch>["state"],
+      ...(saved.attemptId === undefined ? {} : { attemptId: saved.attemptId as string }),
+      ...(saved.modelCapacityRecovery === undefined ? {} : { modelCapacityRecovery: saved.modelCapacityRecovery as NonNullable<typeof launch>["modelCapacityRecovery"] }) };
+  }
+  return { branch, baseBranch, expectedHeadSha, originalHeadSha, targetHeadSha, phase,
+    ...(headSha ? { headSha } : {}), ...(launch ? { launch } : {}) };
 }
 
 function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnostic {

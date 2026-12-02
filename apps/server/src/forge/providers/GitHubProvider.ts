@@ -50,6 +50,7 @@ import { GitHubCiDiagnostics } from "./GitHubCiDiagnostics.js";
 import { GitHubCiAdmission } from "./GitHubCiAdmission.js";
 import { GitHubCiAdmissionRequest } from "./GitHubCiAdmissionRequest.js";
 import { ciId, ciSha } from "./ciEvidence.js";
+import { readGitHubTargetHead } from "./githubTargetRef.js";
 
 interface GitHubReadiness {
   headSha: string;
@@ -61,7 +62,7 @@ interface GitHubReadiness {
   threads: Map<string, { discussionId: string; resolved: boolean }>;
 }
 type GitHubHeadChecks = "passed" | "absent" | "pending" | "failed" | "blocked";
-type GitHubSnapshot = Pick<ForgeChangeRequest, "headSha" | "headBranch" | "baseBranch" | "state" | "targetHeadSha">;
+type GitHubSnapshot = Pick<ForgeChangeRequest, "headSha" | "headBranch" | "baseBranch" | "state">;
 const githubMergeMethods = ["squash", "merge", "rebase"] as const;
 type GitHubMergeMethod = typeof githubMergeMethods[number];
 
@@ -113,9 +114,14 @@ export class GitHubProvider implements ForgeProvider {
     const issue = githubIssue(raw);
     const head = record(raw.head);
     const headSha = githubHeadSha(head.sha);
-    const baseSha = githubHeadSha(record(raw.base).sha);
+    const base = record(raw.base);
+    const baseSha = githubHeadSha(base.sha);
+    const baseBranch = string(base.ref);
+    if (issue.number !== number || string(record(base.repo).full_name).toLowerCase() !== this.http.repository.projectPath.toLowerCase())
+      throw new ForgeProviderError("GitHub did not confirm the request target repository.", 409);
+    const targetHeadSha = await this.readTargetHead(baseBranch);
     const { status, readiness } = await this.readSnapshot(number, {
-      headSha, headBranch: string(head.ref), baseBranch: string(record(raw.base).ref), state: issue.state, targetHeadSha: baseSha,
+      headSha, headBranch: string(head.ref), baseBranch, state: issue.state,
     });
     const latestReviews = new Map<string, Record<string, unknown>>();
     for (const value of reviews) {
@@ -143,13 +149,14 @@ export class GitHubProvider implements ForgeProvider {
     const identityFailure = readiness.headChecks === "failed"
       ? await this.mergeIdentityFailureReason(headSha) : undefined;
     const admission = status.state === "open" ? await new GitHubCiAdmission(this.http).collect({
-      number, headSha, headBranch: status.headBranch, baseBranch: status.baseBranch, targetHeadSha: baseSha,
+      number, headSha, headBranch: status.headBranch, baseBranch: status.baseBranch, targetHeadSha,
       ...(recordOrUndefined(head.repo)?.full_name === undefined ? {} : { sourceRepository: string(record(head.repo).full_name) }),
     }) : undefined;
     const checksState = identityFailure ? "failed" : admission?.admission.state === "unknown" ? "unknown" :
       admission?.state ?? (readiness.headChecks === "absent" || readiness.headChecks === "blocked" ? "unknown" : readiness.headChecks);
     const ciAdmitted = admission === undefined || admission.admission.state === "eligible" &&
       admission.admission.gates.every(gate => gate.state === "eligible");
+    await this.readTargetHead(baseBranch, targetHeadSha);
     return {
       ...issue,
       ...status,
@@ -175,7 +182,7 @@ export class GitHubProvider implements ForgeProvider {
         ...reviews.map(githubReviewComment),
       ],
       baseSha,
-      targetHeadSha: baseSha,
+      targetHeadSha,
     };
   }
 
@@ -209,8 +216,7 @@ export class GitHubProvider implements ForgeProvider {
     const requests = list(run.pull_requests);
     const bound = requests.length ? requests.some(value => {
       const linked = record(value);
-      return integer(linked.number) === change.number && ciSha(record(linked.head).sha) === change.headSha &&
-        ciSha(record(linked.base).sha) === change.targetHeadSha;
+      return integer(linked.number) === change.number && ciSha(record(linked.head).sha) === change.headSha;
     }) : run.event === "push" && run.head_branch === change.headBranch &&
       record(record(request.head).repo).full_name === this.http.repository.projectPath;
     if (!bound)
@@ -241,10 +247,11 @@ export class GitHubProvider implements ForgeProvider {
     if (integer(request.number) !== change.number || record(record(request.base).repo).full_name !== this.http.repository.projectPath)
       throw new ForgeProviderError("GitHub did not confirm the CI request repository.", 409);
     if (change.state !== "open" || change.merged || request.state !== "open" || request.merged !== false ||
-        ciSha(record(request.head).sha) !== change.headSha || ciSha(record(request.base).sha) !== change.targetHeadSha ||
+        ciSha(record(request.head).sha) !== change.headSha ||
         record(request.head).ref !== change.headBranch || record(request.base).ref !== change.baseBranch ||
         change.checks?.reason === "superseded_merge_identity" || change.checks?.reason === "pending_merge_identity")
       throw new ForgeProviderError("The request source, target, or merge identity changed before CI recovery.", 409);
+    await this.readTargetHead(change.baseBranch, ciSha(change.targetHeadSha));
     return request;
   }
 
@@ -300,7 +307,7 @@ export class GitHubProvider implements ForgeProvider {
         method: "POST",
         graphql: true,
         body: {
-          query: "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){number state merged headRefOid headRefName baseRefName baseRefOid closingIssuesReferences(first:100,after:$cursor){nodes{id number title url state repository{nameWithOwner}} pageInfo{hasNextPage endCursor}}}}}",
+          query: "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){number state merged headRefOid headRefName baseRefName closingIssuesReferences(first:100,after:$cursor){nodes{id number title url state repository{nameWithOwner}} pageInfo{hasNextPage endCursor}}}}}",
           variables: { owner, name, number, cursor },
         },
       })).body);
@@ -308,8 +315,6 @@ export class GitHubProvider implements ForgeProvider {
         throw new ForgeProviderError("GitHub could not verify the request status and linked issues.", 502);
       const request = record(record(record(response.data).repository).pullRequest);
       const current = githubStatus(request, number);
-      if (expected && githubHeadSha(request.baseRefOid) !== expected.targetHeadSha)
-        throw new ForgeProviderError("The target branch changed while loading. Refresh before proceeding.", 409);
       if (expected && (current.headBranch !== expected.headBranch || current.baseBranch !== expected.baseBranch || current.state !== expected.state))
         throw new ForgeProviderError("The request changed while loading. Refresh before proceeding.", 409);
       if (status && (current.state !== status.state || current.headBranch !== status.headBranch || current.baseBranch !== status.baseBranch))
@@ -664,6 +669,13 @@ export class GitHubProvider implements ForgeProvider {
     return `${this.path}/pulls/${issueNumber(number)}`;
   }
 
+  private async readTargetHead(branch: string, expectedSha?: string): Promise<string> {
+    const sha = await readGitHubTargetHead(this.http, branch);
+    if (expectedSha && sha !== expectedSha)
+      throw new ForgeProviderError(`The target branch changed while loading refs/heads/${branch}: expected ${expectedSha}, observed ${sha}. Refresh before proceeding.`, 409);
+    return sha;
+  }
+
   private async search<T>(
     kind: "issue" | "pr",
     query: ForgeListQuery,
@@ -767,7 +779,7 @@ export class GitHubProvider implements ForgeProvider {
             graphql: true,
             body: {
               query:
-                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid headRefName baseRefName baseRefOid state headRef{target{... on Commit{oid statusCheckRollup{state}}}} reviewDecision mergeable mergeStateStatus reviewThreads(first:100,after:$cursor){nodes{id isResolved comments(first:1){nodes{id}}} pageInfo{hasNextPage endCursor}}}}}",
+                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid headRefName baseRefName state headRef{target{... on Commit{oid statusCheckRollup{state}}}} reviewDecision mergeable mergeStateStatus reviewThreads(first:100,after:$cursor){nodes{id isResolved comments(first:1){nodes{id}}} pageInfo{hasNextPage endCursor}}}}}",
               variables: { owner, name, number, cursor },
             },
           })
@@ -782,8 +794,6 @@ export class GitHubProvider implements ForgeProvider {
         record(record(response.data).repository).pullRequest,
       );
       const observedHeadSha = githubHeadSha(request.headRefOid);
-      if (githubHeadSha(request.baseRefOid) !== expected.targetHeadSha)
-        throw new ForgeProviderError("The target branch changed while loading. Refresh before proceeding.", 409);
       if (string(request.headRefName) !== expected.headBranch || string(request.baseRefName) !== expected.baseBranch || string(request.state).toLowerCase() !== expected.state)
         throw new ForgeProviderError("The request changed while loading. Refresh before proceeding.", 409);
       observations.push({ source: "github.graphql.readiness", headSha: observedHeadSha });

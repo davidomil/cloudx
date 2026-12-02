@@ -7,6 +7,7 @@ import { boolean, integer, invalid, list, record, string } from "./validation.js
 import { CiLogBudget, ciDiagnostic, ciEvidenceFailure, ciId, ciJobName, ciSha, ciUrl, classifyDiagnostic, finishCiDiagnostic, maxCiCurrentRuns, maxCiDependencyJobs, maxCiInventoryJobs, maxCiRequiredFailures, type CiJob } from "./ciEvidence.js";
 
 import { GitHubWorkflowDependencies } from "./GitHubWorkflowDependencies.js";
+import { readGitHubTargetHead } from "./githubTargetRef.js";
 
 interface WorkflowRunIdentity {
   runId: number;
@@ -280,6 +281,7 @@ export class GitHubCiDiagnostics {
   }
 
   private async requiredFailures(change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<RequiredFailure[] | undefined> {
+    if (!await this.currentTarget(change, diagnostic)) return;
     const [owner, name] = this.http.repository.projectPath.split("/");
     const failures: RequiredFailure[] = [];
     let cursor: string | null = null;
@@ -290,7 +292,7 @@ export class GitHubCiDiagnostics {
     for (let page = 0; page < 20; page++) {
       const response = record((await this.http.request("/graphql", {
         method: "POST", graphql: true, body: {
-          query: "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid headRefName baseRefOid baseRefName headRef{target{... on Commit{oid statusCheckRollup{contexts(first:100,after:$cursor){nodes{__typename ... on CheckRun{databaseId name status conclusion isRequired(pullRequestNumber:$number) checkSuite{workflowRun{databaseId runAttempt}}} ... on StatusContext{context state isRequired(pullRequestNumber:$number)}} pageInfo{hasNextPage endCursor}}}}}}}}}",
+          query: "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid headRefName baseRefName headRef{target{... on Commit{oid statusCheckRollup{contexts(first:100,after:$cursor){nodes{__typename ... on CheckRun{databaseId name status conclusion isRequired(pullRequestNumber:$number) checkSuite{workflowRun{databaseId runAttempt}}} ... on StatusContext{context state isRequired(pullRequestNumber:$number)}} pageInfo{hasNextPage endCursor}}}}}}}}}",
           variables: { owner, name, number: change.number, cursor },
         },
       })).body);
@@ -298,8 +300,8 @@ export class GitHubCiDiagnostics {
       const request = record(record(record(response.data).repository).pullRequest);
       if (integer(request.number) !== change.number) return invalid();
       if (request.state !== "OPEN" || ciSha(request.headRefOid) !== change.headSha ||
-          ciSha(request.baseRefOid) !== change.targetHeadSha || request.headRefName !== change.headBranch || request.baseRefName !== change.baseBranch) {
-        diagnostic.state = "obsolete"; diagnostic.reason = "The request source, base, branches, or open state changed.";
+          request.headRefName !== change.headBranch || request.baseRefName !== change.baseBranch) {
+        diagnostic.state = "obsolete"; diagnostic.reason = "The request source, branches, or open state changed.";
         return;
       }
       const commit = record(record(request.headRef).target);
@@ -349,6 +351,7 @@ export class GitHubCiDiagnostics {
     }
     if (observedRuns.size > maxCiCurrentRuns)
       throw new ForgeProviderError("Too many current CI runs to inspect safely.");
+    if (!await this.currentTarget(change, diagnostic)) return;
     if (!failures.length && !pending && !cancelledRequired) {
       for (const observed of observedRuns.values()) {
         const run = record((await this.http.request(`${this.path}/actions/runs/${observed.runId}`)).body);
@@ -380,6 +383,15 @@ export class GitHubCiDiagnostics {
       const request = record(value);
       return integer(request.number) === change.number && ciSha(record(request.head).sha) === change.headSha;
     });
+  }
+
+  private async currentTarget(change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<boolean> {
+    const observed = await readGitHubTargetHead(this.http, change.baseBranch);
+    const expected = ciSha(change.targetHeadSha);
+    if (observed === expected) return true;
+    diagnostic.state = "obsolete";
+    diagnostic.reason = `The target refs/heads/${change.baseBranch} changed: expected ${expected}, observed ${observed}.`;
+    return false;
   }
 
   private jobIdentity(job: Record<string, unknown>): string {
@@ -423,6 +435,15 @@ export class GitHubCiDiagnostics {
   }
 
   private async testedCurrentCommit(testedSha: string, change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<boolean> {
+    if (!await this.currentTarget(change, diagnostic)) return false;
+    const request = record((await this.http.request(`${this.path}/pulls/${change.number}`)).body);
+    if (integer(request.number) !== change.number || record(record(request.base).repo).full_name !== this.http.repository.projectPath)
+      throw new ForgeProviderError("GitHub did not confirm the tested request repository.");
+    if (request.state !== "open" || request.merged !== false || ciSha(record(request.head).sha) !== change.headSha ||
+        record(request.head).ref !== change.headBranch || record(request.base).ref !== change.baseBranch) {
+      diagnostic.state = "obsolete"; diagnostic.reason = "The source, target branch, or open state changed before confirming the tested checkout.";
+      return false;
+    }
     if (testedSha === change.headSha) {
       const comparison = record((await this.http.request(`${this.path}/compare/${change.targetHeadSha}...${testedSha}`)).body);
       if (ciSha(record(comparison.base_commit).sha) !== change.targetHeadSha || ciSha(record(comparison.merge_base_commit).sha) !== change.targetHeadSha) {
@@ -430,14 +451,6 @@ export class GitHubCiDiagnostics {
         return false;
       }
       return true;
-    }
-    const request = record((await this.http.request(`${this.path}/pulls/${change.number}`)).body);
-    if (integer(request.number) !== change.number || record(record(request.base).repo).full_name !== this.http.repository.projectPath)
-      throw new ForgeProviderError("GitHub did not confirm the tested request repository.");
-    if (request.state !== "open" || request.merged !== false || ciSha(record(request.head).sha) !== change.headSha ||
-        ciSha(record(request.base).sha) !== change.targetHeadSha) {
-      diagnostic.state = "obsolete"; diagnostic.reason = "The source or target changed before confirming the tested merge.";
-      return false;
     }
     if (request.mergeable === null) {
       diagnostic.state = "pending"; diagnostic.reason = "GitHub is still computing the current test merge.";

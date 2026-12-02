@@ -751,6 +751,34 @@ describe("Saved rebase recovery", () => {
     expect(parseWorkers([saved])).toEqual([saved]);
   });
 
+  it.each(["prepared", "dispatching", "dispatched"] as const)("retains a bound %s launch checkpoint", state => {
+    const attemptId = "22222222-2222-4222-8222-222222222222";
+    const saved = { ...recovering, attemptId, completion: { attemptId, deadlineAt: "2026-12-02T03:00:00.000Z" },
+      rebaseRecovery: { ...recovery, launch: { repository: { ...worker.repository }, changeNumber: 12, state,
+        ...(state === "prepared" ? {} : { attemptId }), modelCapacityRecovery: "continuation" } } };
+    const [parsed] = parseWorkers([saved]);
+    expect(parsed).toEqual(saved);
+    expect(parsed.rebaseRecovery!.launch!.repository).not.toBe(saved.rebaseRecovery.launch.repository);
+  });
+
+  it.each([
+    { state: "unknown" }, { changeNumber: 99 },
+    { repository: { ...worker.repository, projectPath: "other/repository" } },
+    { state: "prepared", attemptId: "22222222-2222-4222-8222-222222222222" },
+    { state: "dispatching", attemptId: "22222222-2222-4222-8222-222222222222" },
+    { state: "dispatched" }, { modelCapacityRecovery: "retry" },
+  ])("rejects inconsistent launch proof %#", patch => {
+    expect(() => parseWorkers([{ ...recovering, rebaseRecovery: { ...recovery, launch: {
+      repository: worker.repository, changeNumber: 12, state: "prepared", ...patch,
+    } } }])).toThrow(/launch/);
+  });
+
+  it.each([{ tabId: "tab" }, { pendingContinuation: { message: "Retained", deliveryAttemptId: reviewWorkerId } }])("rejects prepared proof with possible native ownership %#", patch => {
+    expect(() => parseWorkers([{ ...recovering, ...patch, rebaseRecovery: { ...recovery, launch: {
+      repository: worker.repository, changeNumber: 12, state: "prepared",
+    } } }])).toThrow(/launch/);
+  });
+
   it.each(["expectedHeadSha", "originalHeadSha", "targetHeadSha", "headSha"])("rejects inexact or malformed %s commits", field => {
     for (const invalid of [null, 7, "", "a".repeat(39), "a".repeat(41), "a".repeat(63), "a".repeat(65), `${headSha}\n`, `${"a".repeat(63)}\n`, "g".repeat(40)]) {
       expect(() => parseWorkers([{ ...recovering, rebaseRecovery: {

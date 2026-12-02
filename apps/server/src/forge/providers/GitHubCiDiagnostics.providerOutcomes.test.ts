@@ -47,6 +47,11 @@ function fixture(options: {
     if (url.pathname === "/repos/owner/repo/actions/runs/100") return Response.json({ ...run,
       conclusion: options.jobConclusion ?? run.conclusion, ...(++runsRead === 2 ? options.finalWorkflow : {}),
     });
+    if (url.pathname === "/repos/owner/repo/git/ref/heads/main")
+      return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: target } });
+    if (url.pathname === "/repos/owner/repo/pulls/7") return Response.json({ number: 7, state: "open", merged: false,
+      head: { sha: source, ref: "fix" }, base: { sha: target, ref: "main", repo: { full_name: "owner/repo" } },
+    });
     if (url.pathname === "/repos/owner/repo/actions/runs/100/attempts/2/jobs") return Response.json({ jobs: [{ ...job,
       conclusion: options.jobConclusion ?? job.conclusion,
       steps: ++jobsRead === 2 && options.finalSteps ? options.finalSteps : options.steps ?? [testStep],

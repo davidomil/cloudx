@@ -116,6 +116,73 @@ async function capacityRebaseWait(f: ReturnType<typeof fixture>, existingRebase:
 }
 
 describe("Forge native model capacity recovery", () => {
+  async function resolvingCapacityBackoff() {
+    const f = fixture();
+    const { worker, service } = await capacityRebaseWait(f, false);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await service.poll();
+    const resolving = structuredClone(f.current());
+    expect(resolving).toMatchObject({ status: "running", rebaseRecovery: { phase: "resolving" }, modelCapacityRecovery: { retries: 1 } });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    f.fail(resolving);
+    await service.poll();
+    const checkpoint = structuredClone(f.current());
+    expect(checkpoint).toMatchObject({ status: "paused", modelCapacityRecovery: { retries: 1, retryAt: "2026-11-04T00:01:30.000Z" } });
+    const change = await f.provider.getChangeRequest();
+    const observedTarget = "c".repeat(40);
+    f.provider.getChangeRequest.mockResolvedValue({ ...change, targetHeadSha: observedTarget });
+    f.runtime.prepareIssueRebase.mockResolvedValue({ targetHeadSha: checkpoint.rebaseRecovery!.targetHeadSha,
+      originalHeadSha: checkpoint.rebaseRecovery!.originalHeadSha });
+    return { ...f, service, worker, checkpoint, observedTarget };
+  }
+
+  it.each([false, true])("fences target movement during a resolving worker's automatic capacity backoff (restart: %s)", async restart => {
+    const f = await resolvingCapacityBackoff();
+    let service = f.service;
+    if (restart) {
+      await service.dispose();
+      service = f.createService();
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+    await Promise.all([service.poll(), service.poll()]);
+    const paused = f.current();
+    expect(paused).toMatchObject({ status: "paused", id: f.checkpoint.id, worktreePath: f.checkpoint.worktreePath,
+      branch: f.checkpoint.branch, headSha: f.checkpoint.headSha, executionSettings: f.checkpoint.executionSettings,
+      rebaseRecovery: { branch: f.checkpoint.branch, baseBranch: "main", expectedHeadSha: f.checkpoint.rebaseRecovery!.expectedHeadSha,
+        originalHeadSha: f.checkpoint.rebaseRecovery!.originalHeadSha, targetHeadSha: f.checkpoint.rebaseRecovery!.targetHeadSha },
+      modelCapacityRecovery: { retries: 1 } });
+    expect(paused.error).toContain(`Expected pinned target ${f.checkpoint.rebaseRecovery!.targetHeadSha}`);
+    expect(paused.error).toContain(`observed ${f.observedTarget}`);
+    expect(paused.modelCapacityRecovery?.retryAt).toBeUndefined();
+    expect(paused.ciRepair).toEqual(f.checkpoint.ciRepair);
+    const preparations = f.runtime.prepareIssueRebase.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(180_000);
+    await service.poll(); await service.poll();
+    expect(f.runtime.prepareIssueRebase).toHaveBeenCalledTimes(preparations);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.prepareWorkspace).toHaveBeenCalledTimes(1);
+    expect(f.runtime.syncPublishedBranch).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(["resume", "continue"] as const)("allows explicit %s to continue the pinned target after capacity recovery is fenced", async action => {
+    const f = await resolvingCapacityBackoff();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await f.service.poll();
+    expect(f.current().status).toBe("paused");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    const resumed = action === "resume" ? await f.service.resume(f.worker.id, placement)
+      : await f.service.continueWorker(f.worker.id, "Continue the saved target and preserve the resolution work.", placement);
+    expect(resumed).toMatchObject({ status: "running", worktreePath: f.checkpoint.worktreePath,
+      rebaseRecovery: { targetHeadSha: f.checkpoint.rebaseRecovery!.targetHeadSha, originalHeadSha: f.checkpoint.rebaseRecovery!.originalHeadSha } });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject({ id: f.worker.id, preserveConversation: true });
+    if (action === "continue") expect(f.reports.prepare.mock.calls.at(-1)?.[1]).toMatchObject({
+      manualContinuation: { message: "Continue the saved target and preserve the resolution work." },
+    });
+  });
+
   it.each(["automatic", "manual"] as const)("keeps %s capacity rebase recovery valid until its merge queue turn is available", async mode => {
     const f = fixture();
     const { service, worker } = await capacityRebaseWait(f, false);
@@ -154,7 +221,7 @@ describe("Forge native model capacity recovery", () => {
     expect(f.runtime.launch.mock.calls.at(-1)?.[0]).toMatchObject(originalSettings!);
   });
 
-  it("keeps an uncertain capacity launch's settings and retry count when manual Resume enters rebase recovery", async () => {
+  it("holds an uncertain capacity launch until its native receipt arrives, preserving settings and retry count", async () => {
     const f = fixture();
     const { service, worker } = await capacityRebaseWait(f, true);
     await service.dispose();
@@ -167,6 +234,12 @@ describe("Forge native model capacity recovery", () => {
     f.seed([saved]);
     f.settings.workerModel = "different-model";
     const restarted = f.createService();
+    await expect(restarted.resume(worker.id, placement)).rejects.toThrow(/launch outcome is uncertain/);
+    expect(f.current()).toMatchObject({ executionSettings: originalSettings, modelCapacityRecovery: { retries: 3 }, attemptId: saved.attemptId });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.runtime.prepareIssueRebase).not.toHaveBeenCalled();
+    f.receipts.set(saved.attemptId, { workerId: worker.id, attemptId: saved.attemptId,
+      threadId: `conversation-${worker.id}`, turnId: `turn-${saved.attemptId}`, status: "interrupted" });
     await restarted.resume(worker.id, placement);
     expect(f.current()).toMatchObject({ status: "running", rebaseRecovery: { phase: "resolving" }, modelCapacityRecovery: { retries: 3 } });
     expect(f.runtime.launch).toHaveBeenCalledTimes(2);
