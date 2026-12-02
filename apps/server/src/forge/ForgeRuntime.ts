@@ -1568,13 +1568,16 @@ export class ForgeRuntime {
         throw new Error("Only an idle owned issue branch can be synchronized.");
       if (owned.issueRebase && !owned.issueRebase.publication?.confirmed)
         throw new Error("Resume the unfinished rebase before synchronizing its branch.");
+      if (owned.branchPublication && !owned.branchPublication.confirmed)
+        throw new Error("Reconcile the unfinished branch publication before synchronizing its branch.");
       await this.assertQuiescent(owned);
       await this.assertCheckout(owned);
       await this.requireNoGitOperation(owned);
+      const localHeadSha = await this.requireBranchHead(owned, signal);
+      const alreadyPublished = localHeadSha === expectedRemoteHeadSha;
       const saved = owned.publishedSync;
-      const recovering = saved?.expectedLocalHeadSha === expectedLocalHeadSha && saved.expectedRemoteHeadSha === expectedRemoteHeadSha &&
-        await this.requireBranchHead(owned, signal) === expectedRemoteHeadSha;
-      await this.verifyCleanHead(owned, recovering ? expectedRemoteHeadSha : expectedLocalHeadSha, signal);
+      const recovering = alreadyPublished && saved?.expectedLocalHeadSha === expectedLocalHeadSha && saved.expectedRemoteHeadSha === expectedRemoteHeadSha;
+      await this.verifyCleanHead(owned, alreadyPublished ? expectedRemoteHeadSha : expectedLocalHeadSha, signal);
       const access = await this.access(owned.expectedRepository, "worker", signal);
       if (access.cloneUrl !== owned.origin) throw new Error("Repository origin changed while the worker was running.");
       await this.runOwnedGit(owned, ["fetch", "--no-tags", "--no-recurse-submodules", access.cloneUrl,
@@ -1582,14 +1585,17 @@ export class ForgeRuntime {
       const fetchedHead = (await this.runGit(owned.worktreePath, ["rev-parse", "--verify", "refs/cloudx/sync-published^{commit}"], signal)).trim();
       if (fetchedHead !== expectedRemoteHeadSha)
         throw new Error("The published branch changed before synchronization. Refresh and sync again.");
-      await this.verifyCleanHead(owned, recovering ? expectedRemoteHeadSha : expectedLocalHeadSha, signal);
+      await this.verifyCleanHead(owned, localHeadSha, signal);
+      await this.requireNoGitOperation(owned);
       if (!recovering) {
-        await this.requireNoIgnoredSyncCollision(owned, expectedLocalHeadSha, expectedRemoteHeadSha, signal);
+        if (!alreadyPublished) await this.requireNoIgnoredSyncCollision(owned, expectedLocalHeadSha, expectedRemoteHeadSha, signal);
         await this.runOwnedGit(owned, ["update-ref", "--no-deref", `refs/cloudx/before-sync/${expectedLocalHeadSha}`, expectedLocalHeadSha], signal);
         owned.publishedSync = { expectedLocalHeadSha, expectedRemoteHeadSha };
         await this.manifest(owned.id).write(owned);
-        await this.runOwnedGit(owned, ["reset", "--keep", expectedRemoteHeadSha], signal);
+        if (!alreadyPublished) await this.runOwnedGit(owned, ["reset", "--keep", expectedRemoteHeadSha], signal);
       }
+      if (await this.publishedBranchHead(owned, access, signal) !== expectedRemoteHeadSha)
+        throw new Error("The published branch changed during synchronization. Refresh and sync again.");
       await this.verifyCleanHead(owned, expectedRemoteHeadSha);
       await this.requireNoGitOperation(owned);
       owned.publishedSync!.confirmed = true;
@@ -1952,7 +1958,7 @@ export class ForgeRuntime {
   }
 
   private async requireNoGitOperation(owned: OwnedWorkspace, { ownedMerge = false, ownedRebase = false } = {}): Promise<void> {
-    const names = ["MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock", "HEAD.lock"];
+    const names = ["MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "index.lock", "HEAD.lock"];
     for (const name of names) {
       if (ownedMerge && name === "MERGE_HEAD" || ownedRebase && ["rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD"].includes(name)) continue;
       try {
