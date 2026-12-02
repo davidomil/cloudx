@@ -1,4 +1,4 @@
-import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, isForgeTurnCompletion, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH } from "@cloudx/shared";
+import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, isForgeTurnCompletion, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH } from "@cloudx/shared";
 import type {
   ForgeAutoReview,
   ForgeBatchIssueResult,
@@ -494,6 +494,38 @@ function parseCiRecovery(value: unknown, worker: ForgeWorker): NonNullable<Forge
   return { actions };
 }
 
+function parseContinuation(value: unknown): NonNullable<ForgeWorker["pendingContinuation"]> {
+  const continuation = object(value);
+  const id = continuation.id === undefined ? undefined : text(continuation.id, "saved continuation identity", 36);
+  if (id !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(id))
+    throw new Error("Invalid saved continuation identity.");
+  if (continuation.ciRepair !== undefined && continuation.ciRepair !== true)
+    throw new Error("Invalid CI repair continuation intent.");
+  let humanRequests: NonNullable<ForgeWorker["pendingContinuation"]>["humanRequests"];
+  if (continuation.humanRequests !== undefined) {
+    if (!Array.isArray(continuation.humanRequests) || !continuation.humanRequests.length || continuation.humanRequests.length > 100)
+      throw new Error("A saved human continuation must identify its scoped requests.");
+    humanRequests = continuation.humanRequests.map(value => {
+      const request = object(value);
+      if (Object.keys(request).some(key => !["requestId", "submissionId", "scopeKey"].includes(key)))
+        throw new Error("Invalid saved human continuation scope.");
+      return { requestId: nonblankText(request.requestId, "saved human request", 256),
+        submissionId: nonblankText(request.submissionId, "saved human submission", 256),
+        scopeKey: nonblankText(request.scopeKey, "saved human scope", 4096) };
+    });
+    if (new Set(humanRequests.map(request => request.requestId)).size !== humanRequests.length)
+      throw new Error("A saved human continuation must identify each request once.");
+  }
+  return {
+    ...(id === undefined ? {} : { id }),
+    message: nonblankText(continuation.message, "pending recovery message", 20_000),
+    ...(humanRequests ? { humanRequests } : {}),
+    ...(continuation.ciRepair === true ? { ciRepair: true as const } : {}),
+    ...(continuation.deliveryAttemptId === undefined ? {} : { deliveryAttemptId: nonblankText(continuation.deliveryAttemptId, "recovery delivery attempt", 36) }),
+    ...(continuation.previousError === undefined ? {} : { previousError: text(continuation.previousError, "recovery error") }),
+  };
+}
+
 function parseCiRepair(value: unknown, worker: ForgeWorker): ForgeCiRepair {
   const input = object(value);
   if (worker.kind !== "issue" || !worker.changeNumber)
@@ -808,33 +840,30 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
       if (!worker.mergeAttempted) throw new Error("Merge rejection reconciliation requires the original attempted merge.");
       parsed.mergeRejectionPending = { observedAt: isoTimestamp(rejection.observedAt, "merge rejection observation"), reason: text(rejection.reason, "merge rejection reason") };
     }
-    if (worker.pendingContinuation !== undefined) {
-      const continuation = object(worker.pendingContinuation);
-      if (continuation.ciRepair !== undefined && continuation.ciRepair !== true)
-        throw new Error("Invalid CI repair continuation intent.");
-      let humanRequests: NonNullable<ForgeWorker["pendingContinuation"]>["humanRequests"];
-      if (continuation.humanRequests !== undefined) {
-        if (!Array.isArray(continuation.humanRequests) || !continuation.humanRequests.length || continuation.humanRequests.length > 100)
-          throw new Error("A saved human continuation must identify its scoped requests.");
-        humanRequests = continuation.humanRequests.map(value => {
-          const request = object(value);
-          if (Object.keys(request).some(key => !["requestId", "submissionId", "scopeKey"].includes(key)))
-            throw new Error("Invalid saved human continuation scope.");
-          return { requestId: nonblankText(request.requestId, "saved human request", 256),
-            submissionId: nonblankText(request.submissionId, "saved human submission", 256),
-            scopeKey: nonblankText(request.scopeKey, "saved human scope", 4096) };
-        });
-        if (new Set(humanRequests.map(request => request.requestId)).size !== humanRequests.length)
-          throw new Error("A saved human continuation must identify each request once.");
-      }
-      parsed.pendingContinuation = {
-        message: nonblankText(continuation.message, "pending recovery message", 20_000),
-        ...(humanRequests ? { humanRequests } : {}),
-        ...(continuation.ciRepair === true ? { ciRepair: true as const } : {}),
-        ...(continuation.deliveryAttemptId === undefined ? {} : { deliveryAttemptId: nonblankText(continuation.deliveryAttemptId, "recovery delivery attempt", 36) }),
-        ...(continuation.previousError === undefined ? {} : { previousError: text(continuation.previousError, "recovery error") }),
-      };
+    if (worker.pendingContinuation !== undefined) parsed.pendingContinuation = parseContinuation(worker.pendingContinuation);
+    if (worker.cancelledContinuations !== undefined) {
+      if (!Array.isArray(worker.cancelledContinuations) || worker.cancelledContinuations.length > MAX_FORGE_CANCELLED_CONTINUATIONS)
+        throw new Error("Invalid cancelled continuation history.");
+      parsed.cancelledContinuations = worker.cancelledContinuations.map(value => {
+        const cancelled = object(value);
+        const continuation = parseContinuation(cancelled.continuation);
+        const ciRepair = cancelled.ciRepair === undefined ? undefined : parseCiRepair(cancelled.ciRepair, parsed);
+        const attemptId = cancelled.attemptId === undefined ? undefined : nonblankText(cancelled.attemptId, "cancelled continuation attempt", 36);
+        if (continuation.deliveryAttemptId || continuation.humanRequests || ciRepair?.phase === "launching" ||
+            attemptId !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(attemptId) ||
+            Object.keys(cancelled).some(key => !["cancelledAt", "continuation", "ciRepair", "error", "attemptId"].includes(key)))
+          throw new Error("Cancelled continuation history must preserve an undelivered request.");
+        return {
+          cancelledAt: isoTimestamp(cancelled.cancelledAt, "continuation cancellation"), continuation,
+          ...(ciRepair ? { ciRepair } : {}), ...(attemptId ? { attemptId } : {}),
+          ...(cancelled.error === undefined ? {} : { error: text(cancelled.error, "cancelled continuation error") }),
+        };
+      });
     }
+    const continuationIds = [parsed.pendingContinuation, ...(parsed.cancelledContinuations ?? []).map(cancelled => cancelled.continuation)]
+      .flatMap(continuation => continuation?.id ? [continuation.id.toLowerCase()] : []);
+    if (new Set(continuationIds).size !== continuationIds.length)
+      throw new Error("Saved continuation identities must be unique.");
     if (worker.recoveryContext !== undefined) {
       const recovery = object(worker.recoveryContext);
       const update = object(recovery.baseUpdate);

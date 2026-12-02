@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS } from "@cloudx/shared";
+import { MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS } from "@cloudx/shared";
 import type { ForgeCiDiagnostic, ForgeCiRepair, ForgeIssueCompletionReport, ForgeReviewScope, ForgeWorker } from "@cloudx/shared";
 import { parseReview, parseScopedReview, parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
 import { reviewScopeSummary } from "./ForgeReviewScope.js";
@@ -32,6 +32,56 @@ const reviewWorkerId = "22222222-2222-4222-8222-222222222222";
 const autoReview: NonNullable<ForgeWorker["autoReview"]> = {
   enabled: true, phase: "implementing", placement: { windowId: "window-1", paneId: "pane-1" }
 };
+
+describe("Cancelled continuation history", () => {
+  const cancelled = { cancelledAt: worker.updatedAt, continuation: { message: "Repair current CI.", ciRepair: true as const,
+    previousError: "Runner setup failed." }, attemptId: reviewWorkerId, error: "CI evidence is blocked.",
+    ciRepair: { phase: "blocked" as const, attempts: 1, attemptedHeads: [headSha], reason: "Runner setup failed." } };
+
+  it("retains cancelled messages, diagnostics and accounting independently of later continuations", () => {
+    const saved = { ...worker, changeNumber: 12, cancelledContinuations: [cancelled], pendingContinuation: { message: "Address the review." } };
+    const parsed = parseWorkers([saved])[0];
+    expect(parsed).toEqual(saved);
+    expect(parsed.cancelledContinuations).not.toBe(saved.cancelledContinuations);
+    expect(parsed.cancelledContinuations![0].ciRepair).not.toBe(cancelled.ciRepair);
+  });
+
+  it.each([
+    null, {}, [null], [{ ...cancelled, cancelledAt: "tomorrow" }], [{ ...cancelled, attemptId: "invalid" }],
+    [{ ...cancelled, continuation: { message: "" } }], [{ ...cancelled, continuation: { message: "x".repeat(20_001) } }],
+    [{ ...cancelled, continuation: { message: "Saved", deliveryAttemptId: reviewWorkerId } }],
+    [{ ...cancelled, continuation: { message: "Saved", humanRequests: [{ requestId: "request", submissionId: "answer", scopeKey: "scope" }] } }],
+    [{ ...cancelled, ciRepair: { ...cancelled.ciRepair, phase: "launching" } }],
+    [{ ...cancelled, ciRepair: { ...cancelled.ciRepair, attempts: 0 } }],
+    [{ ...cancelled, error: {} }], [{ ...cancelled, ignored: true }],
+    Array.from({ length: MAX_FORGE_CANCELLED_CONTINUATIONS + 1 }, () => cancelled),
+  ])("rejects malformed or potentially delivered cancellation history %#", cancelledContinuations => {
+    expect(() => parseWorkers([{ ...worker, changeNumber: 12, cancelledContinuations }])).toThrow();
+  });
+
+  it("preserves stable identities for current and cancelled intents across repeated parsing", () => {
+    const saved = { ...worker, pendingContinuation: { id: reviewWorkerId, message: "Repair current CI." },
+      cancelledContinuations: [{ ...cancelled, ciRepair: undefined, continuation: { ...cancelled.continuation, id: worker.id } }] };
+    const parsed = parseWorkers([saved]);
+    expect(parsed).toEqual([saved]);
+    expect(parseWorkers(parsed)).toEqual(parsed);
+  });
+
+  it.each([null, "", "invalid", 7, `${reviewWorkerId}\n`])("rejects a malformed saved intent identity %j", id => {
+    const continuation = { id, message: "Repair current CI." };
+    expect(() => parseWorkers([{ ...worker, pendingContinuation: continuation }])).toThrow(/continuation identity/);
+    expect(() => parseWorkers([{ ...worker, cancelledContinuations: [{ ...cancelled, ciRepair: undefined, continuation }] }]))
+      .toThrow(/continuation identity/);
+  });
+
+  it.each([false, true])("rejects reuse of a cancelled intent identity by another saved intent %s", pending => {
+    const archived = { ...cancelled, ciRepair: undefined, continuation: { ...cancelled.continuation, id: reviewWorkerId } };
+    expect(() => parseWorkers([{ ...worker,
+      cancelledContinuations: pending ? [archived] : [archived, archived],
+      ...(pending ? { pendingContinuation: { id: reviewWorkerId, message: "New instructions." } } : {}),
+    }])).toThrow(/continuation identities.*unique/);
+  });
+});
 
 describe("Persisted CI repair evidence", () => {
   const diagnostic: ForgeCiDiagnostic = {

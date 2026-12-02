@@ -95,7 +95,7 @@ export async function runTerminalStress({
           "--config",
           "vitest.terminal-stress.config.ts",
           "--reporter=dot",
-          "--reporter=json",
+          "--reporter=./scripts/terminal-stress/json-without-coverage-reporter.mjs",
           `--outputFile=${reportPath}`,
           `--coverage.reportsDirectory=${path.join(attemptDirectory, "coverage")}`,
         ],

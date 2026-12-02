@@ -107,13 +107,17 @@ export class GitHubCiDiagnostics {
               name: ciJobName(producer.name), url: ciUrl(producer.html_url), conclusion: string(producer.conclusion),
               classification: "unknown", ...(gate ? { requiredGate: gate } : {}),
             };
-            const failedStep = this.failedStep(producer);
+            const failedSteps = this.failedSteps(producer);
+            const failedStep = failedSteps.length === 1 ? { name: failedSteps[0].name, number: failedSteps[0].number } : undefined;
+            const providerTimeout = failedSteps.some(step => step.conclusion === "timed_out");
             if (failedStep) evidence.failedStep = failedStep;
             diagnostic.jobs.push(evidence);
             const collected = await this.http.ciLogEvidence(`${this.path}/actions/jobs/${jobId}/logs`);
             Object.assign(evidence, { log: collected.log, classification: collected.classification });
+            if (providerTimeout && !["credentials", "policy"].includes(evidence.classification))
+              evidence.classification = "infrastructure";
             if (["credentials", "policy"].includes(evidence.classification) ||
-                evidence.classification === "infrastructure" && !collected.artifactTransportFailure) {
+                evidence.classification === "infrastructure" && (providerTimeout || !collected.artifactTransportFailure)) {
               classifyDiagnostic(diagnostic);
               return false;
             }
@@ -180,7 +184,7 @@ export class GitHubCiDiagnostics {
         const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         const currentJobs = await this.jobs(failure);
         if (!this.currentRun(current, failure, change) || current.status !== "completed" || current.conclusion !== run.conclusion ||
-            workflow && (current.path !== run.path || current.workflow_id !== run.workflow_id) ||
+            current.path !== run.path || current.workflow_id !== run.workflow_id ||
             [...identities, ...dependencyIdentities].some(([id, identity]) => {
               const matches = currentJobs.filter(job => ciId(job.id) === id);
               return matches.length !== 1 || this.jobIdentity(matches[0]) !== identity;
@@ -329,14 +333,13 @@ export class GitHubCiDiagnostics {
       ciSha(job.head_sha), ciJobName(job.name), ciUrl(job.html_url), job.status, job.conclusion, job.steps]);
   }
 
-  private failedStep(job: Record<string, unknown>): CiJob["failedStep"] {
-    if (job.steps === undefined) return;
+  private failedSteps(job: Record<string, unknown>): { name: string; number: number; conclusion: string }[] {
+    if (job.steps === undefined) return [];
     const steps = list(job.steps).map(record);
     if (new Set(steps.map(step => ciId(step.number))).size !== steps.length)
       throw new ForgeProviderError("GitHub returned duplicate workflow step identities.");
-    const failed = steps.filter(step => step.status === "completed" && ["failure", "timed_out"].includes(String(step.conclusion)));
-    if (failed.length !== 1) return;
-    return { name: ciJobName(failed[0].name), number: ciId(failed[0].number) };
+    return steps.filter(step => step.status === "completed" && ["failure", "timed_out"].includes(String(step.conclusion)))
+      .map(step => ({ name: ciJobName(step.name), number: ciId(step.number), conclusion: string(step.conclusion) }));
   }
 
   private async workflowRevision(run: Record<string, unknown>, change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<string | undefined> {

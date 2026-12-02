@@ -140,6 +140,7 @@ function fixture(overrides: Partial<ForgeDashboard> = {}, handler?: HookHandler)
       "forge.worker.resume": { worker },
       "forge.worker.recoverPublication": { worker },
       "forge.worker.continue": { worker },
+      "forge.worker.cancelContinuation": { worker },
       "forge.worker.omitDiscussionReply": { worker },
       "forge.worker.syncAndReview": { worker },
       "forge.worker.rebaseAndResolve": { worker },
@@ -868,6 +869,114 @@ describe("ForgePanel", () => {
     expect(f.calls.some(call => call.hook === "forge.worker.continue")).toBe(false);
     await click(container, "Continue with message");
     expect(container.querySelector<HTMLTextAreaElement>('form textarea')!.value).toBe("");
+  });
+
+  it("cancels the saved request without continuing and keeps its message, errors and CI repair evidence in history", async () => {
+    const selected: ForgeWorker = { ...exhaustedWorker(), attemptId: "previous-attempt", error: "Current repair diagnosis is blocked.",
+      pendingContinuation: { id: "11111111-1111-4111-8111-111111111111", message: "Repair the pinned CI failure.", ciRepair: true, previousError: "The previous test run failed." } };
+    const f = fixture({ workers: [selected] }, hook => {
+      if (hook !== "forge.worker.cancelContinuation") return;
+      const cancelled: ForgeWorker = { ...selected, pendingContinuation: undefined, cancelledContinuations: [{
+        cancelledAt: "2026-11-30T09:00:00.000Z", continuation: selected.pendingContinuation!, ciRepair: selected.ciRepair,
+        error: selected.error, attemptId: selected.attemptId,
+      }] };
+      f.dashboard.workers = [cancelled];
+      return { worker: cancelled };
+    });
+    const panel = await renderPanel(f);
+    await click(panel, "Workers (1)");
+    const saved = panel.querySelector('[aria-label="Saved continuation"]')!;
+    expect(saved.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe(selected.pendingContinuation!.message);
+    expect(saved.querySelector<HTMLTextAreaElement>("textarea")?.readOnly).toBe(true);
+    expect(button(saved, "Cancel saved continuation").disabled).toBe(false);
+    await click(saved, "Cancel saved continuation");
+    expect(f.calls.filter(call => ["forge.worker.cancelContinuation", "forge.worker.continue", "forge.worker.resume"].includes(call.hook))).toEqual([
+      { hook: "forge.worker.cancelContinuation", input: { id: selected.id, continuationId: selected.pendingContinuation!.id }, tabId: tab.id },
+    ]);
+    expect(panel.querySelector('[aria-label="Saved continuation"]')).toBeNull();
+    const history = panel.querySelector<HTMLDetailsElement>('[aria-label="Cancelled continuations"]')!;
+    expect(history.open).toBe(false);
+    expect(history.querySelector("summary")?.textContent).toBe("Cancelled continuations (1)");
+    expect(history.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe(selected.pendingContinuation!.message);
+    expect(history.textContent).toContain("Current repair diagnosis is blocked.");
+    expect(history.textContent).toContain("The previous test run failed.");
+    expect(history.textContent).toContain("previous-attempt");
+    expect(history.textContent).toContain("CI repair · blocked · 2/2 automatic attempts used");
+    expect(history.textContent).toContain("coverage-4 failed in WorkspaceCleanupService.test.ts");
+    expect(history.textContent).toContain("Run 303, attempt 3 · Job 404");
+    expect(history.textContent).toContain(selected.ciRepair!.diagnostic!.sourceHeadSha);
+    expect(history.textContent).not.toContain("Private failure log");
+    await click(panel, "Continue with message");
+    await fill(panel.querySelector<HTMLTextAreaElement>('form textarea')!, "Address the ordinary review feedback.");
+    await click(panel, "Send and continue");
+    expect(f.calls.filter(call => call.hook === "forge.worker.continue")).toEqual([
+      { hook: "forge.worker.continue", input: { id: selected.id, message: "Address the ordinary review feedback.", windowId: "window-1", paneId: "pane-2" }, tabId: tab.id },
+    ]);
+  });
+
+  it.each([
+    { pendingContinuation: { id: "11111111-1111-4111-8111-111111111111", message: "Saved instructions.", deliveryAttemptId: "uncertain-launch" } },
+    { pendingContinuation: { message: "Saved instructions without an identity." } },
+    { status: "starting" },
+    { status: "running" },
+    { ciRepair: { phase: "launching", attempts: 1, attemptedHeads: [change.headSha] } },
+    { pendingContinuation: { message: "Saved answer.", humanRequests: [{ requestId: "question", submissionId: "answer", scopeKey: "scope" }] } },
+  ] satisfies Partial<ForgeWorker>[])("shows why a saved continuation cannot safely be cancelled %#", async overrides => {
+    const selected: ForgeWorker = { ...worker, status: "paused", pendingContinuation: { id: "11111111-1111-4111-8111-111111111111", message: "Saved instructions." }, ...overrides };
+    const f = fixture({ workers: [selected] });
+    const panel = await renderPanel(f);
+    await click(panel, "Workers (1)");
+    const saved = panel.querySelector('[aria-label="Saved continuation"]')!;
+    const cancel = button(saved, "Cancel saved continuation");
+    expect(cancel.disabled).toBe(true);
+    expect(saved.querySelector('[role="status"]')?.textContent).toBe(cancel.title);
+    expect(cancel.title.length).toBeGreaterThan(0);
+    await click(saved, "Cancel saved continuation");
+    expect(f.calls.some(call => ["forge.worker.cancelContinuation", "forge.worker.continue"].includes(call.hook))).toBe(false);
+  });
+
+  it.each([false, true])("sends the displayed selection when another client saves a new intent with the same text %s", async sameMessage => {
+    const selected = { id: "11111111-1111-4111-8111-111111111111", message: "Keep these instructions." };
+    const replacement = { id: "22222222-2222-4222-8222-222222222222", message: sameMessage ? selected.message : "New instructions." };
+    let current = selected;
+    const f = fixture({ workers: [{ ...worker, status: "paused", pendingContinuation: selected }] }, (hook, input) => {
+      if (hook !== "forge.worker.cancelContinuation") return;
+      expect(input).toEqual({ id: worker.id, continuationId: selected.id });
+      if (input.continuationId !== current.id) throw new Error("The selected saved continuation is stale. Refresh Forge.");
+      throw new Error("The stale selection was not rejected.");
+    });
+    const panel = await renderPanel(f);
+    await click(panel, "Workers (1)");
+    current = replacement;
+    f.dashboard.workers = [{ ...worker, status: "paused", pendingContinuation: replacement,
+      cancelledContinuations: [{ cancelledAt: "2026-11-30T09:00:00.000Z", continuation: selected }] }];
+    await click(panel, "Cancel saved continuation");
+    expect(panel.querySelector('[role="alert"]')?.textContent).toContain("The selected saved continuation is stale.");
+    expect(current).toEqual(replacement);
+    expect(f.dashboard.workers[0].cancelledContinuations).toHaveLength(1);
+    expect(f.calls.filter(call => call.hook === "forge.worker.cancelContinuation")).toEqual([
+      { hook: "forge.worker.cancelContinuation", input: { id: worker.id, continuationId: selected.id }, tabId: tab.id },
+    ]);
+  });
+
+  it("keeps a saved continuation after cancellation fails and prevents duplicate cancellation requests", async () => {
+    const pending = deferred<unknown>();
+    const continuationId = "11111111-1111-4111-8111-111111111111";
+    const f = fixture({ workers: [{ ...worker, status: "paused", pendingContinuation: { id: continuationId, message: "Keep these instructions." } }] },
+      hook => hook === "forge.worker.cancelContinuation" ? pending.promise : undefined);
+    const panel = await renderPanel(f);
+    await click(panel, "Workers (1)");
+    await click(panel, "Cancel saved continuation");
+    expect(button(panel, "Cancel saved continuation").disabled).toBe(true);
+    await click(panel, "Cancel saved continuation");
+    await act(async () => { pending.reject(new Error("Reconcile the matching native turn before cancelling.")); });
+    expect(panel.querySelector('[role="alert"]')?.textContent).toContain("Reconcile the matching native turn before cancelling.");
+    expect(panel.querySelector<HTMLTextAreaElement>('[aria-label="Saved continuation"] textarea')?.value).toBe("Keep these instructions.");
+    expect(button(panel, "Cancel saved continuation").disabled).toBe(false);
+    expect(f.calls.filter(call => call.hook === "forge.worker.cancelContinuation")).toEqual([
+      { hook: "forge.worker.cancelContinuation", input: { id: worker.id, continuationId }, tabId: tab.id },
+    ]);
+    expect(f.calls.some(call => call.hook === "forge.worker.continue")).toBe(false);
   });
 
   it("retains the message on failure and prevents duplicate submissions while waiting", async () => {

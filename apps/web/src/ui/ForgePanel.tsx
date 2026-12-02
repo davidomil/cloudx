@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Check, ExternalLink, GitPullRequest, MessageSquare, Pause, Play, RefreshCw, Settings, Square, Monitor, Terminal, Trash2 } from "lucide-react";
-import { forgeWorkerIssueNumbers, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerContinuationBlocker, hasUnconfirmedPublication, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH } from "@cloudx/shared";
+import { forgeWorkerIssueNumbers, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH } from "@cloudx/shared";
 import type { AgentUsageSummary, DirectoryOwnershipAvailability, DirectoryOwnershipPreview, ForgeChangeRequest, ForgeComment, ForgeDashboard, ForgeIssue, ForgeIssueDetail, ForgeListScope, ForgePage, ForgePlacement, ForgeRepository, ForgeReviewComment, ForgeReviewDraft, ForgeWorker, ForgeWorkerHistory, WorkspaceTab } from "@cloudx/shared";
 
 import { AgentSwitchMenu, useAgentSwitchMenu } from "./AgentSwitchMenu.js";
@@ -614,6 +614,38 @@ function CiRepairStatus({ worker, onContinue, disabled, blocker }: {
   </section>;
 }
 
+function SavedContinuations({ worker, disabled, onCancel }: { worker: ForgeWorker; disabled: boolean; onCancel: (continuationId: string) => void }) {
+  const pending = worker.pendingContinuation;
+  const blocker = forgeWorkerContinuationCancellationBlocker(worker);
+  return <>
+    {pending ? <section aria-label="Saved continuation">
+      <p><strong>Saved continuation</strong>{pending.ciRepair ? " · CI repair" : ""}</p>
+      <label className="forge-field">Saved message<textarea readOnly rows={4} value={pending.message} /></label>
+      <p className="forge-muted">Cancel this saved request before sending different instructions. Cancellation preserves its message and CI repair history.</p>
+      <ControlButton size="compact" disabled={disabled || !!blocker} title={blocker} onClick={() => pending.id && onCancel(pending.id)}>Cancel saved continuation</ControlButton>
+      {blocker ? <p role="status" className="forge-notice">{blocker}</p> : null}
+    </section> : null}
+    {worker.cancelledContinuations?.length ? <details aria-label="Cancelled continuations">
+      <summary>Cancelled continuations ({worker.cancelledContinuations.length})</summary>
+      <ol>{worker.cancelledContinuations.map((cancelled, index) => <li key={`${cancelled.cancelledAt}:${index}`}>
+        <p>Cancelled at <time dateTime={cancelled.cancelledAt}>{new Date(cancelled.cancelledAt).toLocaleString()}</time>{cancelled.attemptId ? <> · Attempt <code>{cancelled.attemptId}</code></> : null}</p>
+        <label className="forge-field">Cancelled message<textarea readOnly rows={4} value={cancelled.continuation.message} /></label>
+        {cancelled.error ? <p><strong>Saved error:</strong> {cancelled.error}</p> : null}
+        {cancelled.continuation.previousError ? <p><strong>Previous error:</strong> {cancelled.continuation.previousError}</p> : null}
+        {cancelled.ciRepair ? <>
+          <p>CI repair · {cancelled.ciRepair.phase} · {cancelled.ciRepair.attempts}/{MAX_FORGE_CI_REPAIR_ATTEMPTS} automatic attempts used</p>
+          {cancelled.ciRepair.reason ? <p>{cancelled.ciRepair.reason}</p> : null}
+          {cancelled.ciRepair.diagnostic ? <>
+            <p className="forge-muted">Source <code>{cancelled.ciRepair.diagnostic.sourceHeadSha}</code> · Target <code>{cancelled.ciRepair.diagnostic.targetHeadSha}</code>{cancelled.ciRepair.diagnostic.testedSha ? <> · Tested <code>{cancelled.ciRepair.diagnostic.testedSha}</code></> : null}</p>
+            {cancelled.ciRepair.diagnostic.reason ? <p>{cancelled.ciRepair.diagnostic.reason}</p> : null}
+            <ul>{cancelled.ciRepair.diagnostic.jobs.map(job => <li key={`${job.runId}:${job.runAttempt}:${job.jobId}`}><a href={job.url} target="_blank" rel="noreferrer">{job.name}</a> · {job.conclusion} · Run {job.runId}, attempt {job.runAttempt} · Job {job.jobId}</li>)}</ul>
+          </> : null}
+        </> : null}
+      </li>)}</ol>
+    </details> : null}
+  </>;
+}
+
 function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, runAction, busy, onViewWorker, canSubmitReview = true, showAutoReview = true, collapsible = false }: WorkerCardProps) {
   const [controlling, setControlling] = useState(false);
   const continuation = useContext(WorkerContinuations)!;
@@ -671,6 +703,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     {!archivedDraft && !worker.activity && busy ? <p role="status" className="forge-muted">Worker action pending. Waiting for Forge to report its phase.</p> : null}
     {!archivedDraft && worker.error && worker.status !== "awaiting_publication" ? <p role="alert" className="forge-notice">{worker.error}</p> : null}
     {!archivedDraft && worker.completion?.continuationRequired ? <p role="status" className="forge-notice">{worker.completion.continuationRequired} Use Continue with message to finish the implementation and submit a new handoff.</p> : null}
+    {!archivedDraft ? <SavedContinuations worker={worker} disabled={busy || controlling} onCancel={continuationId => void runAction(() => request("forge.worker.cancelContinuation", { id: worker.id, continuationId }))} /> : null}
     {!archivedDraft && retainedFiles ? <section aria-label="Retained working files">
       <p>{worker.retainedWorkspace ? "Forge kept the checkout and its uncommitted files at" : "Working files remain at"} <code>{retainedFiles.worktreePath}</code>.</p>
       {worker.retainedWorkspace?.reason ? <p role="status">{worker.retainedWorkspace.reason}</p> : null}

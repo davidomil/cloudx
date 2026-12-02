@@ -52,6 +52,7 @@ async function workers(
   page: Page,
   options: {
     holdFirstContinuation?: boolean;
+    holdFirstCancellation?: boolean;
     historyScreen?: ForgeWorkerHistory["screen"];
     issueWorker?: Partial<ForgeWorker>;
     secondWorker?: Partial<ForgeWorker>;
@@ -98,6 +99,10 @@ async function workers(
   }> = [];
   const historyRequests: string[] = [];
   const resumes: Array<{ input: Record<string, unknown>; tabId: string }> = [];
+  const cancellations: Array<{
+    input: Record<string, unknown>;
+    tabId: string;
+  }> = [];
   let held!: Route;
   let requested!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -144,6 +149,39 @@ async function workers(
         const worker = entries.find((entry) => entry.id === body.input.id);
         return route.fulfill({ json: { worker } });
       }
+      case "forge.worker.cancelContinuation": {
+        cancellations.push(body);
+        const worker = entries.find((entry) => entry.id === body.input.id);
+        if (
+          !worker?.pendingContinuation ||
+          !body.input.continuationId ||
+          body.input.continuationId !== worker.pendingContinuation.id
+        )
+          return route.fulfill({
+            status: 409,
+            json: {
+              error:
+                "The selected saved continuation is stale or already cancelled. Refresh Forge.",
+            },
+          });
+        if (options.holdFirstCancellation && cancellations.length === 1) {
+          held = route;
+          requested();
+          return;
+        }
+        worker.cancelledContinuations = [
+          ...(worker.cancelledContinuations ?? []),
+          {
+            cancelledAt: "2026-11-30T09:00:00.000Z",
+            continuation: worker.pendingContinuation,
+            ciRepair: worker.ciRepair,
+            error: worker.error,
+            attemptId: worker.attemptId,
+          },
+        ];
+        delete worker.pendingContinuation;
+        return route.fulfill({ json: { worker } });
+      }
       case "forge.worker.continue": {
         continuations.push(body);
         if (options.holdFirstContinuation && continuations.length === 1) {
@@ -171,13 +209,14 @@ async function workers(
   return {
     entries,
     resumes,
+    cancellations,
     continuations,
     historyRequests,
     pending,
-    fail: () =>
+    fail: (error = "The checkout needs attention.") =>
       held.fulfill({
         status: 409,
-        json: { error: "The checkout needs attention." },
+        json: { error },
       }),
   };
 }
@@ -228,6 +267,105 @@ function exhaustedRepair(): Partial<ForgeWorker> {
     },
   };
 }
+
+test("cancels an undelivered saved repair and preserves history before an ordinary continuation", async ({
+  page,
+}, testInfo) => {
+  const savedMessage =
+    "Repair the pinned CI failure.\nPreserve the diagnostic evidence.";
+  const fixture = await workers(page, {
+    issueWorker: {
+      ...exhaustedRepair(),
+      attemptId: "previous-attempt",
+      pendingContinuation: {
+        id: "11111111-1111-4111-8111-111111111111",
+        message: savedMessage,
+        ciRepair: true,
+        previousError: "The previous test run failed.",
+      },
+    },
+  });
+  const worker = page.getByRole("article", { name: "issue worker #7" });
+  const saved = worker.getByRole("region", {
+    name: "Saved continuation",
+    exact: true,
+  });
+  await expect(
+    saved.getByRole("textbox", { name: "Saved message" }),
+  ).toHaveValue(savedMessage);
+  const cancel = saved.getByRole("button", {
+    name: "Cancel saved continuation",
+    exact: true,
+  });
+  await expect(cancel).toBeEnabled();
+  await cancel.click();
+  await expect(saved).toHaveCount(0);
+  expect(fixture.cancellations).toEqual([
+    {
+      input: {
+        id: "issue-worker",
+        continuationId: "11111111-1111-4111-8111-111111111111",
+      },
+      tabId: "forge-tab",
+    },
+  ]);
+  expect(fixture.continuations).toEqual([]);
+  expect(fixture.resumes).toEqual([]);
+  await worker
+    .getByText("Cancelled continuations (1)", { exact: true })
+    .click();
+  const history = worker.getByLabel("Cancelled continuations", { exact: true });
+  await expect(
+    history.getByRole("textbox", { name: "Cancelled message" }),
+  ).toBeVisible();
+  await expect(
+    history.getByRole("textbox", { name: "Cancelled message" }),
+  ).toHaveValue(savedMessage);
+  await expect(history).toContainText("The previous test run failed.");
+  await expect(history).toContainText(
+    "The automatic CI repair budget is exhausted.",
+  );
+  await expect(history).toContainText(
+    "CI repair · blocked · 2/2 automatic attempts used",
+  );
+  await expect(history).toContainText(
+    "coverage-4 failed in WorkspaceCleanupService.test.ts",
+  );
+  await expect(history).toContainText("Run 303, attempt 3 · Job 404");
+  const screenshot = testInfo.outputPath("cancelled-continuation-history.png");
+  await worker.screenshot({ path: screenshot });
+  await testInfo.attach("cancelled-continuation-history", {
+    path: screenshot,
+    contentType: "image/png",
+  });
+  await worker
+    .getByRole("button", { name: "Continue with message", exact: true })
+    .click();
+  const form = worker.getByRole("form", {
+    name: "Continue worker with a message",
+  });
+  const message = "Address the ordinary review feedback in the owned checkout.";
+  await form.getByRole("textbox", { name: "Message to worker" }).fill(message);
+  await form
+    .getByRole("button", { name: "Send and continue", exact: true })
+    .click();
+  await expect(form).toHaveCount(0);
+  expect(fixture.continuations).toEqual([
+    {
+      input: {
+        id: "issue-worker",
+        message,
+        windowId: "window-1",
+        paneId: "pane-2",
+      },
+      tabId: "forge-tab",
+    },
+  ]);
+  expect(fixture.entries[0].ciRepair?.attempts).toBe(2);
+  await expect(
+    history.getByRole("textbox", { name: "Cancelled message" }),
+  ).toHaveValue(savedMessage);
+});
 
 test("shows the third-head producer failure after two automatic repairs and deliberately continues with evidence", async ({
   page,
@@ -509,6 +647,173 @@ test("continues an unfinished handoff with the exact message to its issue worker
     "running",
   );
 });
+
+test("keeps the selected saved intent after a cancellation write error and blocks in-flight duplicates", async ({
+  page,
+}) => {
+  const selected = {
+    id: "11111111-1111-4111-8111-111111111111",
+    message: "Repair the pinned CI failure.",
+  };
+  const fixture = await workers(page, {
+    holdFirstCancellation: true,
+    issueWorker: { ...exhaustedRepair(), pendingContinuation: selected },
+  });
+  const worker = page.getByRole("article", { name: "issue worker #7" });
+  const cancel = worker.getByRole("button", {
+    name: "Cancel saved continuation",
+    exact: true,
+  });
+  await cancel.click();
+  await fixture.pending;
+  await expect(cancel).toBeDisabled();
+  await cancel.evaluate((button) => (button as HTMLButtonElement).click());
+  expect(fixture.cancellations).toHaveLength(1);
+  await fixture.fail("Cancellation history write failed.");
+  await expect(
+    page
+      .getByRole("alert")
+      .filter({ hasText: "Cancellation history write failed." }),
+  ).toBeVisible();
+  await expect(cancel).toBeEnabled();
+  await expect(
+    worker.getByRole("textbox", { name: "Saved message" }),
+  ).toHaveValue(selected.message);
+  expect(fixture.entries[0].pendingContinuation).toEqual(selected);
+  expect(fixture.entries[0].cancelledContinuations).toBeUndefined();
+  await cancel.click();
+  await expect(cancel).toHaveCount(0);
+  expect(fixture.cancellations.map((request) => request.input)).toEqual(
+    Array.from({ length: 2 }, () => ({
+      id: "issue-worker",
+      continuationId: selected.id,
+    })),
+  );
+  expect(fixture.entries[0].cancelledContinuations).toHaveLength(1);
+  expect(fixture.continuations).toEqual([]);
+  expect(fixture.resumes).toEqual([]);
+});
+
+for (const uncertain of ["delivery", "repair"] as const) {
+  test(`refuses saved intent cancellation after uncertain native ${uncertain}`, async ({
+    page,
+  }) => {
+    const issueWorker: Partial<ForgeWorker> = {
+      ...exhaustedRepair(),
+      pendingContinuation: {
+        id: "11111111-1111-4111-8111-111111111111",
+        message: "Repair the pinned CI failure.",
+        ...(uncertain === "delivery"
+          ? { deliveryAttemptId: "22222222-2222-4222-8222-222222222222" }
+          : {}),
+      },
+    };
+    if (uncertain === "repair")
+      issueWorker.ciRepair = { ...issueWorker.ciRepair!, phase: "launching" };
+    const fixture = await workers(page, { issueWorker });
+    const saved = page.getByRole("region", {
+      name: "Saved continuation",
+      exact: true,
+    });
+    await expect(
+      saved.getByRole("button", {
+        name: "Cancel saved continuation",
+        exact: true,
+      }),
+    ).toBeDisabled();
+    await expect(saved.getByRole("status")).toContainText(
+      "Reconcile its matching native identity",
+    );
+    expect(fixture.entries[0].pendingContinuation).toEqual(
+      issueWorker.pendingContinuation,
+    );
+    expect(fixture.entries[0].cancelledContinuations).toBeUndefined();
+    expect(fixture.cancellations).toEqual([]);
+    expect(fixture.continuations).toEqual([]);
+    expect(fixture.resumes).toEqual([]);
+  });
+}
+
+for (const sameMessage of [false, true]) {
+  test(`rejects a repeated cancellation from a stale dashboard after saving a new intent with the same text ${sameMessage}`, async ({
+    page,
+  }) => {
+    const selected = {
+      id: "11111111-1111-4111-8111-111111111111",
+      message: "Repair the pinned CI failure.",
+    };
+    const replacement = {
+      id: "22222222-2222-4222-8222-222222222222",
+      message: sameMessage
+        ? selected.message
+        : "Address the current review findings.",
+    };
+    const fixture = await workers(page, {
+      issueWorker: { ...exhaustedRepair(), pendingContinuation: selected },
+    });
+    const staleDashboard = structuredClone(fixture.entries);
+    const worker = page.getByRole("article", { name: "issue worker #7" });
+    const cancel = worker.getByRole("button", {
+      name: "Cancel saved continuation",
+      exact: true,
+    });
+    await cancel.click();
+    await expect(
+      worker.getByRole("region", { name: "Saved continuation", exact: true }),
+    ).toHaveCount(0);
+    const history = structuredClone(fixture.entries[0].cancelledContinuations);
+    fixture.entries[0].pendingContinuation = replacement;
+    await page.route("**/fixture-hooks/forge.dashboard", (route) =>
+      route.fulfill({
+        json: {
+          configured: true,
+          repository: fixture.entries[0].repository,
+          workers: staleDashboard,
+        },
+      }),
+    );
+    await page.reload();
+    await page
+      .getByRole("button", { name: "Workers (2)", exact: true })
+      .click();
+    for (const retry of [1, 2]) {
+      await expect(cancel).toBeEnabled();
+      await cancel.click();
+      await expect(
+        page.getByRole("alert").filter({
+          hasText:
+            "The selected saved continuation is stale or already cancelled.",
+        }),
+      ).toBeVisible();
+      expect(fixture.cancellations).toHaveLength(retry + 1);
+      expect(fixture.entries[0].pendingContinuation).toEqual(replacement);
+      expect(fixture.entries[0].cancelledContinuations).toEqual(history);
+    }
+    expect(fixture.cancellations.map((request) => request.input)).toEqual(
+      Array.from({ length: 3 }, () => ({
+        id: "issue-worker",
+        continuationId: selected.id,
+      })),
+    );
+    expect(fixture.continuations).toEqual([]);
+    expect(fixture.resumes).toEqual([]);
+    await page.unroute("**/fixture-hooks/forge.dashboard");
+    await page.reload();
+    await page
+      .getByRole("button", { name: "Workers (2)", exact: true })
+      .click();
+    await expect(
+      worker.getByRole("textbox", { name: "Saved message" }),
+    ).toHaveValue(replacement.message);
+    await cancel.click();
+    await expect(cancel).toHaveCount(0);
+    expect(fixture.cancellations.at(-1)?.input).toEqual({
+      id: "issue-worker",
+      continuationId: replacement.id,
+    });
+    expect(fixture.entries[0].cancelledContinuations).toHaveLength(2);
+  });
+}
 
 for (const worker of [
   { kind: "issue", number: 7, status: "failed" },

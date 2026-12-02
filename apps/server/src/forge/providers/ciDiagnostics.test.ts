@@ -6,6 +6,7 @@ import { createForgeProvider, ForgeCredentials } from "./index.js";
 import { ForgeHttpClient } from "./ForgeHttpClient.js";
 import { maxCiLogBytes } from "./ciEvidence.js";
 import { playwrightAssertions, playwrightFailureReport } from "./playwrightFailure.fixture.js";
+import { fixtureSetupTimeout, timestampCiLog, vitestExpectedObject } from "./vitestAssertion.fixture.js";
 
 const source = "a".repeat(40);
 const target = "b".repeat(40);
@@ -138,6 +139,26 @@ function gitlabFixture(options: {
 }
 
 describe("GitHub required CI diagnostics", () => {
+  it.each([7, 1024])("diagnoses the captured multiline fixture timeout using actual provider identity across %i-byte chunks", async logChunkSize => {
+    const noise = "successful build output\n".repeat(5_000);
+    const fixture = githubFixture({ logChunkSize, log: noise + timestampCiLog(vitestExpectedObject) + noise,
+      run: { workflow_id: 19, path: ".github/workflows/ci.yml" },
+      job: { name: "test", steps: [
+        { number: 3, name: "Free unused runner SDKs before building the verifier", status: "completed", conclusion: "success" },
+        { number: 4, name: "Run with no network and read-only source", status: "completed", conclusion: "failure" },
+      ] },
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "actionable", repository: github, changeNumber: 7,
+      sourceHeadSha: source, targetHeadSha: target, testedSha: tested,
+      jobs: [{ runId: "100", runAttempt: 2, jobId: "501", name: "test", classification: "code", testedSha: tested,
+        failedStep: { number: 4, name: "Run with no network and read-only source" } }] });
+    expect(diagnostic.jobs[0].log).toContain(fixtureSetupTimeout);
+    expect(diagnostic.jobs[0].log).toContain("full stream scanned");
+    expect(diagnostic.jobs[0].log).not.toContain("[Operational blocker evidence]");
+    expect(fixture.fetcher.mock.calls.some(([url]) => String(url).includes("/actions/jobs/521/"))).toBe(false);
+  });
+
   it.each(playwrightAssertions)("offers repair for a real Playwright $name report while retaining verified job identity", async assertion => {
     const report = await playwrightFailureReport(assertion);
     const log = report.split("\n").map(line => `2026-11-02T06:50:53.6174080Z \x1b[1A\x1b[2K${line}`).join("\n");
