@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { expect, it, vi } from "vitest";
 import type { ForgeWorker } from "@cloudx/shared";
-import { ContainerCreationRejectedError, DockerDisposableContainerHost, ForgeDisposableResources } from "./ForgeDisposableResources.js";
+import { ContainerCreationRejectedError, DockerDisposableContainerHost, ForgeDisposableResources, type ForgeResourceRetirementAdmission } from "./ForgeDisposableResources.js";
 import { ForgeWorkflowService, type ForgeWorkflowDependencies } from "./ForgeWorkflowService.js";
 
 const execute = promisify(execFile);
@@ -38,7 +38,7 @@ it.skipIf(process.env.CLOUDX_RESOURCE_DOCKER_TEST !== "1")("reclaims the two own
       store: { read: async () => structuredClone(stored), write: async (workers: ForgeWorker[]) => { stored = structuredClone(workers); } },
       reports: { remove: async () => {} },
       notify: () => {},
-      cleanupDisposableResources: (completed: ForgeWorker) => service.retire(completed),
+      cleanupDisposableResources: (completed: ForgeWorker, admit: ForgeResourceRetirementAdmission) => service.retire(completed, admit),
     } as unknown as ForgeWorkflowDependencies);
     await workflow.poll();
     expect(getIssue).toHaveBeenCalledWith(128);
@@ -76,8 +76,8 @@ it.skipIf(process.env.CLOUDX_RESOURCE_DOCKER_TEST !== "1")("reconciles a real Do
     expect(await reopened.preview()).toEqual([]);
     expect((await reopened.records())[0]).toMatchObject({ state: "deleted", allocatedBytes: 0, reclaimedBytes: 0, reason: expect.stringContaining("confirmed absent") });
     worker.status = "completed";
-    await reopened.retire(worker);
-    await new ForgeDisposableResources(directory, async () => [worker], host).retire(worker);
+    await reopened.retire(worker, admitRetirement);
+    await new ForgeDisposableResources(directory, async () => [worker], host).retire(worker, admitRetirement);
     expect(await host.inspect(conflicting)).toEqual(identity);
     console.info("Rejected name-conflict intent reconciled as absent after restart; exact conflicting fixture identity remained unchanged through repeated retirement.");
   } finally {
@@ -130,7 +130,7 @@ it.skipIf(process.env.CLOUDX_RESOURCE_DOCKER_TEST !== "1").each([
     const failures: string[] = [];
     const previews = [];
     for (let attempt = 0; attempt < 2; attempt++) {
-      try { await reopen().retire(worker); } catch (error) { failures.push(String(error)); }
+      try { await reopen().retire(worker, admitRetirement); } catch (error) { failures.push(String(error)); }
       previews.push(await reopen().preview());
     }
     expect(requests.some(request => request.startsWith("POST "))).toBe(false);
@@ -146,3 +146,5 @@ it.skipIf(process.env.CLOUDX_RESOURCE_DOCKER_TEST !== "1").each([
     await fs.rm(directory, { recursive: true, force: true });
   }
 }, 60_000);
+
+const admitRetirement = async (_workerIds: string[], operation: () => Promise<void>) => operation();

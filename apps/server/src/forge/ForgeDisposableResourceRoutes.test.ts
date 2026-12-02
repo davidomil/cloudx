@@ -59,7 +59,7 @@ describe("Forge evidence review routes", () => {
     delete journal.resources[0].evidence;
     await fs.writeFile(journalPath, JSON.stringify(journal));
     worker.status = "completed";
-    await expect(resources.retire(worker)).rejects.toThrow("evidence");
+    await expect(resources.retire(worker, admitRetirement)).rejects.toThrow("evidence");
     return resource;
   }
   function decision(id: string, payload: unknown, requestOrigin: string | undefined = origin) {
@@ -91,7 +91,7 @@ describe("Forge evidence review routes", () => {
     expect(container).toEqual(originalContainer);
     await resources.validateEvidenceHandoff(worker);
     worker.status = "completed";
-    await resources.retire(worker);
+    await resources.retire(worker, admitRetirement);
     expect((await resources.records())[0]).toMatchObject({ state: "deleted", evidence: { state: "verified", commitSha, files: [{ path: "work/evidence/test.log" }] } });
     expect(await text(await resources.evidenceFile(resource.id, "work/evidence/test.log"))).toBe("regression passes\n");
     expect(container).toBeUndefined();
@@ -207,3 +207,5 @@ describe("Forge evidence review routes", () => {
     expect(reconcile).not.toHaveBeenCalled();
   });
 });
+
+const admitRetirement = async (_workerIds: string[], operation: () => Promise<void>) => operation();

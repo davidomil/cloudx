@@ -8,6 +8,7 @@ import { maxEvidenceCollectionBytes, maxEvidenceCollectionFiles, writeEvidenceRe
 import { retiredForgeArchivePaths } from "./ForgeArchiveAccess.js";
 
 export type { DisposableContainerInput, DisposableResource, EvidenceDecision } from "@cloudx/shared";
+export type ForgeResourceRetirementAdmission = (workerIds: string[], operation: () => Promise<void>) => Promise<void>;
 
 const execute = promisify(execFile);
 const resourceLabel = "cloudx.forge.resource";
@@ -275,21 +276,25 @@ export class ForgeDisposableResources {
   }
 
   /** The lifecycle owner calls this only after authoritative completion and quiescence. */
-  retire(worker: ForgeWorker): Promise<void> {
+  retire(worker: ForgeWorker, admit: ForgeResourceRetirementAdmission): Promise<void> {
     return this.serial(async () => {
       if (worker.status !== "completed") throw new Error("Disposable cleanup requires a quiescent completed worker.");
       const state = await this.read();
-      // All earlier attempts belonging to this worker end with its authoritative lifecycle.
-      const consumers = state.resources.flatMap(item => item.consumers).filter(item => item.workerId === worker.id);
-      for (const consumer of consumers) if (!state.terminalWorkers.some(item => sameConsumer(item, consumer))) state.terminalWorkers.push(consumer);
-      await this.write(state);
-      const failures: DisposableResource[] = [];
-      for (const resource of state.resources.filter(item => item.state !== "deleted" && item.consumers.some(consumer => consumer.workerId === worker.id))) {
-        await this.removeRecorded(resource, state);
-        if (resource.state !== "deleted") failures.push(resource);
-      }
-      if (failures.length) throw new ForgeDisposableCleanupError(failures.map(resource => `${resource.name}: ${resource.reason}`).join("; "),
-        this.cleanupBlockerIdentity(failures));
+      const resources = state.resources.filter(item => item.state !== "deleted" && item.consumers.some(consumer => consumer.workerId === worker.id));
+      const workerIds = [...new Set([worker.id, ...resources.flatMap(resource => [resource.owner.workerId, ...resource.consumers.map(consumer => consumer.workerId)])])];
+      await admit(workerIds, async () => {
+        // All earlier attempts belonging to this worker end with its authoritative lifecycle.
+        const consumers = state.resources.flatMap(item => item.consumers).filter(item => item.workerId === worker.id);
+        for (const consumer of consumers) if (!state.terminalWorkers.some(item => sameConsumer(item, consumer))) state.terminalWorkers.push(consumer);
+        await this.write(state);
+        const failures: DisposableResource[] = [];
+        for (const resource of resources) {
+          await this.removeRecorded(resource, state);
+          if (resource.state !== "deleted") failures.push(resource);
+        }
+        if (failures.length) throw new ForgeDisposableCleanupError(failures.map(resource => `${resource.name}: ${resource.reason}`).join("; "),
+          this.cleanupBlockerIdentity(failures));
+      });
     });
   }
 

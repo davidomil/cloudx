@@ -44,7 +44,7 @@ import { ForgeBranchConflictError, ForgeHandoffError, type ForgePublicationLease
 import { directoryOwnershipAvailability } from "../directoryOwnershipReconciliation.js";
 import { ForgeWorkQueue } from "./ForgeWorkQueue.js";
 import { ForgeMergeQueue } from "./ForgeMergeQueue.js";
-import { ForgeDisposableCleanupError } from "./ForgeDisposableResources.js";
+import { ForgeDisposableCleanupError, type ForgeResourceRetirementAdmission } from "./ForgeDisposableResources.js";
 import type { ForgeArchiveRetirementLifecycle } from "./ForgeArchiveRetirement.js";
 import { reviewScopeInstructions } from "./ForgeReviewScope.js";
 import { rejectQuickActions, validateRequestText, validateReview } from "./providers/reviewValidation.js";
@@ -249,7 +249,7 @@ export interface ForgeWorkflowDependencies {
     remove(attemptId: string): Promise<void>;
   };
   notify(title: string, body: string): void;
-  cleanupDisposableResources?(worker: ForgeWorker): Promise<void>;
+  cleanupDisposableResources?(worker: ForgeWorker, admit: ForgeResourceRetirementAdmission): Promise<void>;
   retireArchives?(worker: ForgeWorker, lifecycle: ForgeArchiveRetirementLifecycle): Promise<void>;
   reconcileArchives?(lifecycle: ForgeArchiveRetirementLifecycle): Promise<void>;
   validateEvidenceHandoff?(worker: ForgeWorker): Promise<void>;
@@ -295,6 +295,8 @@ interface WorkerContext {
 
 interface WorkerReservation {
   owner: object;
+  resourcePins: number;
+  ownerReleased: boolean;
   phase: string;
   since: number;
   queuedAt: number;
@@ -428,6 +430,7 @@ export class ForgeWorkflowService {
   withCompletedWorkerResources<T>(ids: string[], operation: () => Promise<T>): Promise<T> {
     return this.exclusive(async () => {
       if (this.disposed) throw new Error("Forge Workers is shutting down.");
+      const workers: ForgeWorker[] = [];
       for (const id of new Set(ids)) {
         const worker = this.workers.find(worker => worker.id === id);
         if (!worker) continue;
@@ -436,8 +439,9 @@ export class ForgeWorkflowService {
           throw new Error("An active or unfinished consumer still needs this environment.");
         const reservation = this.reservations.get(id);
         if (reservation && reservation.owner !== this.queue.current()) throw new Error("A consumer lifecycle operation is still active.");
+        workers.push(worker);
       }
-      return operation();
+      return this.waitForWorkersIO(workers, "Managing disposable environments", operation);
     });
   }
 
@@ -453,7 +457,7 @@ export class ForgeWorkflowService {
       if (!["starting", "running"].includes(worker.status) || worker.attemptId !== attemptId ||
           !worker.tabId || !this.deps.runtime.isActive(worker.tabId))
         throw new Error("Only the current active worker attempt can create or share disposable environments.");
-      return operation(structuredClone(worker));
+      return this.waitForWorkerIO(worker, "Managing disposable environments", () => operation(structuredClone(worker)));
     });
   }
 
@@ -1595,7 +1599,7 @@ export class ForgeWorkflowService {
     return jobs;
   }
   private async reconcileArchives(): Promise<void> {
-    const lifecycle = this.archiveRetirementLifecycle();
+    const lifecycle = this.retirementLifecycle();
     const { queuedAt, startedAt } = this.operationTimes.get(this.queue.current()!)!;
     const fields = { phase: "Retiring archived work", startedAt: new Date(startedAt).toISOString(), queueDelayMs: Math.max(0, startedAt - queuedAt) };
     forgeLog(this.deps.logger, "info", "archive_reconciliation_started", fields);
@@ -4006,7 +4010,11 @@ export class ForgeWorkflowService {
       await this.persist();
       let resourceCleanupError: string | undefined;
       try {
-        await this.deps.cleanupDisposableResources?.(structuredClone(worker));
+        if (this.deps.cleanupDisposableResources) {
+          const admit = this.resourceRetirementAdmission();
+          await this.waitForWorkerIO(worker, "Cleaning disposable environments", () =>
+            this.deps.cleanupDisposableResources!(structuredClone(worker), admit));
+        }
         worker.resourceCleanupNotificationDigest = undefined;
       }
       catch (error) {
@@ -4034,7 +4042,7 @@ export class ForgeWorkflowService {
         return;
       }
       if (this.deps.retireArchives) {
-        const lifecycle = this.archiveRetirementLifecycle();
+        const lifecycle = this.retirementLifecycle();
         await this.waitForWorkerIO(worker, "Retiring archived work", () => this.deps.retireArchives!(structuredClone(worker), lifecycle));
       }
       const index = this.workers.indexOf(worker);
@@ -4262,20 +4270,34 @@ export class ForgeWorkflowService {
     this.assertAvailable(worker, inheritedOwner);
     const owner = this.queue.current();
     if (!owner) throw new Error("Worker mutation requires the workflow queue.");
-    const times = this.operationTimes.get(owner)!;
     for (const member of this.relatedWorkers(worker)) {
-      if (this.reservations.has(member.id)) continue;
-      let release!: () => void;
-      const settled = new Promise<void>(resolve => { release = resolve; });
-      this.reservations.set(member.id, {
-        owner, phase: "Processing worker action", since: Date.now(), ...times, waiting: false, settled, release,
-      });
+      const reservation = this.reservations.get(member.id);
+      if (reservation) {
+        if (reservation.owner === owner) reservation.ownerReleased = false;
+      } else this.reserveMember(member.id);
     }
   }
+  private reserveMember(id: string): WorkerReservation {
+    const owner = this.queue.current()!;
+    const times = this.operationTimes.get(owner)!;
+    let release!: () => void;
+    const settled = new Promise<void>(resolve => { release = resolve; });
+    const reservation = { owner, resourcePins: 0, ownerReleased: false,
+      phase: "Processing worker action", since: Date.now(), ...times, waiting: false, settled, release };
+    this.reservations.set(id, reservation);
+    return reservation;
+  }
   private releaseWorker(id: string): void {
+    const reservation = this.reservations.get(id);
+    if (!reservation) return;
+    if (reservation.resourcePins) {
+      if (!reservation.ownerReleased) Object.assign(reservation, { phase: "Cleaning disposable environments", since: Date.now(), waiting: true });
+      reservation.ownerReleased = true;
+      return;
+    }
     const worker = this.workers.find(worker => worker.id === id);
     if (!worker || ["completed", "stopped", "paused", "failed", "cleanup_failed"].includes(worker.status)) this.operations.delete(id);
-    this.reservations.get(id)?.release();
+    reservation.release();
     this.reservations.delete(id);
   }
   private async forWorker<T>(worker: ForgeWorker, operation: () => Promise<T>): Promise<T> {
@@ -4290,11 +4312,14 @@ export class ForgeWorkflowService {
       if (released) this.emitStateChange();
     }
   }
-  private async waitForWorkerIO<T>(worker: ForgeWorker, phase: string, operation: () => Promise<T>): Promise<T> {
+  private waitForWorkerIO<T>(worker: ForgeWorker, phase: string, operation: () => Promise<T>): Promise<T> {
+    return this.waitForWorkersIO([worker], phase, operation);
+  }
+  private async waitForWorkersIO<T>(workers: ForgeWorker[], phase: string, operation: () => Promise<T>): Promise<T> {
     // Startup recovery holds the writer lease until the entire snapshot is loaded.
     if (!this.loaded) return operation();
-    this.reserveWorker(worker);
-    const members = this.relatedWorkers(worker);
+    for (const worker of workers) this.reserveWorker(worker);
+    const members = [...new Set(workers.flatMap(worker => this.relatedWorkers(worker)))];
     for (const member of members) Object.assign(this.reservations.get(member.id)!, { phase, since: Date.now(), waiting: true });
     try { return await this.queue.yieldFor(operation); }
     finally {
@@ -4306,7 +4331,39 @@ export class ForgeWorkflowService {
       }
     }
   }
-  private archiveRetirementLifecycle(): ForgeArchiveRetirementLifecycle {
+  private resourceRetirementAdmission(): ForgeResourceRetirementAdmission {
+    const inheritedOwner = this.queue.current();
+    return (ids, operation) => this.exclusive(async () => {
+      if (this.disposed) throw new Error("Forge Workers is shutting down.");
+      const owner = this.queue.current();
+      const members = [...new Set(this.workers.filter(worker => ids.includes(worker.id)).flatMap(worker => this.relatedWorkers(worker)))];
+      for (const member of members) {
+        const reservation = this.reservations.get(member.id);
+        if (reservation && reservation.owner !== owner && reservation.owner !== inheritedOwner &&
+            (member.status !== "completed" || member.tabId || member.pendingPublication || member.mergeAttempted))
+          throw new Error("An active consumer lifecycle still needs this environment.");
+      }
+      // Completed consumers can finish their own cleanup concurrently. Pin their
+      // exact reservations so a later Resume cannot start during resource removal.
+      const pinned = members.map(member => {
+        let reservation = this.reservations.get(member.id);
+        if (!reservation) {
+          reservation = this.reserveMember(member.id);
+          Object.assign(reservation, { phase: "Cleaning disposable environments", waiting: true });
+        }
+        reservation.resourcePins++;
+        return { id: member.id, reservation };
+      });
+      try { await this.queue.yieldFor(operation); }
+      finally {
+        for (const { id, reservation } of pinned) {
+          reservation.resourcePins--;
+          if (reservation.ownerReleased) this.releaseWorker(id);
+        }
+      }
+    });
+  }
+  private retirementLifecycle(): ForgeArchiveRetirementLifecycle {
     const inheritedOwner = this.queue.current();
     return {
       workers: () => structuredClone(this.workers),

@@ -82,6 +82,15 @@ the retirement phase, elapsed time, and queue delay while unrelated actions run.
 Reconciliation also logs bounded start, completion, and failure evidence when
 the retired worker cards no longer exist.
 
+Resource creation, evidence decisions, and completed-worker resource cleanup
+also yield while waiting for the disposable-resource serializer. The workflow
+keeps affected consumers reserved until their operation settles. Automatic
+cleanup collects shared consumers inside that serializer and obtains lifecycle
+admission before recording terminal receipts or disposing of environments.
+Concurrent completed consumers keep their original reservation owners. Resource
+cleanup pins those reservations until removal settles, even if a consumer's own
+cleanup ends first. A new Resume must wait for that resource protection to end.
+
 ## Documentation extraction
 
 PDF rendering keeps its scale and dimensions. New figures use the smaller of

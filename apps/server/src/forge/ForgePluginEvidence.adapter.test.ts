@@ -50,7 +50,7 @@ describe("production Docker export of native Codex plugin fixtures", () => {
         .toEqual({ type: "SymbolicLink", target: "/opt/codex/bin/codex" });
     };
     fixture.worker.status = "completed";
-    await fixture.resources().retire(fixture.worker);
+    await fixture.resources().retire(fixture.worker, admitRetirement);
     expect(fixture.removed).toBe(true);
     expect((await fixture.resources().records())[0]).toMatchObject({ state: "deleted", evidence: { state: "verified", files: expect.any(Array) } });
     expect((await fixture.resources().readEvidence(fixture.resourceId)).files).toHaveLength(5);
@@ -81,7 +81,7 @@ describe("production Docker export of native Codex plugin fixtures", () => {
         else child.stderr.end(diagnostic);
         return child;
       });
-      const failure = await fixture.resources().retire(fixture.worker).catch(error => error);
+      const failure = await fixture.resources().retire(fixture.worker, admitRetirement).catch(error => error);
       expect(failure).toBeInstanceOf(ForgeDisposableCleanupError);
       if (blockerIdentity) expect(failure.blockerIdentity).toBe(blockerIdentity);
       blockerIdentity = failure.blockerIdentity;
@@ -107,6 +107,8 @@ function evidenceTar(entries: TarEntry[]): Buffer {
     ];
   }), Buffer.alloc(1024)]);
 }
+
+const admitRetirement = async (_workerIds: string[], operation: () => Promise<void>) => operation();
 
 function dockerCopy(archive: Buffer) {
   const stdout = Readable.from([archive]);

@@ -1754,7 +1754,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
     runtime: forgeRuntime = new ForgeRuntime({ sessions, workspaceCommands, workspace, rulesSkills, pathPolicy, logger, dataDir: config.dataDir, hardware: { owner: tabId => hardwareContexts.owner(tabId), ended: owner => hardwareMonitor!.confirmedEnded(owner) }, cooperation: { begin: tabId => cooperationHost.beginContinuation(tabId), transfer: (oldId, newId) => cooperationHost.transferContinuation(oldId, newId), abort: tabId => cooperationHost.abortContinuation(tabId) }, gitAccess: (repository, role, signal) => settingsForForge.gitAccess(repository, role, signal), isRepositoryTrusted: repository => settingsForForge.isRepositoryTrusted(repository) }),
     store: new ForgeWorkflowStore(pluginData),
     reports: forgeReports,
-    cleanupDisposableResources: worker => forgeResources.retire(worker),
+    cleanupDisposableResources: (worker, admit) => forgeResources.retire(worker, admit),
     retireArchives: async (worker, lifecycle) => {
       const result = await forgeArchives.retire(worker, lifecycle, () => forgeResources.records());
       await forgeResources.compactRetiredArchives();

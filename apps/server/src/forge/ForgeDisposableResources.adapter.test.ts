@@ -81,7 +81,7 @@ describe("Docker creation rejection receipts", () => {
   }
 
   async function cleanupBlocker(resources: ForgeDisposableResources, completed = worker): Promise<string> {
-    const failure = await resources.retire(completed).catch(error => error);
+    const failure = await resources.retire(completed, admitRetirement).catch(error => error);
     expect(failure).toBeInstanceOf(ForgeDisposableCleanupError);
     return (failure as ForgeDisposableCleanupError).blockerIdentity;
   }
@@ -100,7 +100,7 @@ describe("Docker creation rejection receipts", () => {
     expect((await reopen().records())[0]).toMatchObject({ creationRejected: true, state: "creating" });
     worker.status = "completed";
     for (let attempt = 0; attempt < 2; attempt++) {
-      await reopen().retire(worker);
+      await reopen().retire(worker, admitRetirement);
       expect(await reopen().preview()).toEqual([]);
       expect((await reopen().records())[0]).toMatchObject({ state: "deleted", allocatedBytes: 0, reclaimedBytes: 0, reason: expect.stringContaining("confirmed absent") });
     }
@@ -121,7 +121,7 @@ describe("Docker creation rejection receipts", () => {
     expect((await reopen().records())[0]).not.toHaveProperty("creationRejected");
     worker.status = "completed";
     for (let attempt = 0; attempt < 2; attempt++) {
-      await expect(reopen().retire(worker)).rejects.toThrow("0 matching resources");
+      await expect(reopen().retire(worker, admitRetirement)).rejects.toThrow("0 matching resources");
       expect((await reopen().preview())[0]).toMatchObject({ eligible: false, sizeUnavailable: true });
     }
     expect(execute.mock.calls.filter(([, args]) => args[0] === "container").every(([, args]) => args[1] === "ls")).toBe(true);
@@ -155,7 +155,7 @@ describe("Docker creation rejection receipts", () => {
     worker.headSha = "b".repeat(40);
     const resource = await reopen().create(worker, { ...input, image: "node:22", retentionReason: "Specific test log", evidencePaths: ["/work/evidence"] });
     worker.status = "completed";
-    await reopen().retire(worker);
+    await reopen().retire(worker, admitRetirement);
     expect((await reopen().records())[0]).toMatchObject({ state: "deleted", reclaimedBytes: 2048, evidence: { state: "verified", bytes: 11 } });
     const manifest = await reopen().readEvidence(resource.id);
     expect(manifest).toMatchObject({ owner: resource.owner, commitSha: worker.headSha, commitSource: "worker", files: [{ path: "work/evidence/result.log", bytes: 11 }] });
@@ -230,11 +230,11 @@ describe("Docker creation rejection receipts", () => {
     worker.headSha = "b".repeat(40);
     resource = await reopen().create(worker, { ...input, image: "node:22", evidencePaths: ["/work/evidence"] });
     worker.status = "completed";
-    await expect(reopen().retire(worker)).rejects.toThrow("Simulated interrupted removal");
+    await expect(reopen().retire(worker, admitRetirement)).rejects.toThrow("Simulated interrupted removal");
     expect((await reopen().records())[0]).toMatchObject({ id: resource.id, state: "failed", evidence: { state: "verified" } });
     await verifyEvidence();
-    await reopen().retire(worker);
-    await reopen().retire(worker);
+    await reopen().retire(worker, admitRetirement);
+    await reopen().retire(worker, admitRetirement);
     expect((await reopen().records())[0]).toMatchObject({ id: resource.id, containerId: id, state: "deleted", evidence: { state: "verified" } });
     await verifyEvidence();
     expect(spawn).toHaveBeenCalledTimes(1);
@@ -346,3 +346,5 @@ function dockerChild(stdout: Readable, exitCode = 0) {
   stdout.on("error", () => { setImmediate(() => child.emit("close", 1, "SIGKILL")); });
   return child;
 }
+
+const admitRetirement = async (_workerIds: string[], operation: () => Promise<void>) => operation();

@@ -81,20 +81,68 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const first = await create(); const second = await create("cloudx-128-feedback-upgrade");
     const unrelated = "f".repeat(64); host.containers.set(unrelated, { id: unrelated, created: new Date().toISOString(), labels: {}, running: true, writableBytes: 10_000 });
     expect((await resources.preview()).every(item => !item.eligible)).toBe(true);
-    workers[0]!.status = "completed"; await resources.retire(workers[0]!);
+    workers[0]!.status = "completed"; await resources.retire(workers[0]!, admitRetirement);
     expect(host.removed).toEqual([first.containerId, second.containerId]);
     expect(host.containers.has(unrelated)).toBe(true);
     expect((await service().records()).map(item => [item.state, item.reclaimedBytes])).toEqual([["deleted", 1024 * 1024], ["deleted", 1024 * 1024]]);
-    await service().retire(workers[0]!); expect(host.removed).toHaveLength(2);
+    await service().retire(workers[0]!, admitRetirement); expect(host.removed).toHaveLength(2);
+  });
+  it("admits consumers recorded by earlier queued resource creation before removing their environment", async () => {
+    const shared = worker();
+    workers.push(shared);
+    let enter!: () => void;
+    let resume!: () => void;
+    const creating = new Promise<void>(resolve => { enter = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const createContainer = host.create.bind(host);
+    host.create = async (input, labels) => { enter(); await gate; return createContainer(input, labels); };
+    const creation = create("queued-shared", { consumers: [{ workerId: shared.id, attemptId: shared.attemptId! }] });
+    await creating;
+    workers[0]!.status = shared.status = "completed";
+    const sharedRetirement = resources.retire(shared, admitRetirement).catch(error => error);
+    let admitted = false;
+    const admit = vi.fn(async (ids: string[], operation: () => Promise<void>) => {
+      expect(new Set(ids)).toEqual(new Set([workers[0]!.id, shared.id]));
+      admitted = true;
+      try { await operation(); } finally { admitted = false; }
+    });
+    host.beforeRemove = () => { expect(admitted).toBe(true); };
+    const retirement = resources.retire(workers[0]!, admit);
+    expect(admit).not.toHaveBeenCalled();
+    resume();
+    const resource = await creation;
+    expect(await sharedRetirement).toBeInstanceOf(Error);
+    await retirement;
+    expect(admit).toHaveBeenCalledTimes(1);
+    expect(host.removed).toEqual([resource.containerId]);
+  });
+  it.each([false, true])("preserves the exact resource journal when retirement admission rejects, with a resource: %s", async hasResource => {
+    if (hasResource) await create();
+    workers[0]!.status = "completed";
+    const journalPath = path.join(directory, "forge-disposable-resources.json");
+    const before = await fs.readFile(journalPath, "utf8").catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    });
+    const admit = vi.fn(async (ids: string[]) => {
+      expect(ids).toEqual([workers[0]!.id]);
+      throw new Error("Consumer lifecycle is reserved.");
+    });
+    await expect(resources.retire(workers[0]!, admit)).rejects.toThrow("Consumer lifecycle is reserved.");
+    expect(admit).toHaveBeenCalledTimes(1);
+    expect(host.removed).toEqual([]);
+    expect(host.stopped).toEqual([]);
+    if (before === undefined) await expect(fs.stat(journalPath)).rejects.toMatchObject({ code: "ENOENT" });
+    else expect(await fs.readFile(journalPath, "utf8")).toBe(before);
   });
   it("protects open batch members and unfinished shared consumers until both lifecycles are terminal", async () => {
     const shared = worker(); workers.push(shared);
     await create("shared", { consumers: [{ workerId: shared.id, attemptId: shared.attemptId! }] });
     workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("shared consumer");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("shared consumer");
     shared.status = "completed"; shared.batch = { issues: [{ number: 1, title: "open", url: "https://example.test/1", state: "open" }] };
-    await expect(resources.retire(shared)).rejects.toThrow("shared consumer");
-    shared.batch.issues[0]!.state = "closed"; await resources.retire(shared);
+    await expect(resources.retire(shared, admitRetirement)).rejects.toThrow("shared consumer");
+    shared.batch.issues[0]!.state = "closed"; await resources.retire(shared, admitRetirement);
     expect(host.removed).toHaveLength(1);
   });
   it("a completed unmerged review grants no automatic or manual deletion authority", async () => {
@@ -106,7 +154,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
   });
   it("quiesces an exclusively owned running container and preserves its separate volumes", async () => {
     const resource = await create(); host.containers.get(resource.containerId!)!.running = true;
-    workers[0]!.status = "completed"; await resources.retire(workers[0]!);
+    workers[0]!.status = "completed"; await resources.retire(workers[0]!, admitRetirement);
     expect(host.stopped).toEqual([resource.containerId]); expect(host.removed).toEqual([resource.containerId]);
   });
   it.each(["engine", "labels", "creation", "id"])("preserves resources when %s identity changes after creation", async change => {
@@ -116,13 +164,13 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     if (change === "creation") identity.created = new Date(0).toISOString();
     if (change === "id") identity.id = "e".repeat(64);
     workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow(/identity|ownership/u);
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow(/identity|ownership/u);
     expect(host.removed).toEqual([]);
     expect((await service().records())[0]!.state).toBe("failed");
   });
   it("rechecks active consumers immediately before removal and preserves stale manual previews", async () => {
     await create(); workers[0]!.status = "completed";
-    host.failure = "remove"; await expect(resources.retire(workers[0]!)).rejects.toThrow("denied"); host.failure = undefined;
+    host.failure = "remove"; await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("denied"); host.failure = undefined;
     const candidate = (await resources.preview())[0]!; expect(candidate.eligible).toBe(true);
     workers[0]!.status = "running";
     expect((await resources.remove(candidate.id)).state).toBe("blocked"); expect(host.removed).toEqual([]);
@@ -135,13 +183,13 @@ describe("Forge disposable resource ownership and lifecycle", () => {
       if (++checks === 2) workers[0]!.status = "running";
       return identity;
     };
-    await expect(resources.retire({ ...workers[0]!, status: "completed" })).rejects.toThrow("shared consumer");
+    await expect(resources.retire({ ...workers[0]!, status: "completed" }, admitRetirement)).rejects.toThrow("shared consumer");
     expect(host.removed).toEqual([]);
   });
   it("makes retained evidence an explicit visible blocker", async () => {
     const resource = await legacy("evidence", "Retain the failing database until its owner reviews it."); workers[0]!.status = "completed";
     host.containers.get(resource.containerId!)!.running = true;
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("Explicit evidence retention");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("Explicit evidence retention");
     expect((await resources.preview())[0]!.reason).toContain("failing database"); expect(host.removed).toEqual([]);
     expect(host.stopped).toEqual([resource.containerId]);
   });
@@ -151,7 +199,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const resource = await create("evidence", { retentionReason: "Specific validation log", evidencePaths: ["/work/evidence/test.log"], commitSha: "b".repeat(40) });
     host.containers.get(resource.containerId!)!.running = true;
     workers[0]!.status = "completed";
-    await resources.retire(workers[0]!);
+    await resources.retire(workers[0]!, admitRetirement);
     expect(host.stopped).toEqual([resource.containerId]); expect(host.removed).toEqual([resource.containerId]);
     const saved = (await service().records())[0]!;
     expect(saved).toMatchObject({ state: "deleted", reclaimedBytes: 1024 * 1024, evidence: { state: "verified", commitSha: "b".repeat(40), commitSource: "declared", bytes: 12 } });
@@ -159,15 +207,15 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     expect(manifest).toMatchObject({ owner: resource.owner, consumers: resource.consumers, containerId: resource.containerId, paths: ["/work/evidence/test.log"], files: [{ path: "work/evidence/test.log", bytes: 12 }] });
     expect(await text(await service().evidenceFile(resource.id, manifest.files[0]!.path))).toBe("test passed\n");
     await expect(service().evidenceFile(resource.id, "../../etc/passwd")).rejects.toThrow("Unknown evidence file");
-    await service().retire(workers[0]!); expect(host.exportCalls).toBe(1);
+    await service().retire(workers[0]!, admitRetirement); expect(host.exportCalls).toBe(1);
   });
   it("requires a deliberate legacy-hold decision, persists keep across restart and confirms discard", async () => {
     const resource = await legacy("legacy-evidence", "Unselected old failure reproduction");
     host.containers.get(resource.containerId!)!.running = true;
     workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("requires review");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("requires review");
     expect((await service().decideEvidence(resource.id, { action: "keep" })).evidence?.state).toBe("kept");
-    await expect(service().retire(workers[0]!)).rejects.toThrow("explicitly kept");
+    await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("explicitly kept");
     await expect(service().decideEvidence(resource.id, { action: "discard" })).rejects.toThrow("confirmed discard");
     expect(host.removed).toEqual([]);
     expect((await service().decideEvidence(resource.id, { action: "discard", confirmation: "Discard evidence" })).state).toBe("deleted");
@@ -176,7 +224,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
   it("exports a reviewed legacy hold and marks request commit provenance as declared", async () => {
     host.evidence.set("work/evidence/old.log", Buffer.from("old reproduction"));
     const resource = await legacy("legacy-evidence", "Old logs"); workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("requires review");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("requires review");
     expect((await service().decideEvidence(resource.id, { action: "export", evidencePaths: ["/work/evidence/old.log"], commitSha: "c".repeat(40) })).state).toBe("deleted");
     expect(await service().readEvidence(resource.id)).toMatchObject({ commitSha: "c".repeat(40), commitSource: "declared" });
   });
@@ -185,14 +233,14 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const resource = await create("evidence", { evidencePaths: ["/work/evidence/log"] });
     expect(resource.evidence?.commitSha).toBeUndefined();
     workers[0]!.headSha = "e".repeat(40); workers[0]!.status = "completed";
-    await resources.retire(workers[0]!);
+    await resources.retire(workers[0]!, admitRetirement);
     expect(await service().readEvidence(resource.id)).toMatchObject({ commitSha: "e".repeat(40), commitSource: "worker" });
   });
   it("captures available completed-worker commit provenance when exporting an old hold", async () => {
     host.evidence.set("work/evidence/log", Buffer.from("old test log"));
     const resource = await legacy("legacy-evidence", "old logs");
     workers[0]!.headSha = "f".repeat(40); workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("requires review");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("requires review");
     await service().decideEvidence(resource.id, { action: "export", evidencePaths: ["/work/evidence/log"] });
     expect(await service().readEvidence(resource.id)).toMatchObject({ commitSha: "f".repeat(40), commitSource: "worker" });
   });
@@ -200,10 +248,10 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     host.evidence.set("work/evidence/failure.log", Buffer.from("failing test")); host.evidenceFailure = "Export interrupted";
     const resource = await create("evidence", { retentionReason: "Test failure", evidencePaths: ["/work/evidence"] });
     host.containers.get(resource.containerId!)!.running = true; workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("Export interrupted");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("Export interrupted");
     expect(host.stopped).toEqual([resource.containerId]); expect(host.removed).toEqual([]);
     expect((await service().records())[0]).toMatchObject({ state: "failed", evidence: { state: "pending" } });
-    host.evidenceFailure = undefined; await service().retire(workers[0]!);
+    host.evidenceFailure = undefined; await service().retire(workers[0]!, admitRetirement);
     expect((await service().records())[0]).toMatchObject({ state: "deleted", evidence: { state: "verified" } });
   });
   it("protects the source when its durable export receipt cannot be synced and succeeds after restart", async () => {
@@ -216,41 +264,41 @@ describe("Forge disposable resource ownership and lifecycle", () => {
       if (String(args[0]).endsWith("forge-disposable-resources.json")) syncFailures.push(vi.spyOn(handle, "sync").mockRejectedValue(new Error("receipt sync denied")));
       return handle;
     });
-    try { await expect(resources.retire(workers[0]!)).rejects.toThrow("receipt sync denied"); }
+    try { await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("receipt sync denied"); }
     finally { intercept.mockRestore(); for (const spy of syncFailures) spy.mockRestore(); }
     expect(host.removed).toEqual([]);
     expect(host.containers.has(resource.containerId!)).toBe(true);
     expect(await fs.readdir(path.join(directory, "forge-evidence"))).toEqual([]);
     expect((await service().records())[0]).toMatchObject({ state: "failed", evidence: { state: "exporting" } });
-    await service().retire(workers[0]!);
+    await service().retire(workers[0]!, admitRetirement);
     expect(host.removed).toEqual([resource.containerId]);
     expect(await text(await service().evidenceFile(resource.id, "work/evidence/log"))).toBe("must survive receipt failure");
   });
   it("recovers completed archive export interrupted before the receipt write without exporting again", async () => {
     host.evidence.set("work/evidence/log", Buffer.from("durable log")); host.failure = "remove";
     const resource = await create("evidence", { retentionReason: "Test log", evidencePaths: ["/work/evidence/log"] }); workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("removal denied");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("removal denied");
     const journalPath = path.join(directory, "forge-disposable-resources.json");
     const journal = JSON.parse(await fs.readFile(journalPath, "utf8"));
     journal.resources[0].evidence.state = "exporting";
     await fs.writeFile(journalPath, JSON.stringify(journal));
-    host.failure = undefined; await service().retire(workers[0]!);
+    host.failure = undefined; await service().retire(workers[0]!, admitRetirement);
     expect(host.exportCalls).toBe(1); expect(host.removed).toEqual([resource.containerId]);
     expect(await text(await service().evidenceFile(resource.id, "work/evidence/log"))).toBe("durable log");
   });
   it("verifies the saved archive again before retrying removal and preserves a corrupted archive", async () => {
     host.evidence.set("work/evidence/log", Buffer.from("valuable")); host.failure = "remove";
     const resource = await create("evidence", { retentionReason: "valuable log", evidencePaths: ["/work/evidence/log"] }); workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("removal denied");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("removal denied");
     const archivePath = path.join(directory, (await service().records())[0]!.evidence!.archivePath!);
     const blob = createHash("sha256").update("work/evidence/log").digest("hex") + ".data";
     await fs.writeFile(path.join(path.dirname(archivePath), "batch-0", blob), "corrupted"); host.failure = undefined;
-    await expect(service().retire(workers[0]!)).rejects.toThrow("verification failed"); expect(host.removed).toEqual([]);
+    await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("verification failed"); expect(host.removed).toEqual([]);
   });
   it("preserves downloads from existing verified compact archives while finishing their reviewed retirement", async () => {
     host.evidence.set("work/evidence/log", Buffer.from("existing report")); host.failure = "remove";
     const resource = await create("existing-evidence", { evidencePaths: ["/work/evidence/log"] }); workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("removal denied");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("removal denied");
     const saved = (await service().records())[0]!;
     const manifest = await service().readEvidence(resource.id);
     const legacyPath = `forge-evidence/${resource.id}.json`;
@@ -260,7 +308,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     journal.resources[0].evidence.archivePath = legacyPath;
     await fs.writeFile(journalPath, JSON.stringify(journal));
     host.failure = undefined;
-    await service().retire(workers[0]!);
+    await service().retire(workers[0]!, admitRetirement);
     expect((await service().records())[0]?.evidence?.manifestSha256).toBe(saved.evidence?.manifestSha256);
     expect(await text(await service().evidenceFile(resource.id, "work/evidence/log"))).toBe("existing report");
     expect(host.exportCalls).toBe(1);
@@ -270,7 +318,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const shared = worker(); workers.push(shared);
     const resource = await create("evidence", { retentionReason: "shared log", evidencePaths: ["/work/evidence"], consumers: [{ workerId: shared.id, attemptId: shared.attemptId! }] });
     host.containers.get(resource.containerId!)!.running = true; workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("shared consumer");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("shared consumer");
     await expect(resources.decideEvidence(resource.id, { action: "discard", confirmation: "Discard evidence" })).rejects.toThrow("shared consumer");
     expect(host.stopped).toEqual([]); expect(host.exportCalls).toBe(0); expect(host.removed).toEqual([]);
   });
@@ -279,7 +327,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const resource = await create("evidence", { evidencePaths: ["/work/evidence/log"] }); workers[0]!.status = "completed";
     const readEvidence = host.readEvidence.bind(host);
     host.readEvidence = async (...args) => { const result = await readEvidence(...args); host.containers.get(resource.containerId!)!.running = true; return result; };
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("became active during evidence export");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("became active during evidence export");
     expect(host.removed).toEqual([]);
     expect((await service().records())[0]).toMatchObject({ state: "failed", evidence: { state: "pending" } });
   });
@@ -288,16 +336,16 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const resource = await create("evidence", { evidencePaths: ["/work/evidence/log"] }); workers[0]!.status = "completed";
     const readEvidence = host.readEvidence.bind(host);
     host.readEvidence = async (...args) => { const result = await readEvidence(...args); host.containers.delete(resource.containerId!); return result; };
-    await resources.retire(workers[0]!);
+    await resources.retire(workers[0]!, admitRetirement);
     expect((await service().records())[0]).toMatchObject({ state: "deleted", evidence: { state: "verified" } });
     expect(await text(await service().evidenceFile(resource.id, "work/evidence/log"))).toBe("test log");
   });
   it("reports unavailable evidence and converges after export failed and the environment is already absent", async () => {
     host.evidenceFailure = "Interrupted copy";
     const resource = await create("evidence", { evidencePaths: ["/work/evidence/log"] }); workers[0]!.status = "completed";
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("Interrupted copy");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("Interrupted copy");
     host.containers.delete(resource.containerId!);
-    await service().retire(workers[0]!);
+    await service().retire(workers[0]!, admitRetirement);
     expect((await service().records())[0]).toMatchObject({ state: "deleted", evidence: { state: "missing" } });
     expect(await service().preview()).toEqual([]);
   });
@@ -306,17 +354,17 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const resource = await create("evidence", { retentionReason: "log", evidencePaths: ["/work/evidence/log"] }); workers[0]!.status = "completed";
     const readEvidence = host.readEvidence.bind(host);
     host.readEvidence = async (...args) => { const contents = await readEvidence(...args); host.engine = "replacement"; return contents; };
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("engine identity changed"); expect(host.removed).toEqual([]);
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("engine identity changed"); expect(host.removed).toEqual([]);
     host.engine = "test-engine"; host.readEvidence = readEvidence; host.failure = "remove";
-    await expect(service().retire(workers[0]!)).rejects.toThrow("removal denied");
+    await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("removal denied");
     host.containers.delete(resource.containerId!); host.failure = undefined;
-    await service().retire(workers[0]!);
+    await service().retire(workers[0]!, admitRetirement);
     expect((await service().records())[0]).toMatchObject({ state: "deleted", reclaimedBytes: 1024 * 1024, evidence: { state: "verified" } });
     expect(await text(await service().evidenceFile(resource.id, "work/evidence/log"))).toBe("log");
   });
   it("records already-absent legacy evidence truthfully without stale pending cleanup", async () => {
     const resource = await legacy("legacy", "old unknown files"); workers[0]!.status = "completed";
-    host.containers.delete(resource.containerId!); await resources.retire(workers[0]!);
+    host.containers.delete(resource.containerId!); await resources.retire(workers[0]!, admitRetirement);
     expect((await service().records())[0]).toMatchObject({ state: "deleted", evidence: { state: "missing" }, reason: expect.stringContaining("without claiming an export") });
     expect(await service().preview()).toEqual([]);
   });
@@ -334,12 +382,12 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const first = await create(); await create("second"); workers[0]!.status = "completed";
     let calls = 0; const remove = host.remove.bind(host);
     host.remove = async id => { if (calls++ === 0) throw new Error("first denied"); await remove(id); };
-    await expect(resources.retire(workers[0]!)).rejects.toThrow("first denied");
+    await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("first denied");
     expect((await service().records()).map(item => item.state)).toEqual(["failed", "deleted"]);
     const journalPath = path.join(directory, "forge-disposable-resources.json");
     const journal = JSON.parse(await fs.readFile(journalPath, "utf8")); journal.resources[0].state = "deleting";
     await fs.writeFile(journalPath, JSON.stringify(journal)); host.containers.delete(first.containerId!);
-    resources = service(); await resources.retire(workers[0]!);
+    resources = service(); await resources.retire(workers[0]!, admitRetirement);
     expect((await resources.records()).every(item => item.state === "deleted")).toBe(true);
   });
   it("recovers a container created before the durable ID write from its unique recorded intent", async () => {
@@ -348,7 +396,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const journalPath = path.join(directory, "forge-disposable-resources.json");
     const journal = JSON.parse(await fs.readFile(journalPath, "utf8")); delete journal.resources[0].containerId;
     await fs.writeFile(journalPath, JSON.stringify(journal)); workers[0]!.status = "completed";
-    await service().retire(workers[0]!); expect(host.removed).toHaveLength(1);
+    await service().retire(workers[0]!, admitRetirement); expect(host.removed).toHaveLength(1);
   });
   it("reconciles a rejected creation as absent across restart without adopting its name-conflicting container", async () => {
     const conflict = "f".repeat(64);
@@ -358,8 +406,8 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     expect(await service().preview()).toEqual([]);
     expect((await service().records())[0]).toMatchObject({ state: "deleted", allocatedBytes: 0, reclaimedBytes: 0, reason: expect.stringContaining("confirmed absent") });
     workers[0]!.status = "completed";
-    await service().retire(workers[0]!);
-    await service().retire(workers[0]!);
+    await service().retire(workers[0]!, admitRetirement);
+    await service().retire(workers[0]!, admitRetirement);
     expect(host.containers.has(conflict)).toBe(true);
     expect(host.stopped).toEqual([]); expect(host.removed).toEqual([]);
   });
@@ -367,7 +415,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     vi.spyOn(host, "create").mockRejectedValue(new Error("Creation response interrupted"));
     await expect(create()).rejects.toThrow("interrupted");
     workers[0]!.status = "completed";
-    await expect(service().retire(workers[0]!)).rejects.toThrow("0 matching resources");
+    await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("0 matching resources");
     expect((await service().preview())[0]).toMatchObject({ eligible: false, sizeUnavailable: true });
     expect(host.removed).toEqual([]);
   });
@@ -376,10 +424,10 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     await expect(create()).rejects.toThrow("rejected");
     const scan = vi.spyOn(host, "find").mockRejectedValue(new Error("Docker scan unavailable"));
     workers[0]!.status = "completed";
-    await expect(service().retire(workers[0]!)).rejects.toThrow("scan unavailable");
+    await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("scan unavailable");
     expect((await service().preview())[0]).toMatchObject({ eligible: false, sizeUnavailable: true });
     scan.mockRestore();
-    await service().retire(workers[0]!);
+    await service().retire(workers[0]!, admitRetirement);
     expect((await service().records())[0]).toMatchObject({ state: "deleted", allocatedBytes: 0, reclaimedBytes: 0 });
     expect(host.removed).toEqual([]);
   });
@@ -388,9 +436,9 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     await expect(create()).rejects.toThrow("rejected");
     vi.spyOn(host, "find").mockResolvedValue(["a".repeat(64), "b".repeat(64)]);
     workers[0]!.status = "completed";
-    await expect(service().retire(workers[0]!)).rejects.toThrow("2 matching resources");
+    await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("2 matching resources");
     host.engine = "replacement-engine";
-    await expect(service().retire(workers[0]!)).rejects.toThrow("engine identity changed");
+    await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("engine identity changed");
     expect(host.removed).toEqual([]);
   });
   it("preserves a rejected intent when the Docker engine changes during its absence scan", async () => {
@@ -398,7 +446,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     await expect(create()).rejects.toThrow("rejected");
     vi.spyOn(host, "find").mockImplementation(async () => { host.engine = "replacement-engine"; return []; });
     workers[0]!.status = "completed";
-    await expect(service().retire(workers[0]!)).rejects.toThrow("engine identity changed during the absence scan");
+    await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("engine identity changed during the absence scan");
     expect((await service().records())[0]).toMatchObject({ state: "failed", reclaimedBytes: 0 });
     expect((await service().preview())[0]).toMatchObject({ eligible: false, sizeUnavailable: true });
     expect(host.removed).toEqual([]);
@@ -413,7 +461,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     expect((await service().preview())[0]).toMatchObject({ eligible: false, allocatedBytes: 1024 * 1024, reason: expect.stringContaining("Active or unfinished") });
     expect(host.removed).toEqual([]);
     workers[0]!.status = "completed";
-    await service().retire(workers[0]!);
+    await service().retire(workers[0]!, admitRetirement);
     expect(host.removed).toHaveLength(1);
     expect((await service().records())[0]).toMatchObject({ state: "deleted", reclaimedBytes: 1024 * 1024 });
   });
@@ -422,7 +470,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     const journal = JSON.parse(await fs.readFile(journalPath, "utf8")); delete journal.resources[0].containerId; delete journal.resources[0].created;
     await fs.writeFile(journalPath, JSON.stringify(journal));
     const original = [...host.containers.values()][0]!; const duplicate = { ...original, id: "d".repeat(64) }; host.containers.set(duplicate.id, duplicate);
-    workers[0]!.status = "completed"; await expect(service().retire(workers[0]!)).rejects.toThrow("explicit ownership review"); expect(host.removed).toEqual([]);
+    workers[0]!.status = "completed"; await expect(service().retire(workers[0]!, admitRetirement)).rejects.toThrow("explicit ownership review"); expect(host.removed).toEqual([]);
   });
   it("validates creation input and preserves resources for malformed durable ownership", async () => {
     expect(() => validateContainerInput({ image: "ubuntu:24.04", name: "test", command: [], flags: ["--privileged"] })).toThrow("arbitrary Docker options");
@@ -431,7 +479,7 @@ describe("Forge disposable resource ownership and lifecycle", () => {
   });
   it("reuses reviewed manual cleanup for resource outcomes, stale activity and partial failures", async () => {
     const first = await create(); await create("second"); workers[0]!.status = "completed";
-    host.failure = "remove"; await expect(resources.retire(workers[0]!)).rejects.toThrow("denied"); host.failure = undefined;
+    host.failure = "remove"; await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("denied"); host.failure = undefined;
     const forge = {
       dashboard: async () => ({ configured: true, workers: structuredClone(workers) }),
       withCompletedWorkerResources: async (_ids: string[], operation: () => Promise<void>) => {
@@ -465,9 +513,9 @@ describe("Forge disposable resource ownership and lifecycle", () => {
   it("an unpublished checkout blocker does not indefinitely retain a disposable shared environment", async () => {
     const shared = worker(); workers.push(shared);
     await create("shared-source-blocker", { consumers: [{ workerId: shared.id, attemptId: shared.attemptId! }] });
-    workers[0]!.status = "completed"; await expect(resources.retire(workers[0]!)).rejects.toThrow("shared consumer");
+    workers[0]!.status = "completed"; await expect(resources.retire(workers[0]!, admitRetirement)).rejects.toThrow("shared consumer");
     workers[0]!.status = "cleanup_failed"; workers[0]!.error = "Unpublished source checkout retained";
-    shared.status = "completed"; await resources.retire(shared);
+    shared.status = "completed"; await resources.retire(shared, admitRetirement);
     expect(host.removed).toHaveLength(1);
     expect(workers[0]!.error).toBe("Unpublished source checkout retained");
   });
@@ -488,3 +536,5 @@ describe("Forge disposable resource ownership and lifecycle", () => {
     } finally { await app.close(); }
   });
 });
+
+const admitRetirement = async (_workerIds: string[], operation: () => Promise<void>) => operation();

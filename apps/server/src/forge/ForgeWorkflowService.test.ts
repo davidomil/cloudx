@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { text as streamText } from "node:stream/consumers";
+import Fastify from "fastify";
 import { forgeWorkerContinuationCancellationBlocker, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY } from "@cloudx/shared";
 import type { ForgeCiDiagnostic, ForgeIssueCompletionReport, ForgeIssueDetail, ForgeChangeRequest, ForgeReviewPublication, ForgeReviewRevision, ForgeReviewScope, ForgeReviewSubmission, ForgeTurnCompletion, ForgeWorker, ForgeWorkerHistory } from "@cloudx/shared";
 import {
@@ -15,7 +16,8 @@ import { ForgeHeadChangedError, ForgeMergeNotStartedError, ForgeMergeRejectedErr
 import { HumanRequestService } from "../requests/HumanRequestService.js";
 import { parseWorkers } from "./ForgeWorkflowValidation.js";
 import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
-import { ForgeDisposableResources, ForgeEvidenceCompletenessError, type ContainerIdentity, type DisposableContainerHost } from "./ForgeDisposableResources.js";
+import { ForgeDisposableResources, ForgeEvidenceCompletenessError, type ContainerIdentity, type DisposableContainerHost, type ForgeResourceRetirementAdmission } from "./ForgeDisposableResources.js";
+import { registerForgeDisposableResourceRoutes } from "./ForgeDisposableResourceRoutes.js";
 import { ForgeArchiveRetirement, type ForgeArchiveRetirementLifecycle } from "./ForgeArchiveRetirement.js";
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
@@ -561,6 +563,316 @@ describe("Forge archive lifecycle integration", () => {
   });
 });
 
+describe("Forge disposable resource queue ownership", () => {
+  async function resourceFixture() {
+    const f = fixture();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-resource-queue-"));
+    const journal = path.join(directory, "forge-disposable-resources.json");
+    await fs.writeFile(journal, JSON.stringify({ resources: [], terminalWorkers: [] }));
+    f.runtime.launch.mockImplementation(async input => `tab-${input.id}`);
+    f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number! }));
+    f.provider.getChangeRequest.mockImplementation(async (number?: number) => ({ ...f.change, number: number ?? 7 }));
+    const containers = new Map<string, ContainerIdentity>();
+    const host = {
+      engineId: async () => "queue-fixture-engine",
+      create: vi.fn(async (_input: unknown, labels: Record<string, string>) => {
+        const id = randomUUID().replaceAll("-", "").repeat(2);
+        containers.set(id, { id, labels, created: new Date().toISOString(), running: false, writableBytes: 8192 });
+        return id;
+      }),
+      find: async (resourceId: string) => [...containers.values()].filter(container => container.labels["cloudx.forge.resource"] === resourceId).map(container => container.id),
+      inspect: async (id: string) => structuredClone(containers.get(id)),
+      stop: async (id: string) => { containers.get(id)!.running = false; },
+      remove: vi.fn(async (id: string) => { containers.delete(id); }),
+      readEvidence: async (_id: string, paths: string[]) => { throw new ForgeEvidenceCompletenessError(paths); },
+    } satisfies DisposableContainerHost;
+    const resources = new ForgeDisposableResources(directory, async () => (await f.service.dashboard()).workers, host);
+    const validateEvidence = vi.fn((worker: ForgeWorker) => resources.validateEvidenceHandoff(worker));
+    const cleanupResources = vi.fn((worker: ForgeWorker, admit: ForgeResourceRetirementAdmission) => resources.retire(worker, admit));
+    f.deps.validateEvidenceHandoff = validateEvidence;
+    f.deps.cleanupDisposableResources = cleanupResources;
+    const origin = "http://localhost:3000";
+    const app = Fastify();
+    registerForgeDisposableResourceRoutes(app, resources, f.service, [origin]);
+    await app.ready();
+    const finishCompaction = deferred<void>();
+    const compactionEntered = deferred<void>();
+    let filesystem: ReturnType<typeof vi.spyOn> | undefined;
+    async function holdCompaction(pollWorkers = true) {
+      const open = fs.open.bind(fs);
+      let held = false;
+      filesystem = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+        if (String(args[0]) === journal && !held) {
+          held = true;
+          compactionEntered.resolve();
+          await finishCompaction.promise;
+        }
+        return open(...args);
+      });
+      f.deps.reconcileArchives = () => resources.compactRetiredArchives();
+      const poll = pollWorkers ? f.service.reconcileResourceCleanup() : resources.compactRetiredArchives();
+      await compactionEntered.promise;
+      return poll;
+    }
+    onTestFinished(async () => {
+      finishCompaction.resolve();
+      await f.service.dispose();
+      await app.close();
+      filesystem?.mockRestore();
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+    return { ...f, resources, host, app, origin, validateEvidence, cleanupResources, holdCompaction, finishCompaction, compactionEntered };
+  }
+
+  it.each(["continue", "resume"])("keeps unrelated %s and completion responsive when environment creation waits behind archive compaction", async action => {
+    const f = await resourceFixture();
+    const repository = f.deps.settings().repository;
+    const merging = await f.service.startIssue(repository, 4, placement);
+    f.reports.read.mockImplementation(async id => id === merging.attemptId ? { kind: "issue", title: "Fix", body: "Validated" } : undefined);
+    await f.service.poll();
+    f.reports.read.mockReset();
+    const paused = await f.service.startIssue(repository, 1, placement);
+    await f.service.pause(paused.id);
+    const owner = await f.service.startIssue(repository, 2, placement);
+    const independent = await f.service.startIssue(repository, 3, placement);
+    const reviewing = await f.service.startReview(repository, 8, false, placement);
+    const firstEntered = deferred<void>();
+    const create = f.resources.create.bind(f.resources);
+    const creations = vi.spyOn(f.resources, "create").mockImplementation((worker, input) => {
+      if (worker.id === owner.id) firstEntered.resolve();
+      return create(worker, input);
+    });
+    const postEnvironment = (worker: ForgeWorker, name: string) => f.app.inject({ method: "POST",
+      url: `/api/forge/workers/${worker.id}/resources`, headers: { origin: f.origin },
+      payload: { attemptId: worker.attemptId, name, image: "fixture:latest", command: ["true"] },
+    }).then(response => response);
+    const compaction = f.holdCompaction();
+    await f.compactionEntered.promise;
+    const first = postEnvironment(owner, "waiting-for-compaction");
+    await firstEntered.promise;
+    let continuation: Promise<unknown> | undefined;
+    let second: ReturnType<typeof postEnvironment> | undefined;
+    let completion: Promise<void> | undefined;
+    let baselineReconciliation: Promise<void> | undefined;
+    try {
+      expect(f.host.create).not.toHaveBeenCalled();
+      let reconciled = false;
+      baselineReconciliation = f.service.reconcileCompletedMerges().then(() => { reconciled = true; });
+      await vi.waitFor(() => expect(reconciled).toBe(true));
+      continuation = action === "continue" ? f.service.continueWorker(paused.id, "Apply the reviewed correction.", placement) : f.service.resume(paused.id, placement);
+      second = postEnvironment(independent, "independent-environment");
+      f.provider.getChangeRequestStatus.mockImplementation(async (number?: number) => ({ ...f.change, number: number ?? 7,
+        merged: number === 7, state: number === 7 ? "merged" : "open" }));
+      f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number!, state: number === 4 ? "closed" : "open" }));
+      f.reports.read.mockImplementation(async id => id === reviewing.attemptId
+        ? { kind: "review", headSha: f.change.headSha, event: "approve", body: "Reviewed", comments: [] } : undefined);
+      completion = f.service.reconcileResourceCleanup();
+      await vi.waitFor(() => {
+        expect(creations).toHaveBeenCalledTimes(2);
+        expect(f.runtime.launch.mock.calls.filter(([input]) => input.id === paused.id)).toHaveLength(2);
+        expect(f.cleanupResources).toHaveBeenCalledWith(expect.objectContaining({ id: merging.id, status: "completed" }), expect.any(Function));
+        expect(f.validateEvidence).toHaveBeenCalledWith(expect.objectContaining({ id: reviewing.id, attemptId: reviewing.attemptId }));
+      });
+      expect(await continuation).toMatchObject({ id: paused.id, status: "running" });
+      expect((await f.service.dashboard()).workers.find(worker => worker.id === reviewing.id)).toMatchObject({
+        completion: { turn: { workerId: reviewing.id, attemptId: reviewing.attemptId, status: "completed" } },
+        activity: { phase: "Validating required container evidence" },
+      });
+      expect(f.stored().find(worker => worker.id === merging.id)).toMatchObject({ status: "completed" });
+      for (const worker of [owner, independent]) {
+        expect(creations).toHaveBeenCalledWith(expect.objectContaining({ id: worker.id, attemptId: worker.attemptId }), expect.any(Object));
+        expect(f.runtime.launch.mock.calls.filter(([input]) => input.id === worker.id)).toHaveLength(1);
+      }
+      const duplicate = await postEnvironment(owner, "duplicate");
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json().error).toContain("already in progress");
+      expect(creations).toHaveBeenCalledTimes(2);
+      expect(f.host.create).not.toHaveBeenCalled();
+    } finally {
+      f.finishCompaction.resolve();
+      await Promise.all([compaction, first, continuation, second, completion, baselineReconciliation]);
+      creations.mockRestore();
+    }
+    for (const [response, worker] of [[await first, owner], [await second!, independent]] as const) {
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toMatchObject({ state: "owned", owner: { workerId: worker.id, attemptId: worker.attemptId } });
+    }
+    expect(f.host.create).toHaveBeenCalledTimes(2);
+    expect(f.stored().find(worker => worker.id === merging.id)).toBeUndefined();
+    expect(f.stored().find(worker => worker.id === reviewing.id)).toMatchObject({ status: "completed" });
+    expect(f.runtime.finish.mock.calls.filter(([tabId]) => tabId === reviewing.tabId)).toHaveLength(1);
+  });
+
+  it("reserves every completed resource consumer while evidence review waits behind archive compaction", async () => {
+    const f = await resourceFixture();
+    const repository = f.deps.settings().repository;
+    const owner = await f.service.startIssue(repository, 1, placement);
+    const shared = await f.service.startIssue(repository, 2, placement);
+    const paused = await f.service.startIssue(repository, 3, placement);
+    await f.service.pause(paused.id);
+    const resource = await f.resources.create(owner, { name: "shared-evidence", image: "fixture:latest", command: ["true"],
+      consumers: [{ workerId: shared.id, attemptId: shared.attemptId! }], retentionReason: "Review the retained test evidence",
+      evidencePaths: ["/work/evidence/missing.log"] });
+    f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number!, state: number === 1 || number === 2 ? "closed" : "open" }));
+    await f.service.reconcileResourceCleanup();
+    await f.service.reconcileResourceCleanup();
+    for (const worker of [owner, shared]) expect(f.stored().find(current => current.id === worker.id)).toMatchObject({
+      status: "completed", tabId: undefined, error: expect.stringContaining("Disposable resource cleanup pending"),
+    });
+    const decisionEntered = deferred<void>();
+    const decide = f.resources.decideEvidence.bind(f.resources);
+    const decisions = vi.spyOn(f.resources, "decideEvidence").mockImplementation((id, decision) => {
+      decisionEntered.resolve();
+      return decide(id, decision);
+    });
+    const compaction = f.holdCompaction(false);
+    await f.compactionEntered.promise;
+    const decision = f.app.inject({ method: "POST", url: `/api/forge/resources/${resource.id}/evidence-decision`,
+      headers: { origin: f.origin }, payload: { action: "discard", confirmation: "Discard evidence" },
+    }).then(response => response);
+    await decisionEntered.promise;
+    let continuation: Promise<ForgeWorker> | undefined;
+    try {
+      continuation = f.service.continueWorker(paused.id, "Finish the independent correction.", placement);
+      await vi.waitFor(() => expect(f.runtime.launch.mock.calls.filter(([input]) => input.id === paused.id)).toHaveLength(2));
+      expect(await continuation).toMatchObject({ id: paused.id, status: "running" });
+      for (const worker of [owner, shared]) {
+        expect((await f.service.dashboard()).workers.find(current => current.id === worker.id)?.activity).toMatchObject({ phase: "Managing disposable environments" });
+        await expect(f.service.resume(worker.id, placement)).rejects.toThrow("already in progress");
+      }
+      const duplicate = await f.app.inject({ method: "POST", url: `/api/forge/resources/${resource.id}/evidence-decision`,
+        headers: { origin: f.origin }, payload: { action: "discard", confirmation: "Discard evidence" },
+      });
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json().error).toContain("consumer lifecycle operation is still active");
+      expect(decisions).toHaveBeenCalledTimes(1);
+      expect(f.host.remove).not.toHaveBeenCalled();
+    } finally {
+      f.finishCompaction.resolve();
+      await Promise.all([compaction, decision, continuation]);
+      decisions.mockRestore();
+    }
+    const response = await decision;
+    expect({ status: response.statusCode, body: response.json() }).toMatchObject({ status: 200,
+      body: { id: resource.id, state: "deleted", owner: resource.owner, consumers: resource.consumers } });
+    expect(f.host.remove).toHaveBeenCalledExactlyOnceWith(resource.containerId);
+  });
+
+  it("drains environment creation waiting behind compaction before releasing the workflow writer", async () => {
+    const f = await resourceFixture();
+    const releaseWriter = vi.fn(async () => {});
+    f.deps.store.releaseWriter = releaseWriter;
+    const owner = await f.service.startIssue(f.deps.settings().repository, 1, placement);
+    const compaction = f.holdCompaction();
+    await f.compactionEntered.promise;
+    const creationEntered = deferred<void>();
+    const create = f.resources.create.bind(f.resources);
+    const creation = vi.spyOn(f.resources, "create").mockImplementation((worker, input) => {
+      creationEntered.resolve();
+      return create(worker, input);
+    });
+    const request = f.app.inject({ method: "POST", url: `/api/forge/workers/${owner.id}/resources`,
+      headers: { origin: f.origin }, payload: { attemptId: owner.attemptId, name: "shutdown-evidence", image: "fixture:latest", command: ["true"] },
+    }).then(response => response);
+    await creationEntered.promise;
+    const shutdown = f.service.dispose();
+    try {
+      await Promise.resolve();
+      expect(releaseWriter).not.toHaveBeenCalled();
+      expect(f.host.create).not.toHaveBeenCalled();
+      expect((await f.service.dashboard()).workers.find(worker => worker.id === owner.id)?.activity).toMatchObject({ phase: "Managing disposable environments" });
+      const rejected = await f.app.inject({ method: "POST", url: `/api/forge/workers/${owner.id}/resources`,
+        headers: { origin: f.origin }, payload: { attemptId: owner.attemptId, name: "shutdown-duplicate", image: "fixture:latest", command: ["true"] },
+      });
+      expect(rejected.statusCode).toBe(409);
+      expect(rejected.json().error).toContain("shutting down");
+      expect(creation).toHaveBeenCalledTimes(1);
+    } finally {
+      f.finishCompaction.resolve();
+      await Promise.all([compaction, request, shutdown]);
+      creation.mockRestore();
+    }
+    expect((await request).statusCode).toBe(201);
+    expect((await request).json()).toMatchObject({ owner: { workerId: owner.id, attemptId: owner.attemptId } });
+    expect(f.host.create).toHaveBeenCalledTimes(1);
+    expect(releaseWriter).toHaveBeenCalledTimes(1);
+    expect(f.stored().find(worker => worker.id === owner.id)).toMatchObject({ status: "paused" });
+    expect((await f.service.dashboard()).workers.every(worker => !worker.activity)).toBe(true);
+  });
+
+  it.each(["success", "failure", "shutdown"])("keeps a failed shared checkout reserved until pinned container removal settles: %s", async outcome => {
+    const f = await resourceFixture();
+    const repository = f.deps.settings().repository;
+    const original = await f.service.startIssue(repository, 1, placement);
+    const shared = await f.service.startIssue(repository, 2, placement);
+    const independent = await f.service.startIssue(repository, 3, placement);
+    await f.service.pause(independent.id);
+    const resource = await f.resources.create(original, { name: "shared-cleanup", image: "fixture:latest", command: ["true"],
+      consumers: [{ workerId: shared.id, attemptId: shared.attemptId! }] });
+    const checkoutEntered = deferred<void>();
+    const finishCheckout = deferred<void>();
+    const removalEntered = deferred<void>();
+    const finishRemoval = deferred<void>();
+    onTestFinished(() => { finishCheckout.resolve(); finishRemoval.resolve(); });
+    let checkoutHeld = false;
+    f.runtime.cleanup.mockImplementation(async worker => {
+      if (worker.id === original.id && !checkoutHeld) {
+        checkoutHeld = true;
+        checkoutEntered.resolve();
+        await finishCheckout.promise;
+        throw new Error("The original shared checkout could not be cleaned.");
+      }
+    });
+    const remove = f.host.remove.getMockImplementation()!;
+    f.host.remove.mockImplementation(async id => {
+      removalEntered.resolve();
+      await finishRemoval.promise;
+      if (outcome === "failure") throw new Error("The owned container could not be removed.");
+      await remove(id);
+    });
+    f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number!, state: number === 1 ? "closed" : "open" }));
+    const endingOriginal = f.service.reconcileResourceCleanup();
+    await checkoutEntered.promise;
+    f.provider.getIssue.mockImplementation(async number => ({ ...f.issue, number: number!, state: number === 1 || number === 2 ? "closed" : "open" }));
+    const endingShared = f.service.reconcileResourceCleanup();
+    await removalEntered.promise;
+    let continuation: Promise<ForgeWorker> | undefined;
+    let shutdown: Promise<void> | undefined;
+    const releaseWriter = vi.fn(async () => {});
+    f.deps.store.releaseWriter = releaseWriter;
+    try {
+      finishCheckout.resolve();
+      await endingOriginal;
+      expect(f.stored().find(worker => worker.id === original.id)).toMatchObject({ status: "cleanup_failed", error: "The original shared checkout could not be cleaned." });
+      expect((await f.service.dashboard()).workers.find(worker => worker.id === original.id)?.activity).toMatchObject({ phase: "Cleaning disposable environments" });
+      await expect(f.service.resume(original.id, placement)).rejects.toThrow("already in progress");
+      await expect(f.service.continueWorker(original.id, "Duplicate cleanup", placement)).rejects.toThrow("already in progress");
+      continuation = f.service.continueWorker(independent.id, "Finish the independent correction.", placement);
+      await expect(continuation).resolves.toMatchObject({ id: independent.id, status: "running" });
+      expect(f.host.remove).toHaveBeenCalledExactlyOnceWith(resource.containerId);
+      if (outcome === "shutdown") {
+        shutdown = f.service.dispose();
+        await Promise.resolve();
+        expect(releaseWriter).not.toHaveBeenCalled();
+      }
+    } finally {
+      finishCheckout.resolve();
+      finishRemoval.resolve();
+      await Promise.all([endingOriginal, endingShared, continuation, shutdown]);
+    }
+    expect(f.host.remove).toHaveBeenCalledExactlyOnceWith(resource.containerId);
+    expect((await f.service.dashboard()).workers.every(worker => !worker.activity)).toBe(true);
+    if (outcome === "success") await expect(f.service.resume(original.id, placement)).resolves.toMatchObject({ id: original.id, status: "completed" });
+    else if (outcome === "failure") {
+      expect(f.stored().find(worker => worker.id === shared.id)).toMatchObject({ status: "completed", error: expect.stringContaining("The owned container could not be removed.") });
+      await expect(f.service.withCompletedWorkerResources([original.id], async () => "reservation released")).resolves.toBe("reservation released");
+    } else expect(releaseWriter).toHaveBeenCalledTimes(1);
+    expect(f.host.remove).toHaveBeenCalledTimes(1);
+    expect(f.runtime.launch.mock.calls.filter(([worker]) => worker.id === original.id)).toHaveLength(1);
+    expect(f.runtime.launch.mock.calls.filter(([worker]) => worker.id === independent.id)).toHaveLength(2);
+  });
+});
+
 describe("Container evidence completion handoff", () => {
   it.each(["issue", "review"] as const)("keeps a %s report recoverable when required evidence is missing before tab finish", async kind => {
     const f = fixture();
@@ -645,7 +957,7 @@ describe("Container evidence completion handoff", () => {
     f.deps.store = store;
     f.deps.reports = reports;
     f.deps.validateEvidenceHandoff = worker => resources.validateEvidenceHandoff(worker);
-    f.deps.cleanupDisposableResources = worker => resources.retire(worker);
+    f.deps.cleanupDisposableResources = (worker, admit) => resources.retire(worker, admit);
     f.runtime.launch.mockImplementation(async input => {
       const tab = `tab-${input.attemptId}`;
       activeTabs.add(tab);
@@ -4275,7 +4587,7 @@ describe("Forge merged request cleanup", () => {
     await nextCompletionCheck(context);
 
     expect(context.stored().find(worker => worker.id === reviewer.id)).toMatchObject({ status: "completed", error: reviewer.error });
-    expect(cleanupResources).not.toHaveBeenCalledWith(expect.objectContaining({ id: reviewer.id }));
+    expect(cleanupResources).not.toHaveBeenCalledWith(expect.objectContaining({ id: reviewer.id }), expect.any(Function));
     expect(context.provider.postReview).not.toHaveBeenCalled();
   });
 
@@ -4296,7 +4608,7 @@ describe("Forge merged request cleanup", () => {
     await nextCompletionCheck(context);
 
     expect(context.stored().find(worker => worker.id === reviewer.id)).toMatchObject({ error: reviewer.error });
-    expect(cleanupResources).not.toHaveBeenCalledWith(expect.objectContaining({ id: reviewer.id }));
+    expect(cleanupResources).not.toHaveBeenCalledWith(expect.objectContaining({ id: reviewer.id }), expect.any(Function));
     expect(await reports.read(reviewer.completion!.attemptId)).toEqual(report);
   });
 
