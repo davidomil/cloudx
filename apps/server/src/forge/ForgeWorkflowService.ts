@@ -47,7 +47,9 @@ import { ForgeMergeQueue } from "./ForgeMergeQueue.js";
 import { ForgeDisposableCleanupError } from "./ForgeDisposableResources.js";
 import { reviewScopeInstructions } from "./ForgeReviewScope.js";
 import { rejectQuickActions, validateRequestText, validateReview } from "./providers/reviewValidation.js";
-import { forgeErrorFields, forgeLog, forgeWorkerContext, type ForgeLogger, type ForgeWorkerLogContext } from "./ForgeLog.js";
+import { appendForgeCleanupFailure, forgeErrorFields, forgeExecutionFailure, forgeExecutionRecoveryMessage, forgeLog, forgeWorkerContext, type ForgeLogger, type ForgeWorkerLogContext } from "./ForgeLog.js";
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
+import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 
 export interface ForgeSettings {
   repository: ForgeRepository;
@@ -138,6 +140,7 @@ interface Runtime {
       accountId?: string;
       claudeLaunchMode?: ClaudeLaunchMode;
       prompt: string;
+      recordFailure?: (error: unknown) => Promise<void>;
       preserveConversation?: true;
       cooperationContinuationOf?: string;
       windowId: string;
@@ -1404,6 +1407,7 @@ export class ForgeWorkflowService {
     worker.status = "starting";
     await this.persist();
     const retainReport = true;
+    const previousLaunchFailure = worker.executionFailures?.launch;
     let refreshingPublicationCredentials = false;
     try {
       const provider = this.providerFor(worker);
@@ -1505,7 +1509,8 @@ export class ForgeWorkflowService {
       }
       await this.launch(worker, placement, { item, change, issue }, modelCapacityRecovery);
     } catch (error) {
-      await this.fail(worker, error, { retainReport, retryProvider: !refreshingPublicationCredentials });
+      await this.fail(worker, error, { retainReport, retryProvider: !refreshingPublicationCredentials,
+        launchFailed: worker.executionFailures?.launch !== previousLaunchFailure });
     }
     return structuredClone(worker);
   }
@@ -3684,6 +3689,7 @@ export class ForgeWorkflowService {
         worker.modelCapacityRecovery!.retries = modelCapacityRecovery === "automatic" ? worker.modelCapacityRecovery!.retries + 1 : 0;
     }
     worker.attemptId = randomUUID();
+    worker.executionFailures = undefined;
     if (ciRepair) ciRepair.attemptId = worker.attemptId;
     worker.placement = placement;
     worker.completion = {
@@ -3781,7 +3787,18 @@ export class ForgeWorkflowService {
         throw error;
       }
     }
-    worker.tabId = await this.waitForWorkerIO(worker, "Starting worker terminal", () => this.deps.runtime.launch(
+    const attemptId = worker.attemptId;
+    const recordFailure = (error: unknown) => {
+      const save = async () => {
+        if (!this.workers.includes(worker) || worker.attemptId !== attemptId)
+          throw new Error("Worker launch diagnostic no longer matches its attempt.");
+        this.recordLaunchFailure(worker, error);
+        await this.persist();
+      };
+      return this.loaded ? this.queue.runWhileYielded(save) : save();
+    };
+    try {
+      worker.tabId = await this.waitForWorkerIO(worker, "Starting worker terminal", () => this.deps.runtime.launch(
       {
         id: worker.id,
         attemptId: worker.attemptId!,
@@ -3789,12 +3806,28 @@ export class ForgeWorkflowService {
         templateId: worker.templateId,
         ...executionSettings,
         prompt,
+        recordFailure,
         ...(worker.kind === "issue" ? { preserveConversation: true as const } : {}),
         ...(this.cooperationContinuations.has(worker.id) ? { cooperationContinuationOf: this.cooperationContinuations.get(worker.id)! } : {}),
         ...placement,
       },
       signal,
-    ));
+      ));
+    } catch (error) {
+      this.recordLaunchFailure(worker, error instanceof ForgeDiagnosticPersistenceError ? error.launchError : error);
+      if (error instanceof ForgeDiagnosticPersistenceError) {
+        this.recordExecutionFailure(worker, "cleanup", error.diagnosticError);
+        worker.status = "cleanup_failed";
+      }
+      try { await this.persist(); }
+      catch (writeError) {
+        if (error instanceof ForgeDiagnosticPersistenceError) throw error;
+        worker.status = "cleanup_failed";
+        this.recordExecutionFailure(worker, "cleanup", writeError);
+        throw new ForgeDiagnosticPersistenceError(error, writeError);
+      }
+      throw error;
+    }
     await this.reconcileContinuationDelivery(worker);
     signal?.throwIfAborted();
     worker.status = "running";
@@ -4043,10 +4076,11 @@ export class ForgeWorkflowService {
     }
   }
   private async cleanupFailed(worker: ForgeWorker, error: unknown): Promise<void> {
-    this.log(worker, "error", "worker_cleanup_failed", forgeErrorFields(error));
+    const diagnostic = this.recordExecutionFailure(worker, "cleanup", error);
+    this.log(worker, "error", "worker_cleanup_failed", { ...forgeErrorFields(error), diagnostic });
     worker.status = "cleanup_failed";
     worker.modelCapacityRecovery = undefined;
-    worker.error = message(error);
+    worker.error = worker.executionFailures?.launch ? `Worker launch failed. ${forgeExecutionRecoveryMessage(diagnostic)}` : message(error);
     await this.persist();
     this.deps.notify("Forge worker cleanup needs attention", `${worker.title}: ${worker.error}`);
   }
@@ -4152,7 +4186,7 @@ export class ForgeWorkflowService {
     draft.status = "posted";
     await this.persist();
   }
-  private async fail(worker: ForgeWorker, error: unknown, { retainReport = true, retryProvider = true }: { retainReport?: boolean; retryProvider?: boolean } = {}): Promise<void> {
+  private async fail(worker: ForgeWorker, error: unknown, { retainReport = true, retryProvider = true, launchFailed = true }: { retainReport?: boolean; retryProvider?: boolean; launchFailed?: boolean } = {}): Promise<void> {
     this.log(worker, "warn", "worker_interrupted", { ...forgeErrorFields(error), retainReport });
     if (retryProvider && await this.scheduleProviderReset(worker, error)) return;
     worker.modelCapacityRecovery = undefined;
@@ -4162,13 +4196,18 @@ export class ForgeWorkflowService {
         await this.recoverResources(worker);
         await this.quiesce(worker, { retainReport });
       } catch (cleanupError) {
-        this.log(worker, "error", "worker_cleanup_failed", forgeErrorFields(cleanupError));
+        const diagnostic = this.recordExecutionFailure(worker, "cleanup", cleanupError);
+        this.log(worker, "error", "worker_cleanup_failed", { ...forgeErrorFields(cleanupError), diagnostic });
         worker.status = "cleanup_failed";
       }
     }
     if (!wasCleanupFailure && worker.status !== "cleanup_failed")
       worker.status = "failed";
-    worker.error = message(error);
+    worker.error = error instanceof ForgeDiagnosticPersistenceError
+      ? "The worker execution diagnostic could not be saved. Restore workflow storage, then Resume. Local resources remain owned."
+      : worker.executionFailures?.launch && (launchFailed || worker.status === "cleanup_failed")
+      ? worker.status === "cleanup_failed" || worker.executionFailures.launch.recovery || worker.executionFailures.launch.precondition ? `Worker launch failed. ${forgeExecutionRecoveryMessage(worker.executionFailures.cleanup ?? worker.executionFailures.launch)}` : "Worker launch failed. Inspect the retained launch diagnostic, then Resume."
+      : message(error);
     for (const member of this.controlGroup(worker.id)) {
       if (member === worker || ["completed", "cleanup_failed"].includes(member.status)) continue;
       this.operations.get(member.id)?.abort(error);
@@ -4177,16 +4216,40 @@ export class ForgeWorkflowService {
         member.status = "paused";
         member.error = `Auto review needs attention: ${worker.error}`;
       } catch (cleanupError) {
-        this.log(member, "error", "worker_cleanup_failed", forgeErrorFields(cleanupError));
+        const diagnostic = this.recordExecutionFailure(member, "cleanup", cleanupError);
+        this.log(member, "error", "worker_cleanup_failed", { ...forgeErrorFields(cleanupError), diagnostic });
         member.status = "cleanup_failed";
         member.error = message(cleanupError);
       }
     }
-    await this.persist();
+    try { await this.persist(); }
+    catch (writeError) {
+      if (error instanceof ForgeDiagnosticPersistenceError) throw error;
+      throw writeError;
+    }
     this.deps.notify(
       "Forge worker needs attention",
       `${worker.title}: ${worker.error}`,
     );
+  }
+  private recordLaunchFailure(worker: ForgeWorker, error: unknown): void {
+    const diagnostic = this.recordExecutionFailure(worker, "launch", error instanceof PluginSessionLaunchCleanupError ? error.launchError : error);
+    this.log(worker, "error", "worker_launch_failed", { diagnostic });
+    if (error instanceof PluginSessionLaunchCleanupError) {
+      for (const failure of error.cleanupErrors) {
+        const cleanup = this.recordExecutionFailure(worker, "cleanup", failure);
+        this.log(worker, "error", "worker_cleanup_failed", { diagnostic: cleanup });
+      }
+      if (error.cleanupErrorsTruncated) worker.executionFailures!.cleanup!.truncated = true;
+    }
+  }
+  private recordExecutionFailure(worker: ForgeWorker, phase: "launch" | "cleanup", error: unknown) {
+    const diagnostic = forgeExecutionFailure(error, worker.attemptId);
+    worker.executionFailures ??= {};
+    const previous = worker.executionFailures[phase];
+    worker.executionFailures[phase] = phase === "cleanup" && previous
+      ? appendForgeCleanupFailure(previous, diagnostic) : previous ?? diagnostic;
+    return diagnostic;
   }
   private providerFor(
     worker: ForgeWorker,
@@ -4453,7 +4516,9 @@ export class ForgeWorkflowService {
             } catch (error) {
               worker.modelCapacityRecovery = undefined;
               worker.status = "cleanup_failed";
-              worker.error = message(error);
+              const diagnostic = this.recordExecutionFailure(worker, "cleanup", error);
+              this.log(worker, "error", "worker_cleanup_failed", { diagnostic });
+              worker.error = worker.executionFailures?.launch ? `Worker launch failed. ${forgeExecutionRecoveryMessage(diagnostic)}` : message(error);
             }
           } else if (["running", "starting", "cleanup_failed"].includes(worker.status) || worker.autoReview?.enabled &&
             ["awaiting_review", "awaiting_merge"].includes(worker.status)) {
@@ -4478,7 +4543,9 @@ export class ForgeWorkflowService {
             } catch (error) {
               worker.modelCapacityRecovery = undefined;
               worker.status = "cleanup_failed";
-              worker.error = message(error);
+              const diagnostic = this.recordExecutionFailure(worker, "cleanup", error);
+              this.log(worker, "error", "worker_cleanup_failed", { diagnostic });
+              worker.error = worker.executionFailures?.launch ? `Worker launch failed. ${forgeExecutionRecoveryMessage(diagnostic)}` : message(error);
             }
           }
         }

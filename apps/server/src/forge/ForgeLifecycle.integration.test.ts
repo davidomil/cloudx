@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PluginSessionOwnershipError } from "@cloudx/plugin-api";
 import type {
   ForgeChangeRequest,
   ForgeChangeRequestStatus,
@@ -38,6 +39,8 @@ import type { TerminalProcess } from "../terminal/TerminalProcess.js";
 import { WorkspaceCommandService } from "../workspace/WorkspaceCommandService.js";
 import { WorkspaceLayoutStore } from "../workspace/WorkspaceLayoutStore.js";
 import { ForgeRuntime, type ForgeRuntimeDependencies } from "./ForgeRuntime.js";
+import { ForgeReviewConversation } from "./ForgeReviewConversation.js";
+import { OwnedAppServerTransport } from "../appServer/OwnedAppServerTransport.js";
 import { ForgeDisposableResources, type ContainerIdentity, type DisposableContainerHost, type DisposableContainerInput } from "./ForgeDisposableResources.js";
 import { ForgeSettingsService } from "./ForgeSettingsService.js";
 import { ForgeWorkflowService, type ForgeSettings, type ForgeWorkflowDependencies } from "./ForgeWorkflowService.js";
@@ -967,6 +970,104 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     expect(await fixture.worker(started.id)).toMatchObject({ status: "completed", draft: { headSha } });
     expect(fixture.provider.submissions).toEqual([]);
     await fixture.expectFinishedAttempt(receipt);
+  }, 20_000);
+
+  it("resumes the retained reviewer at the current head after proved no-dispatch preparation failure", async () => {
+    const fixture = await LifecycleFixture.create();
+    const originalHead = await fixture.seedReview();
+    const conversations = new ForgeReviewConversation(fixture.dataDir);
+    let preparingTabId!: string;
+    const failure = Object.assign(new Error("Fixture preparation failed before process dispatch."), { code: "EIO" });
+    vi.spyOn(conversations, "prepare").mockImplementationOnce(async launch => {
+      preparingTabId = launch.tabId;
+      const ownership = JSON.parse(await fs.readFile(path.join(fixture.dataDir, "forge-workers", "tabs", `${launch.tabId}.json`), "utf8"));
+      expect(ownership).toMatchObject({ tabId: launch.tabId, closed: false, quiescent: false, preparationExecutions: [] });
+      expect(ownership.execution).toBeUndefined();
+      throw failure;
+    });
+    fixture.runtimeDependencies.reviewConversations = conversations;
+    await fixture.restartWorkflow();
+
+    const failed = await fixture.workflow.startReview(repository, 7, false, fixture.placement);
+    const checkout = await fs.stat(failed.worktreePath!);
+    expect(failed).toMatchObject({ status: "failed", headSha: originalHead });
+    expect(failed.executionFailures?.launch?.causes).toContainEqual(expect.objectContaining({ code: "EIO" }));
+    expect(failed.executionFailures?.cleanup).toBeUndefined();
+    expect(fixture.sessions.listTabs()).toEqual([]);
+    expect(fixture.factory.processes).toEqual([]);
+    expect(await fixture.nativeStarts()).toEqual([]);
+    expect(JSON.parse(await fs.readFile(path.join(fixture.dataDir, "forge-workers", "tabs", `${preparingTabId}.json`), "utf8")))
+      .toMatchObject({ closed: true, quiescent: true, preparationExecutions: [] });
+    expect(await fixture.workspaceRecord(failed.id)).toMatchObject({ launchPending: false });
+
+    const currentHead = await fixture.advanceReview("The current request head still requires review.\n");
+    const resumed = await fixture.workflow.resume(failed.id, fixture.placement);
+    expect(resumed).toMatchObject({ id: failed.id, status: "running", worktreePath: failed.worktreePath, headSha: currentHead });
+    expect(resumed.attemptId).not.toBe(failed.attemptId);
+    expect((await fs.stat(resumed.worktreePath!)).ino).toBe(checkout.ino);
+    const receipt = await fixture.completedAssistantTurn(resumed);
+    expect(receipt.headSha).toBe(currentHead);
+    await fixture.workflow.poll();
+    expect(await fixture.worker(failed.id)).toMatchObject({ status: "completed", draft: { headSha: currentHead } });
+    expect((await fixture.workflow.dashboard()).workers.filter(worker => worker.kind === "review")).toHaveLength(1);
+    expect(fixture.factory.processes).toHaveLength(1);
+    expect(await fixture.sessionRequests("thread/start")).toHaveLength(1);
+    expect(fixture.provider.submissions).toEqual([]);
+  }, 20_000);
+
+  it("holds a failed unpublished reviewer preparation until its exact supervisor confirms termination", async () => {
+    const fixture = await LifecycleFixture.create();
+    await fixture.seedReview();
+    const conversations = new ForgeReviewConversation(fixture.dataDir);
+    let preparingTabId!: string;
+    let transport: OwnedAppServerTransport | undefined;
+    let executionDirectory!: string;
+    vi.spyOn(conversations, "prepare").mockImplementationOnce(async launch => {
+      preparingTabId = launch.tabId;
+      transport = await OwnedAppServerTransport.create({
+        ...launch, command: process.execPath, configurationArgs: ["-e", "setInterval(() => {}, 1000)"],
+      });
+      const ownership = JSON.parse(await fs.readFile(path.join(fixture.dataDir, "forge-workers", "tabs", `${launch.tabId}.json`), "utf8"));
+      expect(ownership.execution).toBeUndefined();
+      expect(ownership.preparationExecutions).toHaveLength(1);
+      executionDirectory = ownership.preparationExecutions[0].directory;
+      throw new PluginSessionOwnershipError("Fixture preparation failed while its supervised helper remains active.", {
+        cause: Object.assign(new Error("Fixture native preparation failure."), { code: "EIO" }),
+      });
+    });
+    fixture.runtimeDependencies.reviewConversations = conversations;
+    await fixture.restartWorkflow();
+    try {
+      const failed = await fixture.workflow.startReview(repository, 7, false, fixture.placement);
+      expect(failed).toMatchObject({ status: "cleanup_failed", executionFailures: { cleanup: { recovery: "wait" } } });
+      expect(failed.executionFailures?.launch?.causes).toContainEqual(expect.objectContaining({ code: "EIO" }));
+      expect(fixture.sessions.getTab(preparingTabId)).toMatchObject({ status: "failed", ownerPluginId: "forge" });
+      expect(fixture.sessions.listTabs()).toEqual([]);
+      expect(fixture.factory.processes).toEqual([]);
+      const ready = JSON.parse(await fs.readFile(path.join(executionDirectory, "ready.json"), "utf8"));
+      expect(ready.owner).toEqual({ workerId: failed.id, attemptId: failed.attemptId, tabId: preparingTabId });
+      expect(await processIsRunning(ready.pid)).toBe(true);
+      expect(await fixture.workflow.resume(failed.id, fixture.placement)).toMatchObject({ status: "cleanup_failed" });
+      expect(fixture.factory.processes).toEqual([]);
+      expect(await fixture.nativeStarts()).toEqual([]);
+
+      await transport!.terminate();
+      const complete = JSON.parse(await fs.readFile(path.join(executionDirectory, "complete.json"), "utf8"));
+      expect(complete).toMatchObject({ owner: ready.owner, executionId: ready.executionId, pid: ready.pid, started: ready.started });
+      const currentHead = await fixture.advanceReview("Review the new head only after preparation termination.\n");
+      const resumed = await fixture.workflow.resume(failed.id, fixture.placement);
+      expect(resumed).toMatchObject({ id: failed.id, status: "running", worktreePath: failed.worktreePath, headSha: currentHead });
+      expect(() => fixture.sessions.getTab(preparingTabId)).toThrow();
+      expect(JSON.parse(await fs.readFile(path.join(fixture.dataDir, "forge-workers", "tabs", `${preparingTabId}.json`), "utf8")))
+        .toMatchObject({ closed: true, quiescent: true });
+      const receipt = await fixture.completedAssistantTurn(resumed);
+      expect(receipt.headSha).toBe(currentHead);
+      await fixture.workflow.poll();
+      expect(await fixture.worker(failed.id)).toMatchObject({ status: "completed", draft: { headSha: currentHead } });
+      expect((await fixture.workflow.dashboard()).workers.filter(worker => worker.kind === "review")).toHaveLength(1);
+      expect(fixture.factory.processes).toHaveLength(1);
+      expect(fixture.provider.submissions).toEqual([]);
+    } finally { await transport?.terminate(); }
   }, 20_000);
 
   it("blocks a reviewer for a different configured repository and resumes after settings are restored", async () => {

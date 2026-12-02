@@ -158,6 +158,59 @@ describe("Forge state work queue", () => {
     await queue.drain();
   });
 
+  it.each(["success", "failure"])("serializes a diagnostic update during yielded I/O (%s)", async outcome => {
+    const queue = new ForgeWorkQueue();
+    const ioStarted = deferred();
+    const updateStarted = deferred();
+    const updateHeld = deferred();
+    const otherStarted = deferred();
+    const otherHeld = deferred();
+    const events: string[] = [];
+    const problem = new Error("Diagnostic write failed");
+    const launch = queue.run(async () => {
+      const owner = queue.current();
+      await queue.yieldFor(async () => {
+        ioStarted.resolve();
+        await otherStarted.promise;
+        const saved = queue.runWhileYielded(async () => {
+          expect(queue.current()).toBe(owner);
+          events.push("diagnostic");
+          updateStarted.resolve();
+          await updateHeld.promise;
+          if (outcome === "failure") throw problem;
+        });
+        if (outcome === "failure") await expect(saved).rejects.toBe(problem);
+        else await saved;
+        events.push("cleanup");
+      });
+      expect(queue.current()).toBe(owner);
+    });
+    await ioStarted.promise;
+    const other = queue.run(async () => {
+      otherStarted.resolve();
+      await otherHeld.promise;
+      events.push("other");
+    });
+    await otherStarted.promise;
+    expect(events).toEqual([]);
+    otherHeld.resolve();
+    await updateStarted.promise;
+    expect(events).toEqual(["other", "diagnostic"]);
+    const next = queue.run(async () => { events.push("next"); });
+    updateHeld.resolve();
+    await Promise.all([launch, other, next]);
+    expect(events.slice(0, 2)).toEqual(["other", "diagnostic"]);
+    expect(events.slice(2).sort()).toEqual(["cleanup", "next"]);
+  });
+
+  it("rejects diagnostic updates outside an active yielded operation", async () => {
+    const queue = new ForgeWorkQueue();
+    await expect(queue.runWhileYielded(async () => {})).rejects.toThrow("yielded state operation");
+    await queue.run(async () => {
+      await expect(queue.runWhileYielded(async () => {})).rejects.toThrow("yielded state operation");
+    });
+  });
+
   it("rejects yielding without state ownership and preserves the active wait", async () => {
     const queue = new ForgeWorkQueue();
     await expect(queue.yieldFor(async () => {})).rejects.toThrow("active state operation");

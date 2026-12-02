@@ -12,6 +12,33 @@ export const MAX_FORGE_CI_RECOVERY_ATTEMPTS = 2;
 export const MAX_FORGE_CI_DIAGNOSTIC_JOBS = 32;
 export const MAX_FORGE_CI_JOB_LOG_LENGTH = 32_000;
 export const MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH = 1_024_000;
+export const MAX_FORGE_EXECUTION_FAILURE_CAUSES = 8;
+export const MAX_FORGE_EXECUTION_FAILURE_FRAMES = 4;
+export const FORGE_EXECUTION_ERROR_TYPES = [
+  "Error", "AggregateError", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError",
+  "AbortError", "TimeoutError", "PluginSessionNotStartedError", "PluginSessionOwnershipError", "AppServerOwnershipError", "ForgeExecutionOwnershipError", "PluginSessionLaunchCleanupError", "PluginSessionPreconditionError", "ForgeDiagnosticPersistenceError", "unknown",
+] as const;
+export const FORGE_EXECUTION_ERROR_CODES = [
+  "EACCES", "EADDRINUSE", "ECONNREFUSED", "ECONNRESET", "EEXIST", "EIO", "EISDIR", "EMFILE", "ENOENT",
+  "ENOSPC", "ENOTDIR", "ENOTEMPTY", "ENOTFOUND", "EPERM", "EPIPE", "ETIMEDOUT", "ABORT_ERR",
+  "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", "ERR_INVALID_ARG_TYPE", "ERR_INVALID_ARG_VALUE", "ERR_STREAM_DESTROYED",
+] as const;
+export const FORGE_EXECUTION_PRECONDITION_REASONS = ["claude_bypass_consent", "claude_bypass_disabled", "personality_template_missing"] as const;
+export type ForgeExecutionPreconditionReason = typeof FORGE_EXECUTION_PRECONDITION_REASONS[number];
+export interface ForgeExecutionFailure {
+  attemptId?: string;
+  occurredAt: string;
+  causes: Array<{
+    type: typeof FORGE_EXECUTION_ERROR_TYPES[number];
+    code?: typeof FORGE_EXECUTION_ERROR_CODES[number];
+    parent?: number;
+    relation?: "cause" | "aggregate" | "cleanup";
+    frames?: Array<{ path: string; line: number; column: number }>;
+  }>;
+  truncated: boolean;
+  recovery?: "wait" | "restore_evidence" | "host_reboot" | "repository_settings";
+  precondition?: ForgeExecutionPreconditionReason;
+}
 export interface ForgeCiDiagnostic {
   repository: ForgeRepository;
   changeNumber: number;
@@ -219,6 +246,8 @@ export interface ForgeWorker {
   attemptId?: string;
   completion?: ForgeWorkerCompletion;
   executionSettings?: ForgeExecutionSettings;
+  /** Safe launch and cleanup evidence retained independently across service restarts. */
+  executionFailures?: { launch?: ForgeExecutionFailure; cleanup?: ForgeExecutionFailure };
   modelCapacityRecovery?: {
     retries: number;
     retryAt?: string;

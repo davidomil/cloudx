@@ -3,11 +3,12 @@ import path from "node:path";
 
 import { defaultManagedFiles, managedSettingsFiles, readPolicy } from "./ClaudeHookPolicy.js";
 
+import type { AgentCliRunner } from "../agentCli.js";
 import { worktreeLocalSettings } from "./ClaudeSettingsSources.js";
 
 // Native 2.1.316 checks root exclusions before resolving a CLAUDE.md symlink.
 // Imports and rules keep their native loader; CloudX does not emulate its globs.
-export async function assertClaudeInstructionSourceCompatibility(providerHome: string, cwd?: string, managedFiles = defaultManagedFiles()): Promise<void> {
+export async function assertClaudeInstructionSourceCompatibility(providerHome: string, cwd?: string, managedFiles = defaultManagedFiles(), runCli?: AgentCliRunner): Promise<void> {
   const personalRoot = path.join(providerHome, "CLAUDE.md");
   try {
     if (!(await fs.stat(personalRoot)).isFile()) return;
@@ -20,7 +21,7 @@ export async function assertClaudeInstructionSourceCompatibility(providerHome: s
   if (cwd) {
     for (let directory = path.resolve(cwd); ; directory = path.dirname(directory)) {
       files.push(path.join(directory, ".claude", "settings.json"), path.join(directory, ".claude", "settings.local.json"));
-      const canonicalLocal = await worktreeLocalSettings(directory);
+      const canonicalLocal = await worktreeLocalSettings(directory, runCli);
       if (canonicalLocal) files.push(canonicalLocal);
       if (path.dirname(directory) === directory) break;
     }
