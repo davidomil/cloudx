@@ -483,6 +483,7 @@ class CiLogExcerpts {
   private tail = "";
   private checkoutLog = "";
   private artifactTransportLog = "";
+  private resourceOutput = "";
   private readonly classifier = new CiLogClassifier();
   private repository = "";
   private awaitingSha = false;
@@ -501,6 +502,9 @@ class CiLogExcerpts {
       this.evidence.artifactTransportFailure = true;
       this.artifactTransportLog = (this.artifactTransportLog + clean).slice(0, 2_000);
     }
+    // Preserve resource text for inspection without granting classification or retry authority.
+    if (/^(?:FATAL ERROR:.*JavaScript heap out of memory|OOMKilled\b|(?:Error: )?\[vitest-pool\]: Worker forks emitted error)/.test(line))
+      this.resourceOutput = (this.resourceOutput + clean).slice(0, 2_000);
     if (!this.shortened) {
       this.complete += clean;
       if (this.complete.length > maxCiLogCharacters) { this.complete = ""; this.shortened = true; }
@@ -518,6 +522,7 @@ class CiLogExcerpts {
       this.prefix, "[CI log truncated; full stream scanned]",
       this.checkoutLog && `[Checkout evidence]\n${this.checkoutLog}`,
       this.artifactTransportLog && `[Artifact transport evidence]\n${this.artifactTransportLog}`,
+      this.resourceOutput && `[Resource-related output]\n${this.resourceOutput}`,
       this.classifier.blockers.size && `[Operational blocker evidence]\n${[...this.classifier.blockers.values()].join("")}`,
       this.classifier.failureEvidence && `[Failed-test evidence]\n${this.classifier.failureEvidence}`,
     ].filter(Boolean).join("\n");

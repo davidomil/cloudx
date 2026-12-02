@@ -20,6 +20,14 @@ describe("Pinned workflow dependencies", () => {
     expect(workflow.failedDependencies(terminal("CI aggregate", "failure"), jobs)).toEqual([jobs.find(job => job.name === failedName)]);
   });
 
+  it("proves that a pinned matrix leaf has no failed dependencies", async () => {
+    const workflow = new GitHubWorkflowDependencies(await fs.readFile(".github/workflows/ci.yml", "utf8"));
+    const leaf = terminal("Isolated verifier (coverage-4)", "failure");
+    expect(workflow.isLeaf(leaf)).toBe(true);
+    expect(workflow.isLeaf(terminal("Isolated full verifier"))).toBe(false);
+    expect(workflow.failedDependencies(leaf, [])).toEqual([]);
+  });
+
   it("expands literal matrices with include/exclude and chooses only failed dependencies", () => {
     const workflow = new GitHubWorkflowDependencies(`jobs:
   gate:

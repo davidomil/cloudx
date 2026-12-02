@@ -48,6 +48,8 @@ export interface ForgeCiDiagnostic {
   testedSha?: string;
   failureKey: string;
   state: "actionable" | "blocked" | "pending" | "obsolete";
+  // Set only after the collector revalidates checkout, dependency and run identities.
+  manualRepairEligible?: true;
   reason?: string;
   jobs: Array<{
     runId: string;
@@ -63,6 +65,14 @@ export interface ForgeCiDiagnostic {
     log?: string;
     requiredGate?: { jobId: string; name: string; url: string; log: string };
   }>;
+}
+export function hasManualCiRepairEvidence(diagnostic: ForgeCiDiagnostic): boolean {
+  const testedSha = diagnostic.testedSha?.toLowerCase();
+  return diagnostic.state === "blocked" && diagnostic.manualRepairEligible === true && !!testedSha &&
+    diagnostic.jobs.some(job => job.classification === "unknown") && diagnostic.jobs.every(job =>
+      ["code", "unknown"].includes(job.classification) && ["failure", "failed", "timed_out"].includes(job.conclusion) &&
+      job.testedSha?.toLowerCase() === testedSha && !!job.failedStep &&
+      !!job.log?.trim() && job.log.length <= 32_000);
 }
 export interface ForgeCiRecovery {
   actions: Array<{

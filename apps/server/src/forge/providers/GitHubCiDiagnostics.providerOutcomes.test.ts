@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { ForgeChangeRequest, ForgeRepository } from "@cloudx/shared";
 import { createForgeProvider, ForgeCredentials } from "./index.js";
@@ -16,7 +17,7 @@ const testStep = { name: "Run with no network and read-only source", number: 4, 
 const assertion = 'AssertionError: expected { "jobId": "521", "runId": "999", "runAttempt": 9, "name": "Isolated verifier (browser-1)", "failedStep": { "number": 3, "conclusion": "timed_out" }, "log": "##[error]The action \'Free unused runner SDKs before building the verifier\' has timed out after 5 minutes." } to equal {}\nTests: 1 failed\n';
 const checkout = `Syncing repository: owner/repo\n[command]/usr/bin/git log -1 --format=%H\n${source}\n`;
 const run = {
-  id: 100, run_attempt: 2, head_sha: source, status: "completed", conclusion: "failure", repository: { full_name: "owner/repo" },
+  event: "push", id: 100, run_attempt: 2, head_sha: source, status: "completed", conclusion: "failure", repository: { full_name: "owner/repo" },
   pull_requests: [{ number: 7, head: { sha: source }, base: { sha: target } }], workflow_id: 19, path: ".github/workflows/ci.yml",
 };
 const job = {
@@ -57,6 +58,12 @@ function fixture(options: {
       steps: ++jobsRead === 2 && options.finalSteps ? options.finalSteps : options.steps ?? [testStep],
     }] });
     if (url.pathname === "/repos/owner/repo/actions/jobs/501/logs") return new Response(checkout + (options.log ?? assertion));
+    if (url.pathname === "/repos/owner/repo/contents/.github/workflows/ci.yml") {
+      expect(url.searchParams.get("ref")).toBe(source);
+      const content = Buffer.from("jobs: {lanes: {name: 'Isolated verifier (${{ matrix.lane }})', strategy: {matrix: {lane: [coverage-4]}}}}");
+      return Response.json({ type: "file", path: ".github/workflows/ci.yml", encoding: "base64", size: content.length,
+        content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
+    }
     if (url.pathname === `/repos/owner/repo/compare/${target}...${source}`)
       return Response.json({ base_commit: { sha: target }, merge_base_commit: { sha: target } });
     throw new Error(`Unexpected provider request ${url.pathname}`);

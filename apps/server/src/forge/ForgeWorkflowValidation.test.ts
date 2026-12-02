@@ -168,6 +168,44 @@ describe("Persisted CI repair evidence", () => {
     expect(() => parse({ ...ciRepair, attempts: 3 })).toThrow();
   });
 
+  const inspectable: ForgeCiDiagnostic = { ...diagnostic, state: "blocked", manualRepairEligible: true,
+    jobs: [{ ...diagnostic.jobs[0], classification: "unknown", failedStep: { name: "Run tests", number: 4 } }] };
+
+  it("retains a proved unknown producer alongside proved code failures for manual inspection", () => {
+    const mixed = { ...inspectable, jobs: [...inspectable.jobs,
+      { ...diagnostic.jobs[0], jobId: "job-2", failedStep: { name: "Check types", number: 5 } }] };
+    const ciRepair = { ...active, manual: true, diagnostic: mixed };
+    expect(parse(ciRepair)).toEqual(ciRepair);
+  });
+
+  it("retains an explicitly requested unknown repair before any automatic attempt", () => {
+    const ciRepair = { ...active, manual: true, diagnostic: inspectable, attempts: 0, attemptedHeads: [] };
+    expect(parse(ciRepair)).toEqual(ciRepair);
+  });
+
+  it.each(["blocked", "launching", "repairing", "publishing", "reviewing"] as const)(
+    "retains manual-only unknown evidence during %s without resetting automatic history", phase => {
+      const ciRepair = { ...active, phase, manual: true as const, diagnostic: inspectable,
+        attempts: 2, attemptedHeads: ["d".repeat(40), "e".repeat(40)],
+        ...(["publishing", "reviewing"].includes(phase) ? { repairedHeadSha: "f".repeat(40) } : {}) };
+      expect(parse(ciRepair)).toEqual(ciRepair);
+      expect(parse(parse(ciRepair))).toEqual(ciRepair);
+      if (phase !== "blocked") expect(() => parse({ ...ciRepair, manual: undefined })).toThrow();
+    });
+
+  it.each([
+    { manualRepairEligible: false }, { manualRepairEligible: "true" },
+    ...["actionable", "pending", "obsolete"].map(state => ({ state })),
+    { testedSha: undefined }, { jobs: [] },
+    ...[
+      { failedStep: undefined }, { log: undefined }, { log: " " }, { testedSha: undefined }, { testedSha: headSha },
+      ...["success", "cancelled", "skipped"].map(conclusion => ({ conclusion })),
+      ...["code", "infrastructure", "credentials", "policy"].map(classification => ({ classification })),
+    ].map(patch => ({ jobs: [{ ...inspectable.jobs[0], ...patch }] })),
+  ])("rejects an invalid manual-only eligibility marker %#", patch => {
+    expect(() => parse({ ...active, phase: "blocked", diagnostic: { ...inspectable, ...patch } })).toThrow();
+  });
+
   it("retains the historical snapshot while refreshing and rejects invalid freshness", () => {
     const refreshing = { ...active, phase: "diagnosing", diagnosticStatus: "stale", diagnosticReason: "Refreshing current evidence." };
     expect(parse(refreshing)).toEqual(refreshing);

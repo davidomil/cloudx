@@ -80,7 +80,6 @@ export class GitHubWorkflowDependencies {
       const cached = resolved.get(id);
       if (cached) return cached;
       const ids = this.needs(record(this.jobs[id]));
-      if (!ids.length) return ambiguous();
       const failures = ids.flatMap(dependencyId => {
         const definition = record(this.jobs[dependencyId]);
         return jobNames(dependencyId, definition).flatMap(name => {
@@ -108,6 +107,12 @@ export class GitHubWorkflowDependencies {
       return unique;
     };
     return resolve(gateId);
+  }
+
+  isLeaf(job: Record<string, unknown>): boolean {
+    const [id, definition] = this.definition(job);
+    this.validateGraph(id, new Set(), new Set());
+    return this.needs(definition).length === 0;
   }
 
   pinnedArtifactStep(job: Record<string, unknown>, failedStep: { name: string; number: number }, runJobs: Record<string, unknown>[], observe?: (job: Record<string, unknown>) => void): boolean {

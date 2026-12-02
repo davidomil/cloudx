@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ForgeChangeRequest, ForgeCiDiagnostic } from "@cloudx/shared";
-import { MAX_FORGE_CI_DIAGNOSTIC_JOBS } from "@cloudx/shared";
+import { MAX_FORGE_CI_DIAGNOSTIC_JOBS, hasManualCiRepairEvidence, type ForgeChangeRequest, type ForgeCiDiagnostic } from "@cloudx/shared";
 import { ForgeHttpClient, hasNextPage } from "./ForgeHttpClient.js";
 import { ForgeProviderError } from "./ForgeProvider.js";
 import { boolean, integer, invalid, list, record, string } from "./validation.js";
@@ -39,6 +38,7 @@ export class GitHubCiDiagnostics {
       gates: Array<{ workflow: GitHubWorkflowDependencies; id: number; dependencies: string[] }>;
       artifactSteps: Array<{ workflow: GitHubWorkflowDependencies; id: number; failedStep: NonNullable<CiJob["failedStep"]> }>;
     }>();
+    const provedCheckouts = new Set<CiJob>();
     try {
       if (!change.targetHeadSha) throw new ForgeProviderError("CI repair requires a current target head.");
       if (change.checks?.reason === "superseded_merge_identity") {
@@ -93,7 +93,20 @@ export class GitHubCiDiagnostics {
           if (!workflow) {
             workflowSha = await this.workflowRevision(run, change, diagnostic);
             if (!workflowSha) return false;
-            workflow = await this.pinnedWorkflow(run, workflowSha);
+            const pinned = await this.pinnedWorkflow(run, workflowSha);
+            workflow = pinned.dependencies;
+            if (testedSha && testedSha !== workflowSha && testedSha === change.headSha && run.event === "pull_request") {
+              const boundBase = list(run.pull_requests).some(value => {
+                const request = record(value);
+                return request.number === change.number && record(request.head).sha === testedSha &&
+                  record(request.base).sha === change.targetHeadSha;
+              });
+              if (!boundBase) throw new ForgeProviderError("The source checkout does not bind the workflow event to the current target.");
+              const checkedOut = await this.pinnedWorkflow(run, testedSha);
+              if (checkedOut.blobSha !== pinned.blobSha)
+                throw new ForgeProviderError("The source checkout workflow differs from the pinned event workflow.");
+              workflowSha = testedSha;
+            }
           }
           if (testedSha && testedSha !== workflowSha)
             throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
@@ -152,6 +165,7 @@ export class GitHubCiDiagnostics {
               if (workflowSha && testedSha !== workflowSha) throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
               if (!await this.testedCurrentCommit(testedSha, change, diagnostic)) return false;
               evidence.testedSha = testedSha;
+              provedCheckouts.add(evidence);
             }
             if (collected.artifactTransportFailure && failedStep && evidence.classification !== "code") {
               if (!await loadWorkflow(testedSha)) return false;
@@ -171,16 +185,12 @@ export class GitHubCiDiagnostics {
               classifyDiagnostic(diagnostic);
               return false;
             }
-            // Result-only verifier gates can check out code too. Unknown output
-            // still needs the pinned dependency graph before it can offer repair.
-            if (testedSha && (evidence.classification === "code" || run.path === undefined)) {
-              completed.add(jobId);
-              return true;
-            }
             if (!await loadWorkflow(testedSha)) return false;
             const dependencies = workflow!.failedDependencies(producer, jobs, observeDependency);
             resolvedGates.add(jobId);
             if (!dependencies.length) {
+              if (!testedSha && workflow!.isLeaf(producer))
+                throw new ForgeProviderError("The complete leaf job log does not prove a tested checkout revision in the configured repository.");
               evidence.testedSha ??= workflowSha;
               completed.add(jobId);
               return true;
@@ -272,6 +282,11 @@ export class GitHubCiDiagnostics {
         diagnostic.state = "obsolete"; diagnostic.reason = "Required CI changed while reading failure evidence.";
       } else {
         classifyDiagnostic(diagnostic);
+        if (diagnostic.jobs.every(job => provedCheckouts.has(job)) &&
+            hasManualCiRepairEvidence({ ...diagnostic, manualRepairEligible: true })) {
+          diagnostic.manualRepairEligible = true;
+          diagnostic.reason += " After inspecting the cause, use Continue CI repair with specific instructions.";
+        }
         for (const job of retryableJobs) job.retryableFailure = "artifact_transport";
       }
     } catch (error) {
@@ -419,7 +434,7 @@ export class GitHubCiDiagnostics {
     return await this.testedCurrentCommit(revision, change, diagnostic) ? revision : undefined;
   }
 
-  private async pinnedWorkflow(run: Record<string, unknown>, revision: string): Promise<GitHubWorkflowDependencies> {
+  private async pinnedWorkflow(run: Record<string, unknown>, revision: string): Promise<{ dependencies: GitHubWorkflowDependencies; blobSha: string }> {
     ciId(run.workflow_id);
     const path = string(run.path);
     if (!/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(path))
@@ -431,7 +446,7 @@ export class GitHubCiDiagnostics {
     const sha = ciSha(file.sha);
     const identity = createHash(sha.length === 40 ? "sha1" : "sha256").update(`blob ${content.length}\0`).update(content).digest("hex");
     if (content.length !== file.size || identity !== sha) throw new ForgeProviderError("The pinned workflow content does not match its Git blob identity.");
-    return new GitHubWorkflowDependencies(content.toString("utf8"));
+    return { dependencies: new GitHubWorkflowDependencies(content.toString("utf8")), blobSha: sha };
   }
 
   private async testedCurrentCommit(testedSha: string, change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<boolean> {

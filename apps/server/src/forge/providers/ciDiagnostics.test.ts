@@ -30,6 +30,7 @@ const check = {
 };
 const run = {
   id: 100, run_attempt: 2, head_sha: source, status: "completed", conclusion: "failure", repository: { full_name: "owner/repo" },
+  event: "pull_request", path: ".github/workflows/ci.yml", workflow_id: 88,
   pull_requests: [{ number: 7, head: { sha: source }, base: { sha: target } }],
 };
 const hubJob = {
@@ -92,8 +93,8 @@ function githubFixture(options: {
     const stepLog = /\/actions\/jobs\/(\d+)\/steps\/(\d+)\/logs$/.exec(url.pathname);
     if (stepLog && options.stepLogs) return new Response(options.stepLogs[`${stepLog[1]}/${stepLog[2]}`] ?? "");
     if (url.pathname === "/repos/owner/repo/contents/.github/workflows/ci.yml") {
-      expect(url.searchParams.get("ref")).toBe(tested);
-      const content = Buffer.from(options.workflow ?? "");
+      expect([source, tested]).toContain(url.searchParams.get("ref"));
+      const content = Buffer.from(options.workflow ?? "jobs: {test: {}}");
       return Response.json({ type: "file", path: ".github/workflows/ci.yml", encoding: "base64", size: content.length,
         content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
     }
@@ -364,8 +365,30 @@ describe("GitHub required CI diagnostics", () => {
     expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "actionable", targetHeadSha: target, testedSha: tested });
   });
 
-  it("proves a direct source checkout includes the current target", async () => {
-    expect(await githubFixture({ checkout: checkout.replace(tested, source) }).provider.getCiFailure(change)).toMatchObject({ state: "actionable", testedSha: source });
+  it("proves target ancestry and equal event/source workflows for a direct PR source checkout", async () => {
+    const fixture = githubFixture({ checkout: checkout.replace(tested, source) });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "actionable", testedSha: source });
+    const refs = fixture.fetcher.mock.calls.map(([input]) => new URL(String(input)))
+      .filter(url => url.pathname.includes("/contents/"))
+      .map(url => url.searchParams.get("ref"));
+    expect(refs).toEqual([tested, source]);
+  });
+
+  it.each(["workflow", "event base"])("rejects a source checkout with a different %s", async mismatch => {
+    const original = githubFixture({ checkout: checkout.replace(tested, source) });
+    const fixture = githubFixture({ intercept: (url, init) => {
+      if (mismatch === "event base" && url.pathname.endsWith("/actions/runs/100"))
+        return Response.json({ ...run, pull_requests: [{ number: 7, head: { sha: source }, base: { sha: stale } }] });
+      if (mismatch === "workflow" && url.pathname.includes("/contents/") && url.searchParams.get("ref") === source) {
+        const content = Buffer.from("jobs: {test: {needs: another}, another: {}}");
+        return Response.json({ type: "file", path: ".github/workflows/ci.yml", encoding: "base64", size: content.length,
+          content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
+      }
+      return original.fetcher(url, init);
+    } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.stringContaining(mismatch === "workflow" ? "workflow differs" : "current target") });
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
   });
 
   it("does not camouflage a direct source checkout behind the current target", async () => {
@@ -849,6 +872,119 @@ function skippedCoverageFixture(options: Parameters<typeof githubFixture>[0] = {
       ? `${checkout}AssertionError: SshKeyRegistrationPhases.test.ts:90 expected 'inspecting key', received ''\n`
       : "Process completed with exit code 1.\n"])), ...options });
 }
+
+const heapFailure = "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\nError: [vitest-pool]: Worker forks emitted error.\n";
+const coverageStep = { number: 4, name: "Run with no network and read-only source", status: "completed", conclusion: "failure" };
+function unknownCoverageFixture(options: Parameters<typeof githubFixture>[0] = {}) {
+  const jobs = skippedCoverageJobs.map(job => ({ ...job,
+    conclusion: job.name === "Isolated verifier (coverage-3)" ? "success" :
+      job.name === "Isolated verifier (coverage-4)" ? "failure" : job.conclusion,
+    ...(job.name === "Isolated verifier (coverage-4)" ? { steps: [coverageStep] } : {}),
+  }));
+  return productionAggregateFixture({ jobs,
+    logs: Object.fromEntries(jobs.map(job => [job.id, job.name === "Isolated verifier (coverage-4)"
+      ? checkout + heapFailure : "Process completed with exit code 1.\n"])), ...options });
+}
+
+describe("GitHub pinned unknown leaf failures", () => {
+  it.each(["CI aggregate", "Isolated full verifier", "Isolated verifier (coverage-4)"])
+    ("retains the V8 heap failure through the required %s without offering automatic repair", async name => {
+      const gate = productionJobs.find(job => job.name === name)!;
+      const fixture = unknownCoverageFixture({ checks: [{ ...check, databaseId: Number(gate.check_run_url.split("/").at(-1)), name }] });
+      const diagnostic = await fixture.provider.getCiFailure(change);
+      expect(diagnostic).toMatchObject({ state: "blocked", testedSha: tested, sourceHeadSha: source, targetHeadSha: target,
+        manualRepairEligible: true, reason: expect.stringContaining("unknown failure evidence"),
+        jobs: [{ jobId: "517", name: "Isolated verifier (coverage-4)", runId: "100", runAttempt: 2,
+          classification: "unknown", testedSha: tested, failedStep: { number: 4, name: coverageStep.name },
+          log: expect.stringContaining(heapFailure.trim()) }] });
+      expect(diagnostic.jobs).toHaveLength(1);
+      expect(diagnostic.jobs[0].requiredGate?.name).toBe(name === "Isolated verifier (coverage-4)" ? undefined : name);
+      expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+      expect(diagnostic.reason).not.toContain("unambiguous");
+      expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/jobs/517/logs"))).toHaveLength(1);
+      expect(fixture.fetcher.mock.calls.every(([url, init]) => String(url).endsWith("/graphql") || !init?.method || init.method === "GET")).toBe(true);
+    });
+
+  it("uses the graph even when the checked-out gate prints recognizable code failure prose", async () => {
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => url.pathname.endsWith("/jobs/501/logs") || url.pathname.endsWith("/jobs/512/logs")
+      ? new Response(checkout + codeFailure) : original.fetcher(url, init) });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "blocked", manualRepairEligible: true,
+      jobs: [{ jobId: "517", classification: "unknown", log: expect.stringContaining(heapFailure.trim()) }] });
+  });
+
+  it.each(["Unrecognized command failure", "OOMKilled: container exceeded its memory limit", heapFailure])
+    ("preserves the distinct unknown cause without claiming an OS OOM or code defect: %s", async cause => {
+      const fixture = unknownCoverageFixture({ logs: { "501": "gate failed\n", "510": "gate failed\n", "511": "gate failed\n", "512": "gate failed\n", "517": checkout + cause } });
+      const diagnostic = await fixture.provider.getCiFailure(change);
+      expect(diagnostic).toMatchObject({ state: "blocked", manualRepairEligible: true,
+        jobs: [{ classification: "unknown", log: expect.stringContaining(cause) }] });
+      expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+    });
+
+  it("retains resource output from the omitted middle without reclassifying it", async () => {
+    const noise = "successful build output\n".repeat(5_000);
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => url.pathname.endsWith("/jobs/517/logs")
+      ? new Response(checkout + noise + heapFailure + noise) : original.fetcher(url, init) });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", manualRepairEligible: true,
+      jobs: [{ classification: "unknown", testedSha: tested, log: expect.stringContaining(heapFailure) }] });
+    expect(diagnostic.jobs[0].log).toContain("[Resource-related output]");
+    expect(diagnostic.jobs[0].log!.length).toBeLessThanOrEqual(32_000);
+  });
+
+  it.each(["stdout", "stderr"])("does not turn resource text printed by a passing fixture on %s into an automatic repair", async stream => {
+    const log = checkout + `RUN v4.1.11 /work\n${stream} | resource.test.ts > prints an expected heap error\n${heapFailure}\nTests 1 passed\nProcess completed with exit code 1.\n`;
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => url.pathname.endsWith("/jobs/517/logs")
+      ? new Response(log) : original.fetcher(url, init) });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", jobs: [{ classification: "unknown", log: expect.stringContaining(heapFailure) }] });
+    expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+  });
+
+  it("does not infer a leaf checkout from the pinned workflow alone", async () => {
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => url.pathname.endsWith("/jobs/517/logs")
+      ? new Response(heapFailure) : original.fetcher(url, init) });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.stringContaining("checkout revision") });
+    expect(diagnostic.testedSha).toBeUndefined();
+    expect(diagnostic.jobs[0].testedSha).toBeUndefined();
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
+  it("does not grant manual admission to an unknown gate without checkout proof after its dependencies passed", async () => {
+    const gate = productionJobs.find(job => job.name === "Isolated full verifier")!;
+    const fixture = productionAggregateFixture({
+      checks: [{ ...check, databaseId: Number(gate.check_run_url.split("/").at(-1)), name: gate.name }],
+      jobs: productionJobs.map(job => ({ ...job, conclusion: job.name === gate.name ? "failure" : "success",
+        ...(job.name === gate.name ? { steps: [coverageStep] } : {}) })),
+      logs: { [gate.id]: "Process completed with exit code 1.\n" },
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", jobs: [{ jobId: String(gate.id), classification: "unknown" }] });
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
+  it.each(["attempt", "identity", "unavailable"])("keeps late %s failures ineligible for manual repair even after checkout proof", async movement => {
+    let reads = 0;
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => {
+      if (url.pathname.endsWith("/attempts/2/jobs") && ++reads === 2) {
+        if (movement === "unavailable") return new Response(null, { status: 503 });
+        if (movement === "identity") return Response.json({ jobs: skippedCoverageJobs });
+      }
+      if (movement === "attempt" && reads === 1 && url.pathname.endsWith("/actions/runs/100"))
+        return Response.json({ ...run, event: "pull_request", path: ".github/workflows/ci.yml", workflow_id: 88, run_attempt: 3 });
+      return original.fetcher(url, init);
+    } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic.state).toBe(movement === "unavailable" ? "blocked" : "obsolete");
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+});
 
 describe("GitHub failed coverage producers behind default skipped jobs", () => {
   it.each(["CI aggregate", "Isolated full verifier"])("resolves coverage-3 once through the required %s", async requiredName => {
