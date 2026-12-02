@@ -47,7 +47,7 @@ export function classifyCiLog(log: string): CiJob["classification"] {
 }
 
 function classifyCiLine(log: string): CiJob["classification"] {
-  const assertion = renderedCiAssertion.test(log) || /^→ expected\b.*\bto be\b/i.test(log) || /^(?:##\[(?:error|warning)\]\s*)?Assertion failed\b|"type"\s*:\s*"AssertionError"|\bexpected\b.*\b(?:received|actual|equal)\b|^FAIL\s+.+\.(?:test|spec)\./i.test(log);
+  const assertion = renderedCiAssertion.test(log) || /^→ expected\b.*\bto\b/i.test(log) || /^(?:##\[(?:error|warning)\]\s*)?Assertion failed\b|"type"\s*:\s*"AssertionError"|\bexpected\b.*\b(?:received|actual|equal)\b|^FAIL\s+.+\.(?:test|spec)\./i.test(log);
   if (!assertion)
     for (const classification of ["credentials", "policy", "infrastructure"] as const)
       if (operationalCiBlockers[classification].test(log)) return classification;
@@ -294,15 +294,20 @@ class CiLogClassifier {
 class CiAssertionComparison {
   private assertion = false;
   private comparing = false;
+  private unifiedDiff = false;
   private valueKind?: "scalar" | "serialized";
   private quote = "";
   private depth = 0;
   private rootClosed = false;
+  private awaitingValue = false;
   private readonly incomplete: BlockerEvidence = new Map();
 
   constructor(private readonly record: (classification: OperationalClassification, evidence: string) => void) {}
 
   add(line: string, raw: string, clean: string): boolean {
+    const content = ciLogContent(raw).trimEnd();
+    const scalarRow = /^ {2}(?!\s*[{\[])\s*\S/.test(content);
+    if (this.unifiedDiff && this.valueKind === "scalar" && scalarRow) return true;
     if (!this.quote && renderedCiAssertion.test(line)) {
       this.finish();
       this.assertion = true;
@@ -314,19 +319,29 @@ class CiAssertionComparison {
       this.finish();
       return false;
     }
-    const content = ciLogContent(raw).trimEnd();
     const value = content.replace(/^\s*[-+]\s?/, "").trim();
     const heading = !this.quote && /^(?:Expected|Received)(?: (?:string|pattern|substring))?(?::|$)/.test(value);
-    if (heading) { this.comparing = true; this.rootClosed = false; }
+    if (heading) {
+      this.comparing = true;
+      this.unifiedDiff = !value.includes(":");
+      this.rootClosed = false;
+    }
     if (!this.comparing || !line) return false;
     const data = heading ? value.includes(":") ? value.slice(value.indexOf(":") + 1).trimStart() : "" : value;
+    if (heading) this.awaitingValue = !data && value.endsWith(":");
+    else if (this.awaitingValue) {
+      this.awaitingValue = false;
+      if (/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/.*\/[a-z]*)$/.test(content)) {
+        this.rootClosed = true;
+        return true;
+      }
+    }
     const root = /^(?:(?:Map|Set|Error)\s+)?[{\[]$/.test(data);
     const changedRow = /^\s*[-+](?:\s|$)/.test(content);
     if (this.rootClosed && !heading && !changedRow) {
       this.finish();
       return false;
     }
-    const scalarRow = /^ {2}(?!\s*[{\[])\s*\S/.test(content);
     if (!heading && !this.valueKind && (root || changedRow || scalarRow)) this.valueKind = root ? "serialized" : "scalar";
     const diffRow = changedRow || root && /^\s/.test(content) || /^\s+(?:["']|[{\[\]}]\s*,?$)/.test(content) ||
       this.valueKind === "scalar" && scalarRow;
@@ -364,10 +379,12 @@ class CiAssertionComparison {
     this.incomplete.clear();
     this.assertion = false;
     this.comparing = false;
+    this.unifiedDiff = false;
     this.valueKind = undefined;
     this.quote = "";
     this.depth = 0;
     this.rootClosed = false;
+    this.awaitingValue = false;
   }
 }
 

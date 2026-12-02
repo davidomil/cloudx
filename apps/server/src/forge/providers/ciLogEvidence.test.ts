@@ -415,6 +415,19 @@ describe("multiline assertion comparison provenance", () => {
   });
 
   it.each([
+    ["credentials", "fatal: authentication failed"],
+    ["policy", "approval required"],
+    ["infrastructure", "runner offline"],
+  ])("keeps independent %s evidence after interrupted comparison labels", async (classification, blocker) => {
+    for (const value of [blocker, `"${blocker}`, `  {\n    "status": "ready"\n  }\n"${blocker}"`]) {
+      const log = `AssertionError: expected fixture value\n- Expected:\n${value}\n`;
+      const { evidence, diagnostic } = await diagnoseStream(checkout() + timestampCiLog(log), 7);
+      expect(evidence.classification).toBe(classification);
+      expect(diagnostic.state).toBe("blocked");
+    }
+  });
+
+  it.each([
     ["credentials", "##[error]fatal: Authentication failed for 'https://github.com/owner/repo/'"],
     ["infrastructure", '  {"level":50,"msg":"no space left on device"}'],
   ])("ends object comparison context before an independent %s control", async (classification, blocker) => {

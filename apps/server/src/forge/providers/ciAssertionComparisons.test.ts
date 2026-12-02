@@ -16,7 +16,7 @@ const controls = [
 ] as const;
 let reports: Record<VitestComparisonKind, string>;
 
-beforeAll(async () => { reports = await vitestComparisonReports(); }, 80_000);
+beforeAll(async () => { reports = await vitestComparisonReports(); }, (vitestComparisonKinds.length * 8 + 5) * 1_000);
 
 async function diagnose(log: string, chunkSize: number) {
   const bytes = new TextEncoder().encode(log);
@@ -57,6 +57,12 @@ describe("real Vitest comparison reports", () => {
     expect(withoutAnsi(reports.scalar)).toContain("can't connect");
     for (const kind of ["Map", "Set", "Error"] as const)
       expect(reports[kind]).toContain(fixtureSetupTimeout);
+    expect(withoutAnsi(reports.scalarRUN)).toContain("  RUN v4.1.11 /fixture");
+    expect(withoutAnsi(reports.scalarLeadingRUN)).toContain("    RUN v4.1.11 /fixture");
+    expect(withoutAnsi(reports.scalarTests)).toContain("  Tests 1 failed");
+    expect(withoutAnsi(reports.toMatchSlashClass)).toContain("/[/]/");
+    for (const kind of ["toContain", "notToContain", "toMatch", "toMatchSlashClass", "toHaveLength", "toHaveProperty"] as const)
+      expect(withoutAnsi(reports[kind])).toMatch(/→ expected .*runner offline/);
   });
 
   it.each(vitestComparisonKinds)("keeps a complete %s comparison actionable through the streaming diagnostic path", async kind => {
