@@ -139,7 +139,7 @@ export class ForgeDisposableResources {
       if (!resource || resource.owner.workerId !== worker.id || !worker.attemptId || !["running", "starting"].includes(worker.status))
         throw new Error("Only the current active owner attempt can correct its evidence selection.");
       if (resource.state === "deleted" || resource.evidence?.manifestSha256) throw new Error("Removed environments and archived evidence cannot be changed.");
-      if (!await this.currentIdentity(resource)) throw new Error("The owned evidence environment is unavailable.");
+      if (!await this.reconcileIdentity(resource, state)) throw new Error("The owned evidence environment is unavailable.");
       resource.evidence = { ...resource.evidence, state: "pending", paths: selection.evidencePaths, missingPaths: undefined,
         ...(selection.commitSha ? { commitSha: selection.commitSha, commitSource: "declared" as const } : {}) };
       resource.state = "owned";
@@ -151,7 +151,7 @@ export class ForgeDisposableResources {
     });
   }
 
-  /** Read-only validation before the workflow accepts a report or closes the native tab. */
+  /** Reconcile creation and validate evidence before accepting a report or closing the native tab. */
   validateEvidenceHandoff(worker: ForgeWorker): Promise<void> {
     return this.serial(async () => {
       const state = await this.read();
@@ -159,7 +159,7 @@ export class ForgeDisposableResources {
         consumer.workerId === worker.id && consumer.attemptId === worker.attemptId)))) {
         if (!resource.evidence || ["verified", "discarded", "kept"].includes(resource.evidence.state)) continue;
         if (!validEvidencePaths(resource.evidence.paths)) throw new Error("Select specific required evidence before completing this worker.");
-        const identity = await this.currentIdentity(resource);
+        const identity = await this.reconcileIdentity(resource, state);
         if (!identity) throw new Error("The required evidence environment is unavailable; inspect its recorded ownership before completing.");
         if (!this.host.readEvidence) throw new Error("The container host does not support evidence validation.");
         const missing: string[] = [];
@@ -442,6 +442,14 @@ export class ForgeDisposableResources {
     }
     return undefined;
   }
+  private async reconcileIdentity(resource: DisposableResource, state: ResourceJournal): Promise<ContainerIdentity | undefined> {
+    if (!resource.containerId || !resource.created) {
+      const recovered = await this.recoverCreation(resource);
+      await this.write(state);
+      if (recovered === "deleted") return undefined;
+    }
+    return this.currentIdentity(resource);
+  }
   private async currentIdentity(resource: DisposableResource): Promise<ContainerIdentity | undefined> {
     if (await this.host.engineId() !== resource.engineId) throw new Error("Docker engine identity changed. An explicit ownership review is required.");
     if (!resource.containerId) throw new Error("Container creation identity is unresolved. An explicit ownership review is required.");
@@ -465,6 +473,7 @@ export class ForgeDisposableResources {
     if (ids.length !== 1) throw new Error(`Recorded creation has ${ids.length} matching resources; explicit ownership review is required.`);
     const identity = await this.host.inspect(ids[0]!);
     if (!identity) throw new Error("Recorded creation container is unavailable; explicit ownership review is required.");
+    if (await this.host.engineId() !== resource.engineId) throw new Error("Docker engine identity changed during creation reconciliation. The resource was preserved.");
     assertIdentity(resource, identity);
     resource.containerId = identity.id;
     resource.created = identity.created;
