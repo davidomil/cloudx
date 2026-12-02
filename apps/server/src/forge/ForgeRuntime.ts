@@ -2143,6 +2143,36 @@ export class ForgeRuntime {
     });
   }
 
+  withCiAdmissionLease<T>(
+    workspace: ForgeWorkspace,
+    expectedHeadSha: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return this.serialize(workspace.id, "withCiAdmissionLease", undefined, async () => {
+      await this.verifyCiAdmissionSource(workspace, expectedHeadSha);
+      try {
+        return await operation();
+      } finally {
+        await this.verifyCiAdmissionSource(workspace, expectedHeadSha);
+      }
+    });
+  }
+
+  private async verifyCiAdmissionSource(workspace: ForgeWorkspace, expectedHeadSha: string): Promise<void> {
+    const owned = await this.matchOwned(workspace);
+    if (!owned.prepared || !owned.branchOwned || !owned.branch || owned.cleaned || owned.role !== "worker")
+      throw new Error("CI admission recovery requires an owned issue checkout.");
+    await this.assertQuiescent(owned);
+    await this.verifyHead(owned, expectedHeadSha);
+    await this.requireNoGitOperation(owned);
+    const access = await this.workerAccess(owned);
+    if (await this.publishedBranchHead(owned, access) !== expectedHeadSha)
+      throw new Error("The published branch changed during CI admission recovery. Local work was preserved.");
+    await this.assertQuiescent(owned);
+    await this.verifyHead(owned, expectedHeadSha);
+    await this.requireNoGitOperation(owned);
+  }
+
   private async verifyHead(
     owned: OwnedWorkspace,
     expectedHeadSha: string,

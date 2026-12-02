@@ -8,7 +8,7 @@ import Fastify from "fastify";
 import { Readable } from "node:stream";
 import { text as streamText } from "node:stream/consumers";
 import { forgeWorkerContinuationCancellationBlocker, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY } from "@cloudx/shared";
-import type { ForgeCiDiagnostic, ForgeIssueCompletionReport, ForgeIssueDetail, ForgeChangeRequest, ForgeReviewPublication, ForgeReviewRevision, ForgeReviewScope, ForgeReviewSubmission, ForgeTurnCompletion, ForgeWorker, ForgeWorkerHistory } from "@cloudx/shared";
+import type { ForgeCiDiagnostic, ForgeIssueCompletionReport, ForgeIssueDetail, ForgeChangeRequest, ForgeReviewPublication, ForgeReviewRevision, ForgeReviewScope, ForgeReviewSubmission, ForgeTurnCompletion, ForgeWorker, ForgeWorkerHistory, HumanRequest } from "@cloudx/shared";
 import {
   ForgeWorkflowService,
   type ForgeWorkflowDependencies,
@@ -5765,6 +5765,20 @@ describe("Forge issue auto review", () => {
     await f.poll();
     expect(f.provider.merge).toHaveBeenCalledOnce();
     expect(f.stored()).toEqual([]);
+  });
+
+  it.each(["missing", "validation_only", "unknown"] as const)("names the concrete %s CI admission gate after approval", async state => {
+    const f = await approvedIssue();
+    const admission = { state, sourceHeadSha: f.change.headSha, targetHeadSha: f.change.targetHeadSha,
+      reason: "Required PR-eligible CI is missing for CI aggregate (app 15368).", action: "Pause and recover PR CI admission.",
+      gates: [{ context: "CI aggregate", appId: 15368, state: "missing" as const }], runs: [] };
+    f.change.checks = { state: "unknown", url: `${f.change.url}/checks`, admission };
+    await f.poll();
+    expect(f.currentIssue()).toMatchObject({ status: "awaiting_merge", ciAdmission: admission,
+      error: `${admission.reason} ${admission.action}` });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.provider.merge).not.toHaveBeenCalled();
   });
 
   function failedCi(f: Pick<ReturnType<typeof fixture>, "change" | "deps" | "provider" | "reports">, extra: Partial<ForgeCiDiagnostic> = {}) {
@@ -11644,4 +11658,565 @@ describe("Forge scoped human waits", () => {
     expect(f.requests.list()[0]!.delivery).toMatchObject({ state: "delivered", continuationId: next });
     expect(f.runtime.launch).toHaveBeenCalledTimes(2);
   });
+});
+
+describe("Owned PR CI admission recovery", () => {
+  async function recoveryFixture(patch: Partial<ForgeWorker> = {}, withReviewer = false, reviewPatch: Partial<ForgeWorker> = {}) {
+    const f = fixture();
+    f.runtime.isActive.mockReturnValue(false);
+    const lease = vi.fn(async <T>(_workspace: unknown, _headSha: string, operation: () => Promise<T>) => operation());
+    Object.assign(f.runtime, { withCiAdmissionLease: lease });
+    const now = new Date().toISOString();
+    const worker: ForgeWorker = { id: randomUUID(), kind: "issue", number: f.issue.number, title: "Recover missing PR CI",
+      repository: f.deps.settings().repository, repositoryPath: "/repo/work", worktreePath: "/repo/work", branch: f.change.headBranch,
+      baseBranch: "main", headSha: f.change.headSha, changeNumber: f.change.number, changeUrl: f.change.url,
+      status: "paused", templateId: "worker", autoPost: false, startedAt: now, updatedAt: now,
+      pendingContinuation: { id: randomUUID(), message: "Keep the saved continuation undelivered." },
+      ciRepair: { phase: "blocked", attempts: 1, attemptedHeads: [f.change.headSha], reason: "Keep the failure history.", diagnosticStatus: "unavailable" },
+      autoReview: { enabled: true, phase: "merging", placement },
+      mergeQueue: { sequence: 9, enteredAt: now, phase: "blocked", active: false, position: 0 },
+    };
+    Object.assign(worker, patch);
+    const reviewer: ForgeWorker = { id: randomUUID(), kind: "review", number: f.change.number, title: "Existing review",
+      repository: worker.repository, baseBranch: worker.baseBranch, templateId: "review", status: "paused", autoPost: false,
+      startedAt: now, updatedAt: now, pendingContinuation: { id: randomUUID(), message: "Preserve the reviewer continuation." }, ...reviewPatch };
+    const manual = { runId: "100", runAttempt: 1, event: "workflow_dispatch", headSha: f.change.headSha,
+      status: "completed", conclusion: "success", url: `${f.change.url}/checks`, checkSuiteId: "101", createdAt: "2026-11-01T00:00:00Z", eligible: false };
+    f.change.checks = { state: "unknown", url: `${f.change.url}/checks`, admission: { state: "validation_only",
+      reason: "Required check CI aggregate has no PR-eligible run. A manual run passed.", action: "Pause the loop and recover PR CI admission.",
+      sourceHeadSha: f.change.headSha, targetHeadSha: f.change.targetHeadSha, gates: [{ context: "CI aggregate", appId: 1, state: "missing" }], runs: [manual] } };
+    let remoteState: "open" | "closed" = "open";
+    const snapshot = () => ({ repository: worker.repository, changeNumber: f.change.number, headSha: f.change.headSha,
+      targetHeadSha: f.change.targetHeadSha, headBranch: f.change.headBranch, baseBranch: f.change.baseBranch,
+      state: remoteState, merged: false, reviewsDigest: "d".repeat(64) });
+    const inspect = vi.fn(async () => snapshot());
+    const setState = vi.fn(async (_lease: unknown, state: "open" | "closed", _digest: string) => {
+      remoteState = state;
+      return snapshot();
+    });
+    Object.assign(f.provider, { inspectCiAdmissionRequest: inspect, setCiAdmissionRequestState: setState });
+    f.provider.getChangeRequest.mockImplementation(async () => ({ ...f.change, state: remoteState }));
+    f.deps.store.read = async () => structuredClone(withReviewer ? [worker, reviewer] : [worker]);
+    const write = f.deps.store.write;
+    f.deps.store.write = async values => { await write(parseWorkers(structuredClone(values))); };
+    await f.service.dashboard();
+    const input = { action: "recover" as const, headSha: worker.headSha!, targetHeadSha: f.change.targetHeadSha };
+    const addRun = () => {
+      f.change.checks!.state = "pending";
+      f.change.checks!.admission!.state = "eligible";
+      f.change.checks!.admission!.runs.push({ ...manual, runId: "200", checkSuiteId: "201", event: "pull_request", eligible: true,
+        status: "queued", conclusion: undefined, pullRequestNumber: f.change.number, targetHeadSha: f.change.targetHeadSha, createdAt: new Date().toISOString() });
+    };
+    onTestFinished(() => f.service.dispose());
+    return { ...f, worker, reviewer, input, lease, inspect, setState, snapshot, addRun,
+      setRemoteState: (state: "open" | "closed") => { remoteState = state; } };
+  }
+
+  it("records one controlled close and reopen and a new PR-associated run without delivering saved work", async () => {
+    const f = await recoveryFixture();
+    f.setState.mockImplementation(async (_lease, state) => { f.setRemoteState(state); if (state === "open") f.addRun(); return f.snapshot(); });
+    const recovered = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    expect(recovered.ciAdmissionRecovery).toMatchObject({ phase: "observed", close: { outcome: "confirmed" }, reopen: { outcome: "confirmed" },
+      lease: { headSha: f.worker.headSha, targetHeadSha: f.input.targetHeadSha }, runs: [{ runId: "200", event: "pull_request", pullRequestNumber: 7 }] });
+    expect(f.setState.mock.calls.map(call => call[1])).toEqual(["closed", "open"]);
+    expect(recovered).toMatchObject({ status: "paused", pendingContinuation: f.worker.pendingContinuation, ciRepair: f.worker.ciRepair,
+      autoReview: f.worker.autoReview, headSha: f.worker.headSha, mergeQueue: { sequence: 9 } });
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    expect(f.provider.postReview).not.toHaveBeenCalled();
+    await expect(f.service.recoverCiAdmission(f.worker.id, f.input)).rejects.toThrow("already recorded");
+    expect(f.setState).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["pending", "failed", "unknown"] as const)("rejects %s evidence before attempting to close", async state => {
+    const f = await recoveryFixture();
+    f.change.checks!.state = state;
+    f.change.checks!.admission!.state = state === "unknown" ? "unknown" : "eligible";
+    await expect(f.service.recoverCiAdmission(f.worker.id, f.input)).rejects.toThrow("confirmed missing");
+    expect(f.setState).not.toHaveBeenCalled();
+  });
+
+  it.each(["head", "target", "branch", "identity"])("rejects moved %s evidence without closing", async move => {
+    const f = await recoveryFixture();
+    if (move === "head") f.change.headSha = "c".repeat(40);
+    if (move === "target") f.change.targetHeadSha = "c".repeat(40);
+    if (move === "branch") f.change.headBranch = "other";
+    if (move === "identity") f.change.checks!.reason = "superseded_merge_identity";
+    await expect(f.service.recoverCiAdmission(f.worker.id, f.input)).rejects.toThrow(/changed|merge identity/);
+    expect(f.setState).not.toHaveBeenCalled();
+  });
+
+  it("rejects active native work and active Git work before any provider mutation", async () => {
+    const f = await recoveryFixture();
+    f.lease.mockRejectedValueOnce(new Error("A Git operation is active."));
+    await expect(f.service.recoverCiAdmission(f.worker.id, f.input)).rejects.toThrow("Git operation");
+    expect(f.inspect).not.toHaveBeenCalled();
+    f.deps.store.read = async () => [{ ...f.worker, tabId: "active-native" }];
+    const restarted = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => restarted.dispose());
+    f.runtime.isActive.mockReturnValue(true);
+    await expect(restarted.recoverCiAdmission(f.worker.id, f.input)).rejects.toThrow("native review");
+    expect(f.setState).not.toHaveBeenCalled();
+  });
+
+  it("rejects concurrent requests while preserving the related worker reservation", async () => {
+    const f = await recoveryFixture();
+    const entered = deferred<void>(); const release = deferred<void>();
+    f.inspect.mockImplementationOnce(async () => { entered.resolve(); await release.promise; return f.snapshot(); });
+    const first = f.service.recoverCiAdmission(f.worker.id, f.input);
+    await entered.promise;
+    await expect(f.service.recoverCiAdmission(f.worker.id, f.input)).rejects.toThrow(/already in progress|already pending/);
+    const dashboard = await f.service.dashboard();
+    expect(dashboard.workers[0].activity?.phase).toContain("CI source lease");
+    release.resolve();
+    await first;
+    expect(f.setState.mock.calls.map(call => call[1])).toEqual(["closed", "open"]);
+  });
+
+  it.each(["closed", "open"] as const)("reconciles an unknown %s outcome without repeating either mutation", async uncertainState => {
+    const f = await recoveryFixture();
+    f.setState.mockImplementation(async (_lease, state) => {
+      f.setRemoteState(state);
+      if (state === uncertainState) throw new Error("Connection lost after dispatch.");
+      return f.snapshot();
+    });
+    const first = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    expect(uncertainState === "closed" ? first.ciAdmissionRecovery!.close.outcome : first.ciAdmissionRecovery!.reopen!.outcome).toBe("unknown");
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("Reconcile");
+    await expect(f.service.continueWorker(f.worker.id, "new instruction", placement)).rejects.toThrow("Reconcile");
+    const mutations = f.setState.mock.calls.length;
+    // Simulate operator reconciliation in GitHub, then observe a real PR-bound run.
+    f.setRemoteState("open"); f.addRun();
+    const saved = f.stored(); f.deps.store.read = async () => structuredClone(saved);
+    const restarted = new ForgeWorkflowService(f.deps); onTestFinished(() => restarted.dispose());
+    const result = await restarted.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(f.setState).toHaveBeenCalledTimes(mutations);
+    expect(result.pendingContinuation).toEqual(f.worker.pendingContinuation);
+    expect(result.ciRepair).toEqual(f.worker.ciRepair);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it("keeps a temporarily closed request and unpublished evidence while an unknown close is reconciled", async () => {
+    const f = await recoveryFixture();
+    f.setState.mockImplementationOnce(async () => { f.setRemoteState("closed"); throw new Error("Unknown close outcome."); });
+    await f.service.recoverCiAdmission(f.worker.id, f.input);
+    f.issue.state = "closed";
+    await f.service.poll();
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.status).toBe("paused");
+    expect(result.ciAdmissionRecovery!.reason).toContain("reopen this exact request");
+    expect(result.worktreePath).toBe(f.worker.worktreePath);
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    expect(f.setState).toHaveBeenCalledTimes(1);
+  });
+
+  it("continues once from a persisted confirmed close without issuing a second close", async () => {
+    const f = await recoveryFixture();
+    await f.service.recoverCiAdmission(f.worker.id, f.input);
+    const saved = f.stored();
+    saved[0].ciAdmissionRecovery!.phase = "closed";
+    saved[0].ciAdmissionRecovery!.reopen = undefined;
+    f.setRemoteState("closed");
+    f.deps.store.read = async () => structuredClone(saved);
+    const restarted = new ForgeWorkflowService(f.deps); onTestFinished(() => restarted.dispose());
+    f.setState.mockClear();
+    f.setState.mockImplementation(async (_lease, state) => { f.setRemoteState(state); f.addRun(); return f.snapshot(); });
+    const result = await restarted.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(f.setState.mock.calls.map(call => call[1])).toEqual(["open"]);
+  });
+
+  it("does not call admission recovered when only an old, manual, wrong-target or unbound run is visible", async () => {
+    const f = await recoveryFixture();
+    await f.service.recoverCiAdmission(f.worker.id, f.input);
+    const baseline = f.change.checks!.admission!.runs[0];
+    f.change.checks!.admission!.runs.push(
+      { ...baseline, runId: "200", event: "pull_request", eligible: true, pullRequestNumber: 7, targetHeadSha: f.input.targetHeadSha },
+      { ...baseline, runId: "201", createdAt: new Date().toISOString() },
+      { ...baseline, runId: "202", event: "pull_request", eligible: true, pullRequestNumber: 7, targetHeadSha: "e".repeat(40), createdAt: new Date().toISOString() },
+      { ...baseline, runId: "203", event: "push", eligible: true, createdAt: new Date().toISOString() },
+    );
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.ciAdmissionRecovery?.phase).toBe("waiting");
+    expect(result.ciAdmissionRecovery?.runs).toEqual([]);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the separate synthetic merge identity guard after a real PR run starts", async () => {
+    const f = await recoveryFixture();
+    f.setState.mockImplementation(async (_lease, state) => {
+      f.setRemoteState(state);
+      if (state === "open") { f.addRun(); f.change.checks!.reason = "superseded_merge_identity"; }
+      return f.snapshot();
+    });
+    const result = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    expect(result.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(result.ciAdmissionRecovery?.reason).toContain("separate test merge identity failure");
+    expect(result.status).toBe("paused");
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+  it("keeps related standalone reviewers paused and blocks cancellation and delivery before touching saved work", async () => {
+    const f = await recoveryFixture({}, true);
+    await f.service.recoverCiAdmission(f.worker.id, f.input);
+    const original = f.stored();
+    await expect(f.service.resume(f.reviewer.id, placement)).rejects.toThrow("Reconcile");
+    await expect(f.service.continueWorker(f.reviewer.id, "Replace review", placement)).rejects.toThrow("Reconcile");
+    await expect(f.service.cancelContinuation(f.reviewer.id, f.reviewer.pendingContinuation!.id!)).rejects.toThrow("Reconcile");
+    expect(f.stored()).toEqual(original);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    expect(f.reports.read).not.toHaveBeenCalled();
+  });
+
+  it("refuses scheduled restarts without resetting their state or the CI repair history", async () => {
+    const f = await recoveryFixture({ providerRetryAt: "2026-01-01T00:00:00.000Z" });
+    await expect(f.service.recoverCiAdmission(f.worker.id, f.input)).rejects.toThrow("scheduled restart");
+    const current = (await f.service.dashboard()).workers[0];
+    expect(current.providerRetryAt).toBe(f.worker.providerRetryAt);
+    expect(current.ciRepair).toEqual(f.worker.ciRepair);
+    expect(f.setState).not.toHaveBeenCalled();
+  });
+
+  it("round-trips the recovery through the real store without losing review and continuation bindings", async () => {
+    const f = await recoveryFixture({}, true);
+    await f.service.dispose();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-ci-admission-store-"));
+    onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
+    let store = new ForgeWorkflowStore(new PluginDataStore(root));
+    await store.write([f.worker, f.reviewer]);
+    f.deps.store = store;
+    let service = new ForgeWorkflowService(f.deps);
+    f.setState.mockImplementation(async (_lease, state) => { f.setRemoteState(state); if (state === "open") throw new Error("Lost reopen response"); return f.snapshot(); });
+    const before = await service.recoverCiAdmission(f.worker.id, f.input);
+    await service.dispose();
+    store = new ForgeWorkflowStore(new PluginDataStore(root)); f.deps.store = store;
+    service = new ForgeWorkflowService(f.deps); onTestFinished(() => service.dispose());
+    f.addRun();
+    const after = await service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(after.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(after.pendingContinuation).toEqual(before.pendingContinuation);
+    expect(after.ciRepair).toEqual(before.ciRepair);
+    expect((await store.read())[1].pendingContinuation).toEqual(f.reviewer.pendingContinuation);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it("retains the actual returned CI identity when metadata lags after observation", async () => {
+    const f = await recoveryFixture();
+    f.setState.mockImplementation(async (_lease, state) => { f.setRemoteState(state); if (state === "open") f.addRun(); return f.snapshot(); });
+    const first = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    f.change.checks!.admission!.runs = [];
+    f.change.checks!.admission!.state = "unknown";
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(result.ciAdmissionRecovery?.runs).toEqual(first.ciAdmissionRecovery?.runs);
+    expect(result.ciAdmissionRecovery).toEqual(first.ciAdmissionRecovery);
+    expect(result.ciAdmission?.state).toBe("unknown");
+    expect(f.setState).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["head", "target"])("supersedes a confirmed reopen when the %s moves without another provider mutation", async moved => {
+    const f = await recoveryFixture();
+    const first = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    if (moved === "head") f.change.headSha = "e".repeat(40);
+    else f.change.targetHeadSha = "e".repeat(40);
+    f.lease.mockClear();
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.ciAdmissionRecovery).toMatchObject({ phase: "superseded", lease: first.ciAdmissionRecovery!.lease,
+      close: first.ciAdmissionRecovery!.close, reopen: first.ciAdmissionRecovery!.reopen,
+      supersededBy: { headSha: f.change.headSha, targetHeadSha: f.change.targetHeadSha } });
+    expect(result.ciRepair).toEqual(first.ciRepair);
+    expect(result.pendingContinuation).toEqual(first.pendingContinuation);
+    expect(f.lease).not.toHaveBeenCalled();
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(parseWorkers(f.stored())[0].ciAdmissionRecovery).toEqual(result.ciAdmissionRecovery);
+    await expect(f.service.recoverCiAdmission(f.worker.id, f.input)).rejects.toThrow("already recorded");
+    await f.service.syncAndReview(f.worker.id, placement);
+    expect(f.runtime.syncPublishedBranch).toHaveBeenCalledOnce();
+    expect(f.setState).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["unknown close", "unknown reopen", "reviews", "branch", "closed"])("keeps %s unresolved when a source moves", async blocker => {
+    const f = await recoveryFixture();
+    if (blocker.startsWith("unknown")) f.setState.mockImplementation(async (_lease, state) => {
+      f.setRemoteState(state);
+      if (state === (blocker === "unknown close" ? "closed" : "open")) throw new Error("Unknown operation result");
+      return f.snapshot();
+    });
+    await f.service.recoverCiAdmission(f.worker.id, f.input);
+    f.change.targetHeadSha = "e".repeat(40);
+    if (blocker === "reviews") f.inspect.mockImplementation(async () => ({ ...f.snapshot(), reviewsDigest: "e".repeat(64) }));
+    if (blocker === "branch") f.change.baseBranch = "release";
+    if (blocker === "closed") f.setRemoteState("closed");
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.ciAdmissionRecovery?.phase).not.toBe("superseded");
+    await expect(f.service.syncAndReview(f.worker.id, placement)).rejects.toThrow("Reconcile");
+    expect(f.runtime.syncPublishedBranch).not.toHaveBeenCalled();
+    expect(f.setState.mock.calls.filter(call => call[1] === "closed")).toHaveLength(1);
+  });
+
+  it("keeps a settled receipt unchanged after cancelling a saved continuation, stale reconciliation and Resume", async () => {
+    const f = await recoveryFixture();
+    f.setState.mockImplementation(async (_lease, state) => { f.setRemoteState(state); if (state === "open") f.addRun(); return f.snapshot(); });
+    const first = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await f.service.cancelContinuation(f.worker.id, f.worker.pendingContinuation!.id!);
+    f.lease.mockClear(); f.inspect.mockClear(); f.provider.getChangeRequest.mockClear();
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.ciAdmissionRecovery).toEqual(first.ciAdmissionRecovery);
+    expect(result.pendingContinuation).toBeUndefined();
+    expect(result.cancelledContinuations).toHaveLength(1);
+    expect(result.ciRepair).toEqual(first.ciRepair);
+    expect(f.lease).not.toHaveBeenCalled();
+    expect(f.inspect).not.toHaveBeenCalled();
+    expect(f.provider.getChangeRequest).not.toHaveBeenCalled();
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+    const resumed = await f.service.resume(f.worker.id, placement);
+    expect(resumed.ciAdmissionRecovery).toEqual(first.ciAdmissionRecovery);
+    expect(resumed.error ?? "").not.toContain("Reconcile");
+    expect(resumed.status).not.toBe("failed");
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    expect(f.runtime.launch.mock.calls[0][0]).toMatchObject({ templateId: "review" });
+    expect(f.runtime.launch.mock.calls[0][0].id).not.toBe(f.worker.id);
+  });
+
+  it("rejects an auto-review change while recovery is unresolved, then observes CI and resumes without resetting counters", async () => {
+    const f = await recoveryFixture();
+    const first = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await expect(f.service.setAutoReview(f.worker.id, false, placement)).rejects.toThrow("Reconcile");
+    const retained = (await f.service.dashboard()).workers[0];
+    expect(retained.autoReview).toEqual(first.autoReview);
+    expect(retained.ciAdmissionRecovery).toEqual(first.ciAdmissionRecovery);
+    f.addRun();
+    const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    const changed = await f.service.setAutoReview(f.worker.id, false, placement);
+    expect(changed.autoReview?.enabled).toBe(false);
+    const repeated = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(repeated.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    const resumed = await f.service.resume(f.worker.id, placement);
+    expect(resumed.status).toBe("running");
+    expect(resumed.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect(resumed.ciRepair).toEqual(first.ciRepair);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+  });
+
+  it("keeps related review drafts unchanged until CI recovery settles", async () => {
+    const draft: ForgeWorker["draft"] = { id: randomUUID(), startedAt: new Date().toISOString(), headSha: "a".repeat(40),
+      body: "Keep the saved review.", comments: [], event: "approve", status: "draft" };
+    const f = await recoveryFixture({}, true, { draft });
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await expect(f.service.saveReview(f.reviewer.id, draft.id, { body: "Changed review", comments: [], event: "request_changes" }))
+      .rejects.toThrow("Reconcile");
+    await expect(f.service.submitReview(f.reviewer.id, draft.id)).rejects.toThrow("Reconcile");
+    expect((await f.service.dashboard()).workers.find(worker => worker.id === f.reviewer.id)!.draft).toEqual(draft);
+    expect(f.provider.postReview).not.toHaveBeenCalled();
+    f.addRun();
+    const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    const edited = await f.service.saveReview(f.reviewer.id, draft.id, { body: "Updated after recovery", comments: [], event: "approve" });
+    expect(edited.draft?.body).toBe("Updated after recovery");
+    expect(f.setState).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["pause", "stop"] as const)("retains bound capacity history when %s interrupts the wait for PR CI", async control => {
+    const modelCapacityRecovery = { retries: 5, failedAttemptId: randomUUID(), threadId: "saved-thread", turnId: "saved-turn" };
+    const f = await recoveryFixture({ modelCapacityRecovery, executionSettings: { model: "test-model", reasoningEffort: "medium" } });
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    const controlled = await f.service[control](f.worker.id);
+    expect(controlled.modelCapacityRecovery).toEqual(modelCapacityRecovery);
+    expect(controlled.ciAdmissionRecovery).toEqual(waiting.ciAdmissionRecovery);
+    f.addRun();
+    const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.status).toBe("paused");
+    expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(observed.modelCapacityRecovery).toEqual(modelCapacityRecovery);
+    expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it.each(["recover", "reconcile"] as const)("does not %s a stopped worker without a saved CI recovery", async action => {
+    const f = await recoveryFixture({ status: "stopped" });
+    await expect(f.service.recoverCiAdmission(f.worker.id, { ...f.input, action })).rejects.toThrow("Pause the published");
+    expect((await f.service.dashboard()).workers[0].status).toBe("stopped");
+    expect(f.lease).not.toHaveBeenCalled();
+    expect(f.setState).not.toHaveBeenCalled();
+  });
+
+  it("reconciles a stopped recovery without eligible CI and leaves its saved work paused", async () => {
+    const f = await recoveryFixture();
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await f.service.stop(f.worker.id);
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result.status).toBe("paused");
+    expect(result.ciAdmissionRecovery?.phase).toBe("waiting");
+    expect(result.pendingContinuation).toEqual(waiting.pendingContinuation);
+    expect(result.ciRepair).toEqual(waiting.ciRepair);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("Reconcile");
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it("retains a stopped recovery when its source lease fails, then reconciles it after the lease is restored", async () => {
+    const f = await recoveryFixture();
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await f.service.stop(f.worker.id);
+    f.lease.mockRejectedValueOnce(new Error("Source lease changed during reconciliation"));
+    const failed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(failed).toMatchObject({ status: "stopped", ciAdmissionRecovery: { phase: "blocked", reason: "Source lease changed during reconciliation" } });
+    expect(failed.pendingContinuation).toEqual(waiting.pendingContinuation);
+    f.addRun();
+    const observed = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed).toMatchObject({ status: "paused", ciAdmissionRecovery: { phase: "observed" } });
+    expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it("supersedes a stopped recovery after target movement and retains its history in the paused loop", async () => {
+    const f = await recoveryFixture();
+    const waiting = await f.service.recoverCiAdmission(f.worker.id, f.input);
+    await f.service.stop(f.worker.id);
+    f.change.targetHeadSha = "e".repeat(40);
+    f.lease.mockClear();
+    const result = await f.service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(result).toMatchObject({ status: "paused", ciAdmissionRecovery: { phase: "superseded", lease: waiting.ciAdmissionRecovery!.lease,
+      supersededBy: { headSha: f.change.headSha, targetHeadSha: f.change.targetHeadSha } } });
+    expect(result.pendingContinuation).toEqual(waiting.pendingContinuation);
+    expect(result.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.lease).not.toHaveBeenCalled();
+    expect(f.setState).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch).not.toHaveBeenCalled();
+  });
+
+  it.each(["pause", "stop"] as const)("preserves a prepared human answer through %s during CI recovery and delivers it once after reconciliation", async control => {
+    const f = await recoveryFixture({ pendingContinuation: undefined, autoReview: { enabled: false, phase: "merging", placement } });
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-ci-prepared-answer-"));
+    let store = new ForgeWorkflowStore(new PluginDataStore(root));
+    await store.write(f.stored());
+    f.deps.store = store;
+    let service = f.service;
+    const requestOptions = { dataDir: root, validateScope: (item: HumanRequest) => service.validateHumanRequest(item),
+      continueRequest: (item: HumanRequest) => service.continueHumanRequest(item) };
+    let requests = new HumanRequestService(requestOptions);
+    await requests.initialize();
+    f.deps.humanRequests = requests;
+    f.deps.runtime.humanRequestHead = vi.fn(async () => f.change.headSha);
+    f.runtime.isActive.mockReturnValue(true);
+    const readTurn = f.runtime.readTurnCompletion.getMockImplementation()!;
+    f.runtime.readTurnCompletion.mockImplementation((id, attempt) => f.runtime.launch.mock.calls.some(([input]) => input.attemptId === attempt)
+      ? readTurn(id, attempt) : Promise.resolve(undefined));
+    onTestFinished(async () => { requests.close(); await service.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+    const restart = async () => {
+      await service.dispose(); requests.close();
+      store = new ForgeWorkflowStore(new PluginDataStore(root));
+      requests = new HumanRequestService(requestOptions);
+      await requests.initialize();
+      f.deps.store = store; f.deps.humanRequests = requests;
+      service = new ForgeWorkflowService(f.deps);
+      await service.dashboard();
+    };
+    const running = await service.continueWorker(f.worker.id, "Inspect the published integration.", placement);
+    await service.poll();
+    const request = await service.requestHumanInput(f.worker.id, running.attemptId!, { id: "integration-decision", kind: "approval",
+      title: "Approve the integration", question: "Proceed with this integration?", reason: "The worker needs the integration decision.",
+      action: "Continue the published integration at this source commit." });
+    f.reports.prepare.mockRejectedValueOnce(new Error("Report directory unavailable"));
+    await requests.answer(request.id, { revision: request.revision, scopeKey: request.scope.key,
+      submissionId: "accepted-integration", answers: {}, decision: "approve" });
+    f.runtime.isActive.mockReturnValue(false);
+    expect(requests.list()[0]).toMatchObject({ status: "answered", delivery: { state: "unavailable" } });
+    expect((await store.read())[0].humanContinuation).toMatchObject({ state: "preparing", originAttemptId: running.attemptId });
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    await restart();
+    expect((await store.read())[0].status).toBe("paused");
+    const waiting = await service.recoverCiAdmission(f.worker.id, f.input);
+    expect(waiting.ciAdmissionRecovery?.phase).toBe("waiting");
+    const savedRequests = requests.list();
+    const controlled = await service[control](f.worker.id);
+    expect(controlled.status).toBe(control === "pause" ? "paused" : "stopped");
+    expect(controlled.pendingContinuation).toEqual(waiting.pendingContinuation);
+    expect(controlled.humanContinuation).toEqual(waiting.humanContinuation);
+    expect(controlled.ciAdmissionRecovery).toEqual(waiting.ciAdmissionRecovery);
+    expect(controlled.ciRepair).toEqual(waiting.ciRepair);
+    expect(requests.list()).toEqual(savedRequests);
+    const prepareCalls = f.reports.prepare.mock.calls.length;
+    f.runtime.readTurnCompletion.mockClear();
+    const held = await requests.retryDelivery(request.id, { revision: savedRequests[0].revision, scopeKey: request.scope.key });
+    expect(held).toMatchObject({ status: "answered", answer: savedRequests[0].answer,
+      delivery: { state: "unavailable", reason: expect.stringContaining("Reconcile") } });
+    expect((await store.read())[0]).toMatchObject({ status: controlled.status, pendingContinuation: waiting.pendingContinuation, humanContinuation: waiting.humanContinuation,
+      ciAdmissionRecovery: waiting.ciAdmissionRecovery, ciRepair: waiting.ciRepair });
+    expect(f.reports.prepare).toHaveBeenCalledTimes(prepareCalls);
+    expect(f.runtime.readTurnCompletion).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    vi.mocked(f.deps.runtime.humanRequestHead!).mockResolvedValueOnce("f".repeat(40));
+    expect(await service.validateHumanRequest(held)).toBe(false);
+    expect(await service.validateHumanRequest({ ...held, scope: { ...held.scope, issueNumbers: [99] } })).toBe(false);
+    f.addRun();
+    const savedReceiptStatuses: ForgeWorker["status"][] = [];
+    const write = store.write.bind(store);
+    vi.spyOn(store, "write").mockImplementation(async workers => {
+      const current = workers.find(worker => worker.id === f.worker.id)!;
+      if (current.ciAdmissionRecovery?.phase === "observed") savedReceiptStatuses.push(current.status);
+      await write(workers);
+    });
+    const observed = await service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(observed.status).toBe("paused");
+    expect(observed.ciAdmissionRecovery?.phase).toBe("observed");
+    expect(savedReceiptStatuses.length).toBeGreaterThan(0);
+    expect(savedReceiptStatuses.every(status => status === "paused")).toBe(true);
+    expect(observed.pendingContinuation).toEqual(waiting.pendingContinuation);
+    expect(observed.humanContinuation).toEqual(waiting.humanContinuation);
+    expect(observed.ciRepair).toEqual(waiting.ciRepair);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    await expect(service.resume(f.worker.id, placement)).rejects.toThrow("Use Retry continuation");
+    const saved = requests.list()[0];
+    const delivered = await requests.retryDelivery(saved.id, { revision: saved.revision, scopeKey: saved.scope.key });
+    expect(delivered).toMatchObject({ status: "answered", answer: savedRequests[0].answer, delivery: { state: "delivered" } });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    const continuation = f.reports.prepare.mock.calls.at(-1)![1] as { manualContinuation: { message: string } };
+    expect(continuation.manualContinuation.message).toContain('"decision":"approve"');
+    expect(continuation.manualContinuation.message).toContain('"submissionId":"accepted-integration"');
+    const final = await service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(final.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect(final.ciRepair).toEqual(waiting.ciRepair);
+    await requests.resumePending();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.setState.mock.calls.map(([, state]) => state)).toEqual(["closed", "open"]);
+  });
+
+  it("retains a settled receipt across cancellation and a real store restart without depending on the original bindings", async () => {
+    const f = await recoveryFixture();
+    await f.service.dispose();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-ci-settled-history-"));
+    let store = new ForgeWorkflowStore(new PluginDataStore(root));
+    await store.write([f.worker]); f.deps.store = store;
+    let service = new ForgeWorkflowService(f.deps);
+    onTestFinished(async () => { await service.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+    f.setState.mockImplementation(async (_lease, state) => { f.setRemoteState(state); if (state === "open") f.addRun(); return f.snapshot(); });
+    const observed = await service.recoverCiAdmission(f.worker.id, f.input);
+    await service.cancelContinuation(f.worker.id, f.worker.pendingContinuation!.id!);
+    await service.setAutoReview(f.worker.id, false, placement);
+    await service.dispose();
+    store = new ForgeWorkflowStore(new PluginDataStore(root)); f.deps.store = store;
+    service = new ForgeWorkflowService(f.deps);
+    const checked = await service.recoverCiAdmission(f.worker.id, { ...f.input, action: "reconcile" });
+    expect(checked.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect(checked.cancelledContinuations).toHaveLength(1);
+    expect(checked.ciRepair).toEqual(observed.ciRepair);
+    const resumed = await service.resume(f.worker.id, placement);
+    expect(resumed.status).toBe("running");
+    expect(resumed.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect((await store.read()).find(worker => worker.id === f.worker.id)!.ciAdmissionRecovery).toEqual(observed.ciAdmissionRecovery);
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    expect(f.setState).toHaveBeenCalledTimes(2);
+  });
+
 });

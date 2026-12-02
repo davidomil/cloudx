@@ -1567,6 +1567,174 @@ describe("ForgeRuntime publication recovery verification", () => {
   });
 });
 
+describe("ForgeRuntime CI admission source lease", () => {
+  async function published() {
+    const workspace = await prepare();
+    await runtime.publishBranch(workspace, undefined, headSha);
+    return workspace;
+  }
+
+  it("holds the verified published source without changing retained working files or checkout ownership", async () => {
+    const workspace = await published();
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Unpublished source\n");
+    await fs.writeFile(path.join(workspace.worktreePath, "notes.txt"), "Retained diagnostics\n");
+    const manifestPath = path.join(root, "data/forge-workers/workspaces", `${workspace.id}.json`);
+    const manifest = await fs.readFile(manifestPath);
+    const index = await fs.readFile(path.join(workspace.worktreePath, ".git/index"));
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const operation = vi.fn(async () => ({ runId: "pr-run-1" }));
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).resolves.toEqual({ runId: "pr-run-1" });
+
+    expect(operation).toHaveBeenCalledOnce();
+    expect(await fs.readFile(manifestPath)).toEqual(manifest);
+    expect(await fs.readFile(path.join(workspace.worktreePath, ".git/index"))).toEqual(index);
+    expect(await fs.readFile(path.join(workspace.worktreePath, "README.md"), "utf8")).toBe("Unpublished source\n");
+    expect(await fs.readFile(path.join(workspace.worktreePath, "notes.txt"), "utf8")).toBe("Retained diagnostics\n");
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "ls-remote")).toHaveLength(2);
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["push", "fetch", "reset", "checkout"].includes(args[0]!))).toBe(false);
+    expect(deps.workspaceCommands.createTab).not.toHaveBeenCalled();
+  });
+
+  it.each(["local head", "remote head", "branch", "origin", "workspace"])("rejects a changed %s before the provider operation", async source => {
+    const workspace = await published();
+    if (source === "local head") await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: concurrent local change");
+    if (source === "remote head") {
+      await git(repositoryPath, "commit", "--allow-empty", "-m", "TEST: concurrent remote change");
+      await git(repositoryPath, "push", "origin", `HEAD:refs/heads/${workspace.branch}`);
+    }
+    if (source === "branch") await git(workspace.worktreePath, "switch", "-c", "other-branch");
+    if (source === "origin") await git(workspace.worktreePath, "remote", "set-url", "origin", "https://github.com/cloudx/other.git");
+    if (source === "workspace") workspace.worktreePath = repositoryPath;
+    const operation = vi.fn();
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow(source === "local head"
+      ? "differs from the published commit" : source === "remote head" ? "published branch changed"
+      : source === "branch" ? "changed branch" : source === "origin" ? "origin changed" : "ownership does not match");
+
+    expect(operation).not.toHaveBeenCalled();
+  });
+
+  it.each(["unprepared", "unowned branch", "cleaned", "review", "pending launch", "pending Git"])("blocks a checkout with %s ownership", async state => {
+    const workspace = state === "review" ? await prepare("review-1", true) : await published();
+    const manifestPath = path.join(root, "data/forge-workers/workspaces", `${workspace.id}.json`);
+    const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+    if (state === "unprepared") manifest.prepared = false;
+    if (state === "unowned branch") manifest.branchOwned = false;
+    if (state === "cleaned") manifest.cleaned = true;
+    if (state === "pending launch") manifest.launchPending = true;
+    if (state === "pending Git") manifest.gitPending = true;
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
+    const operation = vi.fn();
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow(state === "pending launch"
+      ? "worker launch is unresolved" : state === "pending Git" ? "Git operation is unresolved" : "owned issue checkout");
+
+    expect(operation).not.toHaveBeenCalled();
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(headSha);
+  });
+
+  it.each(["MERGE_HEAD", "CHERRY_PICK_HEAD", "index.lock", "rebase-merge"])("preserves an active %s Git operation without calling the provider", async marker => {
+    const workspace = await published();
+    const operationPath = path.join(workspace.worktreePath, ".git", marker);
+    if (marker === "rebase-merge") await fs.mkdir(operationPath);
+    else await fs.writeFile(operationPath, `${headSha}\n`);
+    const operation = vi.fn();
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow("Git operation is already in progress");
+
+    expect(operation).not.toHaveBeenCalled();
+    await fs.access(operationPath);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(headSha);
+  });
+
+  it("preserves a real unresolved merge and its conflicting source", async () => {
+    const workspace = await prepare();
+    await git(workspace.worktreePath, "switch", "-c", "conflicting-work");
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Other branch content\n");
+    await git(workspace.worktreePath, "commit", "-am", "TEST: other branch source");
+    await git(workspace.worktreePath, "switch", workspace.branch);
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Published issue content\n");
+    await git(workspace.worktreePath, "commit", "-am", "TEST: issue source");
+    const publishedHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    await runtime.publishBranch(workspace, undefined, publishedHead);
+    await expect(git(workspace.worktreePath, "merge", "conflicting-work")).rejects.toThrow();
+    const conflict = await fs.readFile(path.join(workspace.worktreePath, "README.md"));
+    const mergeHead = await fs.readFile(path.join(workspace.worktreePath, ".git/MERGE_HEAD"));
+    const operation = vi.fn();
+
+    await expect(runtime.withCiAdmissionLease(workspace, publishedHead, operation)).rejects.toThrow("Git operation is already in progress");
+
+    expect(operation).not.toHaveBeenCalled();
+    expect(await fs.readFile(path.join(workspace.worktreePath, "README.md"))).toEqual(conflict);
+    expect(await fs.readFile(path.join(workspace.worktreePath, ".git/MERGE_HEAD"))).toEqual(mergeHead);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(publishedHead);
+  });
+
+  it.each(["local", "remote"])("detects a %s head change during the provider operation and preserves it", async source => {
+    const workspace = await published();
+    let changedHead!: string;
+    const operation = vi.fn(async () => {
+      const cwd = source === "local" ? workspace.worktreePath : repositoryPath;
+      await git(cwd, "commit", "--allow-empty", "-m", "TEST: changed during provider operation");
+      changedHead = await git(cwd, "rev-parse", "HEAD");
+      if (source === "remote") await git(cwd, "push", "origin", `HEAD:refs/heads/${workspace.branch}`);
+    });
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow(source === "local"
+      ? "differs from the published commit" : "published branch changed");
+
+    expect(operation).toHaveBeenCalledOnce();
+    expect(await git(source === "local" ? workspace.worktreePath : origin, "rev-parse", source === "local" ? "HEAD" : `refs/heads/${workspace.branch}`)).toBe(changedHead);
+  });
+
+  it("rechecks the source after an unknown provider outcome without repeating the operation", async () => {
+    const workspace = await published();
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const unknown = new Error("Provider outcome is unknown");
+    const operation = vi.fn(async () => { throw unknown; });
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toBe(unknown);
+
+    expect(operation).toHaveBeenCalledOnce();
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "ls-remote")).toHaveLength(2);
+  });
+
+  it("serializes cleanup and concurrent admission requests across runtime instances", async () => {
+    const workspace = await published();
+    const { logger, records } = captureRuntimeLogs();
+    const deps = { ...dependencies(), logger };
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const leasing = runtime.withCiAdmissionLease(workspace, headSha, async () => { entered(); await held; return "completed"; });
+    await started;
+    const other = new ForgeRuntime(deps);
+    const concurrentOperation = vi.fn(async () => "next");
+    const concurrent = other.withCiAdmissionLease(workspace, headSha, concurrentOperation);
+    const cleanup = other.cleanup({ ...workspace, expectedHeadSha: headSha });
+    try {
+      expect(records.filter(record => record.event === "runtime.queued")).toHaveLength(2);
+      expect(records.some(record => record.event === "runtime.started")).toBe(false);
+      expect(concurrentOperation).not.toHaveBeenCalled();
+      await fs.access(workspace.worktreePath);
+    } finally {
+      release();
+    }
+
+    await expect(leasing).resolves.toBe("completed");
+    await expect(concurrent).resolves.toBe("next");
+    await cleanup;
+    expect(concurrentOperation).toHaveBeenCalledOnce();
+    await expect(fs.access(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
 describe("ForgeRuntime publication handoff", () => {
   const ready = (headSha: string, retainedPaths: string[]) => ({
     headSha, status: "ready" as const, retainedPaths, details: "These working files are intentionally excluded from publication.",
@@ -4240,6 +4408,21 @@ describe("ForgeRuntime Codex tabs", () => {
     const receipt = (value: unknown) => fs.writeFile(tracking.receiptPath, JSON.stringify(value));
     return { deps, workspace, tab, request, tracking, completion, receipt, execution };
   }
+
+  it("blocks CI admission recovery until the native worker has stopped", async () => {
+    const { deps, workspace, tab } = await nativeWorker();
+    const operation = vi.fn(async () => "PR event requested");
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow("Stop the worker process");
+
+    expect(operation).not.toHaveBeenCalled();
+    expect(deps.sessions.executePluginAction).not.toHaveBeenCalled();
+    await runtime.pause(tab.id);
+    await runtime.publishBranch(workspace, undefined, headSha);
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).resolves.toBe("PR event requested");
+    expect(operation).toHaveBeenCalledOnce();
+    expect(deps.workspaceCommands.createTab).toHaveBeenCalledOnce();
+  });
 
   it("waits for its native turn before successful shutdown and retains the receipt after retirement", async () => {
     const { deps, workspace, tab, request, tracking, completion, receipt } = await nativeWorker();

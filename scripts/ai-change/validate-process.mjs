@@ -2023,7 +2023,7 @@ export function validateCiWorkflow(workflowName, workflow, issues = []) {
     )
   ) {
     issues.push(
-      `Workflow '${workflowName}' must emit one test-merge identity artifact for private-controller revalidation.`,
+      `Workflow '${workflowName}' must emit one test-merge identity artifact for the CI workflow gate and evidence.`,
     );
   }
   const supersededIdentity = jobs["superseded-identity"];
