@@ -2403,13 +2403,12 @@ export class ForgeRuntime {
     await this.assertIdentity(dispatch.execution.receiptDirectory);
     const environment = await executionEnvironment();
     if (dispatch.owner.bootId !== environment.bootId) return;
-    if (dispatch.owner.pidNamespace !== environment.pidNamespace)
-      throw new Error("Completed rewrite dispatch ownership is unresolved in a different PID namespace. Local work was preserved.");
-    const current = await gitOwnerIdentity(dispatch.owner.pid);
-    if (current?.started === dispatch.owner.started && current.state !== "Z")
-      throw new Error("The previous completed rewrite dispatch owner is still alive. Stop that execution before resuming; local work was preserved.");
-    // The durable prepared phase precedes gate release. A dead exact owner cannot
-    // release it, even if its supervisor has not yet observed the owner's exit.
+    if (dispatch.owner.pidNamespace === environment.pidNamespace) {
+      const current = await gitOwnerIdentity(dispatch.owner.pid);
+      // A dead exact owner cannot release a gate still durably marked prepared.
+      if (current?.started !== dispatch.owner.started || current.state === "Z") return;
+    }
+    await this.executions.assertEnded(dispatch.execution);
   }
 
   private async runCompletedRewriteGit(owned: OwnedWorkspace, args: string[], signal: AbortSignal | undefined, authorization: string): Promise<string> {

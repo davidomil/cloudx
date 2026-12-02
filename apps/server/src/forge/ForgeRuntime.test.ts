@@ -20,6 +20,7 @@ import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 import { TerminalSupervisor } from "../terminal/TerminalSupervisor.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
 import { RetainedSnapshotFixture } from "./fixtures/RetainedSnapshotFixture.js";
+import { ForgeExecutionRecovery } from "./ForgeExecution.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { WorkspaceCleanupService } from "../workspace/WorkspaceCleanupService.js";
 import * as filesystemEvidence from "../filesystemIdentity.js";
@@ -2617,8 +2618,9 @@ describe("ForgeRuntime owned branch updates", () => {
       } });
       await expect(runtime.cleanup({ ...workspace, expectedHeadSha: publishedHead, issueClosed: true })).rejects.toThrow(/Git operation/);
       if (checkpoint !== "delivered") {
-        await expect(runtime.recover(workspace.id)).rejects.toThrow(/still alive/);
-        await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow(/still alive/);
+        const unresolved = checkpoint === "prepared" ? /launch receipt is missing or invalid/ : /still alive/;
+        await expect(runtime.recover(workspace.id)).rejects.toThrow(unresolved);
+        await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow(unresolved);
         expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
       }
     } finally { await child.kill(); }
@@ -2699,8 +2701,9 @@ describe("ForgeRuntime owned branch updates", () => {
     } finally { controller.abort(); await pending.catch(() => undefined); }
   }, 30_000);
 
-  it("retains a prepared rewrite when startup fails and the live supervisor cannot prove shutdown", async () => {
+  it.each(["recover", "publishCompletedRewrite"] as const)("retains an uncertain prepared rewrite, then accepts exact supervisor completion through %s in the same server process", async recovery => {
     const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const before = (await ownership(workspace.id)).value;
     const { records } = await installGitFixture();
     const deps = dependencies(); delete deps.git;
     runtime = new ForgeRuntime(deps);
@@ -2716,12 +2719,36 @@ describe("ForgeRuntime owned branch updates", () => {
     try {
       await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow(/still alive/);
       const saved = (await ownership(workspace.id)).value;
-      expect(saved).toMatchObject({ gitPending: true, completedRewrite: { confirmed: false, dispatch: { phase: "prepared" } } });
+      expect(saved).toMatchObject({ gitPending: true, completedRewrite: { confirmed: false, dispatch: { phase: "prepared", owner: { pid: process.pid } } } });
       expect((await fs.stat(saved.completedRewrite.dispatch.execution.directory)).isDirectory()).toBe(true);
       await expect(runtime.recover(workspace.id)).rejects.toThrow(/still alive/);
+      await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow(/still alive/);
       await expect(runtime.cleanup({ ...workspace, expectedHeadSha: publishedHead, issueClosed: true })).rejects.toThrow(/Git operation/);
       expect((await fs.readFile(records, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)).some(entry => entry.args.includes("push"))).toBe(false);
       expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+
+      startup.mockRestore(); shutdown.mockRestore();
+      await terminate.call(supervisor!);
+      await new ForgeExecutionRecovery(deps.dataDir).assertEnded(saved.completedRewrite.dispatch.execution);
+      expect(saved.completedRewrite.dispatch.owner.pid).toBe(process.pid);
+      if (recovery === "recover") {
+        await expect(runtime.recover(workspace.id)).resolves.toMatchObject({ workspace });
+        expect((await ownership(workspace.id)).value).toMatchObject({ gitPending: false, completedRewrite: {
+          attemptId: continuation.attemptId, previousHeadSha: publishedHead, headSha: completedHead, confirmed: false,
+        }, branchPublication: before.branchPublication, publicationHandoffs: before.publicationHandoffs });
+        expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+      }
+      await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).resolves.toBe(completedHead);
+      await expect(runtime.recover(workspace.id)).resolves.toMatchObject({ workspace });
+      await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).resolves.toBe(completedHead);
+      const pushes = (await fs.readFile(records, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(entry => entry.args.includes("push"));
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0].args).toContain(`--force-with-lease=refs/heads/${workspace.branch}:${publishedHead}`);
+      expect(pushes[0].args).toContain(`${completedHead}:refs/heads/${workspace.branch}`);
+      expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
+      expect((await ownership(workspace.id)).value).toMatchObject({ gitPending: false, completedRewrite: {
+        attemptId: continuation.attemptId, previousHeadSha: publishedHead, headSha: completedHead, confirmed: true,
+      }, publicationHandoffs: before.publicationHandoffs });
     } finally {
       startup.mockRestore(); shutdown.mockRestore();
       if (supervisor) await terminate.call(supervisor);

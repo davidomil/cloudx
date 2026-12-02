@@ -1302,6 +1302,104 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     expect(fixture.provider.merges).toEqual([]);
   }, 30_000);
 
+  it("finishes retired cleanup after a terminal checkpoint write fails and the issue reopens", async () => {
+    const fixture = await LifecycleFixture.create();
+    const started = await fixture.workflow.startIssue(repository, 1, fixture.placement);
+    const first = await fixture.completedAssistantTurn(started);
+    await fixture.workflow.poll();
+    const targetHead = await fixture.advanceMain();
+    const checkout = started.worktreePath!;
+    await git(checkout, "fetch", fixture.origin, "main");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_INTEGRATION", "rebase");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_TARGET", targetHead);
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_EVIDENCE", "true");
+    const continued = await fixture.workflow.continueWorker(started.id, "Include the target and retain validation evidence.", fixture.placement);
+    const second = await fixture.completedAssistantTurn(continued);
+    await fixture.workflow.poll();
+    const blocked = await fixture.worker(started.id);
+    expect(blocked).toMatchObject({ status: "failed", completedRewrite: { phase: "blocked" } });
+    const unpublished = Buffer.from([0, 255, 1, 128]);
+    await fs.writeFile(path.join(checkout, "solution.txt"), "Uncommitted investigation before terminal cleanup\n");
+    await fs.writeFile(path.join(checkout, "unpublished-notes.bin"), unpublished);
+    const workingFiles = await git(checkout, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames");
+    const write = fixture.store.write.bind(fixture.store);
+    let rejectedTerminalWrites = 0;
+    const persistence = vi.spyOn(fixture.store, "write").mockImplementation(async workers => {
+      if (!rejectedTerminalWrites && workers.some(worker => worker.id === started.id &&
+          worker.status === "completed" && worker.completedRewrite?.phase === "retired" && worker.retainedWorkspace)) {
+        rejectedTerminalWrites += 1;
+        throw new Error("Fixture terminal checkpoint write failed once.");
+      }
+      await write(workers);
+    });
+    fixture.provider.issue.state = "closed";
+    fixture.advanceCleanupInterval();
+
+    await fixture.workflow.poll();
+
+    persistence.mockRestore();
+    expect(rejectedTerminalWrites).toBe(1);
+    const failed = (await fixture.store.read()).find(worker => worker.id === started.id)!;
+    expect(failed).toMatchObject({
+      status: "cleanup_failed", error: "Fixture terminal checkpoint write failed once.", completion: blocked.completion,
+      completedRewrite: { ...blocked.completedRewrite, phase: "retired" },
+      retainedWorkspace: { worktreePath: checkout, retainedPaths: expect.arrayContaining([".git", "solution.txt", "unpublished-notes.bin"]) },
+    });
+    expect(failed.worktreePath).toBeUndefined();
+    expect(failed.branch).toBeUndefined();
+    expect(failed.pendingPublication).toBeUndefined();
+    await fixture.restartWorkflow();
+    expect(await fixture.worker(started.id)).toMatchObject({ status: "cleanup_failed", completedRewrite: failed.completedRewrite, retainedWorkspace: failed.retainedWorkspace });
+    fixture.provider.issue.state = "open";
+
+    const completed = await fixture.workflow.resume(started.id, fixture.placement);
+
+    expect(fixture.provider.issue.state).toBe("open");
+    expect(completed, completed.error).toMatchObject({
+      status: "completed", completion: blocked.completion,
+      completedRewrite: failed.completedRewrite, retainedWorkspace: failed.retainedWorkspace,
+    });
+    expect(completed.error).toBeUndefined();
+    expect(completed.worktreePath).toBeUndefined();
+    expect(completed.branch).toBeUndefined();
+    expect(completed.pendingPublication).toBeUndefined();
+    expect(await fixture.workflow.inspectWorkspaceCleanup(started.id)).toMatchObject({ path: checkout });
+    expect(await git(checkout, "rev-parse", "HEAD")).toBe(second.headSha);
+    for (const commit of [first.headSha, second.headSha])
+      expect(await git(checkout, "show", `${commit}:solution.txt`)).toBe("Issue resolved");
+    expect(await git(checkout, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")).toBe(workingFiles);
+    expect(await fs.readFile(path.join(checkout, "solution.txt"), "utf8")).toBe("Uncommitted investigation before terminal cleanup\n");
+    expect(await fs.readFile(path.join(checkout, "unpublished-notes.bin"))).toEqual(unpublished);
+    expect(await fs.readFile(path.join(checkout, ".cache/continuation-validation.log"), "utf8")).toBe("Issue fix and target behavior passed.\n");
+    await expect(fixture.workflow.resume(started.id, fixture.placement)).rejects.toThrow(/retired/i);
+    await expect(fixture.workflow.continueWorker(started.id, "Continue reopened work.", fixture.placement)).rejects.toThrow(/retired/i);
+    await expect(fixture.workflow.recoverCompletedRewrite(started.id, {
+      attemptId: continued.attemptId!, previousHeadSha: first.headSha, headSha: second.headSha,
+    }, fixture.placement)).rejects.toThrow("Stop the issue worker before recovering its completed rewrite.");
+    expect(fixture.factory.processes).toHaveLength(2);
+    expect(fixture.gitPushes).toHaveLength(1);
+    expect(await git(fixture.origin, "rev-parse", started.branch!)).toBe(first.headSha);
+    expect(fixture.provider.merges).toEqual([]);
+
+    const replacement = await fixture.workflow.startIssue(repository, 1, fixture.placement);
+
+    expect(replacement).toMatchObject({ status: "running", number: 1 });
+    expect(replacement.id).not.toBe(started.id);
+    expect(replacement.worktreePath).not.toBe(checkout);
+    expect(replacement.branch).not.toBe(started.branch);
+    await fixture.completedAssistantTurn(replacement);
+    await fixture.workflow.pause(replacement.id);
+    const persisted = await fixture.store.read();
+    expect(persisted.find(worker => worker.id === started.id)).toMatchObject({ status: "completed", completedRewrite: failed.completedRewrite, retainedWorkspace: failed.retainedWorkspace });
+    expect(persisted.find(worker => worker.id === replacement.id)).toMatchObject({ status: "paused", number: 1 });
+    expect(await fixture.workflow.inspectWorkspaceCleanup(started.id)).toMatchObject({ path: checkout });
+    expect(await fs.readFile(path.join(checkout, "solution.txt"), "utf8")).toBe("Uncommitted investigation before terminal cleanup\n");
+    expect(await fs.readFile(path.join(checkout, "unpublished-notes.bin"))).toEqual(unpublished);
+    expect(fixture.provider.issue.state).toBe("open");
+    expect(fixture.factory.processes).toHaveLength(3);
+    expect(fixture.gitPushes).toHaveLength(1);
+  }, 30_000);
+
   it.each([false, true])("recovers a completed ordinary-continuation rebase with its exact source lease and fresh review and CI (uncertain delivery: %s)", async uncertainDelivery => {
     const fixture = await LifecycleFixture.create({ autoReview: true, approveFirst: true });
     const started = await fixture.workflow.startIssue(repository, 1, fixture.placement, true);

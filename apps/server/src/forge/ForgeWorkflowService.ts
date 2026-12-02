@@ -1055,7 +1055,10 @@ export class ForgeWorkflowService {
     return this.workerAction(id, "Resuming worker", async () => {
       const worker = this.requireWorker(id);
       if (worker.completedRewrite?.phase === "retired") {
-        if (worker.status === "cleanup_failed" && await this.reconcileClosedIssues(worker)) return structuredClone(worker);
+        if (worker.status === "cleanup_failed") {
+          await this.retireCompletedWorker(worker);
+          return structuredClone(worker);
+        }
         this.requireUnretiredRewrite(worker);
       }
       this.requireSettledCiAdmission(worker);

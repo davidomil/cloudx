@@ -12976,15 +12976,22 @@ describe("Completed continuation rewrite recovery", () => {
     f.issue.state = issueState === "closed" ? "closed" : "open";
     const restarted = new ForgeWorkflowService(f.deps);
     onTestFinished(() => restarted.dispose());
-    if (issueState === "closed") {
-      expect(await restarted.resume(f.worker.id, placement)).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" } });
-      expect(f.runtime.cleanup).toHaveBeenCalledTimes(2);
-    } else {
-      await expect(restarted.resume(f.worker.id, placement)).rejects.toThrow(/retired/);
-      await expect(restarted.continueWorker(f.worker.id, "Continue reopened work", placement)).rejects.toThrow(/retired/);
-      expect(parseWorkers(f.stored())[0]).toMatchObject({ status: "cleanup_failed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
-    }
+    f.provider.getIssue.mockClear();
+    expect(await restarted.resume(f.worker.id, placement)).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    expect(f.provider.getIssue).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).toHaveBeenCalledTimes(2);
+    expect(parseWorkers(f.stored())[0]).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    await expect(restarted.resume(f.worker.id, placement)).rejects.toThrow(/retired/);
+    await expect(restarted.continueWorker(f.worker.id, "Continue reopened work", placement)).rejects.toThrow(/retired/);
+    await expect(restarted.recoverCompletedRewrite(f.worker.id, f.input, placement)).rejects.toThrow();
     expect(f.runtime.launch).toHaveBeenCalledTimes(2);
     expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+    if (issueState === "reopened") {
+      const replacement = await restarted.startIssue(f.worker.repository, f.issue.number, placement);
+      expect(replacement).toMatchObject({ status: "running", number: f.issue.number });
+      expect(replacement.id).not.toBe(f.worker.id);
+      expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+      expect(parseWorkers(f.stored()).find(worker => worker.id === f.worker.id)).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    }
   });
 });

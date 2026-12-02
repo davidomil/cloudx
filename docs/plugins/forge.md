@@ -283,8 +283,10 @@ push. An active or unproven execution remains blocked.
 
 Closing the issue retires the rewrite's publication authority. Forge keeps its
 original and completed commit identities with any retained files and Git
-history. Saved evidence remains available after restart. If the issue reopens,
-recover the retained files and start a new worker.
+history. If terminal cleanup fails, select **Resume** to finish retirement,
+even if the issue has reopened. This does not resume implementation or publish
+the retired rewrite. Saved evidence remains available after restart. Recover
+the retained files and start a new worker for reopened work.
 
 If a completed issue worker has pushed its commit but has no PR/MR,
 select **Check publication**. Forge checks the saved repository, owned
