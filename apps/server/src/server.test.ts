@@ -6268,6 +6268,53 @@ describe("buildServer", () => {
     }
   });
 
+  it("bounds automatic pongs for a stalled terminal peer and keeps the session available on reconnect", async () => {
+    const fixture = await terminalSocketFixture("empty");
+    const { connection } = fixture;
+    const pongs: string[] = [];
+    connection.client.on("pong", (data) => pongs.push(data.toString()));
+    try {
+      fixture.uncork(connection.server);
+      connection.client.ping("healthy");
+      await vi.waitFor(() => expect(pongs).toEqual(["healthy"]));
+
+      fixture.cork(connection.server);
+      const queuedPongBytes: number[] = [];
+      connection.server.on("ping", () => queuedPongBytes.push(connection.server.bufferedAmount));
+      // ws defaults to 60 pending automatic pongs. Each unmasked one-byte pong is three wire bytes.
+      const pendingPongLimit = 60;
+      for (let ping = 0; ping < pendingPongLimit; ping++) connection.client.ping("x");
+      await vi.waitFor(() => expect(queuedPongBytes).toHaveLength(pendingPongLimit));
+      expect(connection.server.readyState).toBe(WebSocket.OPEN);
+      expect(connection.server.bufferedAmount).toBe(pendingPongLimit * 3);
+      expect(pongs).toEqual(["healthy"]);
+
+      connection.client.ping("x");
+      await vi.waitFor(() => expect(connection.client.readyState).toBe(WebSocket.CLOSED));
+      await expect(connection.closed).resolves.toEqual({ code: 1006, reason: "" });
+      expect(Math.max(...queuedPongBytes)).toBe(pendingPongLimit * 3);
+      expect(fixture.disposers[0]).toHaveBeenCalledTimes(1);
+      expect(fixture.stop).not.toHaveBeenCalled();
+      fixture.uncork(connection.server);
+
+      const replacement = await fixture.connect();
+      const replacementPongs: string[] = [];
+      replacement.client.on("pong", (data) => replacementPongs.push(data.toString()));
+      replacement.client.ping("reconnected");
+      await vi.waitFor(() => expect(replacementPongs).toEqual(["reconnected"]));
+      replacement.client.send(JSON.stringify({ type: "input", data: "same-session-input" }));
+      await vi.waitFor(() => expect(replacement.frames.map((frame) => frame.message.data)).toEqual(["echo:same-session-input"]));
+      fixture.emit("live-after-reconnect");
+      await vi.waitFor(() => expect(replacement.frames.at(-1)?.message.data).toBe("live-after-reconnect"));
+      expect(fixture.getSession).toHaveBeenCalledTimes(2);
+      expect(fixture.getSession.mock.results.every((result) => result.value === fixture.session)).toBe(true);
+      expect(fixture.disposers[1]).not.toHaveBeenCalled();
+      expect(fixture.stop).not.toHaveBeenCalled();
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
   describe.each(["pending", "drained", "settled", "empty"] as const)("terminal live reservations with %s replay", (phase) => {
     it.each([
       [125, 2], [126, 4], [65_535, 4], [65_536, 10],

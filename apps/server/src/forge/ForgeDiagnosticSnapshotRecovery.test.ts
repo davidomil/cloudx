@@ -63,7 +63,7 @@ describe("Forge diagnostic snapshot recovery", () => {
     expect(await fs.readlink(path.join(recovered, "external-link"))).toBe(path.join(state.root, "outside-secret.txt"));
     expect(await fs.readFile(path.join(recovered, path.basename(longDirectory), "source.txt"), "utf8")).toBe("Long archive path\n");
     const names: string[] = [];
-    await list({ file: receipt.archivePath, onReadEntry: entry => { names.push(entry.path); } });
+    await list({ file: receipt.archivePath, onEntry: entry => { names.push(entry.path); } });
     expect(names.some(name => name.includes("outside-secret"))).toBe(false);
     // The archive and ownership receipt are independently usable after the disposable checkout disappears.
     await fs.rm(state.checkout, { recursive: true });
@@ -72,6 +72,23 @@ describe("Forge diagnostic snapshot recovery", () => {
     const downloaded: Buffer[] = [];
     for await (const chunk of stream) downloaded.push(Buffer.from(chunk));
     expect(createHash("sha256").update(Buffer.concat(downloaded)).digest("hex")).toBe(receipt.archiveSha256);
+  });
+
+  it("verifies binary files across archive read chunks and empty files before publication", async () => {
+    const state = await fixture();
+    const binary = Buffer.alloc(17 * 1024 ** 2 + 37, 0xa5);
+    binary[binary.length - 1] = 0xff;
+    await fs.writeFile(path.join(state.source, "binary.dat"), binary);
+    await fs.writeFile(path.join(state.source, "empty.dat"), Buffer.alloc(0));
+    state.snapshot.removalContents = await captureForgeRemovalContents(state.snapshot.identity);
+    const receipt = await state.preserve();
+    expect(receipt.state).toBe("verified");
+    await state.recovery.verify(state.snapshot);
+    const recovered = path.join(state.root, "recovered");
+    await fs.mkdir(recovered);
+    await extract({ file: receipt.archivePath, cwd: recovered, strict: true, preserveOwner: false, preservePaths: true });
+    expect((await fs.readFile(path.join(recovered, "binary.dat"))).equals(binary)).toBe(true);
+    expect((await fs.stat(path.join(recovered, "empty.dat"))).size).toBe(0);
   });
 
   it("resumes an interrupted archive write from the original without publishing duplicate archives", async () => {

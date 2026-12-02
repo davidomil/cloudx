@@ -74,6 +74,13 @@ describe("specific bounded Docker evidence archive parsing", () => {
       ["review/repro/result.log", "test passed"],
     ]);
   });
+  it.each(["header", "pax"])("rejects a regular file with %s link metadata", async location => {
+    const archive = evidenceTar([
+      ...(location === "pax" ? [{ path: "pax", type: "ExtendedHeader" as const, data: "20 linkpath=/secret\n" }] : []),
+      { path: "evidence/file", data: "ordinary file", linkpath: location === "header" ? "/secret" : undefined },
+    ]);
+    await expect(readContainerEvidenceTar("/work/evidence", archive)).rejects.toThrow("links, special files");
+  });
   it("streams more than one batch of selected schema files without omitting any", async () => {
     const files = await readContainerEvidenceTar("/review/repro", evidenceTar(Array.from({ length: 600 }, (_, index) =>
       ({ path: `repro/schema/${index}.json`, data: `${index}` }))));
@@ -167,7 +174,7 @@ describe("specific bounded Docker evidence archive parsing", () => {
   });
   it("bounds metadata accumulated before any regular entry", async () => {
     await expect(readContainerEvidenceTar("/work/evidence", evidenceTar([
-      ...Array.from({ length: 9 }, () => ({ path: "pax", type: "GlobalExtendedHeader" as const, data: "x".repeat(1024 * 1024) })),
+      ...Array.from({ length: 9 }, () => ({ path: "pax", type: "GlobalExtendedHeader" as const, data: "1048576 comment=" + "x".repeat(1024 * 1024 - 17) + "\n" })),
       { path: "evidence/log", data: "must stay protected" },
     ]))).rejects.toThrow("metadata traversal limit");
   });
@@ -177,10 +184,10 @@ describe("specific bounded Docker evidence archive parsing", () => {
       await expect(readContainerEvidenceTar("/work/evidence", evidenceTar([{ path: "evidence/log", data: "log" }]))).rejects.toThrow("traversal timed out");
     } finally { clock.mockRestore(); }
   });
-  it("checks the traversal deadline for input chunks that contain no entries", async () => {
+  it("checks the traversal deadline for trailing input chunks", async () => {
     const clock = vi.spyOn(performance, "now").mockReturnValue(0);
     async function* padding() {
-      yield Buffer.alloc(512);
+      yield evidenceTar([{ path: "evidence", type: "Directory" }]);
       clock.mockReturnValue(60_001);
       yield Buffer.alloc(512);
     }
@@ -216,7 +223,7 @@ describe("specific bounded Docker evidence archive parsing", () => {
     await expect(readContainerEvidenceTar("/work/evidence", evidenceTar([
       { path: "pax", type: "ExtendedHeader", data: "x".repeat(1024 * 1024 + 1) },
       { path: "evidence/log", data: "must stay protected" },
-    ]))).rejects.toThrow("oversized metadata");
+    ]))).rejects.toThrow("maxMetaEntrySize");
   });
   it("rejects oversized evidence before buffering its entry body", async () => {
     await expect(readContainerEvidenceTar("/work/evidence", evidenceTar([{ path: "evidence/large", size: 256 * 1024 * 1024 + 1 }]))).rejects.toThrow("bounded storage limit");
@@ -274,6 +281,44 @@ describe("specific bounded Docker evidence archive parsing", () => {
     const hash = createHash("sha256");
     for await (const chunk of await storage.fileStream("forge-evidence", "container-183", "work/evidence/report.json")) hash.update(chunk);
     expect(hash.digest("hex")).toBe(writer.files[0]?.sha256);
+  });
+  it.each([1, 511, 513])("reads headers and bodies split into %i-byte input chunks", async chunkBytes => {
+    const archive = evidenceTar([{ path: "evidence/one", data: "one" }, { path: "evidence/two", data: "two" }]);
+    async function* fragmented() {
+      for (let offset = 0; offset < archive.length; offset += chunkBytes) yield archive.subarray(offset, offset + chunkBytes);
+    }
+    expect((await readContainerEvidenceTar("/work/evidence", fragmented())).map(file => file.data.toString())).toEqual(["one", "two"]);
+  });
+  it("frames entry bodies using the PAX size instead of the ordinary header size", async () => {
+    const header = new Header({ path: "placeholder", type: "File", size: 0, mode: 0o600 }); header.encode();
+    const archive = Buffer.concat([
+      new Pax({ path: "evidence/report", size: 5 }).encode()!, header.block!, Buffer.from("hello"), Buffer.alloc(507),
+      evidenceTar([{ path: "evidence/next", data: "next" }]),
+    ]);
+    expect((await readContainerEvidenceTar("/work/evidence", archive)).map(file => [file.path, file.data.toString()])).toEqual([
+      ["work/evidence/report", "hello"], ["work/evidence/next", "next"],
+    ]);
+  });
+  it("closes the producer and preserves a sink failure during an entry body", async () => {
+    const failure = new Error("Evidence destination is full");
+    let closed = false;
+    async function* source() {
+      try { yield* streamedEvidenceTar([{ path: "evidence/report", data: Buffer.alloc(128 * 1024) }]); }
+      finally { closed = true; }
+    }
+    await expect(streamEvidenceTar("/work/evidence", source(), async (_file, body) => {
+      for await (const _chunk of body) throw failure;
+    })).rejects.toBe(failure);
+    expect(closed).toBe(true);
+  });
+  it("drains an unconsumed body before reading the next selected entry", async () => {
+    const contents: string[] = [];
+    await streamEvidenceTar("/work/evidence", streamedEvidenceTar([
+      { path: "evidence/skipped-by-sink", data: "unconsumed" }, { path: "evidence/next", data: "next" },
+    ]), async (file, body) => {
+      if (file.endsWith("next")) for await (const chunk of body) contents.push(Buffer.from(chunk).toString());
+    });
+    expect(contents).toEqual(["next"]);
   });
   it("accepts concrete absolute paths and rejects overlapping or generated selections", () => {
     expect(validEvidencePaths(["/work/evidence/log", "/work/reproduction.json"])).toBe(true);

@@ -2,9 +2,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { Readable, Writable } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { Parser, type ReadEntry } from "tar";
+import { Readable } from "node:stream";
+import { Header, Parser, type EntryData, type ParseEvent } from "tar";
 import type { DisposableResource, ForgeEvidenceManifest, ForgeResourceEvidence } from "@cloudx/shared";
 import { JsonStateFile, requireSafeDirectory } from "../jsonStateFile.js";
 import { isForgeDependencyOrBuildPath, isGeneratedForgePath } from "./ForgeGeneratedArtifacts.js";
@@ -41,85 +40,125 @@ export async function readContainerEvidenceTar(source: string, tar: AsyncIterabl
   const links = new Set<string>();
   let files = 0;
   let bytes = 0;
-  let archiveBytes = 0;
   const traversal = new ContainerEvidenceTraversal();
   const root = path.posix.basename(source);
-  const parser = new Parser({ strict: true });
-  let archiveComplete = false;
-  const pendingEntries = new Set<ReadEntry>();
-  let tail = Promise.resolve();
-  const destination = new Writable({
-    write(chunk: Buffer, _encoding, callback) {
-      archiveBytes += chunk.length;
-      if (archiveBytes > maxEvidenceCollectionBytes * 2 + 8 * 1024 * 1024) { callback(new Error("Container evidence tar exceeds its bounded input limit; the environment was preserved.")); return; }
-      try { traversal.checkTime(); } catch (error) { callback(error as Error); return; }
-      // tar buffers input after EOF; charge trailing input without accumulating it.
-      if (archiveComplete) { callback(); return; }
-      if (parser.write(chunk)) callback();
-      else parser.once("drain", callback);
-    },
-    final(callback) { parser.end(); completion.then(() => callback(), callback); },
-  });
-  const completion = new Promise<void>((resolve, reject) => {
-    parser.on("error", reject);
-    parser.on("end", () => { tail.then(resolve, reject); });
-  });
-  // Consume rejection immediately even if source input fails before finalization.
-  completion.catch(error => { destination.destroy(error as Error); });
-  parser.on("eof", () => { archiveComplete = true; });
-  parser.on("ignoredEntry", () => parser.abort(new Error("Container evidence archive contains unsupported entries or oversized metadata.")));
-  parser.on("meta", value => {
-    try { traversal.recordMetadata(value); } catch (error) { parser.abort(error as Error); }
-  });
-  parser.on("entry", entry => {
-    const fail = (reason: string) => parser.abort(new Error(reason));
+  const events = containerTarEvents(tar, traversal);
+  for await (const event of events) {
+    if (event.type !== "entry") continue;
+    const entry = event.entry;
+    if (entry.ignore) throw new Error("Container evidence archive contains unsupported entries or oversized metadata.");
     const name = entry.path.replace(/^\.\//u, "").replace(/\/$/u, "");
-    if (!name || name.length > 4096 || name.includes("\\") || /[\u0000-\u001f]/u.test(name) || path.posix.isAbsolute(name) || path.posix.normalize(name) !== name || name.split("/")[0] !== root) {
-      fail("Container evidence archive contains an unsafe or unexpected path."); return;
-    }
+    if (!name || name.length > 4096 || name.includes("\\") || /[\u0000-\u001f]/u.test(name) || path.posix.isAbsolute(name) || path.posix.normalize(name) !== name || name.split("/")[0] !== root)
+      throw new Error("Container evidence archive contains an unsafe or unexpected path.");
     const filePath = source.slice(1) + name.slice(root.length);
     const discarded = generatedEvidencePath(filePath) || filePath.split("/").includes(".git");
-    try { traversal.recordEntry(entry, discarded); } catch (error) { parser.abort(error as Error); return; }
-    if (hasLinkParent(filePath, links)) { fail("Container evidence archive contains a symbolic-link parent."); return; }
-    if (discarded) { entry.resume(); return; }
-    if (keys.has(filePath)) { fail("Container evidence archive contains duplicate paths."); return; }
+    traversal.recordEntry(entry, discarded);
+    if (hasLinkParent(filePath, links)) throw new Error("Container evidence archive contains a symbolic-link parent.");
+    if (discarded) continue;
+    if (keys.has(filePath)) throw new Error("Container evidence archive contains duplicate paths.");
     keys.add(filePath);
-    if (entry.type === "Directory") { entry.resume(); return; }
+    if (entry.type === "Directory") continue;
     let linkData: Buffer | undefined;
     if (entry.type === "SymbolicLink") {
-      if (entry.size !== 0 || [...keys].some(key => key.startsWith(`${filePath}/`))) { fail("Container evidence archive contains an invalid symbolic-link parent or body."); return; }
-      try { linkData = evidenceLinkContents(entry.linkpath); } catch { fail("Evidence symbolic-link metadata is invalid."); return; }
+      if (entry.size !== 0 || [...keys].some(key => key.startsWith(`${filePath}/`))) throw new Error("Container evidence archive contains an invalid symbolic-link parent or body.");
+      try { linkData = evidenceLinkContents(entry.linkpath!); } catch { throw new Error("Evidence symbolic-link metadata is invalid."); }
       links.add(filePath);
-    } else if (!["File", "OldFile"].includes(entry.type) || entry.linkpath) {
-      fail("Container evidence archive contains links, special files or duplicate paths."); return;
+    } else if (!["File", "OldFile"].includes(entry.type) || entry.header.linkpath || entry.extended?.linkpath) {
+      throw new Error("Container evidence archive contains links, special files or duplicate paths.");
     }
     const size = linkData?.length ?? entry.size;
-    if (!Number.isSafeInteger(size) || size < 0 || size > maxEvidenceBytes) {
-      fail("Evidence exceeds the bounded storage limit (256 MiB per file); the environment was preserved."); return;
-    }
-    if (bytes + size > maxEvidenceCollectionBytes || ++files > maxEvidenceCollectionFiles) {
-      fail("Evidence exceeds the bounded collection limit (1 GiB / 4096 files); the environment was preserved."); return;
-    }
+    if (!Number.isSafeInteger(size) || size < 0 || size > maxEvidenceBytes)
+      throw new Error("Evidence exceeds the bounded storage limit (256 MiB per file); the environment was preserved.");
+    if (bytes + size > maxEvidenceCollectionBytes || ++files > maxEvidenceCollectionFiles)
+      throw new Error("Evidence exceeds the bounded collection limit (1 GiB / 4096 files); the environment was preserved.");
     bytes += size;
-    if (linkData) entry.resume();
-    pendingEntries.add(entry);
-    entry.on("error", (error: Error) => parser.abort(error));
-    tail = tail.then(async () => {
-      await write(filePath, linkData ? Readable.from([linkData]) : entry, size, linkData ? entry.linkpath : undefined);
-      pendingEntries.delete(entry);
-    });
-    tail.catch(error => parser.abort(error instanceof Error ? error : new Error(String(error))));
-  });
-  try { await pipeline(Readable.from(tar), destination); await completion; }
-  catch (error) {
-    const failure = error instanceof Error ? error : new Error(String(error));
-    parser.abort(failure);
-    // Parser.abort() leaves entries open; settle their consumers before removing staging.
-    for (const entry of pendingEntries) entry.destroy(failure);
-    await tail.catch(() => undefined);
-    throw error;
+    await write(filePath, linkData ? Readable.from([linkData]) : containerEntryBody(events), size, linkData ? entry.linkpath : undefined);
   }
   if (!files) throw new Error(`Evidence source ${source} has no exportable files or fixture links; select specific valuable data.`);
+}
+
+/** Feed headers separately so metadata keeps its exact count and byte budgets. */
+async function* containerTarEvents(tar: AsyncIterable<Uint8Array>, traversal: ContainerEvidenceTraversal): AsyncGenerator<ParseEvent> {
+  const input = tar[Symbol.asyncIterator]();
+  const parser = new Parser({ strict: true });
+  let chunk: Uint8Array = new Uint8Array();
+  let offset = 0;
+  let archiveBytes = 0;
+  let archiveComplete = false;
+  const read = async (maximum: number): Promise<Uint8Array | undefined> => {
+    while (offset === chunk.length) {
+      const next = await input.next();
+      if (next.done) return undefined;
+      chunk = next.value;
+      offset = 0;
+      archiveBytes += chunk.length;
+      if (archiveBytes > maxEvidenceCollectionBytes * 2 + 8 * 1024 * 1024)
+        throw new Error("Container evidence tar exceeds its bounded input limit; the environment was preserved.");
+      traversal.checkTime();
+    }
+    const part = chunk.subarray(offset, offset + Math.min(maximum, 64 * 1024));
+    offset += part.length;
+    return part;
+  };
+  function* available(): Generator<ParseEvent> {
+    for (let event; (event = parser.next()); ) {
+      traversal.checkTime();
+      if (event.type === "end") archiveComplete = true;
+      yield event;
+    }
+  }
+  try {
+    while (!archiveComplete) {
+      let block = await read(512);
+      if (!block) break;
+      if (block.length < 512) {
+        const joined = new Uint8Array(512);
+        joined.set(block);
+        let length = block.length;
+        while (length < 512) {
+          const part = await read(512 - length);
+          if (!part) break;
+          joined.set(part, length);
+          length += part.length;
+        }
+        block = joined.subarray(0, length);
+      }
+      parser.push(block);
+      let entry: EntryData | undefined;
+      for (const event of available()) {
+        if (event.type === "entry") entry = event.entry;
+        yield event;
+      }
+      if (archiveComplete || block.length < 512) break;
+      // Only metadata framing uses the raw header. Ordinary body sizes come
+      // from the parser's effective entry, including its PAX size override.
+      const metadata = entry ? undefined : new Header(block);
+      if (metadata) traversal.recordMetadata(metadata.size ?? 0);
+      let remaining = Math.ceil((entry?.size ?? metadata?.size ?? 0) / 512) * 512;
+      while (remaining > 0) {
+        const part = await read(remaining);
+        if (!part) break;
+        parser.push(part);
+        remaining -= part.length;
+        yield* available();
+      }
+    }
+    parser.end();
+    yield* available();
+    // Keep charging trailing producer data, without feeding or retaining it.
+    while (await read(64 * 1024)) { /* Drain the bounded source. */ }
+  } finally {
+    await input.return?.();
+  }
+}
+
+async function* containerEntryBody(events: AsyncIterator<ParseEvent>): AsyncGenerator<Uint8Array> {
+  for (;;) {
+    const next = await events.next();
+    if (next.done || next.value.type === "entryEnd") return;
+    if (next.value.type !== "body") throw new Error("Container evidence archive has an incomplete entry body.");
+    yield next.value.data;
+  }
 }
 
 /** Docker's stopped-container archive API cannot exclude paths at the producer. */
@@ -131,20 +170,20 @@ class ContainerEvidenceTraversal {
   private metadataBytes = 0;
   private metadataEntries = 0;
 
-  recordMetadata(value: string): void {
+  recordMetadata(size: number): void {
     this.checkTime();
-    this.metadataBytes += 512 + Math.ceil(Buffer.byteLength(value) / 512) * 512;
+    this.metadataBytes += 512 + Math.ceil(size / 512) * 512;
     this.metadataEntries++;
     if (this.metadataBytes > 8 * 1024 * 1024) throw new Error("Container evidence tar exceeds its metadata traversal limit; select narrower paths.");
   }
 
-  recordEntry(entry: ReadEntry, discarded: boolean): void {
+  recordEntry(entry: EntryData, discarded: boolean): void {
     this.checkTime();
     if (discarded) {
-      if (!Number.isSafeInteger(entry.startBlockSize) || entry.startBlockSize < 0) throw new Error("Container evidence tar contains an invalid generated entry size.");
+      if (!Number.isSafeInteger(entry.size) || entry.size < 0) throw new Error("Container evidence tar contains an invalid generated entry size.");
       this.generatedEntries += 1 + this.metadataEntries;
       if (this.generatedEntries > maxGeneratedArchiveEntries) throw new Error("Container evidence tar exceeds its generated archive entry limit (65536 headers); select narrower evidence paths. The environment was preserved.");
-      this.generatedBytes += 512 + entry.startBlockSize + this.metadataBytes;
+      this.generatedBytes += 512 + Math.ceil(entry.size / 512) * 512 + this.metadataBytes;
       if (this.generatedBytes > maxGeneratedArchiveBytes) throw new Error("Container evidence tar exceeds its generated archive traversal limit (512 MiB including headers); select narrower evidence paths. The environment was preserved.");
     } else {
       this.entries += 1 + this.metadataEntries;

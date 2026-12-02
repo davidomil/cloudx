@@ -286,7 +286,7 @@ async function writeSourceArchive(identity: DirectoryIdentity, archive: FileHand
   const root = await openOwnedDirectoryNoFollow(path.dirname(identity.path), identity.path, label, identity);
   const buffer = Buffer.alloc(64 * 1024);
   let entries = 0, bytes = 0;
-  const write = async (data: Buffer) => {
+  const write = async (data: Uint8Array) => {
     for (let offset = 0; offset < data.length;) {
       signal?.throwIfAborted();
       const written = await archive.write(data, offset, data.length - offset, null);
@@ -353,7 +353,7 @@ async function archiveContents(archive: FileHandle, signal?: AbortSignal) {
   const contents: Content[] = [];
   const paths = new Set<string>();
   let bytes = 0, policyError: Error | undefined;
-  await list({ file: `/proc/self/fd/${archive.fd}`, strict: true, onReadEntry: entry => {
+  await list({ file: `/proc/self/fd/${archive.fd}`, strict: true, onEntry: async entry => {
     const relative = entry.path.replace(/\/$/u, "");
     if (signal?.aborted || !relative || relative !== "." && (path.posix.normalize(relative) !== relative || path.posix.isAbsolute(relative) ||
       relative.includes("\\") || relative.split("/").some(part => !part || part === ".." || part === ".")) ||
@@ -372,8 +372,16 @@ async function archiveContents(archive: FileHandle, signal?: AbortSignal) {
     }
     if (entry.type === "File") {
       const digest = createHash("sha256");
-      entry.on("data", chunk => digest.update(chunk));
-      entry.on("end", () => { recorded.sha256 = digest.digest("hex"); });
+      const reader = entry.body.getReader();
+      try {
+        for (;;) {
+          signal?.throwIfAborted();
+          const { done, value } = await reader.read();
+          if (done) break;
+          digest.update(value);
+        }
+      } finally { reader.releaseLock(); }
+      recorded.sha256 = digest.digest("hex");
     }
   } });
   signal?.throwIfAborted();
