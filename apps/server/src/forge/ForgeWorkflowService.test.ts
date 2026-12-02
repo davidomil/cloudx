@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import Fastify from "fastify";
 import { Readable } from "node:stream";
 import { text as streamText } from "node:stream/consumers";
 import Fastify from "fastify";
@@ -14,7 +15,9 @@ import {
 } from "./ForgeWorkflowService.js";
 import { ForgeHeadChangedError, ForgeMergeNotStartedError, ForgeMergeRejectedError, ForgeProviderError, ForgeProviderUnavailableError, type ForgeProvider } from "./providers/ForgeProvider.js";
 import { HumanRequestService } from "../requests/HumanRequestService.js";
-import { parseWorkers } from "./ForgeWorkflowValidation.js";
+import { parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
+import { validateProducedWorkerReport } from "./ForgeWorkerReportProducer.js";
+import { registerForgeWorkerReportRoutes } from "./ForgeWorkerReportRoutes.js";
 import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 import { ForgeDisposableResources, ForgeEvidenceCompletenessError, type ContainerIdentity, type DisposableContainerHost, type ForgeResourceRetirementAdmission } from "./ForgeDisposableResources.js";
 import { registerForgeDisposableResourceRoutes } from "./ForgeDisposableResourceRoutes.js";
@@ -1221,8 +1224,70 @@ describe("Named issue batches", () => {
     const context = f.reports.prepare.mock.calls.at(-1)?.[1];
     expect(context).toMatchObject({ batch: { name: "Combined CI reliability" }, issues: [f.issues[1], f.issues[2]] });
     expect(f.runtime.launch.mock.calls[0]?.[0].prompt).toContain("issueResults");
+    const prompt = f.runtime.launch.mock.calls[0]![0].prompt;
+    const examples = JSON.parse(prompt.split("Report examples: ")[1]!.split(". Replace example text")[0]!);
+    for (const example of Object.values(examples)) {
+      expect(validateProducedWorkerReport(example, first)).toEqual(parseWorkerReport(example));
+    }
+    expect(examples.blocked.issueResults.at(-1)).toMatchObject({ number: 3, status: "blocked", blocker: expect.any(String) });
+    expect(examples.unfinished.handoff.status).toBe("needs_work");
+    expect(prompt).not.toContain("Full intended commit SHA");
     await expect(restored.saveBatch(repository, "Changed", [1], draft.id)).rejects.toThrow("Only an unstarted batch");
     await expect(restored.deleteBatch(draft.id)).rejects.toThrow("Only an unstarted batch");
+  });
+
+  it("rejects invalid producer submissions without ending the active attempt and accepts a corrected incomplete handoff without publication", async () => {
+    const f = batchFixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-active-report-"));
+    const reports = new ForgeWorkerReports(root);
+    const service = new ForgeWorkflowService({ ...f.deps, reports });
+    const app = Fastify();
+    registerForgeWorkerReportRoutes(app, reports, service, ["http://localhost"]);
+    try {
+      const draft = await service.saveBatch(f.deps.settings().repository, "Batch", [1, 2]);
+      const worker = await service.startBatch(draft.id, placement);
+      const reportPath = path.join(root, "forge-reports", `${worker.attemptId}.json`);
+      const candidatePath = path.join(root, "candidate.json");
+      const invalid = { ...f.report, handoff: { ...f.report.handoff, status: "needs_work" },
+        issueResults: [f.report.issueResults[0], { ...f.report.issueResults[1], status: "blocked" }] };
+      const original = JSON.stringify(invalid);
+      await fs.writeFile(candidatePath, original);
+      const submit = (report: unknown, attemptId = worker.attemptId!, workerId = worker.id) => app.inject({
+        method: "POST", url: `/api/forge/workers/${workerId}/report`, headers: { origin: "http://localhost" }, payload: { attemptId, report },
+      });
+      const rejected = await submit(invalid);
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().error).toContain("issueResults[1].blocker (issue #2)");
+      expect(await fs.readFile(candidatePath, "utf8")).toBe(original);
+      await expect(fs.stat(reportPath)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(f.stored()[0]).toMatchObject({ status: "running", attemptId: worker.attemptId, tabId: worker.tabId });
+      expect(f.stored()[0].completion?.reportError).toBeUndefined();
+      expect(f.runtime.close).not.toHaveBeenCalled();
+      expect(f.runtime.finish).not.toHaveBeenCalled();
+      expect(f.runtime.launch).toHaveBeenCalledOnce();
+
+      const corrected = { ...invalid, issueResults: [invalid.issueResults[0], { ...invalid.issueResults[1], blocker: "Provide the missing validation environment and run the regression." }] };
+      expect((await submit(corrected, randomUUID())).statusCode).toBe(409);
+      expect((await submit(corrected, worker.attemptId, randomUUID())).statusCode).toBe(409);
+      f.runtime.isActive.mockReturnValue(false);
+      expect((await submit(corrected)).statusCode).toBe(409);
+      f.runtime.isActive.mockReturnValue(true);
+      expect(await reports.read(worker.attemptId!)).toBeUndefined();
+      expect((await submit(corrected)).statusCode).toBe(200);
+      expect(await reports.read(worker.attemptId!)).toEqual(corrected);
+      await service.poll();
+      expect(f.stored()[0]).toMatchObject({ status: "running", completion: { report: corrected } });
+      f.runtime.readTurnCompletion.mockResolvedValue({ ...f.stored()[0].completion!.turn!, status: "completed" });
+      await service.poll();
+      expect(f.stored()[0]).toMatchObject({ status: "failed", batch: { results: corrected.issueResults }, completion: { report: corrected, continuationRequired: expect.stringContaining("Batch remains incomplete") } });
+      expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+      expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
+      expect(await reports.read(worker.attemptId!)).toEqual(corrected);
+    } finally {
+      await app.close();
+      await service.dispose();
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it.each([
@@ -3457,7 +3522,7 @@ describe("Forge native turn completion", () => {
 
   const issueReport = { kind: "issue", title: "Fix", body: "The final checks passed.", discussionReplies: [], resolvedDiscussionIds: [] };
   function turn(worker: ForgeWorker, status: "running" | "completed" | "interrupted" | "failed" = "running") {
-    return { workerId: worker.id, attemptId: worker.attemptId!, threadId: `thread-${worker.id}`, turnId: `turn-${worker.attemptId}`, status, error: undefined as string | undefined };
+    return { workerId: worker.id, attemptId: worker.attemptId!, executionId: worker.completion?.turn ? worker.completion.turn.executionId : `execution-${worker.attemptId}`, threadId: `thread-${worker.id}`, turnId: `turn-${worker.attemptId}`, status, error: undefined as string | undefined };
   }
   async function attempt(category: "initial issue" | "feedback fix" | "manual continuation" | "conflict resolution" | "standalone review" | "automatic review" | "resumed review") {
     const f = fixture();
@@ -3547,7 +3612,7 @@ describe("Forge native turn completion", () => {
     expect(f.runtime.launch).toHaveBeenCalledOnce();
   });
 
-  it.each(["workerId", "attemptId", "threadId", "turnId"] as const)("ignores a completed event with a different %s", async field => {
+  it.each(["workerId", "attemptId", "executionId", "threadId", "turnId"] as const)("ignores a completed event with a different %s", async field => {
     const f = await attempt("initial issue");
     await f.service.poll();
     f.reports.read.mockResolvedValue(f.report);
@@ -3606,6 +3671,142 @@ describe("Forge native turn completion", () => {
     expect(f.stored()[0]).toMatchObject({ status: "failed", attemptId: f.worker.attemptId });
     expect(f.runtime.publishBranch).not.toHaveBeenCalled();
     expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["completed", "before"], ["completed", "after"],
+    ["interrupted", "before"], ["interrupted", "after"],
+    ["failed", "before"], ["failed", "after"],
+  ] as const)("keeps the native %s outcome %s report rejection without changing its failure", async (status, ordering) => {
+    const f = await attempt("initial issue");
+    f.reports.read.mockResolvedValue({ ...f.report,
+      issueResults: [{ number: 1, status: "blocked", changes: "Implementation is committed.", validation: "Browser validation requires the maintained container profile." }],
+      handoff: { headSha: f.change.headSha, status: "needs_work", retainedPaths: [], details: "The registered validation profile is missing." },
+    });
+    const terminal = { ...f.completion, status, error: status === "failed" ? "Native backend failed after report submission." : undefined };
+    if (ordering === "before") f.runtime.readTurnCompletion.mockResolvedValue(terminal);
+    await f.service.poll();
+    const rejected = f.stored()[0]!;
+    expect(rejected).toMatchObject({ status: "failed", attemptId: f.worker.attemptId,
+      completion: { reportError: expect.stringContaining("blocker") } });
+    expect(rejected.tabId).toBeUndefined();
+    const reads = f.reports.read.mock.calls.length;
+    f.runtime.readTurnCompletion.mockResolvedValue(terminal);
+    await f.service.poll();
+    await f.service.poll();
+
+    const saved = f.stored()[0]!;
+    expect(saved).toMatchObject({ status: "failed", error: rejected.error, attemptId: f.worker.attemptId,
+      completion: { reportError: rejected.completion!.reportError, turn: terminal } });
+    expect(saved.completion!.report).toBeUndefined();
+    expect(saved.completion!.readyAt).toBeUndefined();
+    expect(parseWorkers(f.stored())[0]!.completion!.turn).toEqual(terminal);
+    expect((await f.service.dashboard()).workers[0]!.completion!.turn).toEqual(terminal);
+    expect(f.reports.read).toHaveBeenCalledTimes(reads);
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    expect(f.runtime.close).toHaveBeenCalledExactlyOnceWith(f.worker.tabId);
+    expect(f.runtime.pause).not.toHaveBeenCalled();
+    expect(f.runtime.finish).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+  });
+
+  it.each(["workerId", "attemptId", "executionId", "threadId", "turnId"] as const)(
+    "preserves a failed attempt when its late terminal receipt has another %s", async field => {
+      const f = await attempt("initial issue");
+      f.reports.read.mockResolvedValue({ kind: "issue", title: 42 });
+      await f.service.poll();
+      const rejected = f.stored()[0]!;
+      f.runtime.readTurnCompletion.mockResolvedValue({ ...f.completion, status: "completed", [field]: "unrelated-identity" });
+      await f.service.poll();
+      expect(f.stored()[0]).toEqual(rejected);
+      f.runtime.readTurnCompletion.mockResolvedValue({ ...f.completion, status: "completed" });
+      await f.service.poll();
+      expect(f.stored()[0]).toMatchObject({ status: "failed", error: rejected.error,
+        completion: { reportError: rejected.completion!.reportError, turn: { ...f.completion, status: "completed" } } });
+      expect(f.runtime.launch).toHaveBeenCalledOnce();
+      expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+      expect(f.reports.remove).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps report rejection evidence when the retained native receipt cannot be read", async () => {
+    const f = await attempt("initial issue");
+    f.reports.read.mockResolvedValue({ kind: "issue", title: 42 });
+    await f.service.poll();
+    const rejected = f.stored()[0]!;
+    f.runtime.readTurnCompletion.mockRejectedValue(new Error("The worker native turn receipt is invalid."));
+    await f.service.poll();
+    expect(f.stored()[0]).toEqual(rejected);
+    expect((await f.service.dashboard()).workers[0]).toMatchObject({ status: "failed", error: rejected.error,
+      completion: { reportError: rejected.completion!.reportError, turn: f.completion } });
+    expect(f.logger.warn).toHaveBeenCalledWith(expect.objectContaining({ event: "native_completion_observation_failed" }), expect.any(String));
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+    expect(f.runtime.close).toHaveBeenCalledExactlyOnceWith(f.worker.tabId);
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("reconciles only the failed attempt and keeps another worker's tab running", async () => {
+    const f = await attempt("initial issue");
+    f.runtime.launch.mockResolvedValueOnce("unrelated-tab");
+    const sibling = await f.service.startIssue(f.deps.settings().repository, 2, placement);
+    f.reports.read.mockImplementation(async attemptId => attemptId === f.worker.attemptId ? { kind: "issue", title: 42 } : undefined);
+    let receipt: ForgeTurnCompletion = f.completion;
+    f.runtime.readTurnCompletion.mockImplementation(async workerId => workerId === f.worker.id ? receipt : turn(sibling));
+    await f.service.poll();
+    const rejected = f.stored().find(worker => worker.id === f.worker.id)!;
+    receipt = { ...f.completion, status: "completed" };
+    await f.service.poll();
+    expect(f.stored().find(worker => worker.id === f.worker.id)).toMatchObject({ status: "failed", error: rejected.error,
+      completion: { reportError: rejected.completion!.reportError, turn: receipt } });
+    expect(f.stored().find(worker => worker.id === sibling.id)).toMatchObject({ status: "running", tabId: "unrelated-tab", attemptId: sibling.attemptId });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.close).toHaveBeenCalledExactlyOnceWith(f.worker.tabId);
+    expect(f.runtime.pause).not.toHaveBeenCalled();
+    expect(f.runtime.finish).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
+
+  it("loads the late terminal outcome for a failed closed tab without rereading its malformed report", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-late-native-outcome-"));
+    const f = fixture();
+    const store = new ForgeWorkflowStore(new PluginDataStore(root));
+    const reports = new ForgeWorkerReports(root);
+    const deps = { ...f.deps, store, reports };
+    let service = new ForgeWorkflowService(deps);
+    try {
+      const worker = await service.startIssue(deps.settings().repository, 1, placement);
+      const reportPath = path.join(root, "forge-reports", `${worker.attemptId}.json`);
+      const malformed = '{"kind":';
+      await fs.writeFile(reportPath, malformed);
+      f.runtime.readTurnCompletion.mockResolvedValue(turn(worker));
+      await service.poll();
+      const rejected = (await store.read())[0]!;
+      expect(rejected).toMatchObject({ status: "failed", completion: { turn: { status: "running" }, reportError: expect.any(String) } });
+      expect(rejected.tabId).toBeUndefined();
+      await service.dispose();
+
+      const terminal = turn(worker, "completed");
+      f.runtime.readTurnCompletion.mockResolvedValue(terminal);
+      f.runtime.close.mockClear();
+      f.runtime.recover.mockClear();
+      const reportRead = vi.spyOn(reports, "read");
+      service = new ForgeWorkflowService(deps);
+      expect((await service.dashboard()).workers[0]).toMatchObject({ status: "failed", error: rejected.error,
+        completion: { reportError: rejected.completion!.reportError, turn: terminal } });
+      expect((await store.read())[0]!.completion!.turn).toEqual(terminal);
+      expect(await fs.readFile(reportPath, "utf8")).toBe(malformed);
+      expect(reportRead).not.toHaveBeenCalled();
+      expect(f.runtime.launch).toHaveBeenCalledOnce();
+      expect(f.runtime.close).not.toHaveBeenCalled();
+      expect(f.runtime.recover).not.toHaveBeenCalled();
+      expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    } finally {
+      await service.dispose();
+      await store.releaseWriter();
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("keeps cancellation responsive while waiting for the final native completion", async () => {
