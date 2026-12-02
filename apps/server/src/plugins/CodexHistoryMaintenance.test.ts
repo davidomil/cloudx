@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readCodexVersion } from "../../../../scripts/codex-updater.mjs";
 import { readDirectoryIdentity } from "../directoryIdentity.js";
 import { JsonStateFile } from "../jsonStateFile.js";
+import * as evidence from "../forge/ForgeEvidenceFiles.js";
 import type { ReviewConversationBinding } from "../forge/ForgeReviewConversation.js";
 import { CodexHistoryMaintenance, type NativeHistoryRetirement } from "./CodexHistoryMaintenance.js";
 import { CodexStateSources } from "./CodexStateSources.js";
@@ -13,7 +14,7 @@ import { CodexStateSources } from "./CodexStateSources.js";
 vi.mock("../../../../scripts/codex-updater.mjs", () => ({ readCodexVersion: vi.fn(async () => "0.166.0") }));
 const cleanup: Array<() => Promise<void>> = [];
 const admit = <T>(task: () => Promise<T>) => task();
-afterEach(async () => { vi.mocked(readCodexVersion).mockResolvedValue("0.166.0"); for (const run of cleanup.splice(0).reverse()) await run(); });
+afterEach(async () => { vi.restoreAllMocks(); vi.clearAllMocks(); vi.mocked(readCodexVersion).mockResolvedValue("0.166.0"); for (const run of cleanup.splice(0).reverse()) await run(); });
 
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-retirement-"));
@@ -30,9 +31,9 @@ async function fixture() {
   await fs.writeFile(rollout, original);
   await fs.writeFile(path.join(home, "auth.json"), "private");
   const receipt = new JsonStateFile(data, `codex-history-retirement/worker-${threadId}.json`, "Native retirement");
-  const service = new CodexHistoryMaintenance(data, { CODEX_HOME: home, HOME: root, CLOUDX_ASSISTANT_BIN: "/native/codex" });
+  const service = new CodexHistoryMaintenance(data);
   const disposable = vi.fn(async () => {});
-  return { home, binding, original, rollout, receipt, service, disposable };
+  return { data, home, binding, original, rollout, receipt, service, disposable };
 }
 
 describe("owned native history maintenance", () => {
@@ -40,11 +41,13 @@ describe("owned native history maintenance", () => {
     const f = await fixture();
     vi.mocked(readCodexVersion).mockResolvedValue(version);
     const result = await f.service.retire("worker", f.binding, f.disposable, admit);
-    expect(result).toMatchObject({ state: "retained", selectedVersion: version, reason: expect.stringMatching(/atomic/) });
+    expect(result).toMatchObject({ state: "retained", selectedVersion: null, reason: expect.stringMatching(/atomic/) });
+    expect(readCodexVersion).not.toHaveBeenCalled();
+    expect(f.disposable).not.toHaveBeenCalled();
     expect(result.reclaimedBytes).toBeUndefined();
     expect(await fs.readFile(f.rollout, "utf8")).toBe(f.original);
     expect(await fs.readFile(path.join(f.home, "auth.json"), "utf8")).toBe("private");
-    expect(await f.receipt.read()).toEqual({ binding: f.binding, result });
+    expect(await f.receipt.read()).toEqual({ binding: f.binding, result, capabilityId: expect.any(String) });
   });
 
   it("preserves history when the native version cannot be established", async () => {
@@ -54,10 +57,11 @@ describe("owned native history maintenance", () => {
     expect(await fs.readFile(f.rollout, "utf8")).toBe(f.original);
   });
 
-  it("preserves active, recovering or held work when the lifecycle authority rejects disposal", async () => {
+  it("retains unsupported history without inspecting active, recovering or held work", async () => {
     const f = await fixture();
     f.disposable.mockRejectedValue(new Error("Active recovery hold"));
-    expect(await f.service.retire("worker", f.binding, f.disposable, admit)).toMatchObject({ state: "retained", reason: expect.stringContaining("Active recovery hold") });
+    expect(await f.service.retire("worker", f.binding, f.disposable, admit)).toMatchObject({ state: "retained", reason: expect.stringContaining("atomic") });
+    expect(f.disposable).not.toHaveBeenCalled();
     expect(await fs.readFile(f.rollout, "utf8")).toBe(f.original);
   });
 
@@ -68,12 +72,61 @@ describe("owned native history maintenance", () => {
     expect(f.disposable).not.toHaveBeenCalled();
   });
 
-  it("keeps history when a concurrent resume admission owns the conversation", async () => {
+  it("needs no retirement admission when native deletion is unsupported", async () => {
     const f = await fixture();
-    const refused = async <T>(_task: () => Promise<T>): Promise<T> => { throw new Error("Pending resume owns this conversation"); };
-    expect(await f.service.retire("worker", f.binding, f.disposable, refused)).toMatchObject({ state: "retained", reason: expect.stringContaining("Pending resume") });
+    const refused = vi.fn(async () => { throw new Error("Pending resume owns this conversation"); });
+    expect(await f.service.retire("worker", f.binding, f.disposable, refused)).toMatchObject({ state: "retained", reason: expect.stringContaining("atomic") });
+    expect(refused).not.toHaveBeenCalled();
     expect(f.disposable).not.toHaveBeenCalled();
     expect(await fs.readFile(f.rollout, "utf8")).toBe(f.original);
+  });
+
+  it("reuses the exact unsupported decision across repeated polls and owner restarts without native work or evidence rewrites", async () => {
+    const f = await fixture();
+    const write = vi.spyOn(evidence, "writeEvidenceReceipt");
+    const admitted = vi.fn();
+    const admission = <T>(task: () => Promise<T>): Promise<T> => { admitted(); return task(); };
+    const first = await f.service.retire("worker", f.binding, f.disposable, admission);
+    const before = await fs.stat(f.receipt.filePath, { bigint: true });
+    for (let poll = 0; poll < 3; poll++) expect(await f.service.retire("worker", f.binding, f.disposable, admission)).toEqual(first);
+    expect(await new CodexHistoryMaintenance(f.data).retire("worker", f.binding, f.disposable, admission)).toEqual(first);
+    const after = await fs.stat(f.receipt.filePath, { bigint: true });
+    expect({ ino: after.ino, mtime: after.mtimeNs, ctime: after.ctimeNs }).toEqual({ ino: before.ino, mtime: before.mtimeNs, ctime: before.ctimeNs });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(readCodexVersion).not.toHaveBeenCalled();
+    expect(f.disposable).not.toHaveBeenCalled();
+    expect(admitted).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, "earlier-capability-policy"])("reconsiders a retained receipt from capability policy %s exactly once", async capabilityId => {
+    const f = await fixture();
+    await f.receipt.write({ binding: f.binding, capabilityId, result: {
+      state: "retained", threadId: f.binding.threadId, selectedVersion: "0.166.0", reason: "Earlier decision.",
+    } });
+    const write = vi.spyOn(evidence, "writeEvidenceReceipt");
+    const result = await f.service.retire("worker", f.binding, f.disposable, admit);
+    expect(result).toMatchObject({ state: "retained", selectedVersion: null, reason: expect.stringMatching(/atomic/) });
+    expect(await f.service.retire("worker", f.binding, f.disposable, admit)).toEqual(result);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(readCodexVersion).not.toHaveBeenCalled();
+  });
+
+  it.each(["source", "sqliteHome", "originView"] as const)("rejects a changed %s identity instead of inheriting a cached decision", async field => {
+    const f = await fixture();
+    await f.service.retire("worker", f.binding, f.disposable, admit);
+    const before = await fs.readFile(f.receipt.filePath, "utf8");
+    const changed = { ...f.binding, [field]: { ...f.binding[field], ino: "999999999" } };
+    await expect(f.service.retire("worker", changed, f.disposable, admit)).rejects.toThrow("ownership changed");
+    expect(await fs.readFile(f.receipt.filePath, "utf8")).toBe(before);
+    expect(await fs.readFile(f.rollout, "utf8")).toBe(f.original);
+  });
+
+  it("records a different conversation as a separate owned decision", async () => {
+    const f = await fixture();
+    const original = await f.service.retire("worker", f.binding, f.disposable, admit);
+    const binding = { ...f.binding, threadId: randomUUID() };
+    expect(await f.service.retire("worker", binding, f.disposable, admit)).toMatchObject({ state: "retained", threadId: binding.threadId });
+    expect(await f.receipt.read()).toMatchObject({ binding: f.binding, result: original });
   });
 
   it.each(["removing", "removed"] as const)("keeps an earlier %s receipt without replaying or relabeling native deletion", async state => {

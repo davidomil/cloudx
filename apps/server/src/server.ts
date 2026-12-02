@@ -1754,17 +1754,17 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
     runtime: forgeRuntime = new ForgeRuntime({ sessions, workspaceCommands, workspace, rulesSkills, pathPolicy, logger, dataDir: config.dataDir, hardware: { owner: tabId => hardwareContexts.owner(tabId), ended: owner => hardwareMonitor!.confirmedEnded(owner) }, cooperation: { begin: tabId => cooperationHost.beginContinuation(tabId), transfer: (oldId, newId) => cooperationHost.transferContinuation(oldId, newId), abort: tabId => cooperationHost.abortContinuation(tabId) }, gitAccess: (repository, role, signal) => settingsForForge.gitAccess(repository, role, signal), isRepositoryTrusted: repository => settingsForForge.isRepositoryTrusted(repository) }),
     store: new ForgeWorkflowStore(pluginData),
     reports: forgeReports,
-    cleanupDisposableResources: worker => forgeResources.retire(worker),
-    retireArchives: async (worker, workers) => {
-      const result = await forgeArchives.retire(worker, workers, await forgeResources.records());
+    cleanupDisposableResources: (worker, admit) => forgeResources.retire(worker, admit),
+    retireArchives: async (worker, lifecycle) => {
+      const result = await forgeArchives.retire(worker, lifecycle, () => forgeResources.records());
       await forgeResources.compactRetiredArchives();
       forgeLog(logger, "info", "archive_retirement", { workerId: worker.id, cumulativeReclaimedBytes: result.reclaimedBytes, heldPaths: result.heldPaths });
-      if (result.eligible) await forgeRuntime!.retireNativeHistory(worker.id);
+      if (result.eligible) await lifecycle.withWorkers([worker.id], () => forgeRuntime!.retireNativeHistory(worker.id));
     },
-    reconcileArchives: async workers => {
-      const result = await forgeArchives.reconcile(workers, await forgeResources.records());
+    reconcileArchives: async lifecycle => {
+      const result = await forgeArchives.reconcile(lifecycle, () => forgeResources.records());
       await forgeResources.compactRetiredArchives();
-      for (const id of result.eligibleWorkerIds) await forgeRuntime!.retireNativeHistory(id);
+      for (const id of result.eligibleWorkerIds) await lifecycle.withWorkers([id], () => forgeRuntime!.retireNativeHistory(id));
     },
     validateEvidenceHandoff: worker => forgeResources.validateEvidenceHandoff(worker),
     notify: (title, body) => { notifications.send({ title, body }); }

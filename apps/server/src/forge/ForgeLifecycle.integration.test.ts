@@ -305,7 +305,8 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     fixture.provider.issues.get(2)!.state = "closed";
     fixture.advanceCleanupInterval();
     await fixture.workflow.poll();
-    expect((await resources.records())[0]).toMatchObject({ state: "deleted", reclaimedBytes: 64 * 1024 });
+    const environment = (await resources.records())[0];
+    expect(environment, environment?.reason).toMatchObject({ state: "deleted", reclaimedBytes: 64 * 1024 });
     expect(await host.allocatedBytes()).toBe(0);
     fixture.advanceCleanupInterval();
     await fixture.workflow.poll();
@@ -2606,10 +2607,10 @@ async function disposableEnvironments(fixture: LifecycleFixture) {
   await fs.mkdir(directory);
   const host = new FixtureContainerHost(directory);
   const resources = new ForgeDisposableResources(fixture.dataDir, async () => (await fixture.workflow.dashboard()).workers, host);
-  fixture.workflowDependencies.cleanupDisposableResources = async worker => {
+  fixture.workflowDependencies.cleanupDisposableResources = async (worker, admit) => {
     expect(worker.tabId).toBeUndefined();
     expect((await fixture.store.read()).find(current => current.id === worker.id)?.status).toBe("completed");
-    await resources.retire(worker);
+    await resources.retire(worker, admit);
   };
   return { resources, host };
 }

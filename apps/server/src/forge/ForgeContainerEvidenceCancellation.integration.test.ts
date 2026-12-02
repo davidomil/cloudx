@@ -86,7 +86,7 @@ describe("container evidence failures release the production resource queue", ()
     const resource = await resources.create(worker, { image: "fixture", name: "report-cancellation", command: ["true"], retentionReason: "Keep the validation report", evidencePaths: ["/work/evidence"] });
     worker.status = "completed";
     host.failure = failure;
-    const retirement = resources.retire(worker);
+    const retirement = resources.retire(worker, admitRetirement);
     const nextPreview = resources.preview();
     const expectedFailure = { interrupted: "Docker stdout interrupted during report copy", "input-limit": "bounded input limit", "generated-limit": "generated archive traversal limit" }[failure];
     await expect(promptly(retirement)).rejects.toThrow(expectedFailure);
@@ -104,3 +104,5 @@ describe("container evidence failures release the production resource queue", ()
     expect((await resources.records())[0]).toMatchObject({ state: "deleted", evidence: { state: "verified", bytes: chunkBytes * 2 } });
   });
 });
+
+const admitRetirement = async (_workerIds: string[], operation: () => Promise<void>) => operation();

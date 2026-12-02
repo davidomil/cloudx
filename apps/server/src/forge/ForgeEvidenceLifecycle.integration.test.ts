@@ -11,7 +11,7 @@ import type { DisposableResource, ForgeWorker } from "@cloudx/shared";
 import { JsonStateFile } from "../jsonStateFile.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { NotificationsPlugin } from "../plugins/NotificationsPlugin.js";
-import { ForgeDisposableResources, ForgeEvidenceExportError, type ContainerIdentity, type DisposableContainerHost } from "./ForgeDisposableResources.js";
+import { ForgeDisposableResources, ForgeEvidenceExportError, type ContainerIdentity, type DisposableContainerHost, type ForgeResourceRetirementAdmission } from "./ForgeDisposableResources.js";
 import { ForgeWorkflowService, type ForgeWorkflowDependencies } from "./ForgeWorkflowService.js";
 import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 
@@ -619,7 +619,7 @@ function reproductionArchives(): Record<string, TarFixtureEntry[]> {
 class EvidenceLifecycleFixture {
   readonly host = new SavedContainerHost();
   readonly notifications = new NotificationsPlugin();
-  readonly cleanupResources = vi.fn((worker: ForgeWorker) => this.resources.retire(worker));
+  readonly cleanupResources = vi.fn((worker: ForgeWorker, admit: ForgeResourceRetirementAdmission) => this.resources.retire(worker, admit));
   readonly reports: ForgeWorkerReports;
   readonly issueStates = new Map<number, "open" | "closed">();
   readonly activeTabs = new Set<string>();

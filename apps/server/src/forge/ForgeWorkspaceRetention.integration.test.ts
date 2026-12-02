@@ -37,8 +37,8 @@ describe("Forge workflow retention after completed workspace discard", () => {
     fixture.worker.status = "paused";
     await fixture.store.write([fixture.worker]);
     const archives = new ForgeArchiveRetirement(fixture.dataDir);
-    fixture.workflowDependencies.retireArchives = async (worker, workers) => { await archives.retire(worker, workers, []); };
-    fixture.workflowDependencies.reconcileArchives = async workers => { await archives.reconcile(workers, []); };
+    fixture.workflowDependencies.retireArchives = async (worker, lifecycle) => { await archives.retire(worker, lifecycle, async () => []); };
+    fixture.workflowDependencies.reconcileArchives = async lifecycle => { await archives.reconcile(lifecycle, async () => []); };
     await fixture.restart();
 
     await fixture.service.poll();
@@ -62,8 +62,8 @@ describe("Forge workflow retention after completed workspace discard", () => {
     fixture.worker.status = "paused";
     await fixture.store.write([fixture.worker]);
     const archives = new ForgeArchiveRetirement(fixture.dataDir);
-    fixture.workflowDependencies.retireArchives = async (worker, workers) => { await archives.retire(worker, workers, []); };
-    fixture.workflowDependencies.reconcileArchives = async workers => { await archives.reconcile(workers, []); };
+    fixture.workflowDependencies.retireArchives = async (worker, lifecycle) => { await archives.retire(worker, lifecycle, async () => []); };
+    fixture.workflowDependencies.reconcileArchives = async lifecycle => { await archives.reconcile(lifecycle, async () => []); };
     await fixture.restart();
     await fixture.service.poll();
     const journal = await archives.audit();

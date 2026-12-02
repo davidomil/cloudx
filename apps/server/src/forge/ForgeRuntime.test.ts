@@ -18,6 +18,7 @@ import { PathPolicy } from "../pathPolicy.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
 import { RetainedSnapshotFixture } from "./fixtures/RetainedSnapshotFixture.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
+import { CodexHistoryMaintenance } from "../plugins/CodexHistoryMaintenance.js";
 import { WorkspaceCleanupService } from "../workspace/WorkspaceCleanupService.js";
 import * as filesystemEvidence from "../filesystemIdentity.js";
 import { readDirectoryIdentity } from "../directoryIdentity.js";
@@ -6268,6 +6269,26 @@ describe("terminal Forge native history eligibility", () => {
     await fs.writeFile(manifest, JSON.stringify(record));
     return { deps, workspace, binding, manifest, record, result, disposable: () => disposable() };
   }
+
+  it("repeatedly polls unsupported history through the production owner without scanning launch profiles or rewriting receipts", async () => {
+    const f = await terminalConversation();
+    f.record.batchConversation.sqliteHomeVerified = true;
+    await fs.writeFile(f.manifest, JSON.stringify(f.record));
+    f.deps.nativeHistory = new CodexHistoryMaintenance(f.deps.dataDir);
+    f.deps.sessions.withCodexConversationRetirement = vi.fn(async () => { throw new Error("Deletion admission must not run"); });
+    runtime = new ForgeRuntime(f.deps);
+    const readdir = vi.spyOn(fs, "readdir");
+    const rename = vi.spyOn(fs, "rename");
+    try {
+      const result = await runtime.retireNativeHistory(f.workspace.id);
+      expect(result).toMatchObject({ state: "retained", selectedVersion: null, reason: expect.stringContaining("atomic") });
+      for (let poll = 0; poll < 3; poll++) expect(await runtime.retireNativeHistory(f.workspace.id)).toEqual(result);
+      expect(readdir.mock.calls.filter(([directory]) => [path.join(f.deps.dataDir, "codex-launches"), path.join(f.deps.dataDir, "forge-workers", "tabs")].includes(String(directory)))).toEqual([]);
+      expect(rename.mock.calls.filter(([, destination]) => String(destination).includes("codex-history-retirement"))).toHaveLength(1);
+      expect(f.deps.sessions.listTabs).not.toHaveBeenCalled();
+      expect(f.deps.sessions.withCodexConversationRetirement).not.toHaveBeenCalled();
+    } finally { readdir.mockRestore(); rename.mockRestore(); }
+  });
 
   it("requires a cleaned owned workspace and retains unbound legacy conversations", async () => {
     const f = await terminalConversation();

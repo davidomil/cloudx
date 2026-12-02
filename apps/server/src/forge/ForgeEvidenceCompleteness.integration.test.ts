@@ -73,7 +73,7 @@ describe("Required container evidence completeness", () => {
       expect(await text(await f.reopen().evidenceFile(f.resource.id, "work/evidence/result.log"))).toBe("validation passed\n");
       f.host.container = undefined;
     });
-    await f.reopen().retire(f.worker);
+    await f.reopen().retire(f.worker, admitRetirement);
     expect((await f.reopen().records())[0]).toMatchObject({ state: "deleted", evidence: { state: "verified" } });
     expect(f.host.remove).toHaveBeenCalledOnce();
   });
@@ -81,13 +81,13 @@ describe("Required container evidence completeness", () => {
   it("keeps an unchanged missing selection durable across retirement and restart without repeating the export, then retires an explicitly corrected selection", async () => {
     const f = await fixture();
     f.worker.status = "completed";
-    const first = await f.resources.retire(f.worker).catch(error => error);
+    const first = await f.resources.retire(f.worker, admitRetirement).catch(error => error);
     const reads = f.host.reads;
     expect(first.message).toContain("/work/evidence/focused-tests.log");
     expect(first.message).not.toContain("TAR_BAD_ARCHIVE");
     expect(f.host.container?.running).toBe(false);
     for (let index = 0; index < 3; index++) {
-      const failure = await f.reopen().retire(f.worker).catch(error => error);
+      const failure = await f.reopen().retire(f.worker, admitRetirement).catch(error => error);
       expect(failure.blockerIdentity).toBe(first.blockerIdentity);
       expect((await f.reopen().preview())[0]).toMatchObject({ eligible: false, reason: expect.stringContaining("explicitly correct") });
     }
@@ -129,3 +129,5 @@ describe("Required container evidence completeness", () => {
     expect(f.host.remove).not.toHaveBeenCalled();
   });
 });
+
+const admitRetirement = async (_workerIds: string[], operation: () => Promise<void>) => operation();

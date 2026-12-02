@@ -31,16 +31,28 @@ make this differ from a filesystem free-space measurement. Incomplete scans
 report warnings.
 
 Only authoritative terminal Forge work can request `CodexHistoryMaintenance`.
-Session admission and the terminal-work owner still check consumers and holds.
-The service records the selected native version and a retention reason.
+The verified atomic retirement operation set is empty for every native binary.
+The service records that unsupported capability before deletion admission,
+native version processes, or launch-profile scans. `selectedVersion` is null
+because retaining unsupported history does not require a native version lookup.
+
+A retained receipt is reused only for the current capability policy revision and
+the exact conversation binding, including source, SQLite home, and origin-view
+identities. A policy revision change reconsiders retention once. For the same
+worker and thread, a binding change rejects the old ownership receipt and
+preserves history. Changing the selected binary cannot add an operation to the
+verified set. Adding a verified operation
+must change the policy identity and run session admission plus the terminal-work
+owner's current quiescence, binding, consumer, recovery, and hold checks before
+any mutation. Earlier removing or removed receipts are never replayed.
 
 Automatic native deletion is unavailable for every current version. Codex
 **0.166.0** has native mutation locks, but its
 [`thread/delete` request](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/app-server-protocol/schema/typescript/v2/ThreadDeleteParams.ts)
 has no condition that protects newly added attachments or descendants. Separate
 preflight requests cannot reserve that eligibility against another native client.
-A real two-client regression confirms the concurrent attachment remains readable
-and its conversation can resume while maintenance retains history.
+A two-client regression checks that an attachment added between unsupported
+retirement polls remains readable and its conversation can resume.
 
 CloudX does not issue native deletion requests, edit native schemas, truncate
 JSONL, or delete database files. Earlier uncertain removal receipts remain held
@@ -60,6 +72,24 @@ retention holds preserve payloads. Removal verifies candidate ownership, archive
 receipts, directory identity and file hashes. Interrupted removal resumes only
 against that inventory. Unknown legacy ownership remains held. Retired payloads
 leave compact audit metadata; download views no longer offer them.
+
+Retirement I/O yields the global workflow queue. The workflow retains its writer
+authority and reserves only affected workers and their related work. The archive
+journal and native runtime retain their own serialization. Archive removal reads
+current workers and resource consumers again at each mutation boundary. A changed
+reference or consumer preserves the remaining payload. Worker activity exposes
+the retirement phase, elapsed time, and queue delay while unrelated actions run.
+Reconciliation also logs bounded start, completion, and failure evidence when
+the retired worker cards no longer exist.
+
+Resource creation, evidence decisions, and completed-worker resource cleanup
+also yield while waiting for the disposable-resource serializer. The workflow
+keeps affected consumers reserved until their operation settles. Automatic
+cleanup collects shared consumers inside that serializer and obtains lifecycle
+admission before recording terminal receipts or disposing of environments.
+Concurrent completed consumers keep their original reservation owners. Resource
+cleanup pins those reservations until removal settles, even if a consumer's own
+cleanup ends first. A new Resume must wait for that resource protection to end.
 
 ## Documentation extraction
 

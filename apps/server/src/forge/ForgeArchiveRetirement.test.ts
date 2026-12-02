@@ -9,7 +9,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { DisposableResource, ForgeCheckoutEvidenceReceipt, ForgeWorker } from "@cloudx/shared";
 import { readDirectoryIdentity } from "../directoryIdentity.js";
 import { JsonStateFile } from "../jsonStateFile.js";
-import { ForgeArchiveRetirement } from "./ForgeArchiveRetirement.js";
+import { ForgeArchiveRetirement, type ForgeArchiveRetirementLifecycle } from "./ForgeArchiveRetirement.js";
 import { retainForgeArchive } from "./ForgeArchiveAccess.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
 import { ForgeContainerEvidence } from "./ForgeContainerEvidence.js";
@@ -39,7 +39,7 @@ describe("Forge archive retirement", () => {
       await fs.writeFile(report.reportPath, JSON.stringify({ title: "Completed", body: "Validated" }));
     }
     const before = await allocated(path.join(fixture.root, "forge-checkout-evidence")) + await allocated(path.join(fixture.root, "forge-reports"));
-    const result = await fixture.retirement.retire(fixture.worker, [fixture.worker], []);
+    const result = await fixture.retirement.retire(fixture.worker, lifecycle([fixture.worker]), async () => []);
     expect(result.eligible).toBe(true);
     expect(result.reclaimedBytes).toBeGreaterThanOrEqual(16_384);
     expect(await allocated(path.join(fixture.root, "forge-checkout-evidence")) + await allocated(path.join(fixture.root, "forge-reports"))).toBeLessThan(before);
@@ -50,21 +50,21 @@ describe("Forge archive retirement", () => {
     expect(audit.payloads).toHaveLength(7);
     expect(audit.payloads.every(payload => payload.workerId === fixture.worker.id && payload.reason)).toBe(true);
     const restart = new ForgeArchiveRetirement(fixture.root);
-    expect(await restart.reconcile([], [])).toEqual(result);
+    expect(await restart.reconcile(lifecycle([]), async () => [])).toEqual(result);
     expect(await new ForgeCheckoutEvidence(fixture.root).list()).toEqual([]);
   });
 
   it("preserves deliberate evidence and published references after work completion", async () => {
     const fixture = await setup();
     const receipt = await fixture.checkoutEvidence(["validation.log"]);
-    const result = await fixture.retirement.retire(fixture.worker, [], []);
+    const result = await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => []);
     expect(result).toMatchObject({ eligible: false, reclaimedBytes: 0, heldPaths: [`forge-checkout-evidence/${receipt.archiveId}`] });
     expect((await new ForgeCheckoutEvidence(fixture.root).read(receipt.archiveId)).files).toHaveLength(1);
     const referenced = await setup();
     const archive = await referenced.checkoutEvidence();
     referenced.worker.completion = { attemptId: referenced.worker.attemptId!, deadlineAt: new Date().toISOString(),
       report: { kind: "issue", title: "Done", body: `/api/forge/checkout-evidence/${archive.archiveId}`, discussionReplies: [], resolvedDiscussionIds: [] } };
-    expect((await referenced.retirement.retire(referenced.worker, [], [])).eligible).toBe(false);
+    expect((await referenced.retirement.retire(referenced.worker, lifecycle([]), async () => [])).eligible).toBe(false);
     expect((await referenced.retirement.audit()).payloads[0]!.hold).toMatch(/published completion/);
   });
 
@@ -74,7 +74,7 @@ describe("Forge archive retirement", () => {
     fixture.worker.completion = { attemptId: fixture.worker.attemptId!, deadlineAt: new Date().toISOString(), report: {
       kind: "issue", title: "Done", body: `See ${reference}.`, discussionReplies: [], resolvedDiscussionIds: [],
     } };
-    expect((await fixture.retirement.retire(fixture.worker, [], [])).eligible).toBe(false);
+    expect((await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => [])).eligible).toBe(false);
     expect((await fixture.retirement.audit()).payloads[0]!.hold).toMatch(/published/);
   });
 
@@ -83,10 +83,10 @@ describe("Forge archive retirement", () => {
     const receipt = await fixture.checkoutEvidence();
     const archive = new ForgeCheckoutEvidence(fixture.root);
     const stream = await archive.fileStream(receipt.archiveId, "validation.log");
-    expect((await fixture.retirement.retire(fixture.worker, [], [])).heldPaths).toEqual([`forge-checkout-evidence/${receipt.archiveId}`]);
+    expect((await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => [])).heldPaths).toEqual([`forge-checkout-evidence/${receipt.archiveId}`]);
     expect((await buffer(stream)).toString()).toBe("passed\n".repeat(2000));
     if (!stream.closed) await once(stream, "close");
-    expect((await fixture.retirement.reconcile([], [])).eligible).toBe(true);
+    expect((await fixture.retirement.reconcile(lifecycle([]), async () => [])).eligible).toBe(true);
   });
 
   it.each(["checkout", "Git history", "container", "legacy container"] as const)("retains a %s download while manifest verification is paused", async kind => {
@@ -110,7 +110,7 @@ describe("Forge archive retirement", () => {
     onTestFinished(async () => { resume(); pause.mockRestore(); await request; stream?.destroy(); });
     await paused;
     let retirement;
-    try { retirement = await fixture.retirement.retire(fixture.worker, [], fixture.resources); }
+    try { retirement = await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => fixture.resources); }
     finally { resume(); pause.mockRestore(); }
     const outcome = await request;
     expect(retirement.eligible).toBe(false);
@@ -118,7 +118,7 @@ describe("Forge archive retirement", () => {
     expect(outcome.error).toBeUndefined();
     expect((await buffer(outcome.stream!)).toString()).toBe(fixture.contents);
     if (!outcome.stream!.closed) await once(outcome.stream!, "close");
-    expect((await fixture.retirement.reconcile([], fixture.resources)).eligible).toBe(true);
+    expect((await fixture.retirement.reconcile(lifecycle([]), async () => fixture.resources)).eligible).toBe(true);
     await expect(fs.lstat(path.join(fixture.root, fixture.archivePath))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -131,20 +131,20 @@ describe("Forge archive retirement", () => {
     });
     try { await expect(fixture.download()).rejects.toThrow("Manifest verification unavailable"); }
     finally { failure.mockRestore(); }
-    expect((await fixture.retirement.retire(fixture.worker, [], fixture.resources)).eligible).toBe(true);
+    expect((await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => fixture.resources)).eligible).toBe(true);
   });
 
   it("holds active reviewers and shared consumers until each has terminal authority", async () => {
     const fixture = await setup();
     const consumer = { ...fixture.worker, id: randomUUID(), attemptId: randomUUID(), status: "running" as const, tabId: randomUUID() };
     const resource = await fixture.containerEvidence(consumer);
-    const result = await fixture.retirement.retire(fixture.worker, [consumer], [resource]);
+    const result = await fixture.retirement.retire(fixture.worker, lifecycle([consumer]), async () => [resource]);
     expect(result.eligible).toBe(false);
     expect((await fixture.retirement.audit()).payloads[0]!.hold).toMatch(/active|recoverable/);
-    expect((await fixture.retirement.reconcile([], [resource])).eligible).toBe(false);
+    expect((await fixture.retirement.reconcile(lifecycle([]), async () => [resource])).eligible).toBe(false);
     const ended = { ...consumer, status: "completed" as const, tabId: undefined };
-    expect((await fixture.retirement.retire(ended, [], [resource])).eligible).toBe(true);
-    expect((await fixture.retirement.reconcile([], [resource])).eligible).toBe(true);
+    expect((await fixture.retirement.retire(ended, lifecycle([]), async () => [resource])).eligible).toBe(true);
+    expect((await fixture.retirement.reconcile(lifecycle([]), async () => [resource])).eligible).toBe(true);
     await expect(fs.stat(path.join(fixture.root, "forge-evidence", resource.id))).rejects.toMatchObject({ code: "ENOENT" });
     const file = new JsonStateFile(fixture.root, "forge-disposable-resources.json", "Fixture resources");
     await file.write({ resources: [resource], terminalWorkers: [resource.owner] });
@@ -162,8 +162,74 @@ describe("Forge archive retirement", () => {
     const receipt = await fixture.checkoutEvidence();
     const reviewer = { ...fixture.worker, id: randomUUID(), status: "running" as const,
       error: `Review forge-checkout-evidence/${receipt.archiveId}` };
-    expect((await fixture.retirement.retire(fixture.worker, [reviewer], [])).eligible).toBe(false);
-    expect((await fixture.retirement.reconcile([], [])).eligible).toBe(true);
+    expect((await fixture.retirement.retire(fixture.worker, lifecycle([reviewer]), async () => [])).eligible).toBe(false);
+    expect((await fixture.retirement.reconcile(lifecycle([]), async () => [])).eligible).toBe(true);
+  });
+
+  it.each(["reference", "consumer", "consumer attempt", "owner binding"] as const)("preserves an archive when its %s changes during removal hashing", async change => {
+    const fixture = await setup();
+    const resources = change === "reference" ? [] : [await fixture.containerEvidence(fixture.worker)];
+    const archivePath = resources[0] ? `forge-evidence/${resources[0].id}`
+      : `forge-checkout-evidence/${(await fixture.checkoutEvidence()).archiveId}`;
+    const target = path.join(fixture.root, archivePath);
+    const release = retainForgeArchive(target);
+    await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => structuredClone(resources));
+    release();
+    const files = (await fs.readdir(target)).sort();
+    const workers: ForgeWorker[] = [];
+    const scope = lifecycle(workers);
+    const reserved = vi.spyOn(scope, "withWorkers");
+    const firstFile = await firstArchiveFile(target);
+    const contents = await fs.readFile(firstFile);
+    const hashing = pauseArchiveHash(path.basename(firstFile));
+    const retirement = fixture.retirement.reconcile(scope, async () => structuredClone(resources));
+    onTestFinished(async () => { hashing.resume(); hashing.restore(); await retirement; });
+    await hashing.started;
+    const consumer = { ...fixture.worker, id: randomUUID(), attemptId: randomUUID(), status: "running" as const, tabId: randomUUID() };
+    if (change === "reference") workers.push({ ...consumer, error: `Review ${archivePath}` });
+    else if (change === "consumer") resources[0]!.consumers.push({ workerId: consumer.id, attemptId: consumer.attemptId });
+    else if (change === "consumer attempt") resources[0]!.consumers[0]!.attemptId = randomUUID();
+    else resources[0]!.owner.attemptId = randomUUID();
+    hashing.resume();
+    const result = await retirement;
+    hashing.restore();
+    expect(result).toMatchObject({ eligible: false, reclaimedBytes: 0, heldPaths: [archivePath] });
+    expect(reserved.mock.calls.map(([ids]) => ids)).toEqual([[fixture.worker.id]]);
+    expect((await fs.readdir(target)).sort()).toEqual(files);
+    expect(await fs.readFile(firstFile)).toEqual(contents);
+    expect((await fixture.retirement.audit()).payloads[0]!.hold).toMatch(/references|consumers changed|consumer attempt|binding changed/);
+  });
+
+  it("preserves a file replaced while the final resource read waits", async () => {
+    const fixture = await setup();
+    const receipt = await fixture.checkoutEvidence();
+    const target = path.join(fixture.root, "forge-checkout-evidence", receipt.archiveId);
+    const release = retainForgeArchive(target);
+    await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => []);
+    release();
+    const firstFile = await firstArchiveFile(target);
+    const hashing = pauseArchiveHash(path.basename(firstFile));
+    let enter!: () => void;
+    let resume!: () => void;
+    const reading = new Promise<void>(resolve => { enter = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    let pauseResources = false;
+    const retirement = fixture.retirement.reconcile(lifecycle([]), async () => {
+      if (pauseResources) { pauseResources = false; enter(); await gate; }
+      return [];
+    });
+    onTestFinished(async () => { hashing.resume(); resume(); hashing.restore(); await retirement; });
+    await hashing.started;
+    pauseResources = true;
+    hashing.resume();
+    await reading;
+    await fs.rename(firstFile, path.join(fixture.root, "original-archive-file"));
+    await fs.writeFile(firstFile, "New evidence must survive.");
+    resume();
+    expect((await retirement).eligible).toBe(false);
+    hashing.restore();
+    expect(await fs.readFile(firstFile, "utf8")).toBe("New evidence must survive.");
+    expect((await fixture.retirement.audit()).payloads[0]!.hold).toMatch(/identity changed/);
   });
 
   it("keeps published references through interrupted owner discovery", async () => {
@@ -174,9 +240,9 @@ describe("Forge archive retirement", () => {
     } };
     const tab = new JsonStateFile(fixture.root, `forge-workers/tabs/${randomUUID()}.json`, "Fixture terminal");
     await tab.write({ workerId: fixture.worker.id, attemptId: fixture.worker.attemptId, closed: false, quiescent: false });
-    await expect(fixture.retirement.retire(fixture.worker, [], [])).rejects.toThrow(/terminal still needs/);
+    await expect(fixture.retirement.retire(fixture.worker, lifecycle([]), async () => [])).rejects.toThrow(/terminal still needs/);
     await tab.write({ workerId: fixture.worker.id, attemptId: fixture.worker.attemptId, closed: true, quiescent: true });
-    expect((await new ForgeArchiveRetirement(fixture.root).reconcile([], [])).eligible).toBe(false);
+    expect((await new ForgeArchiveRetirement(fixture.root).reconcile(lifecycle([]), async () => [])).eligible).toBe(false);
     expect((await fixture.retirement.audit()).payloads[0]!.hold).toMatch(/published/);
   });
 
@@ -196,9 +262,9 @@ describe("Forge archive retirement", () => {
       if (source === "draft") fixture.worker.draft = draft;
       else fixture.worker.reviewHistory = [draft];
     }
-    expect((await fixture.retirement.retire(fixture.worker, [], [])).eligible).toBe(false);
+    expect((await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => [])).eligible).toBe(false);
     expect((await fixture.retirement.audit()).payloads.find(payload => payload.path === `forge-checkout-evidence/${receipt.archiveId}`)?.retained).toBe(true);
-    expect((await new ForgeArchiveRetirement(fixture.root).reconcile([], [])).eligible).toBe(false);
+    expect((await new ForgeArchiveRetirement(fixture.root).reconcile(lifecycle([]), async () => [])).eligible).toBe(false);
     expect((await new ForgeCheckoutEvidence(fixture.root).read(receipt.archiveId)).files).toHaveLength(1);
   });
 
@@ -206,14 +272,14 @@ describe("Forge archive retirement", () => {
     const fixture = await setup();
     const receipt = await fixture.checkoutEvidence();
     const release = retainForgeArchive(path.join(fixture.root, "forge-checkout-evidence", receipt.archiveId));
-    await fixture.retirement.retire(fixture.worker, [], []);
+    await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => []);
     release();
     const publisher: ForgeWorker = { ...fixture.worker, id: randomUUID(), attemptId: randomUUID(), completion: {
       attemptId: randomUUID(), deadlineAt: new Date().toISOString(), report: { kind: "issue", title: "Reference", body: `/api/forge/checkout-evidence/${receipt.archiveId}`,
         discussionReplies: [], resolvedDiscussionIds: [] },
     } };
-    await fixture.retirement.retire(publisher, [], []);
-    expect((await new ForgeArchiveRetirement(fixture.root).reconcile([], [])).eligible).toBe(false);
+    await fixture.retirement.retire(publisher, lifecycle([]), async () => []);
+    expect((await new ForgeArchiveRetirement(fixture.root).reconcile(lifecycle([]), async () => [])).eligible).toBe(false);
     expect((await new ForgeCheckoutEvidence(fixture.root).read(receipt.archiveId)).files).toHaveLength(1);
   });
 
@@ -226,8 +292,8 @@ describe("Forge archive retirement", () => {
     await fs.mkdir(path.join(fixture.root, "forge-reports"));
     const report = path.join(fixture.root, "forge-reports", `${randomUUID()}.context.json`);
     await fs.writeFile(report, JSON.stringify({ item: { number: fixture.worker.number } }));
-    await fixture.retirement.retire(fixture.worker, [], []);
-    await fixture.retirement.reconcile([], []);
+    await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => []);
+    await fixture.retirement.reconcile(lifecycle([]), async () => []);
     expect(await fs.readFile(path.join(unknown, "manifest.json"), "utf8")).toBe("{}");
     expect(await fs.stat(report)).toBeTruthy();
   });
@@ -263,7 +329,7 @@ describe("Forge archive retirement", () => {
       ...(kind === "checkout" ? { checkoutEvidence: active!.receipt } : { gitHistory: active!.receipt }) });
     const read = (archiveId: string) => kind === "checkout" ? new ForgeCheckoutEvidence(fixture.root).read(archiveId) : new ForgeGitHistory(fixture.root).read(archiveId);
     expect((await read(active!.receipt.archiveId)).workerId).toBe(otherWorker.id);
-    expect((await fixture.retirement.retire(fixture.worker, [otherWorker], [])).eligible).toBe(false);
+    expect((await fixture.retirement.retire(fixture.worker, lifecycle([otherWorker]), async () => [])).eligible).toBe(false);
     expect((await fixture.retirement.audit()).payloads[0]!.hold).toMatch(/candidate owner/);
     for (const archive of archives) {
       const location = path.join(fixture.root, namespace, archive.receipt.archiveId);
@@ -271,7 +337,7 @@ describe("Forge archive retirement", () => {
       expect((await buffer(await new ForgeEvidenceFiles(fixture.root).fileStream(namespace, archive.receipt.archiveId, archive.manifest.files[0]!.path))).toString())
         .toBe(`Evidence owned by ${archive.manifest.workerId}`);
     }
-    expect((await new ForgeArchiveRetirement(fixture.root).reconcile([otherWorker], [])).eligible).toBe(false);
+    expect((await new ForgeArchiveRetirement(fixture.root).reconcile(lifecycle([otherWorker]), async () => [])).eligible).toBe(false);
     expect((await read(active!.receipt.archiveId)).workerId).toBe(otherWorker.id);
   });
 
@@ -280,14 +346,14 @@ describe("Forge archive retirement", () => {
     const receipt = await fixture.checkoutEvidence();
     const location = path.join(fixture.root, "forge-checkout-evidence", receipt.archiveId);
     const release = retainForgeArchive(location);
-    await fixture.retirement.retire(fixture.worker, [], []);
+    await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => []);
     release();
     const journal = await fixture.retirement.audit();
     journal.payloads[0]!.state = "retiring";
     await new JsonStateFile(fixture.root, "forge-archive-retirement.json", "Interrupted fixture").write(journal);
     const blob = (await fs.readdir(location)).find(name => name !== "manifest.json")!;
     await fs.unlink(path.join(location, blob));
-    const result = await new ForgeArchiveRetirement(fixture.root).reconcile([], []);
+    const result = await new ForgeArchiveRetirement(fixture.root).reconcile(lifecycle([]), async () => []);
     expect(result.eligible).toBe(true);
     expect(await fs.readdir(path.dirname(location))).toEqual([]);
   });
@@ -297,7 +363,7 @@ describe("Forge archive retirement", () => {
     const receipt = await fixture.checkoutEvidence();
     const location = path.join(fixture.root, "forge-checkout-evidence", receipt.archiveId);
     const release = retainForgeArchive(location);
-    await fixture.retirement.retire(fixture.worker, [], []);
+    await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => []);
     release();
     const blob = (await fs.readdir(location)).find(name => name !== "manifest.json")!;
     const outside = path.join(fixture.root, "user-artifact");
@@ -308,7 +374,7 @@ describe("Forge archive retirement", () => {
       if (mode === "symlink") await fs.symlink(outside, path.join(location, blob));
       else await fs.writeFile(path.join(location, blob), "replacement");
     }
-    expect((await new ForgeArchiveRetirement(fixture.root).reconcile([], [])).eligible).toBe(false);
+    expect((await new ForgeArchiveRetirement(fixture.root).reconcile(lifecycle([]), async () => [])).eligible).toBe(false);
     expect(await fs.readFile(outside, "utf8")).toBe("user content");
     expect(await fs.stat(location)).toBeTruthy();
   });
@@ -319,12 +385,12 @@ describe("Forge archive retirement", () => {
     const parent = path.join(fixture.root, "forge-checkout-evidence");
     const location = path.join(parent, receipt.archiveId);
     const release = retainForgeArchive(location);
-    await fixture.retirement.retire(fixture.worker, [], []);
+    await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => []);
     release();
     const original = path.join(fixture.root, "original-archives");
     await fs.rename(parent, original);
     await fs.symlink(original, parent);
-    expect((await fixture.retirement.reconcile([], [])).eligible).toBe(false);
+    expect((await fixture.retirement.reconcile(lifecycle([]), async () => [])).eligible).toBe(false);
     expect(await fs.stat(path.join(original, receipt.archiveId, "manifest.json"))).toBeTruthy();
   });
 
@@ -332,7 +398,7 @@ describe("Forge archive retirement", () => {
     for (const retained of [false, true]) {
       const fixture = await setup();
       const snapshot = await fixture.recoveryEvidence(retained);
-      const result = await fixture.retirement.retire(fixture.worker, [], []);
+      const result = await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => []);
       expect(result.eligible).toBe(!retained);
       expect((await new ForgeDiagnosticSnapshotInventory(fixture.root).list()).snapshots).toHaveLength(retained ? 1 : 0);
       if (retained) await new ForgeDiagnosticSnapshotRecovery(fixture.root).verify(snapshot);
@@ -342,11 +408,11 @@ describe("Forge archive retirement", () => {
 
   it("rejects unconfirmed completion and preserves unresolved workspace recovery", async () => {
     const fixture = await setup();
-    await expect(fixture.retirement.retire({ ...fixture.worker, status: "awaiting_merge" }, [], [])).rejects.toThrow(/authoritative/);
+    await expect(fixture.retirement.retire({ ...fixture.worker, status: "awaiting_merge" }, lifecycle([]), async () => [])).rejects.toThrow(/authoritative/);
     await fixture.checkoutEvidence();
     fixture.workspace.cleaned = false;
     await fixture.saveWorkspace();
-    await expect(fixture.retirement.retire(fixture.worker, [], [])).rejects.toThrow(/recoverable/);
+    await expect(fixture.retirement.retire(fixture.worker, lifecycle([]), async () => [])).rejects.toThrow(/recoverable/);
   });
 
   it("holds legacy recovery copies whose deliberate-retention history is unknown", async () => {
@@ -354,7 +420,7 @@ describe("Forge archive retirement", () => {
     const snapshot = await fixture.recoveryEvidence(false);
     delete snapshot.recovery!.lifecycle;
     await fixture.saveWorkspace();
-    expect((await fixture.retirement.retire(fixture.worker, [], [])).eligible).toBe(false);
+    expect((await fixture.retirement.retire(fixture.worker, lifecycle([]), async () => [])).eligible).toBe(false);
     expect((await fixture.retirement.audit()).payloads[0]!.hold).toMatch(/Legacy recovery ownership/);
     expect(await fs.stat(snapshot.recovery!.archivePath)).toBeTruthy();
   });
@@ -460,4 +526,39 @@ async function downloadFixture(kind: "checkout" | "Git history" | "container" | 
   }
   return { ...fixture, resources, archivePath, contents, manifestFile,
     download: () => new ForgeContainerEvidence(fixture.root).fileStream(resource, "work/validation.log") };
+}
+
+function lifecycle(workers: ForgeWorker[] = []): ForgeArchiveRetirementLifecycle {
+  return { workers: () => structuredClone(workers), withWorkers: async (_ids, operation) => operation() };
+}
+
+function pauseArchiveHash(filename: string) {
+  let enter!: () => void;
+  let resume!: () => void;
+  const started = new Promise<void>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const open = fs.open.bind(fs);
+  let reads = 0;
+  const spy = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+    const file = await open(...args);
+    if (String(args[0]).endsWith(`/${filename}`) && ++reads === 2) {
+      const createReadStream = file.createReadStream.bind(file);
+      vi.spyOn(file, "createReadStream").mockImplementation(options => {
+        const stream = createReadStream(options);
+        const iterator = stream[Symbol.asyncIterator]();
+        const next = iterator.next.bind(iterator);
+        iterator.next = async (...args) => { enter(); await gate; return next(...args); };
+        vi.spyOn(stream, Symbol.asyncIterator).mockReturnValue(iterator);
+        return stream;
+      });
+    }
+    return file;
+  });
+  return { started, resume, restore: () => spy.mockRestore() };
+}
+
+async function firstArchiveFile(directory: string): Promise<string> {
+  const first = (await fs.readdir(directory)).sort()[0]!;
+  const location = path.join(directory, first);
+  return (await fs.lstat(location)).isDirectory() ? firstArchiveFile(location) : location;
 }

@@ -53,7 +53,7 @@ describe("Forge evidence archives across plugin-cache policy upgrades", () => {
       const cache = archive.manifest.files.find(file => file.path.includes("/.tmp/"))!;
       expect(await text(await fixture.resources().evidenceFile(resource.id, cache.path))).toBe('{"generated":"historical plugin clone"}\n');
     }
-    await fixture.resources().retire(historical.worker);
+    await fixture.resources().retire(historical.worker, admitRetirement);
     expect(fixture.host.engineId).not.toHaveBeenCalled();
     expect(fixture.host.create).not.toHaveBeenCalled();
     expect(fixture.host.inspect).not.toHaveBeenCalled();
@@ -79,12 +79,12 @@ describe("Forge evidence archives across plugin-cache policy upgrades", () => {
       await expectHistoricalBytes(fixture.directory);
     };
     fixture.worker.status = "completed";
-    await fixture.resources().retire(fixture.worker);
+    await fixture.resources().retire(fixture.worker, admitRetirement);
     expect(fixture.host.remove).toHaveBeenCalledExactlyOnceWith(created.containerId);
     const records = await fixture.resources().records();
     expect(records.find(resource => resource.id === created.id)).toMatchObject({ state: "deleted", evidence: { state: "verified" } });
     expect(records.filter(resource => resource.id !== created.id)).toEqual(historicalJournal.resources);
-    await fixture.resources().retire(historical.worker);
+    await fixture.resources().retire(historical.worker, admitRetirement);
     expect(fixture.host.remove).toHaveBeenCalledTimes(1);
     await expectHistoricalBytes(fixture.directory);
   });
@@ -96,7 +96,7 @@ describe("Forge evidence archives across plugin-cache policy upgrades", () => {
       expect((await fixture.resources().readEvidence(checkpoint.id)).files).toHaveLength(2);
       await expectHistoricalBytes(fixture.directory);
     };
-    await fixture.resources().retire(historical.worker);
+    await fixture.resources().retire(historical.worker, admitRetirement);
     expect(fixture.host.remove).toHaveBeenCalledExactlyOnceWith(checkpoint.containerId);
     expect(fixture.host.readEvidence).not.toHaveBeenCalled();
     expect((await fixture.resources().records()).find(resource => resource.id === checkpoint.id))
@@ -111,7 +111,7 @@ describe("Forge evidence archives across plugin-cache policy upgrades", () => {
     const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
     manifest.reason = "changed after durable intent";
     await fs.writeFile(manifestPath, JSON.stringify(manifest));
-    await expect(fixture.resources().retire(historical.worker)).rejects.toThrow("Evidence archive does not match its durable export intent");
+    await expect(fixture.resources().retire(historical.worker, admitRetirement)).rejects.toThrow("Evidence archive does not match its durable export intent");
     expect((await fixture.resources().records()).find(resource => resource.id === checkpoint.id)).toMatchObject({ state: "failed", evidence: { state: "exporting" } });
     expect(fixture.host.remove).not.toHaveBeenCalled();
     expect(fixture.host.readEvidence).not.toHaveBeenCalled();
@@ -125,7 +125,7 @@ describe("Forge evidence archives across plugin-cache policy upgrades", () => {
     const journal = JSON.parse(await fs.readFile(journalPath, "utf8"));
     journal.resources.find((resource: DisposableResource) => resource.id === checkpoint.id).evidence = { state: "pending", paths: checkpoint.evidence!.paths };
     await fs.writeFile(journalPath, JSON.stringify(journal));
-    await expect(fixture.resources().retire(historical.worker)).rejects.toThrow("Specific evidence export pending");
+    await expect(fixture.resources().retire(historical.worker, admitRetirement)).rejects.toThrow("Specific evidence export pending");
     expect((await fixture.resources().records()).find(resource => resource.id === checkpoint.id)).toMatchObject({ state: "blocked", evidence: { state: "pending" } });
     expect(fixture.host.remove).not.toHaveBeenCalled();
     expect(fixture.host.readEvidence).not.toHaveBeenCalled();
@@ -185,3 +185,5 @@ class EvidenceHost implements DisposableContainerHost {
     await readContainerEvidenceTar(paths[0]!, Readable.from([tar]), write);
   });
 }
+
+const admitRetirement = async (_workerIds: string[], operation: () => Promise<void>) => operation();
