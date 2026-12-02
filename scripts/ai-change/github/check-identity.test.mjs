@@ -1,9 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGitHubApi } from "./api.mjs";
+import { parse } from "yaml";
+import { substitute } from "../../ci/local.mjs";
 import { validateLanes } from "../../../containers/ci/aggregate.mjs";
 import { verificationCommands } from "../../../containers/ci/run.mjs";
 
@@ -19,7 +21,6 @@ import {
   mergeIdentityDifferences,
   parseCheckExternalId,
   validateCiIdentityArtifact,
-  verifyCiIdentityArtifact,
   verifyCiMergeIdentity,
   SupersededMergeIdentityError,
 } from "./check-identity.mjs";
@@ -401,32 +402,28 @@ async function regeneratedFixture() {
     repository: f.api.repository,
     workflowRunId: 91,
     workflowRunAttempt: 1,
-    identity: current,
   };
   const tested = validateCiIdentityArtifact(artifact, expected).identity;
   f.api.get.mockClear();
-  return { ...f, artifact, expected, tested, current, regenerated };
+  return { ...f, artifact, tested, current, regenerated };
 }
 
-describe("independent CI identity verification", () => {
+describe("CI merge equivalence", () => {
   it.each([false, true])(
-    "verifies the attested revision after regeneration: %s",
+    "retains the tested identity after regeneration: %s",
     async (regenerated) => {
       const f = await regeneratedFixture();
-      if (!regenerated) {
-        f.git("update-ref", "refs/pull/42/merge", f.merge);
-        f.expected.identity = f.tested;
-      }
-      const before = structuredClone(f.artifact);
-      const result = await verifyCiIdentityArtifact(f);
-      expect(result).toEqual({
-        artifact: before,
-        identity: f.tested,
-        currentIdentity: f.expected.identity,
-        equivalentMergeSha: regenerated ? f.regenerated : null,
-      });
-      expect(f.artifact).toEqual(before);
-      for (const sha of new Set([f.merge, f.expected.identity.testMergeSha]))
+      if (!regenerated) f.git("update-ref", "refs/pull/42/merge", f.merge);
+      const result = await createCiIdentityArtifact(f.input);
+      expect(result.artifact).toEqual(f.artifact);
+      expect(result.reconciliation.state).toBe("current");
+      expect(result.reconciliation.equivalentMergeSha ?? null).toBe(
+        regenerated ? f.regenerated : null,
+      );
+      for (const sha of new Set([
+        f.merge,
+        regenerated ? f.regenerated : f.merge,
+      ]))
         expect(f.api.get).toHaveBeenCalledWith(
           `/repos/owner/repo/git/commits/${sha}`,
         );
@@ -475,16 +472,6 @@ describe("independent CI identity verification", () => {
       "changed controller",
     );
     f.git("update-ref", "refs/pull/42/merge", changedMerge);
-    f.expected.identity = {
-      ...f.current,
-      testMergeSha: changedMerge,
-      testMergeTreeSha: changedTree,
-    };
-
-    await expect(verifyCiIdentityArtifact(f)).rejects.toMatchObject({
-      code: "SUPERSEDED_MERGE_IDENTITY",
-      observed: { differences: ["testMergeSha", "testMergeTreeSha"] },
-    });
     await expect(createCiIdentityArtifact(f.input)).rejects.toMatchObject({
       code: "SUPERSEDED_MERGE_IDENTITY",
       observed: { differences: ["testMergeSha", "testMergeTreeSha"] },
@@ -533,57 +520,6 @@ describe("independent CI identity verification", () => {
     },
   );
 
-  it.each([
-    "api repository",
-    "artifact repository",
-    "run",
-    "attempt",
-    "extra artifact key",
-    "pull request",
-    "base",
-    "head",
-    "tree",
-    "policy",
-    "substituted tested revision",
-    "expected current merge",
-    "live target",
-    "live head",
-    "wrong PR response",
-    "pending",
-    "closed",
-    "base repository",
-    "base branch",
-  ])("refuses a changed consumer binding: %s", async (fault) => {
-    const f = await regeneratedFixture();
-    if (fault === "api repository") f.api.repository = "other/repo";
-    if (fault === "artifact repository")
-      f.artifact = { ...f.artifact, repository: "other/repo" };
-    if (fault === "run") f.expected.workflowRunId++;
-    if (fault === "attempt") f.expected.workflowRunAttempt++;
-    if (fault === "extra artifact key")
-      f.artifact = { ...f.artifact, equivalent_merge_sha: f.regenerated };
-    const field = {
-      "pull request": ["pull_request", 43],
-      base: ["base_sha", f.eventBase],
-      head: ["head_sha", f.eventBase],
-      tree: ["test_merge_tree_sha", f.git("rev-parse", "main^{tree}")],
-      policy: ["policy_sha256", "e".repeat(64)],
-      "substituted tested revision": ["test_merge_sha", f.base],
-    }[fault];
-    if (field) f.artifact = { ...f.artifact, [field[0]]: field[1] };
-    if (fault === "expected current merge") f.expected.identity = f.tested;
-    if (fault === "live target")
-      f.git("update-ref", "refs/heads/main", f.eventBase);
-    if (fault === "live head") f.pullRequest.head.sha = f.eventBase;
-    if (fault === "wrong PR response") f.pullRequest.number = 43;
-    if (fault === "pending") f.pullRequest.mergeable = null;
-    if (fault === "closed") f.pullRequest.state = "closed";
-    if (fault === "base repository")
-      f.pullRequest.base.repo.full_name = "other/repo";
-    if (fault === "base branch") f.pullRequest.base.ref = "release";
-    await expect(verifyCiIdentityArtifact(f)).rejects.toThrow();
-  });
-
   it("records an equivalent merge separately and retains the tested SHA in files and outputs", async () => {
     const f = await regeneratedFixture();
     const files = {
@@ -630,10 +566,144 @@ describe("independent CI identity verification", () => {
     );
   });
 
-  it("selects and validates downstream command evidence by the attested tested revision", async () => {
+  it.each(["current", "superseded", "pending", "rejected"])(
+    "feeds the actual workflow gates from %s producer output",
+    async (state) => {
+      const f = await regeneratedFixture();
+      if (state === "superseded")
+        f.git("update-ref", "refs/heads/main", f.eventBase);
+      if (state === "pending") f.pullRequest.mergeable = null;
+      if (state === "rejected") f.input.event.headSha = f.base;
+      const workflow = parse(
+        fs.readFileSync(
+          new URL("../../../.github/workflows/ci.yml", import.meta.url),
+          "utf8",
+        ),
+      );
+      const identityJob = workflow.jobs.identity;
+      const record = identityJob.steps.find((step) => step.id === "record");
+      expect(record.env.GITHUB_SHA).toBe("${{ github.sha }}");
+      expect(record.env.CI_SOURCE_DIRECTORY).toBe("../source");
+      expect(record["working-directory"]).toBe("controller");
+      expect(record.run).toContain(
+        "node scripts/ai-change/github/check-identity.mjs create-ci-artifact",
+      );
+      const controller = path.join(f.input.source, "controller");
+      const files = {
+        artifactFile: path.resolve(controller, record.env.CI_IDENTITY_OUTPUT),
+        reconciliationFile: path.resolve(
+          controller,
+          record.env.CI_RECONCILIATION_OUTPUT,
+        ),
+        githubOutput: path.join(f.input.source, "github-output"),
+      };
+      fs.mkdirSync(path.dirname(files.artifactFile), { recursive: true });
+      const operation = recordCiIdentity({ ...f.input, ...files });
+      if (state === "rejected") await expect(operation).rejects.toThrow();
+      else await operation;
+      const output = fs.existsSync(files.githubOutput)
+        ? fs.readFileSync(files.githubOutput, "utf8")
+        : "";
+      const identityState = output.trim().split("=")[1] ?? "";
+      expect(JSON.parse(fs.readFileSync(files.reconciliationFile)).state).toBe(
+        state,
+      );
+      expect(identityState).toBe(state === "rejected" ? "" : state);
+      expect(identityJob.outputs["identity-state"]).toBe(
+        "${{ steps.record.outputs.identity-state }}",
+      );
+      const upload = identityJob.steps.find(
+        (step) => step.with?.name === "cloudx-ci-identity-v2",
+      );
+      expect(upload.if).toBe(
+        "steps.record.outputs.identity-state == 'current'",
+      );
+      expect(fs.existsSync(files.artifactFile)).toBe(state === "current");
+      if (state === "current")
+        expect(JSON.parse(fs.readFileSync(files.artifactFile))).toEqual(
+          f.artifact,
+        );
+      const gate = workflow.jobs.aggregate.steps[0];
+      expect(gate.env.IDENTITY_STATE).toBe(
+        "${{ needs.identity.outputs.identity-state }}",
+      );
+      const results = Object.fromEntries(
+        Object.keys(gate.env)
+          .filter((name) => name.endsWith("_RESULT"))
+          .map((name) => [name, "success"]),
+      );
+      const runGate = (overrides = {}) =>
+        spawnSync("bash", ["-e", "-c", gate.run], {
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            ...results,
+            WORKFLOW_EVENT: "pull_request",
+            IDENTITY_STATE: identityState,
+            IDENTITY_RESULT: state === "rejected" ? "failure" : "success",
+            ...overrides,
+          },
+        });
+      expect(runGate().status).toBe(state === "current" ? 0 : 1);
+      if (state === "current") {
+        expect(runGate({ POLICY_RESULT: "failure" }).status).toBe(1);
+        expect(runGate({ IDENTITY_RESULT: "skipped" }).status).toBe(1);
+      }
+      for (const held of ["superseded", "pending"])
+        expect(workflow.jobs[`${held}-identity`].if).toBe(
+          `needs.identity.outputs.identity-state == '${held}'`,
+        );
+    },
+  );
+
+  it("keeps actual workflow artifact selectors and command evidence bound to the tested revision", async () => {
     const f = await regeneratedFixture();
-    const result = await verifyCiIdentityArtifact(f);
-    const artifactName = `isolated-verifier-${result.identity.testMergeSha}`;
+    const { artifact, reconciliation } = await createCiIdentityArtifact(
+      f.input,
+    );
+    expect(reconciliation.equivalentMergeSha).toBe(f.regenerated);
+    const workflow = parse(
+      fs.readFileSync(
+        new URL("../../../.github/workflows/ci.yml", import.meta.url),
+        "utf8",
+      ),
+    );
+    for (const name of ["identity", "isolated-lanes", "coverage-merge"]) {
+      const checkouts = workflow.jobs[name].steps.filter((step) =>
+        step.uses?.startsWith("actions/checkout@"),
+      );
+      expect(checkouts.map((step) => step.with.path)).toEqual([
+        "controller",
+        "source",
+      ]);
+      for (const step of checkouts)
+        expect(
+          substitute(step.with.ref, { sha: artifact.test_merge_sha }),
+        ).toBe(f.merge);
+    }
+    for (const name of [
+      "isolated-lanes",
+      "coverage-merge",
+      "isolated-verifier",
+    ]) {
+      for (const step of workflow.jobs[name].steps) {
+        if (/^actions\/(?:upload|download)-artifact@/.test(step.uses ?? "")) {
+          const selector = substitute(step.with.name ?? step.with.pattern, {
+            sha: artifact.test_merge_sha,
+            lane: "static",
+          });
+          expect(selector.endsWith(`-${f.merge}`)).toBe(true);
+          expect(selector).not.toContain(f.regenerated);
+        }
+        if (step.run?.includes("aggregate.mjs")) {
+          const command = substitute(step.run, {
+            sha: artifact.test_merge_sha,
+          });
+          expect(command).toContain(`"${f.merge}"`);
+          expect(command).not.toContain(f.regenerated);
+        }
+      }
+    }
     const tree = "1".repeat(64);
     const evidence = [
       {
@@ -651,12 +721,8 @@ describe("independent CI identity verification", () => {
         })),
       },
     ];
-    const available = new Map([[`isolated-verifier-${f.merge}`, evidence]]);
-    expect(available.has(`isolated-verifier-${f.regenerated}`)).toBe(false);
     expect(
-      validateLanes(available.get(artifactName), result.identity.testMergeSha, [
-        "static",
-      ]),
+      validateLanes(evidence, artifact.test_merge_sha, ["static"]),
     ).toMatchObject({ candidate_sha: f.merge });
     expect(() => validateLanes(evidence, f.regenerated, ["static"])).toThrow(
       "another candidate",
@@ -664,7 +730,7 @@ describe("independent CI identity verification", () => {
     expect(() =>
       validateLanes(
         [{ ...evidence[0], candidate_sha: f.regenerated }],
-        result.identity.testMergeSha,
+        artifact.test_merge_sha,
         ["static"],
       ),
     ).toThrow("another candidate");

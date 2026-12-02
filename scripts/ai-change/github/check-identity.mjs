@@ -556,35 +556,6 @@ export async function verifyCiMergeIdentity({ api, tested, current }) {
   };
 }
 
-export async function verifyCiIdentityArtifact({ api, artifact, expected }) {
-  if (api.repository !== validateRepository(expected.repository)) {
-    throw new Error(
-      "CI identity verification requires the expected repository.",
-    );
-  }
-  const validated = validateCiIdentityArtifact(artifact, expected);
-  const expectedIdentity = validateMergeIdentity(expected.identity);
-  const pullRequest = await api.get(
-    repoRoute(api.repository, `/pulls/${expectedIdentity.pullRequest}`),
-  );
-  if (pullRequest?.number !== expectedIdentity.pullRequest)
-    throw new Error("GitHub returned the wrong pull request.");
-  const currentIdentity = await mergeIdentityForPullRequest(
-    api,
-    pullRequest,
-    expectedIdentity.policySha256,
-  );
-  if (mergeIdentityDifferences(expectedIdentity, currentIdentity).length) {
-    throw new Error("Current merge identity changed during CI verification.");
-  }
-  const { equivalentMergeSha } = await verifyCiMergeIdentity({
-    api,
-    tested: validated.identity,
-    current: currentIdentity,
-  });
-  return { ...validated, currentIdentity, equivalentMergeSha };
-}
-
 export function ciIdentityArtifact(input) {
   const identity = validateMergeIdentity(input);
   const repository = validateRepository(input.repository);
