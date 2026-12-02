@@ -307,20 +307,21 @@ function batchEntries(value: unknown): Record<string, unknown>[] {
 }
 
 function parseBatchIssueResults(value: unknown): ForgeBatchIssueResult[] {
-  return batchEntries(value).map(result => {
+  return batchEntries(value).map((result, index) => {
+    const field = (name: string) => `issueResults[${index}].${name} (issue #${result.number})`;
     const status = result.status;
     if (status !== "completed" && status !== "blocked" && status !== "unfinished")
-      throw new Error("Invalid batch issue result status.");
-    const blocker = result.blocker === undefined ? undefined : nonblankText(result.blocker, "batch issue blocker", 20_000);
+      throw new Error(`${field("status")} must be completed, blocked or unfinished.`);
+    const blocker = result.blocker === undefined ? undefined : nonblankText(result.blocker, `${field("blocker")}: provide a nonblank blocker and required action`, 20_000);
     if (status === "completed" && blocker)
-      throw new Error("A completed batch issue cannot have a blocker.");
+      throw new Error(`${field("blocker")}: A completed batch issue cannot have a blocker. Omit this field.`);
     if (status !== "completed" && !blocker)
-      throw new Error("Incomplete batch issues must explain their blocker or remaining work.");
+      throw new Error(`${field("blocker")}: Incomplete batch issues must explain their blocker or remaining work. Add the literal blocker field with the concrete reason and required action.`);
     return {
       number: batchIssueNumber(result.number),
       status,
-      changes: nonblankText(result.changes, "batch issue changes", 20_000),
-      validation: nonblankText(result.validation, "batch issue validation", 20_000),
+      changes: nonblankText(result.changes, field("changes"), 20_000),
+      validation: nonblankText(result.validation, field("validation"), 20_000),
       ...(blocker ? { blocker } : {}),
     };
   });
