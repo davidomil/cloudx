@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -9,7 +9,13 @@ import {
   startTerminalBroker,
   stopTestProcess,
 } from "../../scripts/test-terminal-broker.mjs";
-import { cleanupTerminalRecovery } from "../../scripts/test-terminal-recovery.mjs";
+import {
+  cleanupTerminalRecovery,
+  type TerminalRecoveryOperations,
+} from "../../scripts/test-terminal-recovery.mjs";
+
+import { terminalSocketPath } from "../../apps/server/src/terminal/TerminalBrokerProtocol.js";
+import { createTerminalRecoveryTest } from "./fixtures/terminal-recovery";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 let root: string;
@@ -18,8 +24,93 @@ let env: NodeJS.ProcessEnv;
 let broker: ChildProcess;
 let server: ChildProcess;
 let logs = "";
+let operations: TerminalRecoveryOperations;
+let terminalIdentity: { pid: number; socketPath: string } | undefined;
 
-test.beforeEach(async () => {
+const fixtureTest = createTerminalRecoveryTest({
+  setup: async (owner) => {
+    operations = owner;
+    root = undefined!;
+    server = undefined!;
+    broker = undefined!;
+    env = undefined!;
+    logs = "";
+    terminalIdentity = undefined;
+    await setupFixture();
+  },
+  cleanup: async (owner, testInfo) => {
+    try {
+      await cleanupTerminalRecovery({
+        server,
+        broker,
+        root,
+        attachLogs: () =>
+          testInfo.attach("terminal-recovery-server.log", {
+            body: logs,
+            contentType: "text/plain",
+          }),
+        onStep: (phase, state) => owner.record(phase, { state }),
+      });
+      for (const child of [server, broker]) {
+        if (child)
+          expect(child.exitCode !== null || child.signalCode !== null).toBe(
+            true,
+          );
+      }
+      if (env?.CLOUDX_DATA_DIR)
+        await expect(
+          fs.stat(terminalSocketPath(env.CLOUDX_DATA_DIR)),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+      if (terminalIdentity)
+        expect(() => process.kill(terminalIdentity!.pid, 0)).toThrow(
+          expect.objectContaining({ code: "ESRCH" }),
+        );
+      if (root)
+        await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await testInfo.attach("terminal-recovery-phases.json", {
+        body: JSON.stringify(
+          {
+            status: testInfo.status,
+            node: process.version,
+            runtime: await recoveryRuntime(),
+            terminalIdentity,
+            events: owner.events,
+          },
+          null,
+          2,
+        ),
+        contentType: "application/json",
+      });
+    }
+  },
+});
+
+function test(
+  title: string,
+  body: (fixtures: { page: Page }) => Promise<void>,
+) {
+  fixtureTest(title, async ({ page }) =>
+    operations.run("recovery behavior", () => body({ page })),
+  );
+}
+
+async function recoveryRuntime() {
+  return Object.fromEntries(
+    await Promise.all(
+      ["cpu.max", "memory.max", "memory.swap.max"].map(async (name) => [
+        name,
+        await fs.readFile(`/sys/fs/cgroup/${name}`, "utf8").then(
+          (value) => value.trim(),
+          (error) => String(error),
+        ),
+      ]),
+    ),
+  );
+}
+
+async function setupFixture() {
+  await fs.access(path.join(repoRoot, "apps/web/dist/index.html"));
   logs = "";
   root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-modes-"));
   const workspace = path.join(root, "workspace");
@@ -40,11 +131,12 @@ test.beforeEach(async () => {
   await fs.writeFile(
     fixture,
     `#!/usr/bin/env python3
-import os, sys, tty, time
+import os, sys, tty, time, json
 from pathlib import Path
 tty.setraw(sys.stdin.fileno())
 log = Path(${JSON.stringify(path.join(root, "input.bin"))})
 log.write_bytes(b'')
+Path(${JSON.stringify(path.join(root, "identity.json"))}).write_text(json.dumps({'pid': os.getpid()}))
 os.write(1, b'NORMAL-BUFFER\\r\\n\\x1b[?1049h\\x1b[?1h\\x1b[?2004hREADY')
 while True:
     data = os.read(0, 65536)
@@ -108,28 +200,19 @@ while True:
     CODEX_SQLITE_HOME: "",
     SHELL: "/bin/bash",
   };
+  operations.signal.throwIfAborted();
   broker = await startTerminalBroker("apps/server/dist/terminal/broker.js", {
     cwd: repoRoot,
     env,
     execArgv: [],
     stdio: ["ignore", "pipe", "pipe", "ipc"],
-    onSpawn: captureLogs,
+    onSpawn(child) {
+      broker = child;
+      captureLogs(child);
+    },
   });
   await startServer();
-});
-
-test.afterEach(async ({}, testInfo) => {
-  await cleanupTerminalRecovery({
-    server,
-    broker,
-    root,
-    attachLogs: () =>
-      testInfo.attach("terminal-recovery-server.log", {
-        body: logs,
-        contentType: "text/plain",
-      }),
-  });
-});
+}
 
 test("waits for delayed workspace bootstrap before creating the fixture terminal", async ({
   page,
@@ -211,7 +294,7 @@ test("keeps scroll margins while restored execution capabilities are revalidated
 test("preserves real xterm screen and input modes after replay truncation, reconnect, server restart, and reload", async ({
   page,
 }) => {
-  test.setTimeout(60_000);
+  fixtureTest.setTimeout(60_000);
   await openFixtureTerminal(page);
   await page.keyboard.type("f");
   // The verifier shares two CPUs across the browsers, web servers, and brokers.
@@ -341,6 +424,10 @@ for (const recovery of [
 }
 
 async function openFixtureTerminal(page: Page) {
+  return operations.run("open terminal", () => openTerminal(page));
+}
+
+async function openTerminal(page: Page) {
   await page.addInitScript(() => {
     const OriginalWebSocket = window.WebSocket;
     const sockets: WebSocket[] = [];
@@ -401,9 +488,33 @@ async function openFixtureTerminal(page: Page) {
     .toBe(true);
   await expect(page.locator(".xterm-rows")).toContainText("READY");
   await page.locator(".xterm-helper-textarea").focus();
+  terminalIdentity = await readTerminalIdentity(page);
+  operations.record("original terminal", terminalIdentity);
+}
+
+async function readTerminalIdentity(page: Page) {
+  const { pid } = JSON.parse(
+    await fs.readFile(path.join(root, "identity.json"), "utf8"),
+  );
+  const socketPath = await page.evaluate(
+    () =>
+      new URL(
+        (
+          window as unknown as { terminalTestSockets: WebSocket[] }
+        ).terminalTestSockets.at(-1)!.url,
+      ).pathname,
+  );
+  return { pid, socketPath };
 }
 
 async function recoverTerminal(
+  page: Page,
+  recovery: "socket reconnect" | "web-server restoration",
+) {
+  return operations.run(recovery, () => restoreTerminal(page, recovery));
+}
+
+async function restoreTerminal(
   page: Page,
   recovery: "socket reconnect" | "web-server restoration",
 ) {
@@ -421,20 +532,31 @@ async function recoverTerminal(
       sockets.at(-1)!.close(4000, "Test transport interruption");
     });
   } else {
-    await stopTestProcess(server);
+    await operations.run("stop web server for recovery", () =>
+      stopTestProcess(server),
+    );
+    operations.signal.throwIfAborted();
     await startServer();
   }
-  await page.waitForFunction((previousConnections) => {
-    const sockets = (window as unknown as { terminalTestSockets: WebSocket[] })
-      .terminalTestSockets;
-    return (
-      sockets.length > previousConnections &&
-      sockets.at(-1)?.readyState === WebSocket.OPEN
-    );
-  }, connections);
-  await expect
-    .poll(() => screenCount(page), { intervals: [100] })
-    .toBeGreaterThan(screens);
+  await operations.run("transport reconnect", () =>
+    page.waitForFunction((previousConnections) => {
+      const sockets = (
+        window as unknown as { terminalTestSockets: WebSocket[] }
+      ).terminalTestSockets;
+      return (
+        sockets.length > previousConnections &&
+        sockets.at(-1)?.readyState === WebSocket.OPEN
+      );
+    }, connections),
+  );
+  await operations.run("terminal screen restoration", () =>
+    expect
+      .poll(() => screenCount(page), { intervals: [100] })
+      .toBeGreaterThan(screens),
+  );
+  expect(await readTerminalIdentity(page)).toEqual(terminalIdentity);
+  process.kill(terminalIdentity!.pid, 0);
+  operations.record("terminal identity preserved", terminalIdentity);
   await page.locator(".xterm-helper-textarea").focus();
 }
 
@@ -499,13 +621,18 @@ async function growTerminalAndRestoreCursor(
   viewport: { width: number; height: number },
   originalRows: number,
 ) {
-  await page.setViewportSize(viewport);
-  const rows = page.locator(".xterm-rows > div");
-  await expect.poll(() => rows.count()).toBeGreaterThan(originalRows + 10);
-  await page.keyboard.type("V");
-  const completed = rows.first().locator(".xterm-fg-1");
-  await expect(completed).toHaveText("DONE");
-  await expect(completed).toHaveCSS("font-style", "italic");
+  return operations.run(
+    "scrollback growth and cursor restoration",
+    async () => {
+      await page.setViewportSize(viewport);
+      const rows = page.locator(".xterm-rows > div");
+      await expect.poll(() => rows.count()).toBeGreaterThan(originalRows + 10);
+      await page.keyboard.type("V");
+      const completed = rows.first().locator(".xterm-fg-1");
+      await expect(completed).toHaveText("DONE");
+      await expect(completed).toHaveCSS("font-style", "italic");
+    },
+  );
 }
 
 async function paste(page: Page, text: string) {
@@ -524,30 +651,38 @@ async function paste(page: Page, text: string) {
 
 function captureLogs(child: ChildProcess) {
   child.stdout?.on("data", (chunk) => {
-    logs += chunk.toString();
+    logs = (logs + chunk.toString()).slice(-64 * 1024);
   });
   child.stderr?.on("data", (chunk) => {
-    logs += chunk.toString();
+    logs = (logs + chunk.toString()).slice(-64 * 1024);
   });
 }
 
 async function startServer() {
-  server = spawn(process.execPath, ["apps/server/dist/index.js"], {
-    cwd: repoRoot,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
+  return operations.run("server health", async (signal) => {
+    signal.throwIfAborted();
+    server = spawn(process.execPath, ["apps/server/dist/index.js"], {
+      cwd: repoRoot,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    captureLogs(server);
+    await expect
+      .poll(
+        async () => {
+          signal.throwIfAborted();
+          if (server.exitCode !== null) throw new Error(logs);
+          return fetch(`${baseUrl}/api/health`, { signal }).then(
+            async (response) =>
+              response.ok ? (await response.json()).status : response.status,
+            () => {
+              signal.throwIfAborted();
+              return 0;
+            },
+          );
+        },
+        { timeout: fixtureTest.info().timeout, intervals: [100] },
+      )
+      .toBe("ok");
   });
-  captureLogs(server);
-  await expect
-    .poll(
-      async () => {
-        if (server.exitCode !== null) throw new Error(logs);
-        return fetch(`${baseUrl}/health`).then(
-          (response) => response.status,
-          () => 0,
-        );
-      },
-      { timeout: test.info().timeout, intervals: [100] },
-    )
-    .toBe(200);
 }
