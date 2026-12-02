@@ -1,13 +1,19 @@
 import { createHash } from "node:crypto";
 import type { ForgeChangeRequest, ForgeCiDiagnostic, ForgeRepository } from "@cloudx/shared";
+import { MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH } from "@cloudx/shared";
 import { ForgeProviderError, ForgeProviderUnavailableError } from "./ForgeProvider.js";
 import { integer, string, invalid, webUrl } from "./validation.js";
 
 export type CiJob = ForgeCiDiagnostic["jobs"][number];
-export const maxCiFailureJobs = 8;
+export const maxCiInventoryJobs = 2_000;
+export const maxCiRequiredFailures = 64;
+export const maxCiDependencyJobs = 128;
+export const maxCiCurrentRuns = 32;
+export const maxCiLogRequests = 64;
+export const maxCiTotalLogScanBytes = 256_000_000;
 export const maxCiLogBytes = 128_000;
 export const maxCiLogScanBytes = 16_000_000;
-const maxCiLogCharacters = 31_900;
+const maxCiLogCharacters = MAX_FORGE_CI_JOB_LOG_LENGTH - 100;
 const renderedCiAssertion = /^(?:##\[(?:error|warning)\]\s*)?(?:AssertionError\b|(?:Error|TimeoutError):\s*expect\([^\r\n]*\)\.(?:(?:resolves|rejects)\.)?(?:not\.)?\w+\()/i;
 const operationalCiBlockers = {
   credentials: /bad credentials|invalid (?:access )?token|authentication failed|permission denied \(publickey\)|could not read username|token (?:has )?expired|\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?: code)?)\s*[:=]?\s*(?:401|403)\b|\b(?:401 unauthorized|403 forbidden|E401|E403|ERR_PNPM_FETCH_401|ERR_PNPM_FETCH_403)\b|\b(?:error|fatal):\s*(?:unauthorized|forbidden)\b/i,
@@ -22,6 +28,23 @@ export interface CiLogEvidence {
   artifactTransportFailure?: boolean;
 }
 
+/** One collection pass owns its transport budget, including discarded gate logs. */
+export class CiLogBudget {
+  private requests = 0;
+  private bytes = 0;
+
+  startLog(): void {
+    if (++this.requests > maxCiLogRequests)
+      throw new ForgeProviderError("CI diagnosis exceeds the job-log request limit.");
+  }
+
+  scan(bytes: number): void {
+    this.bytes += bytes;
+    if (this.bytes > maxCiTotalLogScanBytes)
+      throw new ForgeProviderError("CI diagnosis exceeds the total full-scan byte limit.");
+  }
+}
+
 export function ciDiagnostic(repository: ForgeRepository, change: ForgeChangeRequest): ForgeCiDiagnostic {
   return {
     repository: { ...repository }, changeNumber: change.number,
@@ -31,10 +54,17 @@ export function ciDiagnostic(repository: ForgeRepository, change: ForgeChangeReq
 }
 
 export function finishCiDiagnostic(diagnostic: ForgeCiDiagnostic): ForgeCiDiagnostic {
+  const observedJobs = diagnostic.jobs;
+  const logLength = diagnostic.jobs.reduce((total, job) => total + (job.log?.length ?? 0) + (job.requiredGate?.log.length ?? 0), 0);
+  if (diagnostic.jobs.length > MAX_FORGE_CI_DIAGNOSTIC_JOBS || logLength > MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH) {
+    diagnostic.state = "blocked";
+    diagnostic.reason = "CI evidence exceeds the retained diagnostic budget; the complete failure set cannot be offered for repair.";
+    diagnostic.jobs = [];
+  }
   diagnostic.failureKey = createHash("sha256").update(JSON.stringify([
     diagnostic.repository, diagnostic.changeNumber, diagnostic.sourceHeadSha,
     diagnostic.targetHeadSha, diagnostic.testedSha,
-    diagnostic.jobs.map(job => [job.runId, job.runAttempt, job.jobId, job.requiredGate?.jobId, job.testedSha, job.conclusion]).sort(),
+    observedJobs.map(job => [job.runId, job.runAttempt, job.jobId, job.requiredGate?.jobId, job.testedSha, job.conclusion]).sort(),
   ])).digest("hex");
   return diagnostic;
 }
@@ -124,7 +154,7 @@ export function sanitizeCiLog(text: string, secrets: string[]): string {
     });
 }
 
-export async function readCiLog(response: Response, secrets: string[], projectPath: string): Promise<CiLogEvidence> {
+export async function readCiLog(response: Response, secrets: string[], projectPath: string, budget?: CiLogBudget): Promise<CiLogEvidence> {
   const reader = response.body?.getReader();
   const evidence: CiLogEvidence = { log: "", classification: "unknown", checkout: { shas: [], invalid: false } };
   if (!reader) return evidence;
@@ -137,6 +167,7 @@ export async function readCiLog(response: Response, secrets: string[], projectPa
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
+      budget?.scan(value.byteLength);
       if (bytes > maxCiLogScanBytes)
         throw new ForgeProviderError("The CI log exceeds the full-scan byte limit; complete checkout and blocker evidence cannot be verified.");
       pending += decoder.decode(value, { stream: true });

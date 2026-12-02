@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS } from "@cloudx/shared";
+import { MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS } from "@cloudx/shared";
 import type { ForgeCiDiagnostic, ForgeCiRepair, ForgeIssueCompletionReport, ForgeReviewScope, ForgeWorker } from "@cloudx/shared";
 import { parseReview, parseScopedReview, parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
 import { reviewScopeSummary } from "./ForgeReviewScope.js";
@@ -162,9 +162,31 @@ describe("Persisted CI repair evidence", () => {
       ...active, phase: "blocked", attempts: MAX_FORGE_CI_REPAIR_ATTEMPTS,
       attemptedHeads: [headSha, "d".repeat(64)], repairedHeadSha: "e".repeat(64), reason: "r".repeat(4096),
       diagnostic: { ...diagnostic, failureKey: "f".repeat(4096), reason: "r".repeat(4096),
-        jobs: Array.from({ length: 10 }, (_, index) => ({ ...diagnostic.jobs[0], jobId: String(index), log: "l".repeat(32_000) })) },
+        jobs: Array.from({ length: MAX_FORGE_CI_DIAGNOSTIC_JOBS }, (_, index) => ({ ...diagnostic.jobs[0], jobId: String(index), log: "l".repeat(MAX_FORGE_CI_JOB_LOG_LENGTH) })) },
     };
+    expect(ciRepair.diagnostic.jobs.reduce((length, job) => length + job.log.length, 0)).toBe(MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH);
     expect(parse(ciRepair)).toEqual(ciRepair);
+  });
+
+  it.each([14, MAX_FORGE_CI_DIAGNOSTIC_JOBS])("retains all %s independently identified failures across repeated parsing", count => {
+    const ciRepair = { ...ready, diagnostic: { ...diagnostic,
+      jobs: Array.from({ length: count }, (_, index) => ({ ...diagnostic.jobs[0], jobId: String(index), name: `Required leaf ${index}` })) } };
+    expect(parse(ciRepair)).toEqual(ciRepair);
+    expect(parse(parse(ciRepair))).toEqual(ciRepair);
+  });
+
+  it("counts required gate excerpts in the aggregate retained log budget", () => {
+    const jobs = Array.from({ length: MAX_FORGE_CI_DIAGNOSTIC_JOBS }, (_, index) => ({
+      ...diagnostic.jobs[0], jobId: String(index), log: "l".repeat(MAX_FORGE_CI_JOB_LOG_LENGTH - 1),
+      requiredGate: { jobId: "aggregate", name: "CI aggregate", url: "https://ci.test/jobs/aggregate", log: "f" },
+    }));
+    const ciRepair = { ...ready, diagnostic: { ...diagnostic, jobs } };
+    expect(parse(ciRepair)).toEqual(ciRepair);
+    for (const state of ["actionable", "blocked", "pending", "obsolete"] as const) {
+      const oversized = { ...ciRepair, phase: state === "actionable" ? "ready" : state === "blocked" ? "blocked" : "diagnosing",
+        diagnostic: { ...ciRepair.diagnostic, state, jobs: jobs.map((job, index) => index ? job : { ...job, requiredGate: { ...job.requiredGate, log: "ff" } }) } };
+      expect(() => parse(oversized)).toThrow(/CI diagnostic logs.*characters in total/);
+    }
   });
 
   it.each([
@@ -196,7 +218,7 @@ describe("Persisted CI repair evidence", () => {
     { ...diagnostic, failureKey: " " }, { ...diagnostic, failureKey: "f".repeat(4097) },
     { ...diagnostic, reason: " " }, { ...diagnostic, reason: "r".repeat(4097) },
     { ...diagnostic, jobs: null }, { ...diagnostic, jobs: [] },
-    { ...diagnostic, jobs: Array.from({ length: 11 }, (_, index) => ({ ...diagnostic.jobs[0], jobId: String(index) })) },
+    { ...diagnostic, jobs: Array.from({ length: MAX_FORGE_CI_DIAGNOSTIC_JOBS + 1 }, (_, index) => ({ ...diagnostic.jobs[0], jobId: String(index) })) },
     { ...diagnostic, jobs: [diagnostic.jobs[0], diagnostic.jobs[0]] },
     ...[
       null, {}, { ...diagnostic.jobs[0], runId: " " }, { ...diagnostic.jobs[0], runId: "r".repeat(257) },
