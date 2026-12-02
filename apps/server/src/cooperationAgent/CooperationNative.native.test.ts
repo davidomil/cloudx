@@ -16,6 +16,7 @@ import { RulesSkillsCatalogService } from "../rulesSkills/RulesSkillsCatalogServ
 import { NodePtyTerminalProcessFactory } from "../terminal/NodePtyTerminalProcess.js";
 import { AgentCooperationContext } from "./AgentCooperationContext.js";
 import { NativeAgentFeedbackPort } from "./NativeAgentFeedbackPort.js";
+import { ClaudeCooperationNativeProbe } from "./ClaudeCooperationNative.fixture.js";
 import { COOPERATION_RULES, COOPERATION_SKILLS } from "./cooperationContributions.js";
 
 const claude = process.env.CLOUDX_NATIVE_CLAUDE;
@@ -27,11 +28,12 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-coop-native-claude-"));
   const dataDir = path.join(root, "data");
   const home = path.join(root, "home");
+  const probePaths: { launchDir: string; nativePath?: string } = { launchDir: path.join(dataDir, "claude-launches", "native-claude") };
+  const probe = new ClaudeCooperationNativeProbe(probePaths);
   const requests: Array<Record<string, unknown>> = [];
   let imagePath: string | undefined;
   let requestedImage = false;
   let receivedImage = false;
-  let nativeStatePath: string | undefined;
   const provider = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
@@ -93,7 +95,7 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
       } }
     });
     const nativePath = await contexts.nativeReceiptPath(tab.id);
-    nativeStatePath = nativePath;
+    probePaths.nativePath = nativePath;
     const terminal = session;
     session.onData?.(chunk => { if (chunk.includes("\u001b[6n")) terminal.write?.("\u001b[1;1R"); });
     let acceptedSyntheticKey = false;
@@ -106,23 +108,20 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
       return visible(output);
     }, { timeout: 20000 }).toContain("Syntheticboardinitialanswer");
     const identityPath = path.join(dataDir, "claude-launches", tab.id, ".cloudx-conversation.json");
-    const originalIdentity = JSON.parse(await fs.readFile(identityPath, "utf8"));
+    const originalIdentity = await probe.bindOriginal();
+    await probe.waitForStartup();
     const draft = "USER_DRAFT_MUST_SURVIVE";
     terminal.write?.(draft);
     native = new NativeAgentFeedbackPort({ contexts });
-    await expect.poll(async () => {
-      try { return JSON.parse(await fs.readFile(nativePath, "utf8")).status; }
-      catch { return terminal.snapshot().recentOutput; }
-    }, { timeout: 10000 }).toBe("ready");
+    probe.admission = { state: "submitting" };
     const delivery = await native.deliver({ recipientTabId: tab.id, assignmentGeneration: 1, boardId: "board-native", boardRevision: 2, eventIds: ["event-native"], text: "Explain the user's selected note section on the assigned board." });
+    probe.expectDelivery(delivery, inbound);
     if (inbound !== "default") {
-      expect(delivery).toMatchObject({ state: "unknown" });
       expect(requests.some(request => JSON.stringify(request.messages).includes("CLOUDX_COOPERATION_EVENTS:event-native"))).toBe(false);
       expect(JSON.parse(await fs.readFile(identityPath, "utf8")).sessionId).toBe(originalIdentity.sessionId);
       expect(visible(terminal.snapshot().recentOutput)).toContain(draft);
       return;
     }
-    expect(delivery.state, JSON.stringify({ delivery, output: visible(terminal.snapshot().recentOutput).slice(-3500), transcript: (await fs.readFile(originalIdentity.transcriptPath, "utf8")).split("\n").filter(line => line.includes("event-native")).map(line => line.slice(0,1000)) })).toBe("nativeAccepted");
     await expect.poll(() => visible(terminal.snapshot().recentOutput), { timeout: 10000 }).toContain("Syntheticboardfeedbackanswer");
     expect(JSON.parse(await fs.readFile(identityPath, "utf8")).sessionId).toBe(originalIdentity.sessionId);
     expect(visible(terminal.snapshot().recentOutput)).toContain(draft);
@@ -155,29 +154,10 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
     expect(transcript).toContain('"operation":"enqueue"');
     expect(transcript).toContain("CLOUDX_COOPERATION_EVENTS:event-native");
   } catch (error) {
-    const diagnostics = process.env.CLOUDX_COOPERATION_NATIVE_DIAGNOSTICS_DIR;
-    if (diagnostics) {
-      const launchDir = path.join(dataDir, "claude-launches", "native-claude");
-      const receipts: Record<string, unknown> = {};
-      for (const name of [".cloudx-conversation.json", ".cloudx-turn.json", ".cloudx-turn-stop.json", ".cloudx-turn-stops.json"])
-        receipts[name] = await fs.readFile(path.join(launchDir, name), "utf8").then(JSON.parse).catch(() => undefined);
-      const identity = receipts[".cloudx-conversation.json"] as { transcriptPath?: string } | undefined;
-      const transcript = identity?.transcriptPath ? await fs.readFile(identity.transcriptPath, "utf8").catch(() => "") : "";
-      const records = transcript.split("\n").filter(Boolean).map(line => {
-        try {
-          const record = JSON.parse(line);
-          return { type: record.type, subtype: record.subtype, promptId: record.promptId, uuid: record.uuid, timestamp: record.timestamp,
-            operation: record.operation, role: record.message?.role,
-            text: typeof record.message?.content === "string" ? record.message.content.slice(0, 1000) : record.message?.content?.map((part: { type: string; text?: string }) => ({ type: part.type, text: part.text?.slice(0, 1000) })),
-            hookSummary: record.subtype === "stop_hook_summary" ? record : undefined };
-        } catch { return { invalidLine: true }; }
-      }).slice(-40);
-      const nativeState = nativeStatePath ? await fs.readFile(nativeStatePath, "utf8").then(JSON.parse).catch(() => undefined) : undefined;
-      await fs.mkdir(diagnostics, { recursive: true, mode: 0o700 });
-      await fs.writeFile(path.join(diagnostics, `claude-${inbound}-${Date.now()}.json`), JSON.stringify({ receipts, nativeState, records,
-        terminal: stripVTControlCharacters(session?.snapshot().recentOutput ?? "").slice(-12000) }, null, 2), { mode: 0o600 });
-    }
-    throw error;
+    await probe.fail(error, {
+      directory: process.env.CLOUDX_COOPERATION_NATIVE_DIAGNOSTICS_DIR, inbound,
+      terminal: stripVTControlCharacters(session?.snapshot().recentOutput ?? "")
+    });
   } finally {
     native?.close();
     await session?.terminate?.();
