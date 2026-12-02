@@ -107,14 +107,68 @@ merge parents and tree. GitHub API version 2026-03-10 removed
 `merge_commit_sha` from pull-request payloads. After confirmed
 mergeability, the canonical resolver reads `refs/pull/<number>/merge`
 through the Git ref endpoint and revalidates its commit against the live
-target. CI artifact production and downstream merge authorization use
-this same resolver. A stale event base is diagnostic only when the
-current target and tested first parent agree. Moved target or head refs
-produce superseded before pending merge metadata is inspected. If refs
-still match and mergeability is `null`, the result is pending. Neither
+target. CI artifact production uses this resolver. A stale event base is
+diagnostic only when the current target and tested first parent agree.
+Moved target or head refs produce superseded before pending merge metadata
+is inspected. If refs still match and mergeability is `null`, the result is
+pending. Neither
 state produces an authorization artifact; Forge pauses before
 implementation or review can restart. See the [GitHub breaking-change
 notice](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes?apiVersion=2026-03-10).
+
+A regenerated synthetic merge can retain valid CI source validation when
+only `testMergeSha` changes. `verifyCiMergeIdentity` independently reads
+both Git commit objects from the expected repository. Each must have the
+claimed SHA, the same complete tree and exactly two parents in base/head
+order. PR number, source head, live target and policy must still match.
+Missing or invalid Git proof fails verification. A matching tree with a
+different head or base does not qualify. The complete tree also binds
+controller code in the tested source. The Git proof uses the [Git commit
+API](https://docs.github.com/en/rest/git/commits?apiVersion=2026-03-10).
+
+The identity artifact remains schema v2 and always names the original
+tested merge. Command evidence, lane artifacts, aggregate results and
+diagnostics keep that tested revision. Reconciliation diagnostics record
+`equivalentMergeSha`, `tested` and `current` separately when regeneration
+qualifies. The workflow still emits `identity-state=current` and requires
+the existing aggregate gates. Generic merge comparisons, canonical check
+IDs, managed intent digests and approval bindings remain exact.
+
+The active producer and consumers are in `.github/workflows/ci.yml`.
+The identity job checks out the same CloudX `github.sha` in directories
+named `controller` and `source`. The controller directory supplies the
+producer code; it is another checkout of this repository. Its recorded
+`identity-state` controls identity artifact upload. `CI aggregate` requires
+the identity job to succeed and its state to be `current` for PR runs.
+Other required job failures still fail the aggregate. GitHub Actions
+publishes these workflow checks.
+
+Lane uploads, coverage downloads and verifier aggregation all use the
+original tested `github.sha`. Artifacts such as
+`isolated-verifier-<github.sha>` and their `candidate_sha` keep that revision.
+The verified equivalent SHA is diagnostic data. It does not change a
+checkout, artifact selector or command-evidence identity.
+
+Forge's GitHub provider reads GitHub check results, verifies the current
+PR/head/target and calls GitHub's PR merge API. GitHub enforces its required
+check publisher and up-to-date rule. Optional external machine-managed
+contracts in `docs/AI_CHANGE_PROCESS.md` do not add a private consumer to
+this CI path. See the [active-path correction for issue #351](https://github.com/davidomil/cloudx/issues/351#issuecomment-7356680730).
+CI equivalence grants no exception for managed mutations or approvals.
+Current-head Forge review and every required eligible hosted PR check
+remain necessary before merge. A `workflow_dispatch` run does not prove
+PR admission.
+
+The deterministic regression retains the PR #350 reconciliation and both
+Git commit API records in
+`scripts/ai-change/github/fixtures/regenerated-merge-351.json`. The fixture
+records source URLs and the reconciliation ZIP digest. Tests reconstruct
+both signed Git commit byte sequences and check their recorded SHAs. A
+mocked-checkout regression reproduces the original rejection; real Git
+fixtures exercise acceptance and invalid proofs. Workflow regressions use
+the recorded output to execute the actual aggregate shell and check the
+tested-revision artifact selectors. Local results do not prove hosted
+acceptance.
 
 ## GitHub App permissions
 

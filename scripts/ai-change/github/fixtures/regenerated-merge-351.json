@@ -1,0 +1,115 @@
+{
+  "source": {
+    "issue": "https://github.com/davidomil/cloudx/issues/351",
+    "run": "https://github.com/davidomil/cloudx/actions/runs/46940412862",
+    "artifact": "https://github.com/davidomil/cloudx/actions/runs/46940412862/artifacts/15638357602",
+    "archiveSha256": "31cdde85ef96894a1a123c536f2d56563c51e9e0ec4119c3f39b335058dcf6ec"
+  },
+  "reconciliation": {
+    "state": "superseded",
+    "code": "SUPERSEDED_MERGE_IDENTITY",
+    "reason": "identity_moved",
+    "observed": {
+      "tested": {
+        "pullRequest": 350,
+        "baseSha": "57bf8b818eef99b3b8e8f5bebeb92f37f9812aed",
+        "headSha": "5f0daa8dbfb4510c349d684a9d864ebe758cf07c",
+        "testMergeSha": "b2cb94dd4f0c97c41b89b782f8babefbb531a0d7",
+        "testMergeTreeSha": "f218111c26aa54243188fa768e6e43f741c595b3",
+        "policySha256": "c03093c20ea4c2581c437f9b1af027dd0368d2cdb5340ceb7b447308bbe47c77"
+      },
+      "current": {
+        "pullRequest": 350,
+        "baseSha": "57bf8b818eef99b3b8e8f5bebeb92f37f9812aed",
+        "headSha": "5f0daa8dbfb4510c349d684a9d864ebe758cf07c",
+        "testMergeSha": "ece4393f3303650c6ea1a83d290907fc3b66e5e7",
+        "testMergeTreeSha": "f218111c26aa54243188fa768e6e43f741c595b3",
+        "policySha256": "c03093c20ea4c2581c437f9b1af027dd0368d2cdb5340ceb7b447308bbe47c77"
+      },
+      "differences": ["testMergeSha"]
+    },
+    "recovery": "CI merge identity is superseded. Refresh the pull request's test merge and run CI for the new identity; do not rerun the unchanged event or change application code."
+  },
+  "commits": [
+    {
+      "sha": "b2cb94dd4f0c97c41b89b782f8babefbb531a0d7",
+      "node_id": "C_kwDOSbDGM9oAKGIyY2I5NGRkNGYwYzk3YzQxYjg5Yjc4MmY4YmFiZWZiYjUzMWEwZDc",
+      "url": "https://api.github.com/repos/davidomil/cloudx/git/commits/b2cb94dd4f0c97c41b89b782f8babefbb531a0d7",
+      "html_url": "https://github.com/davidomil/cloudx/commit/b2cb94dd4f0c97c41b89b782f8babefbb531a0d7",
+      "author": {
+        "name": "cloudx-worker-c9n70jkhi7nw[bot]",
+        "email": "326259594+cloudx-worker-c9n70jkhi7nw[bot]@users.noreply.github.com",
+        "date": "2026-12-02T17:43:59Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-02T17:43:59Z"
+      },
+      "tree": {
+        "sha": "f218111c26aa54243188fa768e6e43f741c595b3",
+        "url": "https://api.github.com/repos/davidomil/cloudx/git/trees/f218111c26aa54243188fa768e6e43f741c595b3"
+      },
+      "message": "Merge 5f0daa8dbfb4510c349d684a9d864ebe758cf07c into 57bf8b818eef99b3b8e8f5bebeb92f37f9812aed",
+      "parents": [
+        {
+          "sha": "57bf8b818eef99b3b8e8f5bebeb92f37f9812aed",
+          "url": "https://api.github.com/repos/davidomil/cloudx/git/commits/57bf8b818eef99b3b8e8f5bebeb92f37f9812aed",
+          "html_url": "https://github.com/davidomil/cloudx/commit/57bf8b818eef99b3b8e8f5bebeb92f37f9812aed"
+        },
+        {
+          "sha": "5f0daa8dbfb4510c349d684a9d864ebe758cf07c",
+          "url": "https://api.github.com/repos/davidomil/cloudx/git/commits/5f0daa8dbfb4510c349d684a9d864ebe758cf07c",
+          "html_url": "https://github.com/davidomil/cloudx/commit/5f0daa8dbfb4510c349d684a9d864ebe758cf07c"
+        }
+      ],
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrEFjfCRC1aQ7uu5UhlAAAVQ0QAGSiqP1A/6/nQqKB3+FdY/gu\nxeKC/rM4sR0mfw6yY6xsbXreesUKEhrTHkLADEfn6YDE+rxvkT92Jw9zyxx/btLR\nMK8hb918N6VEQIBeRfFBhvf9tGZ5ugc8tcGQWYcMRLlbAAXtHWAuU9AX8l+jA2So\ncT7PaxEVdDOo/fePF//2aaDhYxO71BreW2t7tYZyJvmCqpjHJnV/yUpDFBkoTwx4\n9NWc1nleXSSIjplmSW1OU9arHRyXs9XLkfD7ZBsvpIvULA7tbit8CUiwqQQN8hFY\nzzgcVaMS1guUjFt5ieKm6pRyBq2r+dLVansAWg9fOFlGk9muvWhkRZbWMuU33znx\nI+OUP7QV3WRrwQQzpff+7m8USLDr6CWWnhtT7PUfpfjg24leyWtE+k/FWlsQBuPo\nbsftFBjV3hoylMQoU6eVzygnC0t+IRzxHXv4lPzWxXwlwUy6H+lNVSfRkByJM8Q7\nvLwRSp/SrpMBAd/K3uEV36hcWfM/6uGt3EzdSjNHcJ1ytbthmQBZzMfWyR5e4hAU\nTTuF2/RWEp4z8gbQzJ/ZDOqRw/x8JWLyTm732hPoa0tMTSPQr9HxGa6YmYzQ5ZU1\nw3/3zuy/KreuX6kmMoGPcjN7xSquKytDAFx+xYMleHrlVWS+gXUCH93+4Begn1r1\nh5tJ+5FVvDIlN/3mvxYe\n=jpr+\n-----END PGP SIGNATURE-----\n",
+        "payload": "tree f218111c26aa54243188fa768e6e43f741c595b3\nparent 57bf8b818eef99b3b8e8f5bebeb92f37f9812aed\nparent 5f0daa8dbfb4510c349d684a9d864ebe758cf07c\nauthor cloudx-worker-c9n70jkhi7nw[bot] <326259594+cloudx-worker-c9n70jkhi7nw[bot]@users.noreply.github.com> 1796233439 +0000\ncommitter GitHub <noreply@github.com> 1796233439 +0000\n\nMerge 5f0daa8dbfb4510c349d684a9d864ebe758cf07c into 57bf8b818eef99b3b8e8f5bebeb92f37f9812aed\n",
+        "verified_at": "2026-12-02T17:44:00Z"
+      }
+    },
+    {
+      "sha": "ece4393f3303650c6ea1a83d290907fc3b66e5e7",
+      "node_id": "C_kwDOSbDGM9oAKGVjZTQzOTNmMzMwMzY1MGM2ZWExYTgzZDI5MDkwN2ZjM2I2NmU1ZTc",
+      "url": "https://api.github.com/repos/davidomil/cloudx/git/commits/ece4393f3303650c6ea1a83d290907fc3b66e5e7",
+      "html_url": "https://github.com/davidomil/cloudx/commit/ece4393f3303650c6ea1a83d290907fc3b66e5e7",
+      "author": {
+        "name": "cloudx-worker-c9n70jkhi7nw[bot]",
+        "email": "326259594+cloudx-worker-c9n70jkhi7nw[bot]@users.noreply.github.com",
+        "date": "2026-12-02T18:27:52Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-02T18:27:52Z"
+      },
+      "tree": {
+        "sha": "f218111c26aa54243188fa768e6e43f741c595b3",
+        "url": "https://api.github.com/repos/davidomil/cloudx/git/trees/f218111c26aa54243188fa768e6e43f741c595b3"
+      },
+      "message": "Merge 5f0daa8dbfb4510c349d684a9d864ebe758cf07c into 57bf8b818eef99b3b8e8f5bebeb92f37f9812aed",
+      "parents": [
+        {
+          "sha": "57bf8b818eef99b3b8e8f5bebeb92f37f9812aed",
+          "url": "https://api.github.com/repos/davidomil/cloudx/git/commits/57bf8b818eef99b3b8e8f5bebeb92f37f9812aed",
+          "html_url": "https://github.com/davidomil/cloudx/commit/57bf8b818eef99b3b8e8f5bebeb92f37f9812aed"
+        },
+        {
+          "sha": "5f0daa8dbfb4510c349d684a9d864ebe758cf07c",
+          "url": "https://api.github.com/repos/davidomil/cloudx/git/commits/5f0daa8dbfb4510c349d684a9d864ebe758cf07c",
+          "html_url": "https://github.com/davidomil/cloudx/commit/5f0daa8dbfb4510c349d684a9d864ebe758cf07c"
+        }
+      ],
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrEGMoCRC1aQ7uu5UhlAAAvt4QAAvIpZfhyf+jyVzqqyAQxnBn\npTF024fXbKXaqXlZANY52SbrCN0O/AYgaRsXqPq6EBuvq3iSxtr7gz8kbBCJjkHc\nrDGkLPwUjFIP8BX0iSF2lVn/CTIDBVOXDccpkn6jc0qyOoiiZ3EjJzJHNJGqKPn6\nYKrQfmbfwl5GkAQhf0gdUNuSPjUR/qwD4QHaEX+TSmJwLbKXJO6qRJcqxLF7Tx5U\nNeo3Qu0c+UE5OozeezYqoSyUE0Zupf1IF2zIe+QBQVa4VEc4QL53W8glMW7GKlMH\nplFZCwdvIcqYy5mYYzIPAKTY87itIXhGZkuEzD6CXR4bsg6ZK1jYWrHeKvIY+L2i\n3mey1PIAodxaQ988ee+6H4cVEegZOSZZtxKYztmp5YGAyBS6Xrewu4AMqoZPBN4r\nDWHhSRbztqCcghYUdWAAedmz83ZcH5IjcB8LbJ5eSD6IMyBHfyxg19rz7Q/Pozp2\n+33tCA+zo/CveObLFy0JWUu7rFkRWrjB6qVzmYdYmU3wCmEVQhyUgRKMhzAgHtr3\ntlcjcp3SrBi4cxkQAVzgKmtQaWAMGyOT0xGvRlCJFX6zR9q39BUgRVL6f/zQMfoK\nWP0EoMMNfwx2YBfbTjEMXTYuy0su9eiedRgpjl5EwO+LeaAClb3C0zuRvxWU8znh\nXzWmN8sRqqffFeEBF55a\n=LMjn\n-----END PGP SIGNATURE-----\n",
+        "payload": "tree f218111c26aa54243188fa768e6e43f741c595b3\nparent 57bf8b818eef99b3b8e8f5bebeb92f37f9812aed\nparent 5f0daa8dbfb4510c349d684a9d864ebe758cf07c\nauthor cloudx-worker-c9n70jkhi7nw[bot] <326259594+cloudx-worker-c9n70jkhi7nw[bot]@users.noreply.github.com> 1796236072 -0800\ncommitter GitHub <noreply@github.com> 1796236072 -0800\n\nMerge 5f0daa8dbfb4510c349d684a9d864ebe758cf07c into 57bf8b818eef99b3b8e8f5bebeb92f37f9812aed\n",
+        "verified_at": "2026-12-02T18:27:53Z"
+      }
+    }
+  ]
+}

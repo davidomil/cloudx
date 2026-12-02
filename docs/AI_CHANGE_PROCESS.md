@@ -61,11 +61,18 @@ dependencies must be available; see `docs/architecture/testing-map.md`.
 
 ## Trust And Publishing
 
+The active Forge/GitHub Actions path uses this repository's
+`.github/workflows/ci.yml`. Its identity producer and aggregate gate run
+from the tested CloudX revision. Forge checks GitHub's current PR/head/target
+and submits the PR merge API request. GitHub enforces the required checks
+and their publisher. This path does not require an external private CI
+consumer; see `docs/CI_VERIFICATION.md` for its producer and consumers.
+
 Issue text, comments, patches, model output, and workflow artifacts are data,
 not authorization. Candidate execution remains isolated from privileged
-credentials and cannot publish its own trusted CI attestation. The external
-controller owns its private deployment, model login, durable state, and GitHub
-App credentials; those are outside the CloudX product.
+credentials and cannot publish its own trusted CI attestation. An optional
+external controller owns its private deployment, model login, durable state,
+and GitHub App credentials; those are outside the CloudX product.
 
 Actual GitHub rules and branch protections determine required checks and
 permitted updates. The managed policy may impose additional requirements for
