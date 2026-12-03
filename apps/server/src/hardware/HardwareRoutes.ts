@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { isRecord, type HardwareAgentReadiness, type HardwareOwner } from "@cloudx/shared";
+import { LifecycleAdmissionClosedError } from "../lifecycle/LifecycleDomainAdmission.js";
 import type { AgentHardwareContext } from "./AgentHardwareContext.js";
 import { HardwareError, requireHardware } from "./HardwareError.js";
 import type { HardwareService } from "./HardwareService.js";
@@ -13,6 +14,7 @@ export async function registerHardwareRoutes(app: FastifyInstance, hardware: Har
   await app.register(async scope => {
     scope.addHook("onSend", async (_request, reply) => { reply.header("cache-control", "no-store"); });
     scope.setErrorHandler((error, request, reply) => {
+      if (error instanceof LifecycleAdmissionClosedError) error = new HardwareError("SERVICE_UNAVAILABLE", error.message);
       const code = isRecord(error) && typeof error.code === "string" ? error.code : "REQUEST_FAILED";
       if (code === "FST_ERR_CTP_BODY_TOO_LARGE") {
         const message = "The Hardware request exceeds its size limit.";

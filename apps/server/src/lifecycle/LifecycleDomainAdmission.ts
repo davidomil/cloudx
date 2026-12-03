@@ -11,6 +11,15 @@ interface AcceptedCall {
   active: boolean;
 }
 
+export class LifecycleAdmissionClosedError extends Error {
+  readonly statusCode = 503;
+
+  constructor(domainId: string) {
+    super(`Lifecycle ${domainId} admission is closed.`);
+    this.name = "LifecycleAdmissionClosedError";
+  }
+}
+
 /** Tracks local call lifetime only. This is never an exclusive writer receipt. */
 export class LifecycleDomainAdmission {
   private readonly binding: Readonly<DomainBinding>;
@@ -34,10 +43,7 @@ export class LifecycleDomainAdmission {
 
   assertOpen(): void {
     if (this.closureAttemptId && !this.context.getStore()?.active)
-      throw Object.assign(
-        new Error(`Lifecycle ${this.binding.domainId} admission is closed.`),
-        { statusCode: 503 },
-      );
+      throw new LifecycleAdmissionClosedError(this.binding.domainId);
   }
 
   run<T>(operation: () => Promise<T>): Promise<T> {

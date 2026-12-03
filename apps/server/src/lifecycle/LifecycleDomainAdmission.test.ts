@@ -1,5 +1,8 @@
 import { expect, it, vi } from "vitest";
-import { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
+import {
+  LifecycleAdmissionClosedError,
+  LifecycleDomainAdmission,
+} from "./LifecycleDomainAdmission.js";
 
 const binding = {
   domainId: "forge",
@@ -13,6 +16,17 @@ const deferred = () => {
   });
   return { promise, resolve };
 };
+
+it("identifies closure by type while preserving the existing 503 and message", async () => {
+  const admission = new LifecycleDomainAdmission(binding);
+  admission.close();
+  expect(() => admission.assertOpen()).toThrow(LifecycleAdmissionClosedError);
+  await expect(admission.run(async () => {})).rejects.toMatchObject({
+    name: "LifecycleAdmissionClosedError",
+    statusCode: 503,
+    message: "Lifecycle forge admission is closed.",
+  });
+});
 
 it("S2 closes direct and background admission before either can cause effects", async () => {
   const admission = new LifecycleDomainAdmission(binding);
