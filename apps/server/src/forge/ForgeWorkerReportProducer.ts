@@ -41,11 +41,14 @@ export function validateProducedWorkerReport(value: unknown, worker: ForgeWorker
     const results = report.issueResults;
     if (!results || results.length !== members.size || results.some(result => !members.has(result.number)))
       throw new Error("A batch completion report must include exactly one issueResults entry for every member issue.");
-    const dependencies = new Set((worker.batch.recovery?.originalIssues ?? worker.batch.issues).map(issue => issue.number));
+    const dependencyIssues = worker.batch.recovery?.role === "retained" ? worker.batch.recovery.originalIssues : worker.batch.issues;
+    const dependencies = new Set(dependencyIssues.map(issue => issue.number));
+    const scope = worker.batch.recovery?.role === "subset" ? "selected subset" : "batch or its recovery record";
     results.forEach((result, index) => {
-      const invalid = result.implementation?.dependsOn.findIndex(number => !dependencies.has(number));
-      if (invalid !== undefined && invalid >= 0)
-        throw new Error(`issueResults[${index}].implementation.dependsOn[${invalid}] (issue #${result.number}) must name another issue in this batch or its recovery record.`);
+      const dependsOn = result.implementation?.dependsOn ?? [];
+      const invalid = dependsOn.findIndex(number => !dependencies.has(number));
+      if (invalid >= 0)
+        throw new Error(`issueResults[${index}].implementation.dependsOn[${invalid}] (issue #${result.number}) references issue #${dependsOn[invalid]} outside this ${scope}.`);
     });
     if (results.some(result => result.status !== "completed") && report.handoff.status !== "needs_work")
       throw new Error("Incomplete batch issues require handoff status needs_work.");

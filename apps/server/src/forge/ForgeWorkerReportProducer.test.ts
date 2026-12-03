@@ -30,6 +30,17 @@ const candidate = {
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 
+function recoveredSubset() {
+  const owner: ForgeWorker = { ...worker, id: randomUUID(), attemptId: randomUUID(), batch: { issues: [worker.batch!.issues[0]!], recovery: {
+    id: randomUUID(), role: "subset", peerWorkerId: worker.id, sourceAttemptId: worker.attemptId!,
+    sourceHeadSha: "b".repeat(40), selectedHeadSha: headSha, originalIssues: worker.batch!.issues,
+    originalResults: [completed, { ...approval, blocker: "Approve ADR 304." }],
+  } } };
+  const ready = { ...candidate, issueResults: [{ ...completed, implementation: { commits: [headSha], dependsOn: [] as number[] } }],
+    handoff: { ...candidate.handoff, status: "ready" } };
+  return { owner, ready };
+}
+
 describe("Forge report producer boundary", () => {
   it.each(["blocked", "unfinished"])("identifies the exact %s member field for missing, empty and whitespace blockers", status => {
     for (const blocker of [undefined, "", " ", "\t\n"]) {
@@ -88,6 +99,24 @@ describe("Forge report producer boundary", () => {
     const issueResults = [{ ...approval, blocker: "Approve ADR 304.", implementation: { commits: [], dependsOn: [303] } }];
     expect(validateProducedWorkerReport({ ...candidate, issueResults }, owner)).toMatchObject({ issueResults });
     expect(() => validateProducedWorkerReport({ ...candidate, issueResults }, { ...owner, batch: { issues: owner.batch.issues } })).toThrow("dependsOn[0]");
+  });
+
+  it("rejects a fresh subset handoff that depends on a deferred original member", () => {
+    const { owner, ready } = recoveredSubset();
+    const dependent = { ...ready, issueResults: [{ ...ready.issueResults[0]!, implementation: { commits: [headSha], dependsOn: [304] } }] };
+    expect(() => validateProducedWorkerReport(dependent, owner)).toThrow("issueResults[0].implementation.dependsOn[0]");
+    expect(validateProducedWorkerReport(ready, owner)).toMatchObject({ issueResults: ready.issueResults, handoff: { status: "ready" } });
+  });
+
+  it("allows a fresh subset handoff to depend on another selected member", () => {
+    const { owner, ready } = recoveredSubset();
+    const selected = { ...worker.batch!.issues[0]!, number: 305 };
+    const result = { ...completed, number: selected.number, implementation: { commits: ["c".repeat(40)], dependsOn: [] } };
+    owner.batch!.issues.push(selected);
+    owner.batch!.recovery!.originalIssues = [...owner.batch!.recovery!.originalIssues, selected];
+    owner.batch!.recovery!.originalResults = [...owner.batch!.recovery!.originalResults, result];
+    const issueResults = [{ ...ready.issueResults[0]!, implementation: { commits: [headSha], dependsOn: [305] } }, result];
+    expect(validateProducedWorkerReport({ ...ready, issueResults }, owner)).toMatchObject({ issueResults });
   });
 
   it("regresses the original issue334 report without inferring its blocker from prose", async () => {
@@ -216,6 +245,36 @@ describe("Forge report producer boundary", () => {
       expect(await reports.read(worker.attemptId!)).toEqual(corrected);
       expect((await submit(corrected, randomUUID())).statusCode).toBe(409);
       expect((await submit(corrected, worker.attemptId!, "http://untrusted")).statusCode).toBe(403);
+    } finally { await app.close(); }
+  });
+
+  it("blocks deferred dependencies at subset report submission before saving or completing its native turn", async () => {
+    const { owner, ready } = recoveredSubset();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-subset-report-")); roots.push(root);
+    const reports = new ForgeWorkerReports(root);
+    const { reportPath } = await reports.prepare(owner.attemptId!, {});
+    await reports.recordOwner(owner.attemptId!, owner.id);
+    const app = Fastify();
+    const workflow = { withRunningWorkerResources: async (id: string, attemptId: string, operation: (worker: ForgeWorker) => Promise<unknown>) => {
+      if (id !== owner.id || attemptId !== owner.attemptId) throw new Error("Current worker attempt required.");
+      return operation(owner);
+    } } as ForgeWorkflowService;
+    registerForgeWorkerReportRoutes(app, reports, workflow, ["http://localhost"]);
+    const submit = (report: unknown) => app.inject({ method: "POST", url: `/api/forge/workers/${owner.id}/report`, headers: { origin: "http://localhost" }, payload: { attemptId: owner.attemptId, report } });
+    const dependent = { ...ready, issueResults: [{ ...ready.issueResults[0]!, implementation: { commits: [headSha], dependsOn: [304] } }] };
+    try {
+      const rejected = await submit(dependent);
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().error).toContain("issueResults[0].implementation.dependsOn[0]");
+      expect(rejected.json().error).toContain("issue #304 outside this selected subset");
+      expect(await reports.read(owner.attemptId!)).toBeUndefined();
+      await expect(fs.stat(reportPath)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(owner.status).toBe("running");
+      expect(owner.completion).toBeUndefined();
+      expect((await submit(ready)).statusCode).toBe(200);
+      expect(await reports.read(owner.attemptId!)).toEqual(ready);
+      expect(owner.status).toBe("running");
+      expect(owner.completion).toBeUndefined();
     } finally { await app.close(); }
   });
 });

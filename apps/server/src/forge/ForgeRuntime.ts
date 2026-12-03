@@ -44,7 +44,7 @@ import { claudeOverlayPath } from "../agents/claude/ClaudeHomeOverlay.js";
 import { CodexStateSources, type ResolvedCodexStateSource } from "../plugins/CodexStateSources.js";
 import { CodexHistoryMaintenance, type NativeHistoryRetirement } from "../plugins/CodexHistoryMaintenance.js";
 import { CodexConversationRecovery } from "../plugins/CodexConversationRecovery.js";
-import { assertDirectoryIdentity, readDirectoryIdentity, isDurableDirectoryIdentity, type DirectoryIdentity } from "../directoryIdentity.js";
+import { assertDirectoryIdentity, directoryIdentityFromHandle, readDirectoryIdentity, sameDirectoryIdentity, isDurableDirectoryIdentity, type DirectoryIdentity } from "../directoryIdentity.js";
 import { JsonStateFile, openOwnedDirectoryNoFollow, readTextFileNoFollow, requireRegularFile, requireSafeDirectory, stringifyJsonDocument, type OwnedDirectory } from "../jsonStateFile.js";
 import type { PathPolicy } from "../pathPolicy.js";
 import type { RulesSkillsCatalogService } from "../rulesSkills/RulesSkillsCatalogService.js";
@@ -140,6 +140,8 @@ interface ForgeWorkspacePreparation {
   review: boolean;
 }
 
+type ForgeGitTransport = "https" | "owned_file";
+
 interface OwnedBatchSubset {
   sourceId: string;
   sourceHeadSha: string;
@@ -216,6 +218,7 @@ interface OwnedWorkspace extends ForgeWorkspace {
   cleanupDiscardPending?: true;
   baseCommit: string;
   batchSubset?: OwnedBatchSubset;
+  checkoutAllocation?: DirectoryIdentity;
   prepared: boolean;
   launchPending: boolean;
   launchPreparation?: { attemptId: string; tabId?: string };
@@ -446,8 +449,16 @@ export class ForgeRuntime {
       signal,
     );
     signal?.throwIfAborted();
-    await fs.mkdir(worktreePath, { mode: 0o700 });
-    const checkout = await this.directory(worktreePath);
+    let allocation: OwnedDirectory | undefined;
+    if (subsetSource) {
+      if (await this.disposableDirectoryExists(worktreePath))
+        throw Object.assign(new Error("The subset checkout path already exists without this worker's ownership."), { code: "EEXIST" });
+      allocation = await openOwnedDirectoryNoFollow(path.dirname(worktreePath),
+        path.join(path.dirname(worktreePath), `allocating-${safeId(input.id)}-${randomUUID()}`), "Batch subset allocation");
+    } else {
+      await fs.mkdir(worktreePath, { mode: 0o700 });
+    }
+    const checkout = allocation ? { ...allocation.identity, path: worktreePath } : await this.directory(worktreePath);
     const owned: OwnedWorkspace = {
       id: input.id,
       repositoryPath: worktreePath,
@@ -465,8 +476,13 @@ export class ForgeRuntime {
       launchPending: false,
       gitPending: false,
       ...(subsetSource ? { batchSubset: subsetSource.scope } : {}),
+      ...(allocation ? { checkoutAllocation: allocation.identity } : {}),
     };
     try {
+      if (allocation) {
+        await this.manifest(owned.id).write(owned);
+        await this.finishCheckoutAllocation(owned);
+      }
       return await this.initializeWorkspace(owned, input, access, signal, subsetSource?.owned);
     } catch (error) {
       if (subsetSource) throw error;
@@ -479,7 +495,27 @@ export class ForgeRuntime {
         );
       }
       throw error;
+    } finally {
+      await allocation?.close();
     }
+  }
+
+  private async finishCheckoutAllocation(owned: OwnedWorkspace): Promise<void> {
+    const allocation = owned.checkoutAllocation!;
+    const staged = await optionalIdentity(allocation.path);
+    if (staged) {
+      assertDirectoryIdentity(allocation, staged, "Batch subset allocation");
+      const directory = await openOwnedDirectoryNoFollow(path.dirname(allocation.path), allocation.path, "Batch subset allocation", allocation);
+      try {
+        if ((await fs.readdir(path.dirname(directory.childPath("entry")))).length)
+          throw new Error("The batch subset allocation acquired files; its contents were preserved.");
+        await directory.assertCurrent();
+        await renameNewCheckout(allocation, owned.worktreePath);
+      } finally { await directory.close(); }
+    }
+    await this.assertIdentity(owned.worktree);
+    owned.checkoutAllocation = undefined;
+    await this.manifest(owned.id).write(owned);
   }
 
   private async initializeWorkspace(
@@ -535,6 +571,7 @@ export class ForgeRuntime {
       ],
       signal,
       access.authorization,
+      subsetSource ? "owned_file" : "https",
     );
     const commit = (
       await this.runGit(
@@ -648,6 +685,7 @@ export class ForgeRuntime {
       throw new Error("The subset target ownership changed; its files were preserved.");
     await this.assertCleanupQuiescent(owned);
     await this.requireSettledWorkspaceOperations(owned);
+    if (owned.checkoutAllocation) await this.finishCheckoutAllocation(owned);
     await this.assertIdentity(owned.worktree);
     if (owned.gitDirectory) {
       await this.assertCheckout(owned);
@@ -701,7 +739,7 @@ export class ForgeRuntime {
       const revision = `refs/cloudx/batch-subset-revisions/${safeId(subset.id)}/${headSha}`;
       const current = `refs/cloudx/batch-subsets/${safeId(subset.id)}`;
       await this.runOwnedGit(source, ["fetch", "--atomic", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance",
-        subset.worktreePath, `${headSha}:${revision}`, `+${headSha}:${current}`]);
+        subset.worktreePath, `${headSha}:${revision}`, `+${headSha}:${current}`], undefined, undefined, "owned_file");
       for (const ref of ["FETCH_HEAD", revision, current])
         if ((await this.runGit(source.worktreePath, ["rev-parse", "--verify", `${ref}^{commit}`])).trim() !== headSha)
           throw new ForgeHandoffError("The retained subset revision does not match its exact validated commit. All checkout files were preserved.");
@@ -3057,6 +3095,12 @@ export class ForgeRuntime {
       typeof value.baseCommit !== "string" ||
       (value.batchSubset !== undefined && (!isOwnedBatchSubset(value.batchSubset) || value.role !== "worker" ||
         value.batchSubset.sourceId === id || value.baseCommit !== "" && value.baseCommit !== value.batchSubset.baseSha)) ||
+      (value.checkoutAllocation !== undefined && (!value.batchSubset || value.prepared || value.cleaned || value.gitDirectory ||
+        !isIdentity(value.checkoutAllocation) || !isDurableDirectoryIdentity(value.checkoutAllocation.durable) ||
+        path.dirname(value.checkoutAllocation.path) !== path.dirname(value.worktreePath) ||
+        !path.basename(value.checkoutAllocation.path).startsWith(`allocating-${id}-`) ||
+        !isUuid(path.basename(value.checkoutAllocation.path).slice(`allocating-${id}-`.length)) ||
+        !isIdentity(value.worktree) || !sameDirectoryIdentity({ ...value.checkoutAllocation, path: value.worktreePath }, value.worktree))) ||
       (value.role === "reviewer") !== (value.branch === "") ||
       (value.role === "reviewer" && value.branchOwned) ||
       (value.prepared &&
@@ -3142,6 +3186,7 @@ export class ForgeRuntime {
     args: string[],
     signal?: AbortSignal,
     environment?: NodeJS.ProcessEnv,
+    transport: ForgeGitTransport = "https",
   ): Promise<string> {
     if (args[0] === "status") environment = { ...environment, GIT_OPTIONAL_LOCKS: "0" };
     const fields = { ...ForgeRuntime.logContext.getStore(), command: args[0] };
@@ -3150,8 +3195,8 @@ export class ForgeRuntime {
     forgeLog(this.dependencies.logger, "debug", "git.started", fields);
     try {
       const result = this.dependencies.git
-        ? await this.dependencies.git(cwd, args, signal, environment)
-        : await git(cwd, args, signal, environment, diagnostic);
+        ? await this.dependencies.git(cwd, args, signal, transport === "owned_file" ? { ...environment, GIT_ALLOW_PROTOCOL: "file" } : environment)
+        : await git(cwd, args, signal, environment, diagnostic, transport);
       forgeLog(this.dependencies.logger, "debug", "git.completed", {
         ...fields, durationMs: Math.round(performance.now() - started),
       });
@@ -3189,7 +3234,10 @@ export class ForgeRuntime {
     args: string[],
     signal?: AbortSignal,
     authorization?: string,
+    transport: ForgeGitTransport = "https",
   ): Promise<string> {
+    if (transport === "owned_file" && authorization)
+      throw new Error("Owned local Git fetches must not carry network authorization.");
     owned.gitPending = true;
     await this.manifest(owned.id).write(owned);
     try {
@@ -3198,6 +3246,7 @@ export class ForgeRuntime {
         args,
         signal,
         authorization ? this.gitAuthorization(owned, authorization) : undefined,
+        transport,
       );
     } finally {
       owned.gitPending = false;
@@ -3660,6 +3709,75 @@ async function optionalIdentity(
   }
 }
 
+async function renameNewCheckout(allocation: DirectoryIdentity, destination: string): Promise<void> {
+  if (process.platform !== "linux" || path.dirname(allocation.path) !== path.dirname(destination))
+    throw new Error("Batch subset allocation requires Linux renameat2 within its owned checkout parent.");
+  const parentPath = path.dirname(allocation.path);
+  const expectedParent = await readDirectoryIdentity(parentPath, "Batch subset allocation parent");
+  const parent = await fs.open(parentPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  let source: Awaited<ReturnType<typeof fs.open>> | undefined;
+  try {
+    assertDirectoryIdentity(expectedParent, await directoryIdentityFromHandle(parent, parentPath, "Batch subset allocation parent"), "Batch subset allocation parent");
+    source = await fs.open(allocation.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    assertDirectoryIdentity(allocation, await directoryIdentityFromHandle(source, allocation.path, "Batch subset allocation"), "Batch subset allocation");
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn("python3", ["-I", "-S", "-c", checkoutAllocationRename, path.basename(allocation.path), path.basename(destination)],
+        { stdio: ["ignore", "pipe", "ignore", parent.fd, source!.fd] });
+      let output = "";
+      let failure: Error | undefined;
+      const timeout = setTimeout(() => {
+        failure = new Error("Batch subset allocation rename exceeded its deadline; its directories were preserved.");
+        child.kill("SIGKILL");
+      }, 10_000);
+      child.stdout!.on("data", chunk => {
+        output += chunk;
+        if (output.length > 256) {
+          failure = new Error("Batch subset allocation rename returned invalid output; its directories were preserved.");
+          child.kill("SIGKILL");
+        }
+      });
+      child.once("error", error => {
+        clearTimeout(timeout);
+        reject(new Error("Batch subset allocation requires Python 3 and Linux renameat2 support.", { cause: error }));
+      });
+      child.once("close", code => {
+        clearTimeout(timeout);
+        if (!failure && code === 0 && !output) return resolve();
+        const error = failure ?? new Error(output === "SOURCE_CHANGED\n"
+          ? "Batch subset allocation ownership changed; the replacement and retained directories were preserved."
+          : output === "EEXIST\n"
+          ? "An unknown path appeared at the subset checkout destination; both directories were preserved."
+          : "Batch subset allocation requires Python 3, Linux renameat2 and filesystem RENAME_NOREPLACE support; its directories were preserved.");
+        if (/^E[A-Z0-9]+\n$/u.test(output)) Object.assign(error, { code: output.trim() });
+        reject(error);
+      });
+    });
+    assertDirectoryIdentity(expectedParent, await readDirectoryIdentity(parentPath, "Batch subset allocation parent"), "Batch subset allocation parent");
+  } finally { await Promise.all([source?.close(), parent.close()]); }
+}
+
+const checkoutAllocationRename = String.raw`
+import ctypes, errno, os, stat, sys
+expected = os.fstat(4)
+def same_source(name):
+    current = os.stat(name, dir_fd=3, follow_symlinks=False)
+    return stat.S_ISDIR(current.st_mode) and (current.st_dev, current.st_ino, current.st_uid) == (expected.st_dev, expected.st_ino, expected.st_uid)
+libc = ctypes.CDLL(None, use_errno=True)
+renameat2 = libc.renameat2
+renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+renameat2.restype = ctypes.c_int
+if not same_source(sys.argv[1]):
+    print("SOURCE_CHANGED")
+    sys.exit(1)
+if renameat2(3, os.fsencode(sys.argv[1]), 3, os.fsencode(sys.argv[2]), 1) != 0:
+    print(errno.errorcode.get(ctypes.get_errno(), "EUNKNOWN"))
+    sys.exit(1)
+if not same_source(sys.argv[2]):
+    print("SOURCE_CHANGED")
+    sys.exit(1)
+os.fsync(3)
+`;
+
 interface GitDiagnostic {
   outcome?: "timeout" | "cancelled" | "output_limit" | "spawn_failed" | "exit_code";
   exitCode?: number | null;
@@ -3671,13 +3789,14 @@ async function git(
   signal?: AbortSignal,
   environment?: NodeJS.ProcessEnv,
   diagnostic: GitDiagnostic = {},
+  transport: ForgeGitTransport = "https",
 ): Promise<string> {
   signal?.throwIfAborted();
   const env: NodeJS.ProcessEnv = {
     ...environment,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_ALLOW_PROTOCOL: "https",
+    GIT_ALLOW_PROTOCOL: transport === "owned_file" ? "file" : "https",
     GIT_ASKPASS: "/bin/false",
     GIT_TERMINAL_PROMPT: "0",
     LANG: "C",

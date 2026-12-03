@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PathPolicy } from "../pathPolicy.js";
+import { JsonStateFile } from "../jsonStateFile.js";
 import { ForgeRuntime, type ForgeRuntimeDependencies, type ForgeWorkspace } from "./ForgeRuntime.js";
 
 const execute = promisify(execFile);
@@ -148,6 +149,186 @@ describe("owned batch recovery", () => {
     const target = await runtime.prepareBatchSubset(source, { id: "selected", headSha: sourceHeadSha, sourceHeadSha });
     expect(await git(target.worktreePath, "rev-parse", "HEAD")).toBe(sourceHeadSha);
     expect(JSON.parse(await fs.readFile(manifest("selected"), "utf8")).batchSubset.excludedCommits).toEqual([]);
+  });
+
+  it("prepares the same successor after its first ownership manifest write fails and the runtime restarts", async () => {
+    const before = await sourceEvidence();
+    const write = JsonStateFile.prototype.write;
+    let failed = false;
+    const fault = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      if (this.filePath === manifest("selected") && !failed) {
+        failed = true;
+        throw Object.assign(new Error("injected first subset manifest ENOSPC"), { code: "ENOSPC" });
+      }
+      return write.call(this, value);
+    });
+    try {
+      await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toMatchObject({ code: "ENOSPC" });
+    } finally { fault.mockRestore(); }
+    expect(failed).toBe(true);
+    const checkouts = path.join(dependencies.dataDir, "forge-workers", "checkouts");
+    await expect(fs.lstat(path.join(checkouts, "selected"))).rejects.toMatchObject({ code: "ENOENT" });
+    const stages = (await fs.readdir(checkouts)).filter(name => name.startsWith("allocating-selected-"));
+    expect(stages).toHaveLength(1);
+    const failedStage = path.join(checkouts, stages[0]!);
+    const failedStageIdentity = await fs.stat(failedStage, { bigint: true });
+    expect(await fs.readdir(failedStage)).toEqual([]);
+    expect(await sourceEvidence()).toEqual(before);
+    runtime = new ForgeRuntime(dependencies);
+    const target = await runtime.prepareBatchSubset(source, subsetInput());
+    expect(target.worktreePath).toBe(path.join(dependencies.dataDir, "forge-workers", "checkouts", "selected"));
+    expect(await git(target.worktreePath, "rev-parse", "HEAD")).toBe(selectedSha);
+    expect(JSON.parse(await fs.readFile(manifest("selected"), "utf8"))).toMatchObject({ id: "selected", prepared: true });
+    expect((await fs.stat(failedStage, { bigint: true })).ino).toBe(failedStageIdentity.ino);
+    expect(await fs.readdir(failedStage)).toEqual([]);
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it.each(["before rename", "after rename"])("resumes only the recorded allocation identity after a failure %s", async phase => {
+    const before = await sourceEvidence();
+    const write = JsonStateFile.prototype.write;
+    let selectedWrites = 0;
+    const fault = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      if (this.filePath === manifest("selected")) {
+        selectedWrites++;
+        if (phase === "before rename" && selectedWrites === 1) {
+          await write.call(this, value);
+          throw Object.assign(new Error("injected interruption after recording allocation"), { code: "ENOSPC" });
+        }
+        if (phase === "after rename" && selectedWrites === 2)
+          throw Object.assign(new Error("injected interruption after publishing allocation"), { code: "ENOSPC" });
+      }
+      return write.call(this, value);
+    });
+    try { await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toMatchObject({ code: "ENOSPC" }); }
+    finally { fault.mockRestore(); }
+    const interrupted = JSON.parse(await fs.readFile(manifest("selected"), "utf8"));
+    const recordedPath = phase === "before rename" ? interrupted.checkoutAllocation.path : interrupted.worktreePath;
+    expect((await fs.stat(recordedPath, { bigint: true })).ino.toString()).toBe(interrupted.checkoutAllocation.ino);
+    expect(await sourceEvidence()).toEqual(before);
+    const resumed = await new ForgeRuntime(dependencies).prepareBatchSubset(source, subsetInput());
+    expect((await fs.stat(resumed.worktreePath, { bigint: true })).ino.toString()).toBe(interrupted.checkoutAllocation.ino);
+    expect(await git(resumed.worktreePath, "rev-parse", "HEAD")).toBe(selectedSha);
+    expect(JSON.parse(await fs.readFile(manifest("selected"), "utf8"))).not.toHaveProperty("checkoutAllocation");
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it.each(["directory", "symlink"])("preserves an unknown final %s that appears after allocation is recorded", async kind => {
+    const before = await sourceEvidence();
+    const finalPath = path.join(dependencies.dataDir, "forge-workers", "checkouts", "selected");
+    const external = path.join(root, "external");
+    await fs.mkdir(external);
+    await fs.writeFile(path.join(external, "evidence.txt"), "preserve external evidence");
+    const write = JsonStateFile.prototype.write;
+    let recorded = false;
+    const race = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      await write.call(this, value);
+      if (this.filePath === manifest("selected") && !recorded) {
+        recorded = true;
+        if (kind === "directory") await fs.mkdir(finalPath);
+        else await fs.symlink(external, finalPath);
+      }
+    });
+    try { await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toMatchObject({ code: "EEXIST" }); }
+    finally { race.mockRestore(); }
+    expect(recorded).toBe(true);
+    const foreign = await fs.lstat(finalPath, { bigint: true });
+    const interrupted = JSON.parse(await fs.readFile(manifest("selected"), "utf8"));
+    expect((await fs.stat(interrupted.checkoutAllocation.path, { bigint: true })).ino.toString()).toBe(interrupted.checkoutAllocation.ino);
+    expect(await fs.readdir(interrupted.checkoutAllocation.path)).toEqual([]);
+    await expect(new ForgeRuntime(dependencies).prepareBatchSubset(source, subsetInput())).rejects.toMatchObject({ code: "EEXIST" });
+    expect((await fs.lstat(finalPath, { bigint: true })).ino).toBe(foreign.ino);
+    expect(await fs.readFile(path.join(external, "evidence.txt"), "utf8")).toBe("preserve external evidence");
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it("preserves files added to a recorded staging directory instead of preparing them", async () => {
+    const before = await sourceEvidence();
+    const write = JsonStateFile.prototype.write;
+    const fault = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      await write.call(this, value);
+      if (this.filePath === manifest("selected")) throw new Error("injected interruption before allocation publish");
+    });
+    try { await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toThrow("interruption"); }
+    finally { fault.mockRestore(); }
+    const interrupted = JSON.parse(await fs.readFile(manifest("selected"), "utf8"));
+    await fs.writeFile(path.join(interrupted.checkoutAllocation.path, "evidence.txt"), "retain this file");
+    await expect(new ForgeRuntime(dependencies).prepareBatchSubset(source, subsetInput())).rejects.toThrow("allocation acquired files");
+    expect(await fs.readFile(path.join(interrupted.checkoutAllocation.path, "evidence.txt"), "utf8")).toBe("retain this file");
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it("rejects a replacement staging directory instead of adopting its contents", async () => {
+    const before = await sourceEvidence();
+    const write = JsonStateFile.prototype.write;
+    const fault = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      await write.call(this, value);
+      if (this.filePath === manifest("selected")) throw new Error("injected interruption before allocation publish");
+    });
+    try { await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toThrow("interruption"); }
+    finally { fault.mockRestore(); }
+    const interrupted = JSON.parse(await fs.readFile(manifest("selected"), "utf8"));
+    const allocated = interrupted.checkoutAllocation.path;
+    const preserved = `${allocated}-preserved`;
+    await fs.rename(allocated, preserved);
+    await fs.mkdir(allocated);
+    await fs.writeFile(path.join(allocated, "evidence.txt"), "foreign staging evidence");
+    await expect(new ForgeRuntime(dependencies).prepareBatchSubset(source, subsetInput())).rejects.toThrow("ownership changed");
+    expect(await fs.readFile(path.join(allocated, "evidence.txt"), "utf8")).toBe("foreign staging evidence");
+    expect((await fs.stat(preserved, { bigint: true })).ino.toString()).toBe(interrupted.checkoutAllocation.ino);
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it("rejects a stage replaced after its owned descriptor opens", async () => {
+    const before = await sourceEvidence();
+    const write = JsonStateFile.prototype.write;
+    const open = fs.open;
+    let allocated = "";
+    let opens = 0;
+    let replaced = false;
+    const record = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      await write.call(this, value);
+      if (this.filePath === manifest("selected")) allocated = (value as { checkoutAllocation?: { path: string } }).checkoutAllocation?.path ?? allocated;
+    });
+    const race = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (String(args[0]) === allocated && ++opens === 2) {
+        await fs.rename(allocated, `${allocated}-preserved`);
+        await fs.mkdir(allocated);
+        await fs.writeFile(path.join(allocated, "evidence.txt"), "replacement evidence");
+        replaced = true;
+      }
+      return handle;
+    });
+    try { await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toThrow("allocation ownership changed"); }
+    finally { race.mockRestore(); record.mockRestore(); }
+    expect(replaced).toBe(true);
+    await expect(fs.lstat(path.join(dependencies.dataDir, "forge-workers", "checkouts", "selected"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(path.join(allocated, "evidence.txt"), "utf8")).toBe("replacement evidence");
+    const interrupted = JSON.parse(await fs.readFile(manifest("selected"), "utf8"));
+    expect((await fs.stat(`${allocated}-preserved`, { bigint: true })).ino.toString()).toBe(interrupted.checkoutAllocation.ino);
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it("prepares and retains an owned local subset through the native production Git path", async () => {
+    const nativeRuntime = new ForgeRuntime({ ...dependencies, git: undefined });
+    const before = await sourceEvidence();
+    const accessCalls = vi.mocked(dependencies.gitAccess).mock.calls.length;
+    const subset = { id: "selected", ...await nativeRuntime.prepareBatchSubset(source, subsetInput()) };
+    expect(await git(subset.worktreePath, "rev-parse", "HEAD")).toBe(selectedSha);
+    const fixedHead = await commit(subset.worktreePath, "done.txt", "native production path validated fix\n");
+    await nativeRuntime.preparePublication(subset, "attempt-1", { headSha: fixedHead, status: "ready", retainedPaths: [], details: "Native local revision validated" });
+    await nativeRuntime.retainBatchSubsetRevision(source, subset, fixedHead);
+    expect(await git(source.worktreePath, "rev-parse", `refs/cloudx/batch-subsets/${subset.id}`)).toBe(fixedHead);
+    expect(await sourceEvidence()).toEqual(before);
+    expect(vi.mocked(dependencies.gitAccess).mock.calls).toHaveLength(accessCalls);
+  });
+
+  it("keeps ordinary Git operations from using the file transport", async () => {
+    const nativeRuntime = new ForgeRuntime({ ...dependencies, git: undefined });
+    const nativeGit = nativeRuntime as unknown as { runGit(cwd: string, args: string[], signal?: AbortSignal, environment?: NodeJS.ProcessEnv, transport?: "https" | "owned_file"): Promise<string> };
+    await expect(nativeGit.runGit(source.worktreePath, ["ls-remote", origin, "refs/heads/main"])).rejects.toMatchObject({ code: 128 });
+    expect(await nativeGit.runGit(source.worktreePath, ["ls-remote", origin, "refs/heads/main"], undefined, undefined, "owned_file")).toContain(baseSha);
   });
 
   it("preserves a failed owned target and completes an identical retry", async () => {

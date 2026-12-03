@@ -676,7 +676,7 @@ export class ForgeWorkflowService {
     if (!recovery) return;
     if (recovery.role === "retained") {
       const peer = this.workers.find(candidate => candidate.id === recovery.peerWorkerId);
-      if (peer && !peer.worktreePath)
+      if (peer && peer.status !== "completed" && !peer.worktreePath)
         throw new Error("Resume the selected subset worker to finish its owned checkout preparation before continuing deferred work.");
       return;
     }
@@ -4235,7 +4235,7 @@ export class ForgeWorkflowService {
     const previousRetention = JSON.stringify(worker.retainedWorkspace);
     if (worker.batch?.recovery?.role === "retained") {
       const peer = this.workers.find(candidate => candidate.id === worker.batch!.recovery!.peerWorkerId);
-      if (peer && !peer.worktreePath) {
+      if (peer && peer.status !== "completed" && !peer.worktreePath) {
         await this.cleanupFailed(worker, new Error("The selected subset still needs this source checkout. Resume its saved preparation before retiring deferred work."));
         return;
       }
@@ -4816,7 +4816,8 @@ function batchResults(worker: ForgeWorker, report: ForgeIssueCompletionReport) {
   if (!results || results.length !== numbers.length || new Set(results.map(result => result.number)).size !== numbers.length ||
       results.some(result => !numbers.includes(result.number)))
     throw new Error("A batch completion report must include exactly one issueResults entry for every member issue.");
-  const dependencies = new Set([...numbers, ...(worker.batch?.recovery?.originalIssues.map(issue => issue.number) ?? [])]);
+  const dependencies = new Set(worker.batch?.recovery?.role === "retained"
+    ? worker.batch.recovery.originalIssues.map(issue => issue.number) : numbers);
   for (const result of results) for (const dependency of result.implementation?.dependsOn ?? [])
     if (!dependencies.has(dependency)) throw new Error(`Issue #${result.number} depends on issue #${dependency} outside this batch recovery scope.`);
   return results;
