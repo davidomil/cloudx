@@ -43,7 +43,7 @@ import { ForgeDiscussionReplyNotStartedError, ForgeHeadChangedError, ForgeMergeN
 import { previewBatchRecovery } from "./ForgeBatchRecovery.js";
 import { forgeWorkerReportInstructions } from "./ForgeWorkerReportProducer.js";
 import { MAX_FORGE_WORKFLOW_TEXT_LENGTH, parseReview, parseScopedReview, parseWorkerReport } from "./ForgeWorkflowValidation.js";
-import { ForgeBranchConflictError, ForgeHandoffError, type ForgePublicationLease } from "./ForgeRuntime.js";
+import { ForgeBranchConflictError, ForgeHandoffError, type ForgeBatchSubsetCheckpoint, type ForgePublicationLease } from "./ForgeRuntime.js";
 import { directoryOwnershipAvailability } from "../directoryOwnershipReconciliation.js";
 import { ForgeWorkQueue } from "./ForgeWorkQueue.js";
 import { ForgeMergeQueue } from "./ForgeMergeQueue.js";
@@ -174,6 +174,7 @@ interface Runtime {
     attemptId: string,
     handoff: ForgeIssueHandoff | undefined,
     signal?: AbortSignal,
+    expectedSubset?: ForgeBatchSubsetCheckpoint,
   ): Promise<ForgePublicationHandoff>;
   verifyPublishedWorkspace(
     workspace: {
@@ -2353,19 +2354,25 @@ export class ForgeWorkflowService {
       const declared = publication.report.handoff;
       if (declared?.status === "needs_work")
         throw new ForgeHandoffError(`Implementation needs work: ${declared.details}`);
+      const recovery = worker.batch?.recovery;
+      const expectedSubset = recovery?.role === "subset"
+        ? { sourceId: recovery.peerWorkerId, sourceHeadSha: recovery.sourceHeadSha, headSha: recovery.selectedHeadSha } : undefined;
       const handoff = await this.waitForWorkerIO(worker, "Validating committed handoff", () => this.deps.runtime.preparePublication(
         workerWorkspace(worker), completion.attemptId, declared, this.operations.get(worker.id)?.signal,
+        expectedSubset,
       ));
       this.operations.get(worker.id)?.signal.throwIfAborted();
-      const recovery = worker.batch?.recovery;
       const source = recovery?.role === "subset" ? this.workers.find(candidate => candidate.id === recovery.peerWorkerId) : undefined;
       if (source) {
-        if (!this.deps.runtime.retainBatchSubsetRevision || source.batch?.recovery?.id !== recovery!.id)
-          throw new ForgeHandoffError("Restore the owned batch recovery source before retaining the independently validated subset revision.");
-        await this.waitForWorkerIO(worker, "Retaining independently validated subset revision", () => this.deps.runtime.retainBatchSubsetRevision!(workerWorkspace(source), workerWorkspace(worker), handoff.headSha));
-        source.batch.recovery.validatedHeadSha = handoff.headSha;
-        recovery!.validatedHeadSha = handoff.headSha;
+        this.requirePairedBatchRecoverySource(worker, source);
+        if (!this.completedBatchRecoverySource(source)) {
+          if (!this.deps.runtime.retainBatchSubsetRevision)
+            throw new ForgeHandoffError("Restore the owned batch recovery source before retaining the independently validated subset revision.");
+          await this.waitForWorkerIO(worker, "Retaining independently validated subset revision", () => this.deps.runtime.retainBatchSubsetRevision!(workerWorkspace(source), workerWorkspace(worker), handoff.headSha));
+          source.batch!.recovery!.validatedHeadSha = handoff.headSha;
+        }
       }
+      if (recovery?.role === "subset") recovery.validatedHeadSha = handoff.headSha;
       publication.handoff = handoff;
       worker.pendingPublication = publication;
       await this.persist();
@@ -2376,6 +2383,29 @@ export class ForgeWorkflowService {
       }
       throw error;
     }
+  }
+  private requirePairedBatchRecoverySource(worker: ForgeWorker, source: ForgeWorker): void {
+    const selected = worker.batch!.recovery!;
+    const retained = source.batch?.recovery;
+    const selectedNumbers = new Set(forgeWorkerIssueNumbers(worker));
+    const deferredNumbers = selected.originalIssues.filter(issue => !selectedNumbers.has(issue.number)).map(issue => issue.number).sort((a, b) => a - b);
+    if (source.kind !== "issue" || !sameRepository(source.repository, worker.repository) || source.baseBranch !== worker.baseBranch ||
+        !retained || retained.role !== "retained" || retained.id !== selected.id || retained.peerWorkerId !== worker.id ||
+        retained.sourceAttemptId !== selected.sourceAttemptId || retained.sourceHeadSha !== selected.sourceHeadSha || retained.selectedHeadSha !== selected.selectedHeadSha ||
+        JSON.stringify(retained.originalIssues) !== JSON.stringify(selected.originalIssues) || JSON.stringify(retained.originalResults) !== JSON.stringify(selected.originalResults) ||
+        JSON.stringify(forgeWorkerIssueNumbers(source).sort((a, b) => a - b)) !== JSON.stringify(deferredNumbers))
+      throw new ForgeHandoffError("Restore the matching paired batch recovery source before publishing the independently validated subset.");
+  }
+  private completedBatchRecoverySource(source: ForgeWorker): boolean {
+    if (source.status !== "completed") return false;
+    if (source.worktreePath !== undefined || source.branch !== undefined || source.tabId || source.pendingPublication || source.mergeAttempted ||
+        ["creating", "uncertain"].includes(source.publicationState ?? "") ||
+        ["dispatching", "uncertain"].includes(source.publicationRecovery?.phase ?? "") || source.mergeQueue?.outcome === "uncertain" ||
+        source.pendingContinuation?.deliveryAttemptId || source.humanContinuation && source.humanContinuation.state !== "delivered" ||
+        source.ciRepair?.phase === "launching" || source.humanWait || source.providerRetryAt || this.providerRecoveries.has(source.id) ||
+        this.unsettledCiAdmission(source))
+      throw new ForgeHandoffError("Reconcile the completed batch recovery source's pending or unknown operations before publishing the selected subset.");
+    return true;
   }
   private async requireHandoffContinuation(worker: ForgeWorker, error: Error): Promise<never> {
     worker.pendingPublication = undefined;

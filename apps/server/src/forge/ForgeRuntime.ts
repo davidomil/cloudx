@@ -142,10 +142,12 @@ interface ForgeWorkspacePreparation {
 
 type ForgeGitTransport = "https" | "owned_file";
 
-interface OwnedBatchSubset {
+export interface ForgeBatchSubsetCheckpoint {
   sourceId: string;
   sourceHeadSha: string;
   headSha: string;
+}
+interface OwnedBatchSubset extends ForgeBatchSubsetCheckpoint {
   baseSha: string;
   excludedCommits: string[];
   excludedPaths: string[];
@@ -1734,12 +1736,17 @@ export class ForgeRuntime {
     attemptId: string,
     handoff: ForgeIssueHandoff | undefined,
     signal?: AbortSignal,
+    expectedSubset?: ForgeBatchSubsetCheckpoint,
   ): Promise<ForgePublicationHandoff> {
     return this.serialize(workspace.id, "preparePublication", signal, async () => {
       safeId(attemptId);
       const owned = await this.matchOwned(workspace);
       if (!owned.prepared || !owned.branchOwned || owned.cleaned)
         throw new Error("Only an owned issue checkout can prepare publication.");
+      if ((owned.batchSubset || expectedSubset) && (!owned.batchSubset || !expectedSubset ||
+          owned.batchSubset.sourceId !== expectedSubset.sourceId || owned.batchSubset.sourceHeadSha !== expectedSubset.sourceHeadSha ||
+          owned.batchSubset.headSha !== expectedSubset.headSha))
+        throw new ForgeHandoffError("The selected checkout does not match its saved batch recovery checkpoint. Local files were preserved.");
       await this.assertQuiescent(owned);
       await this.assertCheckout(owned);
       await this.requireNoGitOperation(owned);

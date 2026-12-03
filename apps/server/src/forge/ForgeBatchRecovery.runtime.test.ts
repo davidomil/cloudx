@@ -45,6 +45,7 @@ async function sourceEvidence() {
     working: await git(source.worktreePath, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all") };
 }
 function subsetInput(id = "selected") { return { id, headSha: selectedSha, sourceHeadSha }; }
+function subsetCheckpoint() { return { sourceId: source.id, sourceHeadSha, headSha: selectedSha }; }
 async function interruptAllocation(phase: "before rename" | "after rename") {
   const write = JsonStateFile.prototype.write;
   let writes = 0;
@@ -161,7 +162,7 @@ describe("owned batch recovery", () => {
     expect(vi.mocked(dependencies.gitAccess).mock.calls).toHaveLength(accessCalls);
     expect(commands.slice(commandStart).filter(command => command.args[0] === "fetch").every(command => command.args.includes(source.worktreePath))).toBe(true);
     expect(await sourceEvidence()).toEqual(before);
-    await runtime.preparePublication({ id: "selected", ...target }, "attempt-1", { headSha: selectedSha, status: "ready", retainedPaths: [], details: "Validated independent prefix" });
+    await runtime.preparePublication({ id: "selected", ...target }, "attempt-1", { headSha: selectedSha, status: "ready", retainedPaths: [], details: "Validated independent prefix" }, undefined, subsetCheckpoint());
   });
 
   it("copies the full committed head when deferred work has no committed changes", async () => {
@@ -476,7 +477,7 @@ describe("owned batch recovery", () => {
     const subset = { id: "selected", ...await nativeRuntime.prepareBatchSubset(source, subsetInput()) };
     expect(await git(subset.worktreePath, "rev-parse", "HEAD")).toBe(selectedSha);
     const fixedHead = await commit(subset.worktreePath, "done.txt", "native production path validated fix\n");
-    await nativeRuntime.preparePublication(subset, "attempt-1", { headSha: fixedHead, status: "ready", retainedPaths: [], details: "Native local revision validated" });
+    await nativeRuntime.preparePublication(subset, "attempt-1", { headSha: fixedHead, status: "ready", retainedPaths: [], details: "Native local revision validated" }, undefined, subsetCheckpoint());
     await nativeRuntime.retainBatchSubsetRevision(source, subset, fixedHead);
     expect(await git(source.worktreePath, "rev-parse", `refs/cloudx/batch-subsets/${subset.id}`)).toBe(fixedHead);
     expect(await sourceEvidence()).toEqual(before);
@@ -558,11 +559,42 @@ describe("owned batch recovery", () => {
     const target = { id: "selected", ...await runtime.prepareBatchSubset(source, subsetInput()) };
     await git(target.worktreePath, "fetch", source.worktreePath, sourceHeadSha);
     await git(target.worktreePath, "merge", "--ff-only", sourceHeadSha);
-    await expect(runtime.preparePublication(target, "attempt-1", { headSha: sourceHeadSha, status: "ready", retainedPaths: [], details: "Wrong scope" })).rejects.toThrow("deferred batch commits");
+    await expect(runtime.preparePublication(target, "attempt-1", { headSha: sourceHeadSha, status: "ready", retainedPaths: [], details: "Wrong scope" }, undefined, subsetCheckpoint())).rejects.toThrow("deferred batch commits");
     await git(target.worktreePath, "reset", "--hard", selectedSha);
     const newHead = await commit(target.worktreePath, "pending.ts", "different deferred implementation\n");
     await expect(runtime.publishBranch(target, undefined, newHead)).rejects.toThrow('deferred path "pending.ts"');
     expect(commands.filter(command => command.args[0] === "push" && command.cwd === target.worktreePath)).toEqual([]);
+  });
+
+  it.each(["missing checkpoint", "source owner", "source head", "selected checkpoint", "missing owned scope"])("rejects a fresh subset handoff with %s", async mismatch => {
+    const subset = { id: "selected", ...await runtime.prepareBatchSubset(source, subsetInput()) };
+    let checkpoint: ReturnType<typeof subsetCheckpoint> | undefined = subsetCheckpoint();
+    if (mismatch === "missing checkpoint") checkpoint = undefined;
+    if (mismatch === "source owner") checkpoint!.sourceId = "other-source";
+    if (mismatch === "source head") checkpoint!.sourceHeadSha = baseSha;
+    if (mismatch === "selected checkpoint") checkpoint!.headSha = sourceHeadSha;
+    if (mismatch === "missing owned scope") await changeManifest(subset.id, { batchSubset: undefined });
+    const before = await fs.readFile(manifest(subset.id), "utf8");
+    await expect(new ForgeRuntime(dependencies).preparePublication(subset, "attempt-1", {
+      headSha: selectedSha, status: "ready", retainedPaths: [], details: "Fresh scoped handoff",
+    }, undefined, checkpoint)).rejects.toThrow("saved batch recovery checkpoint");
+    expect(await fs.readFile(manifest(subset.id), "utf8")).toBe(before);
+    expect(commands.filter(command => command.args[0] === "push")).toEqual([]);
+  });
+
+  it("validates a fresh scoped fix after source cleanup without accessing retained diagnostics", async () => {
+    const subset = { id: "selected", ...await runtime.prepareBatchSubset(source, subsetInput()) };
+    const retained = await runtime.cleanup({ ...source, issueClosed: true });
+    expect(retained).toMatchObject({ worktreePath: source.worktreePath });
+    const before = await sourceEvidence();
+    const fixedHead = await commit(subset.worktreePath, "done.txt", "fresh independently validated fix\n");
+    const commandStart = commands.length;
+    const handoff = await new ForgeRuntime(dependencies).preparePublication(subset, "fresh-attempt", {
+      headSha: fixedHead, status: "ready", retainedPaths: [], details: "Fresh fix after source retirement",
+    }, undefined, subsetCheckpoint());
+    expect(handoff).toEqual({ headSha: fixedHead, retainedPaths: [] });
+    expect(commands.slice(commandStart).every(command => command.cwd === subset.worktreePath)).toBe(true);
+    expect(await sourceEvidence()).toEqual(before);
   });
 
   it("keeps excluded path history blocked when a later commit reverts its net change", async () => {
@@ -571,14 +603,14 @@ describe("owned batch recovery", () => {
     await git(target.worktreePath, "rm", "pending.ts");
     await git(target.worktreePath, "commit", "-m", "TEST: revert deferred file");
     const headSha = await git(target.worktreePath, "rev-parse", "HEAD");
-    await expect(runtime.preparePublication(target, "attempt-1", { headSha, status: "ready", retainedPaths: [], details: "Net diff hides deferred commit" })).rejects.toThrow('deferred path "pending.ts"');
+    await expect(runtime.preparePublication(target, "attempt-1", { headSha, status: "ready", retainedPaths: [], details: "Net diff hides deferred commit" }, undefined, subsetCheckpoint())).rejects.toThrow('deferred path "pending.ts"');
   });
 
   it("retains the exact validated scoped fix and permits deferred publication after the latest squash is integrated", async () => {
     const subset = { id: "selected", ...await runtime.prepareBatchSubset(source, subsetInput()) };
     const firstFix = await commit(subset.worktreePath, "done.txt", "completed with first scoped fix\n");
     await commit(source.worktreePath, "pending-extra.ts", "deferred continuation\n");
-    await runtime.preparePublication(subset, "attempt-1", { headSha: firstFix, status: "ready", retainedPaths: [], details: "Validated first scoped fix" });
+    await runtime.preparePublication(subset, "attempt-1", { headSha: firstFix, status: "ready", retainedPaths: [], details: "Validated first scoped fix" }, undefined, subsetCheckpoint());
     const before = await sourceEvidence();
     const accessCalls = vi.mocked(dependencies.gitAccess).mock.calls.length;
     await runtime.retainBatchSubsetRevision(source, subset, firstFix);
@@ -590,7 +622,7 @@ describe("owned batch recovery", () => {
     expect(vi.mocked(dependencies.gitAccess).mock.calls).toHaveLength(accessCalls);
 
     const latestFix = await commit(subset.worktreePath, "done.txt", "completed with latest scoped fix\n");
-    await runtime.preparePublication(subset, "attempt-2", { headSha: latestFix, status: "ready", retainedPaths: [], details: "Validated latest scoped fix" });
+    await runtime.preparePublication(subset, "attempt-2", { headSha: latestFix, status: "ready", retainedPaths: [], details: "Validated latest scoped fix" }, undefined, subsetCheckpoint());
     await runtime.retainBatchSubsetRevision(source, subset, latestFix);
     expect(await sourceEvidence()).toEqual(before);
     expect(await git(source.worktreePath, "rev-parse", `refs/cloudx/batch-subsets/${subset.id}`)).toBe(latestFix);
@@ -620,7 +652,7 @@ describe("owned batch recovery", () => {
     const before = await sourceEvidence();
     await expect(runtime.retainBatchSubsetRevision(source, subset, selectedSha)).rejects.toThrow("exact saved publication handoff");
     expect(await sourceEvidence()).toEqual(before);
-    await runtime.preparePublication(subset, "attempt-1", { headSha: selectedSha, status: "ready", retainedPaths: [], details: "Validated selected subset" });
+    await runtime.preparePublication(subset, "attempt-1", { headSha: selectedSha, status: "ready", retainedPaths: [], details: "Validated selected subset" }, undefined, subsetCheckpoint());
     const changed = await commit(subset.worktreePath, "done.txt", "unvalidated change\n");
     await expect(runtime.retainBatchSubsetRevision(source, subset, changed)).rejects.toThrow("exact saved publication handoff");
     await expect(runtime.retainBatchSubsetRevision(source, subset, selectedSha)).rejects.toThrow("head differs");
@@ -629,7 +661,7 @@ describe("owned batch recovery", () => {
 
   it.each(["source", "selected"])("rejects revision capture while the %s worker remains active", async activeId => {
     const subset = { id: "selected", ...await runtime.prepareBatchSubset(source, subsetInput()) };
-    await runtime.preparePublication(subset, "attempt-1", { headSha: selectedSha, status: "ready", retainedPaths: [], details: "Validated selected subset" });
+    await runtime.preparePublication(subset, "attempt-1", { headSha: selectedSha, status: "ready", retainedPaths: [], details: "Validated selected subset" }, undefined, subsetCheckpoint());
     const tabs = path.join(dependencies.dataDir, "forge-workers", "tabs");
     await fs.mkdir(tabs, { recursive: true });
     await fs.writeFile(path.join(tabs, "active.json"), JSON.stringify({ tabId: "active", workerId: activeId, closed: false, quiescent: false }));
