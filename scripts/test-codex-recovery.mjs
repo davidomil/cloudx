@@ -26,6 +26,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const requiredSuites = [
   "apps/server/src/plugins/CodexConversationRecovery.native.test.ts",
   "apps/server/src/plugins/CodexWorkerBridge.native.test.ts",
+  "apps/server/src/plugins/CodexGoalUploads.native.test.ts",
   "apps/server/src/cooperationAgent/CodexCooperation.native.test.ts",
   "apps/server/src/plugins/CodexCommandDetails.native.test.ts",
   "apps/server/src/plugins/CodexModelDefaults.native.test.ts",

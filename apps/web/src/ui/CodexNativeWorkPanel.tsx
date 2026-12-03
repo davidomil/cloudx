@@ -89,6 +89,7 @@ function NativeWork({ tab, work, onRecover, onDismiss }: {
       {tab.status === "failed" ? <p role="alert">{tab.recovery?.message ?? tab.statusMessage ?? "The terminal process failed."}</p> : null}
       {work.recoveryStatus === "failed" && incidentResolved ? <p>Previous recovery attempt failed. A later native turn completed and resolved the provider incident.</p>
         : work.recoveryStatus ? <p role="status">{recoveryMessage(work.recoveryStatus)}</p> : null}
+      {work.attachmentRejection ? <p role="alert">Attachment upload is too large ({work.attachmentRejection.encodedBytes.toLocaleString()} encoded bytes; limit {work.attachmentRejection.maxEncodedBytes.toLocaleString()}). Keep this client open. Press Up in the terminal to recall the editable goal draft, then resize or remove the image and submit again.</p> : null}
       {work.lastError ? <details open={!incidentResolved}>
         <summary>{incidentResolved ? "Resolved provider incident diagnostics" : work.lastError.kind === "retry" ? "Provider retry notice" : "Last terminal provider error"}</summary>
         <p>{work.lastError.message}</p>
@@ -114,6 +115,7 @@ function NativeWork({ tab, work, onRecover, onDismiss }: {
 
 function currentIncidents(tab: WorkspaceTab, work: CodexNativeWork): string[] {
   const incidents: string[] = [];
+  if (work.attachmentRejection) incidents.push(`attachment:${JSON.stringify(work.attachmentRejection)}`);
   if (!work.incidentResolvedByTurnId) {
     if (work.lastError) incidents.push(`provider:${work.lastError.incidentId ?? JSON.stringify(work.lastError)}`);
     if (work.recoveryStatus === "failed") incidents.push("recovery:failed");
