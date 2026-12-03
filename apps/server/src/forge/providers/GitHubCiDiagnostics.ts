@@ -34,6 +34,7 @@ export class GitHubCiDiagnostics {
     const runEvidence = new Map<number, {
       failure: RequiredFailure;
       run: Record<string, unknown>;
+      sourceWorkflowEventMatches?: (candidate: Record<string, unknown>) => boolean;
       identities: Map<number, string>;
       gates: Array<{ workflow: GitHubWorkflowDependencies; id: number; dependencies: string[] }>;
       artifactSteps: Array<{ workflow: GitHubWorkflowDependencies; id: number; failedStep: NonNullable<CiJob["failedStep"]> }>;
@@ -214,6 +215,7 @@ export class GitHubCiDiagnostics {
           }
         };
         const inspected = await inspect(job);
+        if (sourceWorkflowVerified) snapshot.sourceWorkflowEventMatches = sourceWorkflowEventMatches;
         if (diagnostic.jobs.length > MAX_FORGE_CI_DIAGNOSTIC_JOBS)
           throw new ForgeProviderError("Too many failed CI leaves to retain safely.");
         const producers = diagnostic.jobs.filter(job => job.runId === String(failure.runId) && job.runAttempt === failure.runAttempt);
@@ -272,11 +274,12 @@ export class GitHubCiDiagnostics {
         if (!await this.testedCurrentCommit(runTestedSha!, change, diagnostic)) return finishCiDiagnostic(diagnostic);
       }
       // Earlier roots must still match after the last leaf was scanned.
-      for (const { failure, run, identities, gates, artifactSteps } of runEvidence.values()) {
+      for (const { failure, run, identities, gates, artifactSteps, sourceWorkflowEventMatches } of runEvidence.values()) {
         const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         const currentJobs = await this.jobs(failure);
         if (!this.currentRun(current, failure, change) || current.status !== "completed" || current.conclusion !== run.conclusion ||
-            current.path !== run.path || current.workflow_id !== run.workflow_id ||
+            current.path !== run.path || current.workflow_id !== run.workflow_id || current.event !== run.event ||
+            sourceWorkflowEventMatches && !sourceWorkflowEventMatches(current) ||
             [...identities].some(([id, identity]) => {
               const selected = currentJobs.filter(job => ciId(job.id) === id);
               return selected.length !== 1 || this.jobIdentity(selected[0]) !== identity;

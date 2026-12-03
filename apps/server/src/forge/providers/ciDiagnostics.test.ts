@@ -676,6 +676,21 @@ describe.each(["direct", "aggregate"] as const)("GitHub source workflow equivale
     expect(diagnostic.manualRepairEligible).toBeUndefined();
   });
 
+  it.each(["event base", "event"])("rechecks the source %s during complete-set verification", async movement => {
+    let runReads = 0;
+    const original = sourceProducerFixture(scope);
+    const fixture = sourceProducerFixture(scope, { intercept: (url, init) => {
+      if (url.pathname.endsWith("/actions/runs/100") && ++runReads >= 3)
+        return Response.json({ ...run, ...(movement === "event" ? { event: "pull_request_target" } :
+          { pull_requests: [{ number: 7, head: { sha: source }, base: { sha: stale } }] }) });
+      return original.fetcher(url, init);
+    } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "obsolete", testedSha: source,
+      reason: expect.stringContaining("complete failure set"), jobs: [{ jobId: "501", testedSha: source }] });
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
   it.each(["workflow", "event base"])("blocks a different %s before granting repair eligibility", async mismatch => {
     const original = sourceProducerFixture(scope);
     const fixture = sourceProducerFixture(scope, { intercept: (url, init) => {

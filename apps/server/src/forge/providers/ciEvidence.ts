@@ -60,6 +60,7 @@ export function finishCiDiagnostic(diagnostic: ForgeCiDiagnostic): ForgeCiDiagno
     diagnostic.state = "blocked";
     diagnostic.reason = "CI evidence exceeds the retained diagnostic budget; the complete failure set cannot be offered for repair.";
     diagnostic.jobs = [];
+    delete diagnostic.manualRepairEligible;
   }
   diagnostic.failureKey = createHash("sha256").update(JSON.stringify([
     diagnostic.repository, diagnostic.changeNumber, diagnostic.sourceHeadSha,
