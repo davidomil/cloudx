@@ -6,14 +6,21 @@ import { createServer } from "node:net";
 import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readDirectoryIdentity } from "../directoryIdentity.js";
-import { captureDisposableOutputs, isDisposableOutputs, removeDisposableOutputs } from "./ForgeDisposableOutputs.js";
+import { captureDisposableOutputs, isDisposableOutputs, isDisposableRemovalReceipt, removeDisposableOutputs as removeOutputs, type DisposableRemovalOwner } from "./ForgeDisposableOutputs.js";
 
 let root: string;
 let checkout: string;
 
+let owner: DisposableRemovalOwner;
+async function removeDisposableOutputs(identity: Parameters<typeof removeOutputs>[0], outputs: Parameters<typeof removeOutputs>[1], protectedPaths: string[], signal?: AbortSignal): Promise<void> {
+  return removeOutputs(identity, outputs, protectedPaths, owner, signal);
+}
+
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-disposable-outputs-"));
   checkout = path.join(root, "checkout");
+  owner = { rootPath: root, stageParent: path.join(root, "removal"), workerId: "worker", attemptId: "attempt", commitSha: "a".repeat(40),
+    save: async receipt => { owner.receipt = JSON.parse(JSON.stringify(receipt)); } };
   await fs.mkdir(path.join(checkout, "test-results", "coverage", "nested"), { recursive: true });
   await fs.writeFile(path.join(checkout, "test-results", "coverage", "index.html"), "Generated coverage\n");
   await fs.writeFile(path.join(checkout, "test-results", "coverage", "nested", "report.html"), "Generated detail\n");
@@ -26,6 +33,44 @@ afterEach(async () => {
 });
 
 describe("Explicit disposable output cleanup", () => {
+  it("validates removal receipt identities and rejects incomplete or malformed authority", async () => {
+    const identity = await readDirectoryIdentity(checkout);
+    const selected = "test-results/coverage/index.html";
+    await removeDisposableOutputs(identity, await captureDisposableOutputs(identity, [selected]), []);
+    const receipt = owner.receipt!;
+    expect(isDisposableRemovalReceipt(receipt, owner.stageParent)).toBe(true);
+    for (const invalid of [null, [], {}, { ...receipt, unexpected: true }, { ...receipt, state: "unknown" },
+      { ...receipt, stagePath: path.join(root, "elsewhere") }, { ...receipt, bindingSha256: "invalid" },
+      { ...receipt, directory: null }, { ...receipt, directory: { ...receipt.directory, dev: 1 } },
+      { ...receipt, journal: null }, { ...receipt, journal: { ino: 1, birthtimeNs: "1" } },
+      { ...receipt, journal: undefined }, { ...receipt, reason: "x".repeat(4097) }])
+      expect(isDisposableRemovalReceipt(invalid, owner.stageParent)).toBe(false);
+  });
+
+  it("preserves a valuable replacement installed at the actual unlink boundary", async () => {
+    const identity = await readDirectoryIdentity(checkout);
+    const selected = "test-results/coverage/index.html";
+    const outputs = await captureDisposableOutputs(identity, [selected]);
+    const file = path.join(checkout, selected);
+    const unlink = fs.unlink.bind(fs);
+    let replaced = false;
+    vi.spyOn(fs, "unlink").mockImplementation(async target => {
+      if (String(target).endsWith("/index.html")) {
+        replaced = true;
+        await fs.rename(file, path.join(root, "original.html"));
+        await fs.writeFile(file, "New valuable content\n");
+      }
+      return unlink(target);
+    });
+    let failure: unknown;
+    await removeDisposableOutputs(identity, outputs, []).catch(error => { failure = error; });
+    if (replaced) expect(await fs.readFile(file, "utf8")).toBe("New valuable content\n");
+    else {
+      expect(failure).toBeUndefined();
+      expect(vi.mocked(fs.unlink)).not.toHaveBeenCalledWith(expect.stringMatching(/\/index\.html$/u));
+      await expect(fs.lstat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
   it("records exact contents and removes only the selected generated output", async () => {
     const identity = await readDirectoryIdentity(checkout);
     const outputs = JSON.parse(JSON.stringify(await captureDisposableOutputs(identity, ["test-results/coverage", "test-results/coverage/index.html"])));
@@ -128,23 +173,24 @@ describe("Explicit disposable output cleanup", () => {
     expect(await fs.readFile(path.join(checkout, "test-results", "coverage", "index.html"), "utf8")).toBe("Replacement checkout");
   });
 
-  it("resumes interrupted deletion after some files and directories are already missing", async () => {
+  it("holds unexplained missing contents without inventing removal progress", async () => {
     const identity = await readDirectoryIdentity(checkout);
     const outputs = await captureDisposableOutputs(identity, ["test-results/coverage"]);
     await fs.unlink(path.join(checkout, "test-results/coverage/nested/report.html"));
     await fs.rmdir(path.join(checkout, "test-results/coverage/nested"));
-    await removeDisposableOutputs(identity, outputs, []);
-    await expect(fs.lstat(path.join(checkout, "test-results/coverage"))).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(removeDisposableOutputs(identity, outputs, [])).resolves.toBeUndefined();
+    await expect(removeDisposableOutputs(identity, outputs, [])).rejects.toThrow();
+    expect(await fs.readFile(path.join(checkout, "test-results/coverage/index.html"), "utf8")).toBe("Generated coverage\n");
+    expect(owner.receipt).toBeUndefined();
   });
 
   it("can resume after cancellation interrupts removal", async () => {
     const identity = await readDirectoryIdentity(checkout);
     const outputs = await captureDisposableOutputs(identity, ["test-results/coverage"]);
     const controller = new AbortController();
-    const unlink = fs.unlink.bind(fs);
-    vi.spyOn(fs, "unlink").mockImplementation(async target => {
-      await unlink(target);
+    const { DisposableRemovalHelper } = await import("./ForgeDisposableRemovalHelper.js");
+    const purge = DisposableRemovalHelper.prototype.purge;
+    vi.spyOn(DisposableRemovalHelper.prototype, "purge").mockImplementation(async function (this: import("./ForgeDisposableRemovalHelper.js").DisposableRemovalHelper, ...args) {
+      await purge.apply(this, args);
       controller.abort(new Error("Cleanup interrupted"));
     });
     await expect(removeDisposableOutputs(identity, outputs, [], controller.signal)).rejects.toThrow("Cleanup interrupted");
@@ -198,17 +244,19 @@ describe("Explicit disposable output cleanup", () => {
     const identity = await readDirectoryIdentity(checkout);
     const outputs = await captureDisposableOutputs(identity, ["test-results/coverage"]);
     const file = path.join(checkout, "test-results/coverage/index.html");
-    const open = fs.open.bind(fs);
-    let fileOpens = 0;
-    vi.spyOn(fs, "open").mockImplementation(async (target, flags, mode) => {
-      if (String(target).endsWith("/index.html") && ++fileOpens === 2) {
+    const { DisposableRemovalHelper } = await import("./ForgeDisposableRemovalHelper.js");
+    const claim = DisposableRemovalHelper.prototype.claim;
+    vi.spyOn(DisposableRemovalHelper.prototype, "claim").mockImplementation(async function (this: import("./ForgeDisposableRemovalHelper.js").DisposableRemovalHelper, ...args) {
+      if (args[1] === "index.html") {
         await fs.rename(file, path.join(root, "original.html"));
         await fs.writeFile(file, "New valuable content");
       }
-      return open(target, flags, mode);
+      return claim.apply(this, args);
     });
     await expect(removeDisposableOutputs(identity, outputs, [])).rejects.toThrow("changed");
-    expect(await fs.readFile(file, "utf8")).toBe("New valuable content");
+    expect(owner.receipt?.state).toBe("held");
+    const slots = await fs.readdir(owner.receipt!.stagePath);
+    expect(await Promise.all(slots.map(slot => fs.readFile(path.join(owner.receipt!.stagePath, slot), "utf8").catch(() => "")))).toContain("New valuable content");
   });
 
   it("rejects socket files without opening a blocking stream", async () => {

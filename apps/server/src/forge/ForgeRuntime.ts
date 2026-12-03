@@ -64,7 +64,7 @@ import { captureForgeRemovalContents, assertForgeRemovalContents, isForgeRemoval
 import { ForgeDiagnosticSnapshots, isOwnedDiagnosticSnapshot, type OwnedDiagnosticSnapshot } from "./ForgeDiagnosticSnapshots.js";
 import { ForgeDiagnosticSnapshotRecovery } from "./ForgeDiagnosticSnapshotRecovery.js";
 import { diagnosticSnapshotStatus } from "./ForgeDiagnosticSnapshotInventory.js";
-import { captureDisposableOutputs, isDisposableOutputs, removeDisposableOutputs, type DisposableOutput } from "./ForgeDisposableOutputs.js";
+import { captureDisposableOutputs, isDisposableOutputs, removeDisposableOutputs, isDisposableRemovalReceipt, type DisposableRemovalReceipt, type DisposableOutput } from "./ForgeDisposableOutputs.js";
 
 export interface ForgeWorkspace {
   id: string;
@@ -192,6 +192,7 @@ interface OwnedWorkspace extends ForgeWorkspace {
   cleaned: boolean;
   cleanupHeadSha?: string;
   cleanupRemoval?: DirectoryIdentity;
+  disposableRemoval?: DisposableRemovalReceipt;
   cleanupRemovalContents?: ForgeRemovalContents[];
   cleanupDiscardPending?: true;
   baseCommit: string;
@@ -2526,7 +2527,13 @@ export class ForgeRuntime {
     await this.assertCleanupQuiescent(owned);
     await removeDisposableOutputs(owned.worktree, handoff.disposableOutputs,
       publicationFiles(tracked, [...owned.explicitRetainedPaths ?? [], ...retirement.paths,
-        ...handoff.retainedPaths, ...handoff.retainedEvidencePaths ?? [], ...owned.diagnosticSnapshots?.map(snapshot => snapshot.path) ?? []]), signal);
+        ...handoff.retainedPaths, ...handoff.retainedEvidencePaths ?? [], ...owned.diagnosticSnapshots?.map(snapshot => snapshot.path) ?? []]), {
+        rootPath: this.dependencies.dataDir,
+        stageParent: path.join(this.dependencies.dataDir, "forge-workers", "disposable-removals", owned.id),
+        workerId: owned.id, attemptId: retirement.attemptId, commitSha: retirement.commitSha,
+        receipt: owned.disposableRemoval,
+        save: async receipt => { owned.disposableRemoval = receipt; await writeEvidenceReceipt(this.manifest(owned.id), owned); },
+      }, signal);
   }
 
   private async retireDiagnosticSnapshots(owned: OwnedWorkspace, signal?: AbortSignal): Promise<void> {
@@ -2787,6 +2794,7 @@ export class ForgeRuntime {
         !value.cleanupRemoval.path.startsWith(path.join(path.dirname(value.worktreePath), `cleanup-${id}-`)) ||
         !isUuid(path.basename(value.cleanupRemoval.path).slice(`cleanup-${id}-`.length)) ||
         value.cleanupRemoval.dev !== value.worktree?.dev || value.cleanupRemoval.ino !== value.worktree?.ino)) ||
+      (value.disposableRemoval !== undefined && !isDisposableRemovalReceipt(value.disposableRemoval, path.join(this.dependencies.dataDir, "forge-workers", "disposable-removals", id))) ||
       (value.cleanupDiscardPending !== undefined && value.cleanupDiscardPending !== true) ||
       (value.cleanupRemovalContents !== undefined && (!value.cleanupRemoval || !isForgeRemovalContents(value.cleanupRemovalContents))) ||
       typeof value.prepared !== "boolean" ||
@@ -3022,7 +3030,7 @@ export class ForgeRuntime {
 
   private async assertCleanupQuiescent(owned: OwnedWorkspace): Promise<void> {
     await this.assertQuiescent(owned);
-    const directories = [owned.worktreePath, owned.cleanupRemoval?.path].filter((directory): directory is string => Boolean(directory));
+    const directories = [owned.worktreePath, owned.cleanupRemoval?.path, owned.disposableRemoval?.state !== "removed" ? owned.disposableRemoval?.stagePath : undefined].filter((directory): directory is string => Boolean(directory));
     if (this.dependencies.sessions.listTabs().some(tab =>
       !["completed", "stopped", "failed"].includes(tab.status) && directories.some(directory =>
         tab.cwd === directory || tab.cwd.startsWith(`${directory}${path.sep}`))))
@@ -3228,7 +3236,7 @@ export class ForgeRuntime {
 class ForgeWorkspaceEvidenceState extends JsonStateFile {
   override async write(value: unknown): Promise<void> {
     const owned = value as Partial<OwnedWorkspace>;
-    if (owned?.checkoutEvidence || owned?.gitHistory) await writeEvidenceReceipt(this, value);
+    if (owned?.checkoutEvidence || owned?.gitHistory || owned?.disposableRemoval) await writeEvidenceReceipt(this, value);
     else await super.write(value);
   }
 }

@@ -17,6 +17,7 @@ import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js"
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
 import { ForgeGitHistory } from "./ForgeGitHistory.js";
 import { ForgeArchiveRetirement } from "./ForgeArchiveRetirement.js";
+import { DisposableRemovalHelper } from "./ForgeDisposableRemovalHelper.js";
 import { createHash } from "node:crypto";
 import type { ForgeIssueCompletionReport } from "@cloudx/shared";
 
@@ -30,6 +31,64 @@ afterEach(async () => {
 });
 
 describe("Forge workflow retention after completed workspace discard", () => {
+  it("keeps a late replacement in bound private recovery state across workflow restart", async () => {
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const checkout = fixture.workspace.worktreePath;
+    await fs.unlink(path.join(checkout, "research.txt"));
+    await fs.appendFile(path.join(checkout, ".git/info/exclude"), "\ntest-results/\n");
+    await fs.mkdir(path.join(checkout, "test-results"));
+    const selected = "test-results/generated.html";
+    await fs.writeFile(path.join(checkout, selected), "Disposable output");
+    await fs.writeFile(path.join(checkout, "test-results/valuable.json"), "Retained evidence");
+    await fixture.declareDisposition([selected], ["test-results/valuable.json"]);
+    const claim = DisposableRemovalHelper.prototype.claim;
+    const replacement = vi.spyOn(DisposableRemovalHelper.prototype, "claim").mockImplementation(async function (this: DisposableRemovalHelper, ...args) {
+      await fs.rename(path.join(checkout, selected), path.join(fixture.root, "original.html"));
+      await fs.writeFile(path.join(checkout, selected), "New valuable replacement");
+      return claim.apply(this, args);
+    });
+    await fixture.service.poll();
+    replacement.mockRestore();
+    expect((await fixture.store.read())[0]).toMatchObject({ status: "cleanup_failed" });
+    const receipt = (await fixture.receipt()).disposableRemoval as { state: string; stagePath: string; bindingSha256: string };
+    expect(receipt.state).toBe("held");
+    expect(await fs.readFile(path.join(receipt.stagePath, "entry-0"), "utf8")).toBe("New valuable replacement");
+    expect(await fs.readFile(path.join(checkout, "test-results/valuable.json"), "utf8")).toBe("Retained evidence");
+    expect(await new ForgeCheckoutEvidence(fixture.dataDir).list()).toEqual([]);
+    await fixture.restart();
+    await fixture.service.resume(fixture.worker.id, { windowId: "main", paneId: "pane-1" });
+    expect((await fixture.store.read())[0]).toMatchObject({ status: "cleanup_failed" });
+    expect((await fixture.receipt()).disposableRemoval).toEqual(receipt);
+    expect(await fs.readFile(path.join(receipt.stagePath, "entry-0"), "utf8")).toBe("New valuable replacement");
+  });
+
+  it("holds a reported uncertain private purge across restart without recapturing disposition", async () => {
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const checkout = fixture.workspace.worktreePath;
+    await fs.unlink(path.join(checkout, "research.txt"));
+    await fs.appendFile(path.join(checkout, ".git/info/exclude"), "\ntest-results/\n");
+    await fs.mkdir(path.join(checkout, "test-results/coverage"), { recursive: true });
+    await fs.writeFile(path.join(checkout, "test-results/coverage/index.html"), "Disposable output");
+    await fs.writeFile(path.join(checkout, "test-results/valuable.json"), "Retained evidence");
+    await fixture.declareDisposition(["test-results/coverage"], ["test-results/valuable.json"]);
+    const purge = DisposableRemovalHelper.prototype.purge;
+    // A simulated process crash happens after the durable purge intent and syscall.
+    // The next owner reads only persisted state, as a new runtime does on startup.
+    const interrupted = vi.spyOn(DisposableRemovalHelper.prototype, "purge").mockImplementation(async function (this: DisposableRemovalHelper, ...args) {
+      await purge.apply(this, args);
+      throw new Error("Simulated process loss after purge");
+    });
+    await fixture.service.poll();
+    interrupted.mockRestore();
+    expect((await fixture.store.read())[0]).toMatchObject({ status: "cleanup_failed" });
+    const saved = await fixture.receipt();
+    expect(saved.disposableRemoval).toMatchObject({ state: "held" });
+    // A reported unknown error remains held. Restart must not convert it to authority.
+    await fixture.restart();
+    await fixture.service.resume(fixture.worker.id, { windowId: "main", paneId: "pane-1" });
+    expect((await fixture.store.read())[0]).toMatchObject({ status: "cleanup_failed" });
+    expect(await fs.readFile(path.join(checkout, "test-results/valuable.json"), "utf8")).toBe("Retained evidence");
+  });
   it("retires the 4246-entry incident tree after verifying 472 disposable coverage entries and archiving all reports", async () => {
     const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
     const checkout = fixture.workspace.worktreePath;
