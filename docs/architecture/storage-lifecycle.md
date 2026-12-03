@@ -61,6 +61,16 @@ receipts, directory identity and file hashes. Interrupted removal resumes only
 against that inventory. Unknown legacy ownership remains held. Retired payloads
 leave compact audit metadata; download views no longer offer them.
 
+Completed checkout handoffs can name `disposableGeneratedPaths`. Publication
+captures a bounded content and identity inventory for each existing ignored
+selection. Completed cleanup verifies the inventory against the same commit and
+attempt before removal, then discovers valuable evidence. A directory name or
+an omitted retention path does not authorize this disposal. Retained coverage
+stays evidence. Known report roots include `.vitest-reports` and `blob-report`.
+Evidence limit errors identify the selected root and a scoped preservation action.
+Disposition inspection stops at 65,536 entries, 512 MiB of content reads,
+16 MiB of inventory, or 60 seconds. A failed verification preserves the source.
+
 ## Documentation extraction
 
 PDF rendering keeps its scale and dimensions. New figures use the smaller of

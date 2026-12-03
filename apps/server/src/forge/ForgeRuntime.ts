@@ -57,13 +57,14 @@ import { ForgeExecutionOwnershipError, ForgeExecutionRecovery, ForgeDiagnosticPe
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
 import { cleanupIgnoredForgePath } from "./ForgeGeneratedCleanup.js";
 import { isGeneratedForgeLink, isGeneratedForgePath } from "./ForgeGeneratedArtifacts.js";
-import { ForgeCheckoutEvidence, isCheckoutEvidenceReceipt } from "./ForgeCheckoutEvidence.js";
+import { ForgeCheckoutEvidence, isCheckoutEvidenceReceipt, checkoutEvidenceRecovery } from "./ForgeCheckoutEvidence.js";
 import { ForgeGitHistory, generatedGitHistoryCommit, isGitHistoryReceipt } from "./ForgeGitHistory.js";
 import { writeEvidenceReceipt } from "./ForgeEvidenceFiles.js";
 import { captureForgeRemovalContents, assertForgeRemovalContents, isForgeRemovalContents, type ForgeRemovalContents } from "./ForgeCheckoutRemoval.js";
 import { ForgeDiagnosticSnapshots, isOwnedDiagnosticSnapshot, type OwnedDiagnosticSnapshot } from "./ForgeDiagnosticSnapshots.js";
 import { ForgeDiagnosticSnapshotRecovery } from "./ForgeDiagnosticSnapshotRecovery.js";
 import { diagnosticSnapshotStatus } from "./ForgeDiagnosticSnapshotInventory.js";
+import { captureDisposableOutputs, isDisposableOutputs, removeDisposableOutputs, type DisposableOutput } from "./ForgeDisposableOutputs.js";
 
 export interface ForgeWorkspace {
   id: string;
@@ -160,6 +161,7 @@ interface OwnedReviewRefresh {
 interface OwnedPublicationHandoff extends ForgePublicationHandoff {
   fingerprint: string;
   evidenceFingerprint?: string;
+  disposableOutputs?: DisposableOutput[];
 }
 
 export class ForgeHandoffError extends Error {
@@ -1456,21 +1458,26 @@ export class ForgeRuntime {
       if (!handoff && files.length)
         throw new ForgeHandoffError("Remaining working files need an explicit publication handoff.");
       const evidence = await this.retainedEvidenceFiles(owned, handoff?.retainedEvidencePaths ?? [], signal);
+      const disposablePaths = handoff?.disposableGeneratedPaths ?? [];
+      const disposableOutputs = await this.captureDisposableDisposition(owned, disposablePaths, publicationFiles(files, evidence), signal);
       const fingerprint = await this.workingFingerprint(owned, publicationFiles(files, evidence), signal);
       if (previous && (previous.headSha !== headSha || previous.fingerprint !== fingerprint || !samePaths(previous.retainedPaths, files) ||
-          !samePaths(previous.retainedEvidencePaths ?? [], evidence)))
+          !samePaths(previous.retainedEvidencePaths ?? [], evidence) || !samePaths(previous.disposableGeneratedPaths ?? [], disposablePaths) ||
+          JSON.stringify(previous.disposableOutputs ?? []) !== JSON.stringify(disposableOutputs)))
         throw new ForgeHandoffError("The intended commit or retained working files changed after this completion handoff was recorded.");
       await this.verifyHead(owned, headSha, signal);
       if (!samePaths(files, await this.workingFiles(owned, signal)) || !samePaths(evidence, await this.retainedEvidenceFiles(owned, evidence, signal)))
         throw new ForgeHandoffError("Working files changed while recording the completion handoff.");
       const recorded = previous ?? { headSha, retainedPaths: files,
         ...(handoff?.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: evidence }), fingerprint,
+        ...(handoff?.disposableGeneratedPaths === undefined ? {} : { disposableGeneratedPaths: [...disposablePaths].sort(), disposableOutputs }),
         ...(evidence.length ? { evidenceFingerprint: await this.workingFingerprint(owned, evidence, signal) } : {}) };
       owned.publicationHandoffs ??= {};
       owned.publicationHandoffs[attemptId] = recorded;
       owned.publicationAttemptId = attemptId;
       await this.manifest(owned.id).write(owned);
       return { headSha: recorded.headSha, retainedPaths: [...recorded.retainedPaths],
+        ...(recorded.disposableGeneratedPaths === undefined ? {} : { disposableGeneratedPaths: [...recorded.disposableGeneratedPaths] }),
         ...(recorded.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: [...recorded.retainedEvidencePaths] }) };
     });
   }
@@ -2262,6 +2269,20 @@ export class ForgeRuntime {
     return [...evidence].sort();
   }
 
+  private async captureDisposableDisposition(owned: OwnedWorkspace, paths: string[], retained: string[], signal?: AbortSignal): Promise<DisposableOutput[]> {
+    if (!isRetainedEvidencePaths(paths) || paths.some(file => /[\u0000-\u001f\u007f-\u009f]/u.test(file)) ||
+        paths.some((file, index) => paths.some((other, otherIndex) => index !== otherIndex && pathsOverlap(file, other))) ||
+        paths.some(file => retained.some(protectedPath => pathsOverlap(file, protectedPath))) ||
+        paths.some(file => (owned.diagnosticSnapshots ?? []).some(snapshot => pathsOverlap(file, snapshot.path))))
+      throw new ForgeHandoffError("Disposable generated paths must be safe, unique, and separate from retained files and evidence.");
+    await this.retainedEvidenceFiles(owned, paths, signal, false);
+    try { return paths.length ? await captureDisposableOutputs(owned.worktree, paths, signal) : []; }
+    catch (error) {
+      signal?.throwIfAborted();
+      throw new ForgeHandoffError(`Invalid disposable generated output selection: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private async filesRequiringRetention(owned: OwnedWorkspace, signal?: AbortSignal, explicitRetainedPaths: string[] = []): Promise<string[]> {
     const files = new Set(await this.workingFiles(owned, signal, true));
     const status = await this.runGit(owned.worktreePath, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching"], signal);
@@ -2394,6 +2415,7 @@ export class ForgeRuntime {
         (await this.runGit(owned.worktreePath, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim() !== owned.evidenceRetirement.commitSha)
         throw new Error("Review checkout differs from its evidence commit; its files were preserved.");
       owned.cleanupHeadSha = expectedHeadSha;
+      if (owned.prepared && owned.evidenceRetirement) await this.retireDisposableOutputs(owned, signal);
       await this.retireDiagnosticSnapshots(owned, signal);
       if (owned.prepared && owned.evidenceRetirement) {
         await this.handoffCheckoutEvidence(owned, signal);
@@ -2494,6 +2516,19 @@ export class ForgeRuntime {
     await this.manifest(owned.id).write(owned);
   }
 
+  private async retireDisposableOutputs(owned: OwnedWorkspace, signal?: AbortSignal): Promise<void> {
+    const handoff = this.publicationHandoff(owned);
+    if (!handoff?.disposableGeneratedPaths?.length) return;
+    const retirement = owned.evidenceRetirement!;
+    if (handoff.headSha !== retirement.commitSha || owned.publicationAttemptId !== retirement.attemptId || !handoff.disposableOutputs)
+      throw new Error("Disposable output authority differs from the completed commit and attempt; the checkout was preserved.");
+    const tracked = (await this.runGit(owned.worktreePath, ["ls-files", "-z"], signal)).split("\0").filter(Boolean);
+    await this.assertCleanupQuiescent(owned);
+    await removeDisposableOutputs(owned.worktree, handoff.disposableOutputs,
+      publicationFiles(tracked, [...owned.explicitRetainedPaths ?? [], ...retirement.paths,
+        ...handoff.retainedPaths, ...handoff.retainedEvidencePaths ?? [], ...owned.diagnosticSnapshots?.map(snapshot => snapshot.path) ?? []]), signal);
+  }
+
   private async retireDiagnosticSnapshots(owned: OwnedWorkspace, signal?: AbortSignal): Promise<void> {
     if (!owned.prepared || !(owned.evidenceRetirement || owned.snapshotRetirement)) return;
     await new ForgeDiagnosticSnapshots(new ForgeDiagnosticSnapshotRecovery(this.dependencies.dataDir)).retire(owned.worktree, owned.diagnosticSnapshots ?? [],
@@ -2511,7 +2546,7 @@ export class ForgeRuntime {
   }
 
   private async automaticEvidencePaths(owned: OwnedWorkspace, signal?: AbortSignal, archivedPaths: string[] = []): Promise<string[]> {
-    const roots = [".cloudx", "test-results", "playwright-report", "coverage", "debug_tooling"];
+    const roots = [".cloudx", "test-results", "playwright-report", "coverage", "debug_tooling", ".vitest-reports", "blob-report"];
     const generatedTrees = new Set(["node_modules", "dist", "build", ".venv", "__pycache__", ".pytest_cache", ".vite"]);
     const paths: string[] = [];
     const device = (await fs.lstat(owned.worktreePath, { bigint: true })).dev;
@@ -2523,7 +2558,7 @@ export class ForgeRuntime {
       const protectedPaths = [...tracked, ...archivedPaths];
       const select = async (relative: string): Promise<void> => {
         signal?.throwIfAborted();
-        if (++entries > 4096) throw new Error("Checkout evidence selection contains too many entries; select narrower paths.");
+        if (++entries > 4096) throw new Error(`Checkout evidence discovery exceeds 4096 entries at ${JSON.stringify(relative)} in root ${JSON.stringify(root)}. ${checkoutEvidenceRecovery}`);
         if (!isRetainedEvidencePaths([relative]) || relative !== root && !relative.startsWith(`${root}/`))
           throw new Error("Git returned an invalid checkout evidence inventory; its files were preserved.");
         if (protectedPaths.some(file => file === relative || relative.startsWith(`${file}/`))) return;
@@ -3228,6 +3263,10 @@ function publicationFiles(files: string[], evidence: string[]): string[] {
   return [...new Set([...files, ...evidence])].sort();
 }
 
+function pathsOverlap(left: string, right: string): boolean {
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+}
+
 function explicitRetentionReason(explicitPaths: string[] = [], retainedPaths: string[]): string | undefined {
   const retained = explicitPaths.filter(file => retainedPaths.some(retained => file === retained || file.startsWith(`${retained}/`) || retained.startsWith(`${file}/`)));
   if (retained.length) return `Explicitly retained evidence (${retained.length} paths): ${retained.map(file => JSON.stringify(file)).join(", ").slice(0, 3800)}. Recover this evidence before discarding the checkout.`;
@@ -3244,6 +3283,10 @@ function isPublicationOwnership(value: OwnedWorkspace): boolean {
     /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(attemptId) && handoff && typeof handoff === "object" &&
     isCommitSha(handoff.headSha) && isRetainedPaths(handoff.retainedPaths) &&
     (handoff.retainedEvidencePaths === undefined || isRetainedEvidencePaths(handoff.retainedEvidencePaths)) &&
+    (handoff.disposableGeneratedPaths === undefined || isRetainedEvidencePaths(handoff.disposableGeneratedPaths) &&
+      handoff.disposableGeneratedPaths.every(file => !/[\u0000-\u001f\u007f-\u009f]/u.test(file) &&
+        !publicationFiles(handoff.retainedPaths, handoff.retainedEvidencePaths ?? []).some(retained => pathsOverlap(file, retained))) &&
+      isDisposableOutputs(handoff.disposableOutputs) && samePaths(handoff.disposableGeneratedPaths, handoff.disposableOutputs.map(output => output.path))) &&
     (handoff.evidenceFingerprint === undefined || typeof handoff.evidenceFingerprint === "string" && /^[a-f0-9]{64}$/u.test(handoff.evidenceFingerprint)) &&
     typeof handoff.fingerprint === "string" && /^[a-f0-9]{64}$/u.test(handoff.fingerprint));
 }

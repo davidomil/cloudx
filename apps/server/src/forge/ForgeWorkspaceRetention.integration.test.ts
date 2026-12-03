@@ -30,6 +30,154 @@ afterEach(async () => {
 });
 
 describe("Forge workflow retention after completed workspace discard", () => {
+  it("retires the 4246-entry incident tree after verifying 472 disposable coverage entries and archiving all reports", async () => {
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const checkout = fixture.workspace.worktreePath;
+    await fs.unlink(path.join(checkout, "research.txt"));
+    await fs.appendFile(path.join(checkout, ".git/info/exclude"), "\ntest-results/\n.vitest-reports/\n");
+    const coverage = "test-results/committed-focused-1-coverage";
+    await fs.mkdir(path.join(checkout, coverage), { recursive: true });
+    for (let index = 0; index < 471; index++)
+      await fs.writeFile(path.join(checkout, coverage, `${index}.html`), Buffer.alloc(45_000));
+    const named: string[] = [];
+    const valuable = new Map<string, string>();
+    for (let index = 0; index < 107; index++) {
+      const root = `test-results/retained-${index}`;
+      named.push(root);
+      await fs.mkdir(path.join(checkout, root));
+      for (let file = 0; file < (index < 40 ? 3 : 2); file++) valuable.set(`${root}/${file}.json`, `Retained report ${index}/${file}`);
+    }
+    for (let index = 0; index < 3412; index++) valuable.set(`test-results/report-${index}.json`, `Automatic report ${index}`);
+    for (const [relative, content] of valuable) await fs.writeFile(path.join(checkout, relative), content);
+    // 1 root + 472 disposable entries + 107 named directories + 3666 valuable files.
+    expect(1 + 472 + named.length + valuable.size).toBe(4246);
+    const evidence = new ForgeCheckoutEvidence(fixture.dataDir);
+    const identity = (await fixture.receipt()).worktree as Parameters<ForgeCheckoutEvidence["planSelection"]>[0];
+    await expect(evidence.planSelection(identity, named)).resolves.toHaveLength(1);
+    await expect(evidence.planSelection(identity, ["test-results"])).rejects.toThrow("4096 traversal limit");
+    await fs.mkdir(path.join(checkout, ".vitest-reports"));
+    for (const [name, bytes] of [["blob-3-4.json", 21_613_589], ["blob-4-4.json", 22_434_176]] as const) {
+      const handle = await fs.open(path.join(checkout, ".vitest-reports", name), "w");
+      try { await handle.truncate(bytes); } finally { await handle.close(); }
+    }
+    await fixture.declareDisposition([coverage], named);
+    await fixture.restart();
+    await fixture.service.poll();
+    expect(await fixture.store.read()).toEqual([]);
+    await expect(fs.lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
+    const archive = new ForgeCheckoutEvidence(fixture.dataDir);
+    const manifests = await archive.list();
+    const files = manifests.flatMap(manifest => manifest.files);
+    expect(manifests).toHaveLength(8);
+    expect(manifests.every(manifest => manifest.workerId === fixture.worker.id && manifest.attemptId === fixture.worker.attemptId && manifest.commitSha === fixture.worker.headSha)).toBe(true);
+    expect(files.map(file => file.path).sort()).toEqual([...valuable.keys(), ".vitest-reports/blob-3-4.json", ".vitest-reports/blob-4-4.json"].sort());
+    for (const [relative, content] of valuable)
+      expect(files.find(file => file.path === relative)?.sha256).toBe(createHash("sha256").update(content).digest("hex"));
+    expect(files.find(file => file.path === ".vitest-reports/blob-3-4.json")?.bytes).toBe(21_613_589);
+    expect(files.find(file => file.path === ".vitest-reports/blob-4-4.json")?.bytes).toBe(22_434_176);
+  }, 60_000);
+
+  it("archives retained coverage and unselected coverage while preserving an unknown ignored directory", async () => {
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const checkout = fixture.workspace.worktreePath;
+    await fs.unlink(path.join(checkout, "research.txt"));
+    await fs.appendFile(path.join(checkout, ".git/info/exclude"), "\ntest-results/\nunknown/\n");
+    for (const name of ["disposable-coverage", "retained-coverage", "unselected-coverage", "unknown"]) {
+      const relative = name === "unknown" ? name : `test-results/${name}`;
+      await fs.mkdir(path.join(checkout, relative), { recursive: true });
+      await fs.writeFile(path.join(checkout, relative, "index.html"), name);
+    }
+    await fixture.declareDisposition(["test-results/disposable-coverage"], ["test-results/retained-coverage"]);
+    await fixture.service.poll();
+    const [completed] = await fixture.store.read();
+    expect(completed).toMatchObject({ status: "completed", retainedWorkspace: { retainedPaths: ["unknown"] } });
+    expect(await fs.readFile(path.join(checkout, "unknown/index.html"), "utf8")).toBe("unknown");
+    const files = (await new ForgeCheckoutEvidence(fixture.dataDir).list()).flatMap(manifest => manifest.files);
+    expect(files.map(file => file.path).sort()).toEqual(["test-results/retained-coverage/index.html", "test-results/unselected-coverage/index.html"]);
+  });
+
+  it.each(["content", "identity", "new child"])("protects coverage with changed %s after the validated handoff", async change => {
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const checkout = fixture.workspace.worktreePath;
+    await fs.unlink(path.join(checkout, "research.txt"));
+    await fs.appendFile(path.join(checkout, ".git/info/exclude"), "\ntest-results/\n");
+    const coverage = path.join(checkout, "test-results/coverage");
+    await fs.mkdir(coverage, { recursive: true });
+    await fs.writeFile(path.join(coverage, "index.html"), "Original output");
+    await fs.writeFile(path.join(checkout, "test-results/valuable.json"), "Valuable evidence");
+    await fixture.declareDisposition(["test-results/coverage"]);
+    if (change === "identity") {
+      await fs.rename(coverage, path.join(fixture.root, "moved-coverage"));
+      await fs.mkdir(coverage);
+    }
+    await fs.writeFile(path.join(coverage, change === "new child" ? "new.html" : "index.html"), "New output");
+    await fixture.restart();
+    await fixture.service.poll();
+    expect((await fixture.store.read())[0]).toMatchObject({ status: "cleanup_failed" });
+    expect(await fs.readFile(path.join(checkout, "test-results/valuable.json"), "utf8")).toBe("Valuable evidence");
+    expect(await fs.readFile(path.join(coverage, change === "new child" ? "new.html" : "index.html"), "utf8")).toBe("New output");
+    expect(await new ForgeCheckoutEvidence(fixture.dataDir).list()).toEqual([]);
+  });
+
+  it("resumes interrupted report export after authorized coverage disposal without losing valuable source", async () => {
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const checkout = fixture.workspace.worktreePath;
+    await fs.unlink(path.join(checkout, "research.txt"));
+    await fs.appendFile(path.join(checkout, ".git/info/exclude"), "\ntest-results/\n");
+    await fs.mkdir(path.join(checkout, "test-results/coverage"), { recursive: true });
+    await fs.writeFile(path.join(checkout, "test-results/coverage/index.html"), "Disposable");
+    for (let index = 0; index < 513; index++) await fs.writeFile(path.join(checkout, `test-results/${index}.json`), "Valuable");
+    await fixture.declareDisposition(["test-results/coverage"]);
+    const originalExport = ForgeCheckoutEvidence.prototype.export;
+    let exports = 0;
+    const interrupted = vi.spyOn(ForgeCheckoutEvidence.prototype, "export").mockImplementation(async function (this: ForgeCheckoutEvidence, ...args) {
+      if (++exports === 2) throw new Error("Interrupted report export");
+      return originalExport.apply(this, args);
+    });
+    try { await fixture.service.poll(); } finally { interrupted.mockRestore(); }
+    expect((await fixture.store.read())[0]).toMatchObject({ status: "cleanup_failed", error: "Interrupted report export" });
+    expect(await fs.readFile(path.join(checkout, "test-results/0.json"), "utf8")).toBe("Valuable");
+    await fixture.restart();
+    await fixture.service.resume(fixture.worker.id, { windowId: "main", paneId: "pane-1" });
+    expect(await fixture.store.read()).toEqual([]);
+    expect((await new ForgeCheckoutEvidence(fixture.dataDir).list()).flatMap(manifest => manifest.files)).toHaveLength(513);
+    await expect(fs.lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 30_000);
+
+  it("identifies the exact over-budget valuable root and a scoped recovery action without removing source", async () => {
+    const fixture = await RetentionFixture.create();
+    const checkout = fixture.workspace.worktreePath;
+    await fs.mkdir(path.join(checkout, ".vitest-reports"));
+    const handle = await fs.open(path.join(checkout, ".vitest-reports/blob.json"), "w");
+    try { await handle.truncate(256 * 1024 * 1024 + 1); } finally { await handle.close(); }
+    await fixture.service.poll();
+    const [worker] = await fixture.store.read();
+    expect(worker).toMatchObject({ status: "cleanup_failed" });
+    expect(worker?.error).toContain('selected root ".vitest-reports"');
+    expect(worker?.error).toContain("verified archive outside the checkout");
+    expect(worker?.error).toContain("then use Resume");
+    expect(worker?.error).toContain("Keep every source path named by the completion handoff unchanged");
+    expect((await fs.stat(path.join(checkout, ".vitest-reports/blob.json"))).size).toBe(256 * 1024 * 1024 + 1);
+    expect(await fs.readFile(path.join(checkout, "research.txt"), "utf8")).toBe("Useful investigation\n");
+
+    const source = path.join(checkout, ".vitest-reports/blob.json");
+    const preserved = path.join(fixture.root, "preserved-blob.json");
+    const checksum = async (file: string) => {
+      const handle = await fs.open(file, "r");
+      const hash = createHash("sha256");
+      try { for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk); }
+      finally { await handle.close(); }
+      return hash.digest("hex");
+    };
+    const expected = await checksum(source);
+    await fs.copyFile(source, preserved);
+    expect(await checksum(preserved)).toBe(expected);
+    await fs.unlink(source);
+    await fixture.restart();
+    await fixture.service.resume(fixture.worker.id, { windowId: "main", paneId: "pane-1" });
+    expect((await fixture.store.read())[0]).toMatchObject({ status: "completed", retainedWorkspace: { retainedPaths: ["research.txt"] } });
+    expect(await checksum(preserved)).toBe(expected);
+  });
   it.each([
     { phase: "observed", retainedFiles: true, resourceError: false },
     { phase: "observed", retainedFiles: false, resourceError: true },
@@ -1035,6 +1183,16 @@ class RetentionFixture {
 
   receipt(): Promise<Record<string, unknown>> {
     return fs.readFile(this.manifestPath, "utf8").then(content => JSON.parse(content));
+  }
+
+  async declareDisposition(disposableGeneratedPaths: string[], retainedEvidencePaths: string[] = []): Promise<void> {
+    const handoff = { headSha: this.worker.headSha!, status: "ready" as const, retainedPaths: [], retainedEvidencePaths,
+      disposableGeneratedPaths, details: "Preserve named evidence. Generated coverage is reproducible and disposable." };
+    await this.workflowDependencies.runtime.preparePublication(this.workspace, this.worker.attemptId!, handoff);
+    await this.workflowDependencies.runtime.publishBranch(this.workspace);
+    this.worker.completion = { attemptId: this.worker.attemptId!, deadlineAt: new Date().toISOString(),
+      report: { ...this.report, kind: "issue", discussionReplies: [], resolvedDiscussionIds: [], handoff } };
+    await this.store.write([this.worker]);
   }
 
   async completeReviewWithReport(): Promise<string> {

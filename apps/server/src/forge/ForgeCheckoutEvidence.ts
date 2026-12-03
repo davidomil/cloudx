@@ -24,11 +24,11 @@ export class ForgeCheckoutEvidence {
     let bytes = 0;
     let totalBytes = 0;
     let files = 0;
-    await visitEvidence(identity, selection, async (_target, relative, stat) => {
+    await visitEvidence(identity, selection, async (_target, relative, stat, _assertParents, selectedRoot) => {
       const size = Number(stat.size);
       totalBytes += size;
       if (size > maxEvidenceBytes || totalBytes > 1024 * 1024 * 1024 || ++files > 4096)
-        throw new Error("Completed checkout evidence exceeds the automatic archive limit (1 GiB / 4096 files, 256 MiB per file); the checkout was preserved.");
+        throw evidenceLimit("Completed checkout evidence exceeds the automatic archive limit (1 GiB / 4096 files, 256 MiB per file)", relative, selectedRoot);
       if (batch.length && (batch.length >= maxEvidenceFiles || bytes + size > maxEvidenceBytes)) {
         batches.push(batch);
         batch = [];
@@ -44,9 +44,9 @@ export class ForgeCheckoutEvidence {
   async validateSelection(identity: DirectoryIdentity, paths: string[], signal?: AbortSignal): Promise<void> {
     let bytes = 0;
     let files = 0;
-    await visitEvidence(identity, paths, async (_target, _relative, stat) => {
+    await visitEvidence(identity, paths, async (_target, relative, stat, _assertParents, selectedRoot) => {
       bytes += Number(stat.size);
-      if (++files > maxEvidenceFiles || bytes > maxEvidenceBytes) throw new Error("Checkout evidence exceeds the bounded storage limit (256 MiB / 512 files); select narrower paths.");
+      if (++files > maxEvidenceFiles || bytes > maxEvidenceBytes) throw evidenceLimit("Checkout evidence exceeds the bounded storage limit (256 MiB / 512 files)", relative, selectedRoot);
     }, signal);
     if (!files) throw new Error("Checkout evidence has no valuable regular files; select specific reports outside dependency and build trees.");
   }
@@ -130,7 +130,7 @@ export class ForgeCheckoutEvidence {
   }
 }
 
-async function visitEvidence(identity: DirectoryIdentity, selections: string[], visitor: (target: string, relative: string, stat: BigIntStats, assertParents: () => Promise<void>) => Promise<void>,
+async function visitEvidence(identity: DirectoryIdentity, selections: string[], visitor: (target: string, relative: string, stat: BigIntStats, assertParents: () => Promise<void>, selectedRoot: string) => Promise<void>,
   signal?: AbortSignal, allowMissing = false): Promise<void> {
   if (!selections.length || selections.some(relative => !safePath(relative))) throw new Error("Checkout evidence requires safe repository-relative paths without Git metadata.");
   const root = await openOwnedDirectoryNoFollow(path.dirname(identity.path), identity.path, "Checkout evidence source", identity);
@@ -138,14 +138,15 @@ async function visitEvidence(identity: DirectoryIdentity, selections: string[], 
   const parentChecks: Array<() => Promise<void>> = [];
   const assertParents = async () => { await root.assertCurrent(); for (const check of parentChecks) await check(); signal?.throwIfAborted(); };
   let entries = 0;
+  let selectedRoot = "";
   const visit = async (target: string, relative: string, selected: boolean) => {
     signal?.throwIfAborted();
-    if (++entries > 4096) throw new Error("Checkout evidence selection contains too many entries; select narrower paths.");
+    if (++entries > 4096) throw evidenceLimit("Checkout evidence selection contains too many entries (4096 traversal limit)", relative, selectedRoot);
     let stat;
     try { stat = await fs.lstat(target, { bigint: true }); }
     catch (error) { if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
     if (stat.dev.toString() !== root.identity.dev) throw new Error("Checkout evidence crosses a filesystem boundary; the checkout was preserved.");
-    if (stat.isFile()) { await assertParents(); await visitor(target, relative, stat, assertParents); await assertParents(); return; }
+    if (stat.isFile()) { await assertParents(); await visitor(target, relative, stat, assertParents, selectedRoot); await assertParents(); return; }
     if (stat.isDirectory() && generatedTrees.has(path.posix.basename(relative))) {
       if (selected) throw new Error("Select specific evidence files instead of a dependency or build tree.");
       return;
@@ -176,6 +177,7 @@ async function visitEvidence(identity: DirectoryIdentity, selections: string[], 
   try {
     const unique = selectionRoots(selections);
     for (const relative of unique) {
+      selectedRoot = relative;
       let target = root.childPath(relative.split("/")[0]!);
       let missing = false;
       for (const part of relative.split("/").slice(1)) {
@@ -198,6 +200,12 @@ async function visitEvidence(identity: DirectoryIdentity, selections: string[], 
     }
   } finally { for (const handle of parents.reverse()) await handle.close(); await root.close(); }
 }
+
+function evidenceLimit(reason: string, relative: string, selectedRoot: string): Error {
+  return new Error(`${reason} at ${JSON.stringify(relative)} in selected root ${JSON.stringify(selectedRoot)}. ${checkoutEvidenceRecovery}`);
+}
+
+export const checkoutEvidenceRecovery = "Preserve the affected root in a verified archive outside the checkout. Keep every source path named by the completion handoff unchanged. Relocate only verified report files from this root that are outside those named paths, then use Resume. If these files cannot reduce the limit, keep the checkout for operator recovery. The checkout was preserved.";
 
 async function openEvidenceFile(target: string, before: BigIntStats): Promise<FileHandle> {
   const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
