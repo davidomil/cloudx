@@ -291,6 +291,77 @@ describe("owning workflow Hardware recovery", () => {
     expect(container.textContent).toContain("NVIDIA GPU");
   });
 
+  it("retains clearly stale recovery when an unavailable snapshot has no state", async () => {
+    await show();
+    vi.mocked(getHardwareState).mockResolvedValue({
+      ...snapshot([]),
+      items: [],
+      receipts: [],
+      readiness: {
+        state: "unavailable",
+        reason: "The Hardware writer lease is unavailable.",
+      },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "The Hardware writer lease is unavailable.",
+    );
+    expect(container.textContent).toContain(
+      "Last confirmed recovery; may be stale.",
+    );
+    expect(container.textContent).toContain("Offline; waiting");
+    expect(container.textContent).toContain("NVIDIA GPU");
+    expect(container.textContent).toContain("original-request");
+    vi.mocked(getHardwareState).mockResolvedValue(snapshot([]));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(container.textContent).toBe("");
+  });
+
+  it.each(["request failure", "empty unavailable snapshot"])(
+    "shows initial Hardware unavailability without a known reservation: %s",
+    async (failure) => {
+      if (failure === "request failure")
+        vi.mocked(getHardwareState).mockRejectedValueOnce(
+          new Error("Hardware state could not be read."),
+        );
+      else
+        vi.mocked(getHardwareState).mockResolvedValueOnce({
+          ...snapshot([]),
+          readiness: {
+            state: "unavailable",
+            reason: "Hardware state could not be read.",
+          },
+        });
+      await show();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Hardware state could not be read.",
+      );
+      expect(container.textContent).not.toContain("Offline; waiting");
+      expect(container.textContent).not.toContain("Last confirmed recovery");
+    },
+  );
+
+  it("never retains another execution's stale recovery after an unavailable read", async () => {
+    await show();
+    vi.mocked(getHardwareState).mockRejectedValueOnce(
+      new Error("Writer unavailable."),
+    );
+    await show({
+      tabId: "owner-tab",
+      executionId: "replacement-execution",
+      active: true,
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Writer unavailable.",
+    );
+    expect(container.textContent).not.toContain("NVIDIA GPU");
+    expect(container.textContent).not.toContain("The GPU node is offline.");
+  });
+
   it("bounds a stalled read at ten seconds without starting a concurrent request", async () => {
     await show();
     let finish!: (value: HardwareStateView) => void;

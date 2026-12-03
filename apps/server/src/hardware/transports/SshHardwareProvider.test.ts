@@ -17,6 +17,8 @@ import { BoundedProcessSet } from "./BoundedProcess.js";
 import { ManagedSshKeyStore } from "./ManagedSshKeyStore.js";
 import { transportTestContext } from "./TransportTestContext.js";
 import { SshManagedJob } from "./SshManagedJob.js";
+import { SshAskpass } from "./SshAskpass.js";
+import { HardwareProviderError } from "./HardwareValidation.js";
 
 const exec = promisify(execFile);
 const signal = () => new AbortController().signal;
@@ -379,6 +381,142 @@ process.stdin.on('end',()=>{
     await expect(provider.registerKey(config, { timeoutMs: 1000, password: "private-password" }, context)).resolves.toMatchObject({ state: "failed", effects: "none", error: { code: "INVALID_INPUT" } });
     for (const cleanup of context.cleanups) await expect(cleanup(signal())).resolves.toEqual({ state: "completed", value: null });
   });
+});
+
+describe("durable SSH local no-dispatch failures", () => {
+  const config: SshConfig = { host: "fixture.test", port: 22, username: "tester", auth: { kind: "password", credentialRefId: "fixture-password" }, connectTimeoutMs: 1000, onlineCheckIntervalMs: null };
+  const fixture = async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-job-no-dispatch-"));
+    const executable = path.join(root, "ssh");
+    const remoteHome = path.join(root, "remote-home");
+    const launches = path.join(root, "ssh-launches");
+    await fs.mkdir(remoteHome);
+    await fs.writeFile(executable, `#!${process.execPath}\n` + `
+const fs = require('node:fs');
+const {spawn} = require('node:child_process');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(launches)}, 'x');
+fs.writeFileSync(args[args.indexOf('-E') + 1], 'Authenticated to test endpoint.\\ndebug1: Exit status 0\\n');
+const child = spawn('/bin/bash', ['--noprofile', '--norc', '-c', args.at(-1)], {env: {PATH: '/usr/bin:/bin', HOME: ${JSON.stringify(remoteHome)}}, stdio: ['pipe', 'inherit', 'inherit']});
+process.stdin.pipe(child.stdin);
+child.on('exit', code => process.exitCode = code);
+`, { mode: 0o700 });
+    const pathPolicy = new PathPolicy([root]);
+    const provider = new SshHardwareProvider({ pathPolicy, sshExecutable: executable });
+    return { root, remoteHome, launches, pathPolicy, provider };
+  };
+
+  it.each(["credential reference", "credential value", "SSH client files", "password channel"])("keeps unavailable %s out of the durable job's remote effects", async failure => {
+    const { root, remoteHome, launches, provider } = await fixture();
+    let password = "private-password", unavailable = false;
+    const context = { ...transportTestContext(), resolveCredential: async () => { if (unavailable) throw new Error("private resolver detail"); return password; } };
+    let restore: (() => void) | undefined;
+    try {
+      const opened = await provider.connect(config, context);
+      if (opened.state !== "completed") throw new Error(JSON.stringify(opened));
+      const environment = await opened.value.inspectEnvironment!(signal());
+      if (environment.state !== "completed") throw new Error(JSON.stringify(environment));
+      const identity = { id: "original-job", binding: "reservation:1", expectedMachineId: environment.value.machineId, expectedBootId: environment.value.bootId };
+      const counter = path.join(root, "workload-executions");
+      const input = { script: `printf x >> '${counter}'; printf continued`, timeoutMs: 1000, maxOutputBytes: 4096, recovery: { interrupted: "manual" } };
+      if (failure === "credential reference") unavailable = true;
+      if (failure === "credential value") password = "invalid\npassword";
+      if (failure === "SSH client files") restore = vi.spyOn(fs, "mkdtemp").mockRejectedValueOnce(new Error("private client setup detail")).mockRestore;
+      if (failure === "password channel") restore = vi.spyOn(SshAskpass, "create").mockRejectedValueOnce(new Error("private channel setup detail")).mockRestore;
+      const rejected = await opened.value.invoke("ssh.job", input, signal(), identity);
+      restore?.(); restore = undefined;
+      expect(rejected).toMatchObject({ state: "failed", effects: "none", error: { code: failure.startsWith("credential") ? "CREDENTIAL_UNAVAILABLE" : "SSH_CLIENT_PREPARATION_FAILED" } });
+      expect(JSON.stringify(rejected)).not.toContain("private");
+      expect(await fs.readFile(launches, "utf8")).toBe("xx");
+      expect(existsSync(path.join(remoteHome, ".local/state/cloudx/hardware-jobs", new SshManagedJob(identity, input).directoryName))).toBe(false);
+      expect(existsSync(counter)).toBe(false);
+      unavailable = false; password = "private-password";
+      expect(await opened.value.invoke("ssh.job", input, signal(), identity)).toMatchObject({ state: "completed", value: { stdout: "continued", exitCode: 0 } });
+      expect(await opened.value.reconcileJob!(identity, input, signal())).toMatchObject({ state: "completed", value: { state: "completed", job: { id: identity.id } } });
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+    } finally {
+      restore?.();
+      for (const close of context.cleanups) await close(signal());
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps result errors unknown after launch even when their code resembles a setup failure", async () => {
+    const { root, provider } = await fixture();
+    const context = { ...transportTestContext(), resolveCredential: async () => "private-password" };
+    let restore: (() => void) | undefined;
+    try {
+      const opened = await provider.connect(config, context);
+      if (opened.state !== "completed") throw new Error(JSON.stringify(opened));
+      const counter = path.join(root, "workload-executions");
+      const input = { script: `printf x >> '${counter}'; printf completed`, timeoutMs: 1000, maxOutputBytes: 4096, recovery: { interrupted: "manual" } };
+      const identity = { id: "result-error-job", binding: "reservation:1" };
+      restore = vi.spyOn(SshManagedJob.prototype, "evidence").mockImplementationOnce(() => { throw new HardwareProviderError("CREDENTIAL_UNAVAILABLE", "Controlled result inspection failure after launch."); }).mockRestore;
+      expect(await opened.value.invoke("ssh.job", input, signal(), identity)).toMatchObject({ state: "unknown", error: { code: "CREDENTIAL_UNAVAILABLE" } });
+      restore(); restore = undefined;
+      expect(await opened.value.reconcileJob!(identity, input, signal())).toMatchObject({ state: "completed", value: { state: "completed", result: { exitCode: 0, stdout: "completed" } } });
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+    } finally {
+      restore?.();
+      for (const close of context.cleanups) await close(signal());
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs a credential lost after environment inspection and continues the original job once without acknowledging effects", async () => {
+    const { root, launches, pathPolicy, provider } = await fixture();
+    const owner = { kind: "agent" as const, tabId: "credential-recovery", providerId: "codex" as const, executionId: "credential-execution" };
+    const operator = { kind: "user" as const, userId: "local" };
+    let credentials = 0, available = true, sequence = 0;
+    const service = new HardwareService({ dataDir: path.join(root, "managed-state"), pathPolicy, registry: { values: () => [provider], get: () => provider }, ownerState: () => "active", resolveCredential: async () => {
+      if (++credentials === 3) available = false;
+      if (!available) throw new Error("private missing credential detail");
+      return "private-password";
+    } });
+    const mutate = (action: string, input: JsonObject, candidate: HardwareOwner = owner) => service.execute(action, { requestId: `credential-recovery-${++sequence}`, ...input }, candidate) as Promise<HardwareMutationResult>;
+    const currentReceipt = async (requestId: string) => (await service.execute("hardware.receipt.get", { requestId }, owner) as { receipt: OperationReceipt }).receipt;
+    const idle = () => vi.waitFor(() => expect((service as unknown as { tasks: Map<string, unknown> }).tasks.size).toBe(0), { timeout: 4000 });
+    const due = async () => {
+      await (service as unknown as { change(update: (next: { reservations: HardwareReservationRecord[] }) => void): Promise<void> }).change(next => {
+        for (const held of next.reservations) if (held.recovery?.nextCheckAt) held.recovery.nextCheckAt = "2000-01-01T00:00:00.000Z";
+      });
+      await (service as unknown as { checkScheduledStatuses(): Promise<void> }).checkScheduledStatuses();
+      await idle();
+    };
+    try {
+      await service.init();
+      clearInterval((service as unknown as { scheduler: NodeJS.Timeout }).scheduler);
+      await mutate("hardware.items.create", { newGroupName: "Credential recovery", item: { name: "Local SSH fixture", description: "", enabled: true, physicalResourceId: "", typeId: "hardware.ssh", configVersion: 1, config: JSON.parse(JSON.stringify(config)), tagIds: [], notes: "", statuses: [], hooks: {} } }, operator);
+      const item = (await service.snapshot(operator)).items[0].item;
+      const claim = (await mutate("hardware.reserve", { hardwareId: item.id, expectedItemRevision: item.revision, purpose: "Resume one unexecuted declared job" })).reservation!;
+      await idle();
+      const ref = { reservationId: claim.reservationId, generation: claim.generation };
+      const opening = await mutate("hardware.access.open", ref); await idle();
+      expect((await currentReceipt(opening.receipt.requestId)).state).toBe("succeeded");
+      const counter = path.join(root, "workload-executions");
+      const queued = await mutate("hardware.access.invoke", { ...ref, operationId: "ssh.job", input: { script: `printf x >> '${counter}'; printf continued`, timeoutMs: 1000, maxOutputBytes: 4096, recovery: { interrupted: "manual" } } });
+      await due();
+      expect(await currentReceipt(queued.receipt.requestId)).toMatchObject({ state: "failed", error: { code: "CREDENTIAL_UNAVAILABLE" } });
+      expect(await fs.readFile(launches, "utf8")).toBe("xx");
+      expect(existsSync(counter)).toBe(false);
+      const held = (await service.snapshot(operator)).reservations[0];
+      expect(held.recovery).toMatchObject({ phase: "decision", evidence: { code: "CREDENTIAL_UNAVAILABLE" } });
+      available = true;
+      await mutate("hardware.recovery.retry", { ...ref, expectedHoldRevision: held.revision, originalRunId: held.recovery!.originalRunId }, operator);
+      for (let stage = 0; stage < 5; stage++) {
+        await due();
+        if ((await service.snapshot(operator)).reservations[0].state === "active") break;
+      }
+      expect((await service.snapshot(operator)).reservations[0]).toMatchObject({ ...ref, owner, state: "active", recovery: { phase: "continued" } });
+      const receipt = await currentReceipt(queued.receipt.requestId);
+      expect(receipt.reconciliation?.result ?? receipt.result).toMatchObject({ exitCode: 0, stdout: "continued" });
+      expect(receipt.reconciliation!.evidence).toMatchObject({ state: "completed", job: { id: queued.receipt.runId, binding: `${ref.reservationId}:${ref.generation}` } });
+      expect(receipt).not.toHaveProperty("resolution");
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+      await due();
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+    } finally { await service.dispose(); await fs.rm(root, { recursive: true, force: true }); }
+  }, 10_000);
 });
 
 describe("durable SSH receipt password redaction", () => {

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HardwareAccessContext, HardwareConnection, HardwareTypeProvider } from "@cloudx/plugin-api";
 import type { HardwareJobPolicy, HardwareMutationResult, HardwareOwner, HardwareReservationRecord, JsonObject, OperationReceipt, ProviderOutcome, SshConfig } from "@cloudx/shared";
 import { HardwareService, type HardwareServiceOptions } from "./HardwareService.js";
-import { validateHardwareState, type HardwareStoredState } from "./HardwareStore.js";
+import { HardwareStore, validateHardwareState, type HardwareStoredState } from "./HardwareStore.js";
 
 const operator: HardwareOwner = { kind: "user", userId: "local" };
 const owner: HardwareOwner = { kind: "agent", tabId: "recovery-tab", providerId: "codex", executionId: "recovery-execution" };
@@ -77,13 +77,13 @@ async function settle(service: HardwareService, receipt: OperationReceipt, candi
   await vi.waitFor(async () => {
     current = (await service.execute("hardware.receipt.get", { requestId: receipt.requestId }, candidate) as { receipt: OperationReceipt }).receipt;
     expect(current.state).not.toBe("running");
-  });
+  }, { timeout: 4000 });
   return current;
 }
 
 const schedule = (service: HardwareService) => (service as unknown as { checkScheduledStatuses(): Promise<void> }).checkScheduledStatuses();
 const claim = async (service: HardwareService) => (await service.snapshot(operator)).reservations[0];
-const idle = async (service: HardwareService) => vi.waitFor(() => expect((service as unknown as { tasks: Map<string, unknown> }).tasks.size).toBe(0));
+const idle = async (service: HardwareService) => vi.waitFor(() => expect((service as unknown as { tasks: Map<string, unknown> }).tasks.size).toBe(0), { timeout: 4000 });
 async function due(service: HardwareService) {
   await (service as unknown as { change(update: (next: { reservations: HardwareReservationRecord[] }) => void): Promise<void> }).change(next => {
     for (const held of next.reservations) if (held.recovery?.nextCheckAt) held.recovery.nextCheckAt = "2000-01-01T00:00:00.000Z";
@@ -747,5 +747,102 @@ describe("owner-scoped automatic SSH recovery", () => {
       Object.assign(malformed.reservations[0].recovery!, patch);
       expect(() => validateHardwareState(malformed), label).toThrow();
     }
+  });
+});
+
+
+describe("reviewed recovery authority boundaries", () => {
+  it("honors a public disable completed while authenticated inspection was pending", async () => {
+    const f = await fixture(), ref = await f.open();
+    const entered = gate(), inspection = gate();
+    f.inspectEnvironment.mockImplementationOnce(async () => { entered.resolve(); await inspection.promise; return completed({ machineId: "machine-1", bootId: "boot-1" }); });
+    const queued = await mutate(f.service, "hardware.access.invoke", { ...ref, operationId: "ssh.job", input: jobInput() }, owner);
+    await schedule(f.service); await entered.promise;
+    const item = (await f.service.snapshot(operator)).items[0].item;
+    await mutate(f.service, "hardware.items.update", { hardwareId: item.id, expectedItemRevision: item.revision, patch: { enabled: false } });
+    inspection.resolve(); await idle(f.service);
+    expect(f.invoke).not.toHaveBeenCalled();
+    expect((await claim(f.service))!.recovery).toMatchObject({ phase: "decision", evidence: { code: "ENDPOINT_CHANGED" } });
+    expect((await f.service.execute("hardware.receipt.get", { requestId: queued.receipt.requestId }, owner) as { receipt: OperationReceipt }).receipt.state).toBe("running");
+  });
+
+  it("cancels pending local credential preparation when a public disable commits before remote dispatch", async () => {
+    const f = await fixture();
+    let context!: HardwareAccessContext;
+    f.login.mockImplementation(async (_config, current) => { context = current; return completed({ close: f.close, invoke: f.invoke, inspectEnvironment: f.inspectEnvironment, reconcileJob: f.reconcileJob }); });
+    const ref = await f.open(), entered = gate(), credential = gate();
+    let remoteEffects = 0;
+    f.resolveCredential.mockImplementation(async () => { entered.resolve(); await credential.promise; return "saved-credential"; });
+    f.invoke.mockImplementation(async () => { await context.resolveCredential("saved"); remoteEffects++; return completed({ exitCode: 0 }); });
+    await mutate(f.service, "hardware.access.invoke", { ...ref, operationId: "ssh.job", input: jobInput() }, owner);
+    await schedule(f.service); await entered.promise;
+    const item = (await f.service.snapshot(operator)).items[0].item;
+    await mutate(f.service, "hardware.items.update", { hardwareId: item.id, expectedItemRevision: item.revision, patch: { enabled: false } });
+    credential.resolve(); await idle(f.service);
+    expect(remoteEffects).toBe(0);
+    expect((await claim(f.service))!.recovery).toMatchObject({ phase: "decision", evidence: { code: "ENDPOINT_CHANGED" } });
+  });
+
+  it("persists the nonzero completion and dependent-work decision in one durable save before restart", async () => {
+    const f = await fixture(), ref = await f.open();
+    const producer = await mutate(f.service, "hardware.access.invoke", { ...ref, operationId: "ssh.job", input: { ...jobInput(), script: "produce-report" } }, owner);
+    const consumer = await mutate(f.service, "hardware.access.invoke", { ...ref, operationId: "ssh.job", input: { ...jobInput(), script: "consume-report" } }, owner);
+    f.reconcileJob.mockImplementation(async () => completed({ state: "completed", machineId: "machine-1", bootId: "boot-1", result: { exitCode: 7, stdout: "retained report", stderr: "failure" } }));
+    const write = HardwareStore.prototype.write;
+    let boundary: HardwareStoredState | undefined;
+    const spy = vi.spyOn(HardwareStore.prototype, "write").mockImplementation(async function (this: HardwareStore, state) {
+      await write.call(this, state);
+      const record = state.receipts.find(record => record.receipt.runId === producer.receipt.runId);
+      if (!boundary && record?.receipt.reconciliation && !record.job) { boundary = structuredClone(state); f.service.beginShutdown(); }
+    });
+    await schedule(f.service); await idle(f.service);
+    expect(boundary?.reservations[0].recovery).toMatchObject({ phase: "decision", blockedRunId: producer.receipt.runId, waitingRunIds: [consumer.receipt.runId], evidence: { code: "JOB_EXIT_FAILED" } });
+    spy.mockRestore(); await f.service.dispose();
+    const restored = await f.createService(); await due(restored);
+    expect(f.invoke.mock.calls.map(call => call[1].script)).toEqual(["produce-report"]);
+    expect((await claim(restored))!.recovery!.phase).toBe("decision");
+  });
+
+  it("requires a fresh decision when an approved preparation attempt fails again", async () => {
+    const f = await fixture(), ref = await f.open();
+    const policy: HardwareJobPolicy = { interrupted: "manual", preparation: { checkScript: "cache-check", prepareScript: "cache-restore", verifyScript: "cache-verify" } };
+    const operation = await mutate(f.service, "hardware.access.invoke", { ...ref, operationId: "ssh.job", input: jobInput(policy) }, owner);
+    f.reconcileJob.mockImplementation(async (_identity, input) => completed({ state: "completed", machineId: "machine-1", bootId: "boot-1", result: { exitCode: input.script === "cache-check" ? 1 : 7, stdout: "failed preparation" } }));
+    await due(f.service); await due(f.service);
+    const held = (await claim(f.service))!;
+    await mutate(f.service, "hardware.recovery.retryPreparation", { ...ref, expectedHoldRevision: held.revision, originalRunId: held.recovery!.originalRunId, blockedRunId: operation.receipt.runId });
+    await due(f.service); await due(f.service);
+    expect((await claim(f.service))!.recovery).toMatchObject({ phase: "decision", blockedRunId: operation.receipt.runId, evidence: { code: "PREPARATION_FAILED", preparationAttempt: 1 } });
+    expect((await claim(f.service))!.recovery!.authorizedWaitingRunIds).toBeUndefined();
+    await f.service.dispose();
+    const restored = await f.createService(); await due(restored);
+    expect((await claim(restored))!.recovery!.phase).toBe("decision");
+    expect(f.invoke.mock.calls.filter(call => call[1].script === "run-experiment")).toHaveLength(0);
+  });
+
+  it.each(["prepare", "verify"] as const)("offers an exact new preparation attempt after a verified %s failure and never replays the workload", async failedStage => {
+    const f = await fixture(), ref = await f.open();
+    const policy: HardwareJobPolicy = { interrupted: "manual", preparation: { checkScript: "cache-check", prepareScript: "cache-restore", verifyScript: "cache-verify" } };
+    const operation = await mutate(f.service, "hardware.access.invoke", { ...ref, operationId: "ssh.job", input: jobInput(policy) }, owner);
+    let repaired = false;
+    f.reconcileJob.mockImplementation(async (_identity, input) => completed({ state: "completed", machineId: "machine-1", bootId: "boot-1", result: { exitCode: input.script === "cache-check" ? 1 : !repaired && input.script === (failedStage === "prepare" ? "cache-restore" : "cache-verify") ? 7 : 0, stdout: String(input.script), stderr: "" } }));
+    for (let round = 0; round < 4 && (await claim(f.service))!.recovery?.phase !== "decision"; round++) await due(f.service);
+    const held = (await claim(f.service))!;
+    expect(held.recovery).toMatchObject({ phase: "decision", blockedRunId: operation.receipt.runId, evidence: { code: "PREPARATION_FAILED", stage: failedStage } });
+    expect((await settle(f.service, operation.receipt)).state).toBe("failed");
+    const scope = { ...ref, expectedHoldRevision: held.revision, originalRunId: held.recovery!.originalRunId, blockedRunId: operation.receipt.runId };
+    await expect(mutate(f.service, "hardware.recovery.retryPreparation", scope, owner)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(mutate(f.service, "hardware.recovery.retry", { ...ref, expectedHoldRevision: held.revision, originalRunId: held.recovery!.originalRunId })).rejects.toMatchObject({ code: "INVALID_PHASE" });
+    repaired = true;
+    await mutate(f.service, "hardware.recovery.retryPreparation", scope);
+    await expect(mutate(f.service, "hardware.access.invoke", { ...ref, operationId: "ssh.job", input: jobInput() }, owner)).rejects.toMatchObject({ code: "INVALID_PHASE" });
+    await expect(mutate(f.service, "hardware.recovery.retryPreparation", scope)).rejects.toMatchObject({ code: "STALE_RESERVATION" });
+    for (let round = 0; round < 8 && (await claim(f.service))!.recovery?.phase !== "continued"; round++) await due(f.service);
+    expect((await claim(f.service))!.recovery!.phase).toBe("continued");
+    expect(f.invoke.mock.calls.filter(call => call[1].script === "run-experiment")).toHaveLength(1);
+    const stages = f.invoke.mock.calls.filter(call => call[1].script === "cache-restore").map(call => call[3]!.id);
+    expect(new Set(stages).size).toBe(2);
+    const receipt = (await f.service.execute("hardware.receipt.get", { requestId: operation.receipt.requestId }, owner) as { receipt: OperationReceipt }).receipt;
+    expect(receipt).toMatchObject({ state: "failed", error: { code: "PREPARATION_FAILED" }, reconciliation: { result: { exitCode: 0 } } });
   });
 });

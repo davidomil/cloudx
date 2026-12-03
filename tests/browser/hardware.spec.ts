@@ -1,4 +1,10 @@
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Page,
+  type TestInfo,
+  type WebSocketRoute,
+} from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import Fastify, { type FastifyInstance } from "fastify";
 import fs from "node:fs/promises";
@@ -2383,6 +2389,160 @@ test("automatic node recovery shows the original failure and owner while safe wo
   } finally {
     continueJob();
   }
+});
+
+test("owning terminal keeps expanded recovery receipts scrollable and terminal input usable", async ({
+  page,
+}, info) => {
+  const capture = async (name: string) => {
+    const target = info.outputPath(`${name}.png`);
+    await page.screenshot({ path: target, fullPage: true });
+    await info.attach(name, { path: target, contentType: "image/png" });
+  };
+  lab.connectOutcome = {
+    state: "failed",
+    effects: "none",
+    error: {
+      code: "SSH_CONNECTION_FAILED",
+      message: "The node refused SSH before command dispatch.",
+    },
+  };
+  const reserved = await lab.mutate(
+    "hardware.reserve",
+    {
+      hardwareId: lab.ssh.id,
+      expectedItemRevision: lab.ssh.revision,
+      purpose: "Resume safe validation",
+    },
+    worker,
+  );
+  const opening = await lab.mutate(
+    "hardware.access.open",
+    {
+      reservationId: reserved.reservation!.reservationId,
+      generation: reserved.reservation!.generation,
+    },
+    worker,
+  );
+  await lab.settled(opening.receipt, worker);
+  const state = await lab.service.snapshot(worker);
+  const reservation = state.reservations[0];
+  reservation.owner = {
+    kind: "agent",
+    tabId: "copy-tab",
+    executionId: "recovery-execution",
+    providerId: "codex",
+  };
+  const original = state.receipts.find(
+    (receipt) => receipt.runId === opening.receipt.runId,
+  )!;
+  original.reconciliation = {
+    at: "2026-12-03T08:00:00Z",
+    state: "completed",
+    evidence: { accessRestored: true, machineId: "fixture-machine" },
+    result: {
+      exitCode: 0,
+      stdout: Array.from(
+        { length: 80 },
+        (_, index) => `verified line ${index}`,
+      ).join("\n"),
+      stderr: "Final retained diagnostic.",
+    },
+  };
+  await page.route("**/api/hardware/state", (route) =>
+    route.fulfill({ json: state }),
+  );
+  await page.route("**/api/tabs/*/terminal-capabilities", (route) =>
+    route.fulfill({
+      json: {
+        tabId: "copy-tab",
+        executionId: "recovery-execution",
+        providerId: "codex",
+        commandCapture: false,
+      },
+    }),
+  );
+  const input: string[] = [];
+  let socket: WebSocketRoute;
+  await page.routeWebSocket("**/ws/terminal/*", (connection) => {
+    socket = connection;
+    connection.onMessage((message) => {
+      const event = JSON.parse(String(message));
+      if (event.type === "input") input.push(event.data);
+    });
+  });
+  await page.goto(browserUrl.replace("hardware.html", "terminal-copy.html"));
+  const pane = page.getByRole("region", { name: "Source pane", exact: true });
+  await pane.evaluate((element) => {
+    element.classList.add("pane-body");
+    element.style.height = "600px";
+  });
+  const recovery = page.getByRole("complementary", {
+    name: "Workflow hardware recovery",
+  });
+  await expect(recovery).toContainText("Offline; waiting");
+  await recovery.locator("summary").first().click();
+  await recovery
+    .getByRole("link", { name: original.requestId, exact: true })
+    .click();
+  const reconciliation = recovery.getByRole("region", {
+    name: "Verified reconciliation",
+    exact: true,
+  });
+  await expect(reconciliation).toContainText("Final retained diagnostic.");
+  const bounds = await pane.evaluate((element) => {
+    const pane = element.getBoundingClientRect();
+    const recovery = element.querySelector("aside")!;
+    const terminal = element
+      .querySelector(".terminal-panel")!
+      .getBoundingClientRect();
+    return {
+      paneHeight: pane.height,
+      recoveryHeight: recovery.getBoundingClientRect().height,
+      recoveryClient: recovery.clientHeight,
+      recoveryScroll: recovery.scrollHeight,
+      terminalHeight: terminal.height,
+      terminalBottom: terminal.bottom,
+      paneBottom: pane.bottom,
+    };
+  });
+  await info.attach("expanded-recovery-layout", {
+    body: JSON.stringify(bounds),
+    contentType: "application/json",
+  });
+  expect(bounds.recoveryHeight).toBeLessThanOrEqual(bounds.paneHeight / 2);
+  expect(bounds.recoveryScroll).toBeGreaterThan(bounds.recoveryClient);
+  expect(bounds.terminalHeight).toBeGreaterThanOrEqual(180);
+  expect(bounds.terminalBottom).toBeLessThanOrEqual(bounds.paneBottom + 1);
+  await recovery.focus();
+  await page.keyboard.press("Control+End");
+  await expect
+    .poll(() =>
+      recovery.evaluate((element) => {
+        const output = element.querySelectorAll("pre");
+        const text = output[output.length - 1].firstChild!;
+        const diagnostic = "Final retained diagnostic.";
+        const offset = text.textContent!.indexOf(diagnostic);
+        const range = document.createRange();
+        range.setStart(text, offset);
+        range.setEnd(text, offset + diagnostic.length);
+        const line = range.getBoundingClientRect();
+        const panel = element.getBoundingClientRect();
+        return line.top >= panel.top && line.bottom <= panel.bottom;
+      }),
+    )
+    .toBe(true);
+  await capture("workflow-expanded-recovery-diagnostics");
+  await page.locator(".terminal-panel").click();
+  await page.keyboard.type("status");
+  await expect.poll(() => input.join("")).toContain("status");
+  socket!.send(
+    JSON.stringify({ type: "data", data: "\r\nTerminal remains usable.\r\n" }),
+  );
+  await expect(page.locator(".xterm-rows")).toContainText(
+    "Terminal remains usable.",
+  );
+  await capture("workflow-expanded-recovery-terminal");
 });
 
 test("stale item drafts stay on their original revision and held identity fields remain locked", async ({

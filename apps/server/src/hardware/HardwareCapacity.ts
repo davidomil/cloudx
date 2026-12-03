@@ -12,7 +12,7 @@ const CONNECTION_RECOVERY_BYTES = 96 * 1024;
 export const HARDWARE_OPERATION_RESERVE = 4 * 1024 * 1024 + 128 * 1024;
 
 const cleanupActions = new Set(["hardware.release", "hardware.forceRelease", "hardware.access.close"]);
-const bookkeepingActions = new Set(["hardware.reconcile", "hardware.recovery.retry", "hardware.recovery.acknowledge"]);
+const bookkeepingActions = new Set(["hardware.reconcile", "hardware.recovery.retry", "hardware.recovery.retryPreparation", "hardware.recovery.acknowledge"]);
 type HardwareHold = HardwareStoredState["reservations"][number] | HardwareStoredState["checkHolds"][number];
 type CapacityUse = "ordinary" | "cleanup" | "bookkeeping";
 

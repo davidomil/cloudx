@@ -1,0 +1,38 @@
+.hardware-workflow-recovery {
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: 40%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--color-border);
+  font-size: var(--font-size-xs);
+}
+
+.hardware-workflow-recovery summary {
+  cursor: pointer;
+}
+
+.hardware-workflow-recovery .hardware-workflow-node > summary {
+  padding: 8px 0;
+}
+
+.hardware-workflow-recovery .hardware-node-recovery {
+  margin-bottom: 8px;
+}
+
+.hardware-workflow-recovery .hardware-recovery-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+.hardware-workflow-recovery dd {
+  margin: 0;
+}
+
+.hardware-workflow-recovery pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

@@ -3,6 +3,7 @@ import type { HardwareStateView } from "@cloudx/shared";
 import { getHardwareState } from "../../hardwareApi.js";
 import { HardwareNodeRecovery } from "./HardwareNodeRecovery.js";
 import { reservationStateLabel } from "./hardwareModel.js";
+import "./hardware-workflow-recovery.css";
 
 interface RecoveryObservation {
   scope: string;
@@ -29,11 +30,12 @@ export function HardwareWorkflowRecovery({
     let timer: ReturnType<typeof setTimeout>;
     let deadline: ReturnType<typeof setTimeout>;
     let request: AbortController;
-    const unavailable = (error: string) => {
+    const unavailable = (error: string, state?: HardwareStateView) => {
       if (!disposed)
         setObservation((current) => ({
-          ...(current?.scope === scope ? current : undefined),
           scope,
+          state:
+            (current?.scope === scope ? current.state : undefined) ?? state,
           error,
         }));
     };
@@ -49,8 +51,14 @@ export function HardwareWorkflowRecovery({
       }, 10_000);
       try {
         const state = await getHardwareState(request.signal);
-        if (!disposed && !request.signal.aborted)
-          setObservation({ scope, state });
+        if (!disposed && !request.signal.aborted) {
+          if (state.readiness.state === "unavailable")
+            unavailable(
+              state.readiness.reason ?? "Hardware state cannot be read.",
+              state,
+            );
+          else setObservation({ scope, state });
+        }
       } catch (cause) {
         if (!timedOut)
           unavailable(cause instanceof Error ? cause.message : String(cause));
@@ -77,35 +85,39 @@ export function HardwareWorkflowRecovery({
         reservation.owner.tabId === tabId &&
         reservation.owner.executionId === executionId,
     ) ?? [];
-  if (!active || !executionId || !state || !reservations.length) return null;
-  const error =
-    observation?.error ??
-    (state.readiness.state === "unavailable"
-      ? state.readiness.reason
-      : undefined);
+  const error = observation?.scope === scope ? observation.error : undefined;
+  if (!active || !executionId || (!reservations.length && !error)) return null;
   return (
-    <aside aria-label="Workflow hardware recovery">
+    <aside
+      className="hardware-workflow-recovery"
+      aria-label="Workflow hardware recovery"
+      tabIndex={0}
+    >
       {error ? (
         <p role="alert">Hardware recovery state is unavailable: {error}</p>
       ) : null}
-      {reservations.map((reservation) => {
-        const node =
-          state.items.find(
-            (summary) => summary.item.id === reservation.hardwareId,
-          )?.item.name ?? reservation.hardwareId;
-        return (
-          <details
-            className="hardware-workflow-node"
-            key={`${reservation.reservationId}:${reservation.generation}`}
-          >
-            <summary>
-              {reservationStateLabel(reservation)} · {node} ·{" "}
-              {reservation.recovery!.reason}
-            </summary>
-            <HardwareNodeRecovery reservation={reservation} state={state} />
-          </details>
-        );
-      })}
+      {error && reservations.length ? (
+        <p>Last confirmed recovery; may be stale.</p>
+      ) : null}
+      {state &&
+        reservations.map((reservation) => {
+          const node =
+            state.items.find(
+              (summary) => summary.item.id === reservation.hardwareId,
+            )?.item.name ?? reservation.hardwareId;
+          return (
+            <details
+              className="hardware-workflow-node"
+              key={`${reservation.reservationId}:${reservation.generation}`}
+            >
+              <summary>
+                {reservationStateLabel(reservation)} · {node} ·{" "}
+                {reservation.recovery!.reason}
+              </summary>
+              <HardwareNodeRecovery reservation={reservation} state={state} />
+            </details>
+          );
+        })}
     </aside>
   );
 }

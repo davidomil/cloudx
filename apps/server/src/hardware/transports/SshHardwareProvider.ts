@@ -298,6 +298,7 @@ class SshConnection implements HardwareConnection {
       if (!identity) return unknown("SSH_JOB_EVIDENCE_INVALID", "The SSH environment receipt is absent.");
       return completed(identity);
     } catch (error) {
+      if (error instanceof SshNoDispatchError) return failed(error.code, error.message);
       return unknown(error instanceof HardwareProviderError ? error.code : "SSH_JOB_OUTCOME_UNKNOWN", error instanceof HardwareProviderError ? error.message : "The SSH environment identity could not be verified.");
     }
   }
@@ -322,7 +323,7 @@ class SshConnection implements HardwareConnection {
       if (!evidence) return unknown("SSH_JOB_EVIDENCE_INVALID", "The durable SSH job receipt is absent.");
       return completed(evidence);
     } catch (error) {
-      if (error instanceof HardwareProviderError && (!dispatched || error.code === "SSH_JOB_CAPACITY" || error.code === "SSH_JOB_ENVIRONMENT_CHANGED")) return failed(error.code, error.message, "none", error.details);
+      if (error instanceof SshNoDispatchError || error instanceof HardwareProviderError && (!dispatched || error.code === "SSH_JOB_CAPACITY" || error.code === "SSH_JOB_ENVIRONMENT_CHANGED")) return failed(error.code, error.message, "none", error.details);
       return unknown(error instanceof HardwareProviderError ? error.code : "SSH_JOB_OUTCOME_UNKNOWN", error instanceof HardwareProviderError ? error.message : "The durable SSH job receipt could not be verified.");
     }
   }
@@ -494,6 +495,8 @@ interface SshProcessResult extends ProcessResult {
   remoteCompleted?: boolean;
 }
 
+class SshNoDispatchError extends HardwareProviderError {}
+
 class SshProcesses {
   private readonly processes = new BoundedProcessSet();
   private readonly runs = new Set<Promise<ProcessResult>>();
@@ -545,13 +548,13 @@ class SshProcesses {
       }, environment: { ...command.environment, ...(kind === "registration" ? { PATH: `${directory}:/usr/bin:/bin` } : {}) } }, credentialRefId);
       return { ...result, connectionFailure: rejected, remoteCompleted };
     } catch (error) {
-      if (!prepared) throw new HardwareProviderError("SSH_CLIENT_PREPARATION_FAILED", "Local SSH client preparation failed before remote command dispatch.");
+      if (!prepared) throw new SshNoDispatchError("SSH_CLIENT_PREPARATION_FAILED", "Local SSH client preparation failed before remote command dispatch.");
       throw error;
     } finally {
       if (directory) {
         try { await fs.rm(directory, { recursive: true, force: true }); }
         catch (error) {
-          if (!prepared) throw new HardwareProviderError("SSH_CLIENT_PREPARATION_FAILED", "Local SSH client preparation failed before remote command dispatch. Temporary client files require local cleanup.");
+          if (!prepared) throw new SshNoDispatchError("SSH_CLIENT_PREPARATION_FAILED", "Local SSH client preparation failed before remote command dispatch. Temporary client files require local cleanup.");
           throw error;
         }
       }
@@ -574,9 +577,13 @@ class SshProcesses {
     let secret: string | undefined;
     if (credentialRefId) {
       try { secret = await this.resolveCredential(credentialRefId); }
-      catch { throw new HardwareProviderError("CREDENTIAL_UNAVAILABLE", "The configured SSH password reference is unavailable."); }
+      catch { throw new SshNoDispatchError("CREDENTIAL_UNAVAILABLE", "The configured SSH password reference is unavailable."); }
       if (signal.aborted) return this.processes.run({ ...command, signal });
-      askpass = await SshAskpass.create(secret, this.config.username, this.config.host);
+      try { askpass = await SshAskpass.create(secret, this.config.username, this.config.host); }
+      catch (error) {
+        if (error instanceof HardwareProviderError) throw new SshNoDispatchError(error.code, error.message);
+        throw new SshNoDispatchError("SSH_CLIENT_PREPARATION_FAILED", "Local SSH password channel preparation failed before remote command dispatch.");
+      }
     }
     try { return await this.processes.run({ ...command, signal, environment: { ...this.environment, ...command.environment, ...askpass?.environment }, secrets: secret ? [secret] : [] }); }
     finally { await askpass?.close(); }

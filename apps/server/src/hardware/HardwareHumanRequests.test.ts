@@ -309,3 +309,35 @@ it("carries exact agent ownership into the request scope and supersedes a replac
   expect(f.requests.list().find(value => value.status === "waiting")?.scope.attemptId).toBe("replacement-attempt");
   expect(f.invoke).toHaveBeenCalledOnce();
 });
+
+
+it("offers explicit scoped preparation approval instead of a read-only retry loop", async () => {
+  const f = await uncertainNodeDecision("PREPARATION_FAILED");
+  await f.adapter.synchronize();
+  const request = f.requests.list().find(request => request.status === "waiting")!;
+  expect(request.kind).toBe("approval");
+  expect(request.scope.action).toContain("new preparation attempt");
+  expect(request.scope.action).toContain("queued-prepare");
+  expect(request.question).toContain("Prior preparation effects remain possible");
+});
+
+it("names only the already-declared queue when approving continuation after a verified nonzero result", async () => {
+  const f = await uncertainNodeDecision("JOB_EXIT_FAILED");
+  await f.adapter.synchronize();
+  const request = f.requests.list().find(request => request.status === "waiting")!;
+  expect(request.kind).toBe("approval");
+  expect(request.scope.action).toContain("queued-download");
+  expect(request.question).toContain("nonzero");
+  expect(request.scope.action).not.toContain("read-only");
+});
+
+
+it("offers explicit abandonment after the preparation attempt limit", async () => {
+  const f = await uncertainNodeDecision("PREPARATION_FAILED");
+  f.claim.recovery!.evidence!.preparationAttempt = 8;
+  await f.adapter.synchronize();
+  const request = f.requests.list().find(request => request.status === "waiting")!;
+  expect(request.kind).toBe("approval");
+  expect(request.scope.action).toContain("Revoke Hardware reservation");
+  expect(request.question).toContain("explicitly accepting unresolved external activity");
+});

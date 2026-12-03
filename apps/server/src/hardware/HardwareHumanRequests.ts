@@ -9,7 +9,7 @@ const storageAction = "Retry Hardware storage reconciliation. Keep unresolved ef
 
 interface RecoveryDecision {
   request: HumanRequestCreate & { id: string };
-  action: "hardware.forceRelease" | "hardware.reconcile" | "hardware.recovery.retry" | "hardware.recovery.acknowledge";
+  action: "hardware.forceRelease" | "hardware.reconcile" | "hardware.recovery.retry" | "hardware.recovery.retryPreparation" | "hardware.recovery.acknowledge";
   input: Record<string, unknown>;
 }
 
@@ -109,9 +109,28 @@ function recoveryDecisions(state: HardwareStateView): RecoveryDecision[] {
     const ownerScope = reservation && hold.owner.kind === "agent"
       ? { tabId: hold.owner.tabId, executionId: hold.owner.executionId, ...(hold.owner.attemptId ? { attemptId: hold.owner.attemptId } : {}) }
       : {};
-    if (reservation && hold.recovery) {
+    if (reservation && hold.recovery && !(hold.recovery.evidence?.code === "PREPARATION_FAILED" && Number(hold.recovery.evidence.preparationAttempt ?? 0) >= 8)) {
       const recovery = hold.recovery;
       const blocked = state.receipts.find(receipt => receipt.runId === recovery.blockedRunId);
+      if (recovery.evidence?.code === "PREPARATION_FAILED" && Number(recovery.evidence.preparationAttempt ?? 0) < 8) {
+        const action = `Authorize one new preparation attempt for only operation ${recovery.blockedRunId}, reservation ${hold.reservationId}, generation ${hold.generation}, original recovery ${recovery.originalRunId}. Rerun its same declared check, preparation and verification under a distinct attempt identity. Continue only its already-declared waiting work ${recovery.waitingRunIds?.join(", ") || "(none)"} after verification and workload success.`;
+        const key = `hardware:${digest([target, hold.revision, item?.revision, recovery, action, ownerScope])}`;
+        return {
+          request: { id: key, owner: { kind: "hardware", id: `${target.kind}:${hold.reservationId}`, label: `Hardware recovery · ${item?.name ?? hold.hardwareId}` },
+            scope: { key, ...ownerScope, issueNumbers: [], action }, kind: "approval", title: `Retry declared preparation for ${item?.name ?? hold.hardwareId}`,
+            question: `Approve this exact new preparation attempt after repairing or verifying its prerequisites? Prior preparation effects remain possible. The original failure stays retained. ${action}`, reason: recovery.reason },
+          action: "hardware.recovery.retryPreparation", input: { reservationId: hold.reservationId, generation: hold.generation, expectedHoldRevision: hold.revision, originalRunId: recovery.originalRunId, blockedRunId: recovery.blockedRunId },
+        };
+      }
+      if (recovery.evidence?.code === "JOB_EXIT_FAILED") {
+        const action = `Continue only already-declared queued operations ${recovery.waitingRunIds?.join(", ") || "(none)"} after reviewing verified nonzero result ${recovery.blockedRunId}, reservation ${hold.reservationId}, generation ${hold.generation}, original recovery ${recovery.originalRunId}. Do not replay the completed job.`;
+        const key = `hardware:${digest([target, hold.revision, item?.revision, recovery, action, ownerScope])}`;
+        return {
+          request: { id: key, owner: { kind: "hardware", id: `${target.kind}:${hold.reservationId}`, label: `Hardware recovery · ${item?.name ?? hold.hardwareId}` },
+            scope: { key, ...ownerScope, issueNumbers: [], action }, kind: "approval", title: `Review failed job for ${item?.name ?? hold.hardwareId}`, question: `Approve continuation despite the verified nonzero result? ${action}`, reason: recovery.reason },
+          action: "hardware.recovery.retry", input: { reservationId: hold.reservationId, generation: hold.generation, expectedHoldRevision: hold.revision, originalRunId: recovery.originalRunId },
+        };
+      }
       if (blocked?.state === "unknown" && !blocked.reconciliation && !blocked.resolution && recovery.waitingRunIds && recovery.waitingRunIds.length <= 32 &&
         ["UNSAFE_LEGACY_EFFECTS", "UNPROVED_EFFECTS", "UNSAFE_RESTART"].includes(String(recovery.evidence?.code))) {
         const waitingRunIds = [...recovery.waitingRunIds];
@@ -143,12 +162,13 @@ function recoveryDecisions(state: HardwareStateView): RecoveryDecision[] {
       };
     }
     const action = `Revoke Hardware ${reservation ? "reservation" : "check"} ${reservation ? hold.reservationId : hold.runId} generation ${hold.generation} and clear its hold after cleanup, explicitly accepting unresolved external activity.`;
-    const key = `hardware:${digest([target, hold.revision, item?.revision, action, ownerScope])}`;
+    const reason = (reservation ? hold.recovery?.reason : undefined) ?? hold.recoveryReason ?? "The previous Hardware activity has an uncertain outcome.";
+    const key = `hardware:${digest([target, hold.revision, item?.revision, action, ownerScope, reason, reservation ? hold.recovery : undefined])}`;
     return {
       request: { id: key, owner: { kind: "hardware", id: `${target.kind}:${reservation ? hold.reservationId : hold.runId}`, label: `Hardware recovery · ${item?.name ?? hold.hardwareId}` },
         scope: { key, ...ownerScope, issueNumbers: [], action }, kind: "approval", title: `Clear the recovery hold for ${item?.name ?? hold.hardwareId}`,
         question: `Approve this exact recovery action? ${action} This does not prove that remote processes stopped or authorize new Hardware access.`,
-        reason: hold.recoveryReason ?? "The previous Hardware activity has an uncertain outcome." },
+        reason },
       action: "hardware.forceRelease", input: { target, expectedHoldRevision: hold.revision,
         reason: `Scoped human recovery approval ${key}`, acceptUnresolvedExternalActivity: true },
     };

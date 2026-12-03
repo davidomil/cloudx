@@ -17,6 +17,7 @@ export interface StoredHardwareJob {
   settled: boolean;
   machineId?: string;
   environment?: { machineId: string; bootId: string };
+  preparationAttempt?: number;
 }
 export interface StoredHardwareReceipt { owner: HardwareOwner; action: string; digest: string; receipt: OperationReceipt; finalCleanupTarget?: HardwareHoldRef; job?: StoredHardwareJob }
 export interface HardwareStoredState {
@@ -337,12 +338,13 @@ export function validateHardwareState(value: unknown): HardwareStoredState {
     }
     if (stored.job !== undefined) {
       const job = hardwareRecord(stored.job, "Durable job"), identity = hardwareRecord(job.identity, "Durable job identity"), input = hardwareRecord(job.input, "Durable job input");
-      requireHardware(Object.keys(job).every(key => ["identity", "input", "stage", "resume", "dispatched", "settled", "machineId", "environment"].includes(key)) && Object.keys(identity).length === 2 && identity.id === receipt.runId && identity.binding === `${receipt.reservation?.reservationId}:${receipt.reservation?.generation}` && stored.action === "hardware.access.invoke" && receipt.reservation !== undefined, "STORE_UNAVAILABLE", "Durable job identity must match its receipt and reservation.");
+      requireHardware(Object.keys(job).every(key => ["identity", "input", "stage", "resume", "dispatched", "settled", "machineId", "environment", "preparationAttempt"].includes(key)) && Object.keys(identity).length === 2 && identity.id === receipt.runId && identity.binding === `${receipt.reservation?.reservationId}:${receipt.reservation?.generation}` && stored.action === "hardware.access.invoke" && receipt.reservation !== undefined, "STORE_UNAVAILABLE", "Durable job identity must match its receipt and reservation.");
       requireHardware(["original", "check", "prepare", "verify", "restart"].includes(String(job.stage)) && ["original", "restart"].includes(String(job.resume)) && typeof job.dispatched === "boolean" && typeof job.settled === "boolean", "STORE_UNAVAILABLE", "Invalid durable job stage.");
       const policy = parseHardwareJobPolicy(input.recovery);
       requireHardware(["original", "restart"].includes(String(job.stage)) || policy.preparation !== undefined, "STORE_UNAVAILABLE", "Preparation stages require declared scripts.");
       hardwareText(input.script, "Durable job script", 1024 * 1024); hardwareInteger(input.timeoutMs, "Durable job deadline", 1, 3_600_000); hardwareInteger(input.maxOutputBytes, "Durable job output", 1, 1024 * 1024);
       validateHardwareJson(input);
+      if (job.preparationAttempt !== undefined) hardwareInteger(job.preparationAttempt, "Preparation attempt", 1, 8);
       if (job.machineId !== undefined) hardwareText(job.machineId, "Durable machine identity", 256);
       if (job.environment !== undefined) {
         const environment = hardwareRecord(job.environment, "Prepared environment");
