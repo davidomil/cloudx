@@ -29,7 +29,7 @@ const TURN_RECEIPT = ".cloudx-turn.json";
 const FORGE_TURN_BINDING = ".cloudx-forge-turn.json";
 const PENDING_STOP = ".cloudx-turn-stop.json";
 const TURN_LOCK = ".cloudx-turn.lock";
-// Where the current turn's records start in the transcript, and how many Stops it had.
+// The active native prompt's transcript offset, Stop count and queued submission.
 const TURN_STOPS = ".cloudx-turn-stops.json";
 const MAX_INPUT_BYTES = 1_048_576;
 const MAX_FINAL_TEXT_BYTES = 1024 * 1024;
@@ -256,15 +256,41 @@ function transcriptPathOf(payload) {
   return typeof payload?.transcript_path === "string" && path.isAbsolute(payload.transcript_path) ? payload.transcript_path : undefined;
 }
 
-// A submission owns a fresh generation even when a queued prompt's hook
-// still carries the preceding native prompt ID.
+function sameTurnExecution(turn, binding, payload) {
+  return turn?.binding?.tabId === binding.tabId && turn.binding.executionId === binding.executionId && turn.sessionId === payload?.session_id;
+}
+
+function transcriptHasPrompt(payload) {
+  let found = false;
+  new TranscriptReader(transcriptPathOf(payload), 0).read(line => {
+    let record;
+    try { record = JSON.parse(line); } catch { return; }
+    if (record.type === "user" && record.isSidechain !== true && record.promptId === payload.prompt_id &&
+      (!record.sessionId || record.sessionId === payload.session_id)) found = true;
+  });
+  return found;
+}
+
+// A queued submission has its own receipt generation. It does not replace
+// the native prompt that is still responding or counting its Stop hooks.
 function recordPrompt(configDir, binding, payload) {
   if (!CONVERSATION_ID.test(String(payload?.session_id ?? ""))) return;
   const promptGeneration = randomUUID();
-  writeAtomicFile(path.join(configDir, TURN_STOPS), {
+  const turnPath = path.join(configDir, TURN_STOPS);
+  const known = readJson(turnPath);
+  const sameExecution = sameTurnExecution(known, binding, payload);
+  const submitted = {
     binding, forge: readForgeBinding(configDir) ?? null, promptGeneration,
     sessionId: payload.session_id, turnId: payload.prompt_id, offset: transcriptSize(transcriptPathOf(payload)), stops: 0
-  });
+  };
+  let active;
+  if (sameExecution && known.turnId === payload.prompt_id) active = known;
+  // Native inbox feedback can start without a submission hook. Its recorded
+  // native prompt already owns the response when Enter submits a draft.
+  else if (sameExecution && transcriptHasPrompt(payload)) active = {
+    ...submitted, promptGeneration: randomUUID(), offset: undefined
+  };
+  writeAtomicFile(turnPath, active ? { ...active, queued: { promptGeneration } } : submitted);
   return promptGeneration;
 }
 
@@ -274,12 +300,14 @@ function recordStop(configDir, binding, payload) {
   const transcriptPath = transcriptPathOf(payload);
   const turnPath = path.join(configDir, TURN_STOPS);
   const known = readJson(turnPath);
-  const sameExecution = known?.binding?.tabId === binding.tabId && known?.binding?.executionId === binding.executionId;
+  const sameExecution = sameTurnExecution(known, binding, payload);
   const turn = sameExecution && known.sessionId === payload?.session_id && known.turnId === payload?.prompt_id
     ? known
     // Without the turn's prompt, this Stop's summary is the first after now.
-    : { binding, forge: sameExecution ? known.forge : null, promptGeneration: sameExecution ? known.promptGeneration : randomUUID(),
+    : { binding, forge: sameExecution ? known.forge : null, promptGeneration: sameExecution ? known.queued?.promptGeneration ?? known.promptGeneration : randomUUID(),
       sessionId: payload?.session_id, turnId: payload?.prompt_id, offset: transcriptSize(transcriptPath), stops: 0 };
+  // Hookless native prompts start summary tracking at their first Stop.
+  if (turn.offset === undefined) turn.offset = transcriptSize(transcriptPath);
   const stopIndex = turn.stops + 1;
   writeAtomicFile(turnPath, { ...turn, stops: stopIndex });
   const cap = Number(process.env.CLAUDE_CODE_STOP_HOOK_BLOCK_CAP ?? DEFAULT_STOP_CONTINUATION_CAP);
