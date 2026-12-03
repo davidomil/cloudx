@@ -25,15 +25,19 @@ function completeSeed(response: ServerResponse, text: string) {
 }
 
 it.skipIf(!codex).each([
-  { scenario: "measured", existing: false }, { scenario: "reject", existing: false },
-  { scenario: "reject", existing: true }, { scenario: "text", existing: false }
-])("creates a native $scenario goal through the production bridge and preserves the draft (saved history $existing)", async ({ scenario, existing }) => {
+  { scenario: "measured", existing: false, firstImageBytes: 4_873_877 },
+  { scenario: "reject", existing: false, firstImageBytes: 25 * 1024 * 1024 },
+  { scenario: "reject", existing: true, firstImageBytes: 25 * 1024 * 1024 },
+  { scenario: "reject", existing: false, firstImageBytes: 100 * 1024 * 1024 },
+  { scenario: "reject", existing: true, firstImageBytes: 100 * 1024 * 1024 },
+  { scenario: "text", existing: false, firstImageBytes: 4_873_877 }
+])("creates a native $scenario goal with $firstImageBytes original bytes through the production bridge and preserves the draft (saved history $existing)", async ({ scenario, existing, firstImageBytes }) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-native-goal-upload-"));
   const home = path.join(root, "home");
   const receipt = path.join(root, "selected.json");
   const healthPath = path.join(root, "health.json");
   const images = [path.join(root, "first.png"), path.join(root, "second.png")];
-  const originals = [scenario === "reject" ? 25 * 1024 * 1024 : 4_873_877, 9_460_174].map(bytes => {
+  const originals = [firstImageBytes, 9_460_174].map(bytes => {
     const image = Buffer.alloc(bytes);
     png.copy(image);
     return image;
@@ -112,6 +116,7 @@ it.skipIf(!codex).each([
     terminal.write("\r");
     if (scenario === "reject") {
       await expect.poll(readHealth, { timeout: 15_000 }).toMatchObject({ attachmentRejection: { maxEncodedBytes: 32 * 1024 * 1024 } });
+      if (firstImageBytes === 100 * 1024 * 1024) expect((await readHealth()).attachmentRejection.encodedBytes).toBeGreaterThan(128 * 1024 * 1024);
       expect(exited).toBeUndefined();
       expect(providerCalls).toHaveLength(callsBeforeGoal);
       expect(await readHistory()).toBe(savedHistory);

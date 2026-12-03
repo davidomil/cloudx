@@ -58,11 +58,10 @@ If CloudX shows an attachment-size error, keep the client open. Press **Up**
 in the terminal to recall the editable goal draft. Resize or remove the image,
 then submit the goal again. The alert clears when a native turn starts.
 
-Requests above the separate 128 MiB transport ceiling still close the native
-client. Goal uploads need client preflight or streaming reception to handle
-that case without losing the in-memory draft. Resize very large images before
-attaching them. This limitation also applies before a new conversation has a
-saved transcript.
+Oversized uploads are validated and discarded as they arrive. CloudX returns
+the attachment-size error without buffering the whole request or closing the
+client, including uploads larger than the former 128 MiB transport ceiling.
+The same draft recovery works before a new conversation has a saved transcript.
 
 ## Resume and lifecycle
 

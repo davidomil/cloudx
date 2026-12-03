@@ -1,8 +1,5 @@
 // The application budget counts the whole UTF-8 JSON request, including base64.
 export const MAX_ENCODED_INPUT_BYTES = 32 * 1024 * 1024;
-// Keep room to return an RPC error for unsupported attachments. This remains a
-// hard transport bound; client preflight or streaming reception is needed above it.
-export const MAX_TRANSPORT_INPUT_BYTES = 128 * 1024 * 1024;
 export const MAX_PENDING_INPUT_BYTES = 64 * 1024 * 1024;
 const MAX_PENDING_MESSAGES = 64;
 

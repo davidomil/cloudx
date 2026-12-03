@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { constants, closeSync, fsyncSync, openSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -17,7 +18,8 @@ import { CodexResumeTimings } from "./codex-resume-timings.mjs";
 import { CooperationNativeControl } from "./cooperation-native-control.mjs";
 import { CodexCooperationFeedback } from "./cooperation-codex-feedback.mjs";
 import { CodexHumanRequests } from "./codex-human-requests.mjs";
-import { CodexBridgeInput, attachmentSizeError, MAX_TRANSPORT_INPUT_BYTES } from "./codex-bridge-input.mjs";
+import { CodexBridgeInput, attachmentSizeError, MAX_ENCODED_INPUT_BYTES } from "./codex-bridge-input.mjs";
+import { CodexWebSocketTransport } from "./codex-websocket-transport.mjs";
 
 const MAX_AUXILIARY_THREADS = 32;
 const TOKEN_ENV = "CLOUDX_CODEX_WORKER_TOKEN";
@@ -179,11 +181,23 @@ export async function runWorkerBridge(launch) {
   let phase = launch.startupPicker ? "picker" : "conversation";
   let retiredBackend = Promise.resolve();
   let handoffTimer;
-  const server = new WebSocketServer({
-    host: "127.0.0.1", port: 0, maxPayload: MAX_TRANSPORT_INPUT_BYTES,
-    verifyClient: ({ req }) => !frontend && phase !== "finishing" && !req.headers.origin && req.headers.authorization === `Bearer ${token}`
+  const server = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_ENCODED_INPUT_BYTES });
+  const listener = createServer((request, response) => { response.writeHead(404); response.end(); });
+  listener.on("upgrade", (request, raw, head) => {
+    raw.on("error", () => raw.destroy());
+    if (frontend || phase === "finishing" || request.headers.origin || request.headers.authorization !== `Bearer ${token}`) {
+      raw.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", () => raw.destroy());
+      return;
+    }
+    const transport = new CodexWebSocketTransport(raw);
+    transport.on("protocolError", fail);
+    server.handleUpgrade(request, transport, Buffer.alloc(0), socket => {
+      connectClient(socket, transport);
+      // Upgrade head must pass the same frame gate as all subsequent bytes.
+      transport.start(head);
+    });
   });
-  await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+  await new Promise((resolve, reject) => { listener.once("error", reject); listener.listen(0, "127.0.0.1", resolve); });
   const turn = launch.binding ? new CodexWorkerTurn(launch.binding,
     value => saveTurnReceipt(launch.binding.receiptPath, value),
     value => saveTurnReceipt(`${launch.binding.receiptPath}.final.json`, value)) : undefined;
@@ -271,7 +285,8 @@ export async function runWorkerBridge(launch) {
     setTimeout(() => fail(new Error("Native visible client disconnected without exiting.")), 5_000);
   };
   server.on("error", fail);
-  server.on("connection", socket => {
+  listener.on("error", fail);
+  const connectClient = (socket, transport) => {
     if (frontend || phase === "finishing") { socket.close(); return; }
     frontend = socket;
     const picker = phase === "picker";
@@ -291,16 +306,16 @@ export async function runWorkerBridge(launch) {
       if (["EPIPE", "ECONNRESET"].includes(error.code) && socket.readyState === WebSocket.CLOSING) return;
       fail(error);
     });
+    transport.on("oversize", ({ request, encodedBytes }, replied) => {
+      if (finishing || retiring) { replied(); return; }
+      const error = attachmentSizeError(request, encodedBytes);
+      workHealth?.rejectAttachment(error.data);
+      socket.send(JSON.stringify({ id: request.id, error }), replied);
+    });
     socket.on("message", data => {
       if (finishing || retiring) return;
       try {
         const message = JSON.parse(data.toString());
-        const attachmentError = attachmentSizeError(message, Buffer.byteLength(data));
-        if (attachmentError) {
-          workHealth?.rejectAttachment(attachmentError.data);
-          socket.send(JSON.stringify({ id: message.id, error: attachmentError }));
-          return;
-        }
         if (humanRequests?.fromClient(message) === false) return;
         cooperation?.fromClient(message);
         const fork = forks?.fromClient(message);
@@ -422,10 +437,10 @@ export async function runWorkerBridge(launch) {
       }).catch(fail);
       input.attach(native.stdin);
     }).catch(fail);
-  });
+  };
   const startTui = args => {
     const child = spawn(launch.command, [
-      "--remote", `ws://127.0.0.1:${server.address().port}`,
+      "--remote", `ws://127.0.0.1:${listener.address().port}`,
       "--remote-auth-token-env", TOKEN_ENV, ...args
     ], { stdio: "inherit", env: { ...process.env, [TOKEN_ENV]: token } });
     tui = child;
