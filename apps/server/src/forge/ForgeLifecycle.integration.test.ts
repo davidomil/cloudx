@@ -1928,7 +1928,8 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
       expect(resolution.previousMessages).toEqual(expect.arrayContaining([{ role: "assistant", content: expect.stringContaining('"issueResults"') }]));
       expect(resolution.context.issues).toEqual([...fixture.provider.issues.values()]);
     }
-    expect(resolution.context.rebaseRecovery).toEqual(resolving.rebaseRecovery);
+    expect(resolution.context.rebaseRecovery).toEqual({ ...resolving.rebaseRecovery,
+      launch: { repository, changeNumber: 7, state: "prepared" } });
     expect(resolution.context.item.body).toBe(fixture.provider.issue.body);
     expect(resolution.context.change?.comments).toEqual(expect.arrayContaining([expect.objectContaining({ body: expect.stringContaining("No actionable findings. The change is ready to merge.") })]));
     expect(await fixture.reports.read(resolving.attemptId!)).toMatchObject({
@@ -2024,7 +2025,7 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
 
     const blocked = await fixture.worker(started.id);
     expect(blocked).toMatchObject({
-      status: "failed", error: expect.stringContaining("target branch changed"),
+      status: "paused", error: expect.stringContaining("target branch changed"),
       rebaseRecovery: { expectedHeadSha: implementation.headSha, originalHeadSha: implementation.headSha, targetHeadSha, phase: "resolving" },
     });
     expect(await fixture.workspaceRecord(started.id)).toMatchObject({ issueRebase: {
@@ -2041,7 +2042,8 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     expect((await fixture.worker(started.id)).rebaseRecovery).toEqual(blocked.rebaseRecovery);
     expect(fixture.factory.processes).toHaveLength(2);
     const resumed = await fixture.workflow.resume(started.id, fixture.placement);
-    expect(resumed).toMatchObject({ status: "running", rebaseRecovery: blocked.rebaseRecovery });
+    expect(resumed).toMatchObject({ status: "running", rebaseRecovery: { ...blocked.rebaseRecovery,
+      launch: { ...blocked.rebaseRecovery!.launch, state: "dispatched", attemptId: resumed.attemptId } } });
     const resolution = await fixture.completedAssistantTurn(resumed);
     expect(resolution.context.rebaseRecovery).toEqual(blocked.rebaseRecovery);
     expect(await fs.readFile(notesPath, "utf8")).toBe("Preserve unfinished recovery notes\n");

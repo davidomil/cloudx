@@ -302,6 +302,13 @@ export interface ForgeWorker {
     targetHeadSha: string;
     phase: "resolving" | "publishing" | "reviewing";
     headSha?: string;
+    launch?: {
+      repository: ForgeRepository;
+      changeNumber: number;
+      state: "prepared" | "dispatching" | "dispatched";
+      attemptId?: string;
+      modelCapacityRecovery?: "automatic" | "manual" | "continuation";
+    };
   };
   pendingPublication?: {
     report: ForgeIssueCompletionReport;
@@ -459,7 +466,7 @@ export function forgeWorkerContinuationCancellationBlocker(worker: ForgeWorker):
   if (!worker.pendingContinuation) return "This worker has no saved continuation to cancel.";
   if (worker.pendingContinuation.humanRequests || worker.humanContinuation)
     return "Use the scoped human request controls to cancel its saved answer continuation.";
-  if (worker.pendingContinuation.deliveryAttemptId || worker.ciRepair?.phase === "launching")
+  if (worker.pendingContinuation.deliveryAttemptId || worker.ciRepair?.phase === "launching" || worker.rebaseRecovery?.launch?.state === "dispatching")
     return "The saved continuation may have reached the native turn. Reconcile its matching native identity before cancelling or starting another turn.";
   if (!worker.pendingContinuation.id)
     return "This saved continuation has no selection identity. It cannot be cancelled.";

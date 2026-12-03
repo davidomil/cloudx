@@ -86,7 +86,9 @@ function failureSet(scope: Scope, count: number, options: Options = {}) {
         content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
     }
     if (url.pathname.endsWith("/pulls/7")) return Response.json({ number: 7, state: "open", merged: false, mergeable: true,
-      head: { sha: source }, base: { sha: target, repo: { full_name: "owner/repo" } } });
+      head: { sha: source, ref: "fix" }, base: { sha: target, ref: "main", repo: { full_name: "owner/repo" } } });
+    if (url.pathname.endsWith("/git/ref/heads/main"))
+      return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: target } });
     if (url.pathname.endsWith("/git/ref/pull/7/merge")) return Response.json({ ref: "refs/pull/7/merge", object: { type: "commit", sha: tested } });
     if (url.pathname.endsWith(`/git/commits/${tested}`)) return Response.json({ sha: tested, parents: [{ sha: target }, { sha: source }] });
     if (url.pathname.endsWith("/merge_requests/7")) return Response.json({ iid: 7, state: "opened", sha: source,

@@ -66,6 +66,8 @@ function githubFixture(options: {
   mergeable?: boolean | null;
   mergeRefSha?: string;
   parents?: string[];
+  targetSha?: string;
+  pullBaseSha?: string;
   intercept?: Handler;
   jobs?: Record<string, unknown>[];
   logs?: Record<string, string>;
@@ -82,6 +84,8 @@ function githubFixture(options: {
       } } } }, ...options.request,
     } } } });
     if (url.pathname === "/repos/owner/repo/actions/runs/100") return Response.json({ ...run, ...options.run });
+    if (url.pathname === "/repos/owner/repo/git/ref/heads/main")
+      return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: options.targetSha ?? target } });
     if (url.pathname === "/repos/owner/repo/actions/runs/100/attempts/2/jobs") return Response.json({ jobs: options.jobs ?? [{ ...hubJob, ...options.job }] });
     const jobLog = /\/actions\/jobs\/(\d+)\/logs$/.exec(url.pathname);
     if (jobLog && options.logs) return new Response(options.logs[jobLog[1]] ?? "");
@@ -107,7 +111,7 @@ function githubFixture(options: {
         },
       }));
     }
-    if (url.pathname === "/repos/owner/repo/pulls/7") return Response.json({ number: 7, state: "open", merged: false, mergeable: options.mergeable === undefined ? true : options.mergeable, head: { sha: source }, base: { sha: target, repo: { full_name: "owner/repo" } } });
+    if (url.pathname === "/repos/owner/repo/pulls/7") return Response.json({ number: 7, state: "open", merged: false, mergeable: options.mergeable === undefined ? true : options.mergeable, head: { sha: source, ref: "fix" }, base: { sha: options.pullBaseSha ?? target, ref: "main", repo: { full_name: "owner/repo" } } });
     if (url.pathname === "/repos/owner/repo/git/ref/pull/7/merge") return Response.json({ ref: "refs/pull/7/merge", object: { type: "commit", sha: options.mergeRefSha ?? tested } });
     if (url.pathname === `/repos/owner/repo/git/commits/${tested}`) return Response.json({ sha: tested, parents: (options.parents ?? [target, source]).map(sha => ({ sha })) });
     if (url.pathname === `/repos/owner/repo/compare/${target}...${source}`) return Response.json({ base_commit: { sha: target }, merge_base_commit: { sha: target } });
@@ -139,6 +143,71 @@ function gitlabFixture(options: {
 }
 
 describe("GitHub required CI diagnostics", () => {
+  it("accepts current tested merge parents when PR base metadata is old", async () => {
+    const fixture = githubFixture({ request: { baseRefOid: stale }, pullBaseSha: stale });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({
+      state: "actionable", sourceHeadSha: source, targetHeadSha: target, testedSha: tested,
+      jobs: [{ testedSha: tested, classification: "code" }],
+    });
+    expect(fixture.fetcher.mock.calls.some(([url]) => String(url).endsWith(`/git/commits/${tested}`))).toBe(true);
+  });
+
+  it.each(["denied", "missing", "malformed", "uncertain"])("blocks CI diagnostics when the exact target read is %s", async failure => {
+    const base = githubFixture();
+    const fixture = harness(github, (url, options) => {
+      if (url.pathname !== "/repos/owner/repo/git/ref/heads/main") return base.fetcher(url, options);
+      if (failure === "uncertain") throw new TypeError("Connection reset");
+      if (failure === "malformed") return Response.json({ ref: "refs/heads/other", object: { type: "commit", sha: target } });
+      return new Response(null, { status: failure === "denied" ? 403 : 404 });
+    });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "blocked", jobs: [], reason: expect.any(String) });
+    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).includes("/git/ref/heads/"))).toHaveLength(1);
+    expect(base.fetcher.mock.calls.some(([url]) => String(url).endsWith("/logs"))).toBe(false);
+  });
+
+  it("invalidates CI diagnostics if the exact target moves while reading logs", async () => {
+    const base = githubFixture();
+    let downloaded = false;
+    const fixture = harness(github, async (url, options) => {
+      if (url.pathname === "/repos/owner/repo/git/ref/heads/main")
+        return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: downloaded ? stale : target } });
+      const result = await base.fetcher(url, options);
+      if (url.origin === "https://productionresults.blob.core.windows.net") downloaded = true;
+      return result;
+    });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "obsolete", reason: expect.stringContaining(`expected ${target}, observed ${stale}`) });
+  });
+
+  it.each(["merge", "source"])("invalidates a tested %s checkout if the PR retargets to another branch at the same SHA during logs", async checkoutKind => {
+    const revision = checkoutKind === "merge" ? tested : source;
+    const base = githubFixture({ checkout: checkout.replace(tested, revision) });
+    let downloaded = false;
+    const fixture = harness(github, async (url, options) => {
+      const result = await base.fetcher(url, options);
+      if (url.origin === "https://productionresults.blob.core.windows.net") downloaded = true;
+      if (url.pathname === "/repos/owner/repo/pulls/7" && downloaded) {
+        const request = await result.json();
+        request.base.ref = "release";
+        return Response.json(request);
+      }
+      return result;
+    });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "obsolete", reason: expect.stringContaining("target branch") });
+    expect(downloaded).toBe(true);
+  });
+
+  it("invalidates CI diagnostics if the REST source branch changes after logs", async () => {
+    const base = githubFixture();
+    const fixture = harness(github, async (url, options) => {
+      const result = await base.fetcher(url, options);
+      if (url.pathname !== "/repos/owner/repo/pulls/7") return result;
+      const request = await result.json();
+      request.head.ref = "other";
+      return Response.json(request);
+    });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "obsolete", reason: expect.stringContaining("source") });
+  });
+
   it.each([7, 1024])("diagnoses the captured multiline fixture timeout using actual provider identity across %i-byte chunks", async logChunkSize => {
     const noise = "successful build output\n".repeat(5_000);
     const fixture = githubFixture({ logChunkSize, log: noise + timestampCiLog(vitestExpectedObject) + noise,
@@ -398,7 +467,7 @@ describe("GitHub required CI diagnostics", () => {
   });
 
   it.each([
-    { request: { headRefOid: stale } }, { request: { baseRefOid: stale } },
+    { request: { headRefOid: stale } }, { targetSha: stale },
     { request: { headRefName: "different" } }, { request: { state: "MERGED" } },
     { run: { head_sha: stale } }, { run: { run_attempt: 3 } },
     { run: { pull_requests: [{ number: 8, head: { sha: source }, base: { sha: target } }] } },
