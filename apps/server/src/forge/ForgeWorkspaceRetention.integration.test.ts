@@ -840,6 +840,69 @@ describe("Forge workflow retention after completed workspace discard", () => {
     expect(manifest).toMatchObject({ checkoutIdentity: { dev: "0" }, files: [{ path: ".cloudx/validation/run.log", bytes: 20 }] });
   });
 
+  it.each([
+    { filesystemType: "ef53", output: "generated-coverage.html" },
+    { filesystemType: "ef53", output: "test-results/generated-coverage" },
+    { filesystemType: "9123683e", output: "generated-coverage.html" },
+    { filesystemType: "9123683e", output: "test-results/generated-coverage" },
+  ])("retires captured disposable output after supported device reassignment: %j", async ({ filesystemType, output }) => {
+    vi.spyOn(FilesystemIdentity, "filesystemIdentity").mockResolvedValue({ filesystemType, filesystemId: "f00d1234" });
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const checkout = fixture.workspace.worktreePath;
+    await fs.unlink(path.join(checkout, "research.txt"));
+    await fs.appendFile(path.join(checkout, ".git/info/exclude"), "\n/generated-coverage.html\ntest-results/\n");
+    const generated = output.endsWith(".html") ? output : `${output}/nested/index.html`;
+    const valuable = "test-results/valuable.json";
+    for (const [relative, content] of [[generated, "Disposable coverage"], [valuable, "Validated evidence"]] as const) {
+      await fs.mkdir(path.dirname(path.join(checkout, relative)), { recursive: true });
+      await fs.writeFile(path.join(checkout, relative), content);
+    }
+    await fixture.declareDisposition([output], [valuable]);
+    const captured = await fixture.receipt();
+    await fixture.restart();
+    reassignObservedDevice();
+    expect(String((await fs.lstat(checkout, { bigint: true })).dev)).not.toBe((captured.worktree as { dev: string }).dev);
+
+    await fixture.service.poll();
+
+    expect(await fixture.store.read()).toEqual([]);
+    await expect(fs.lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await fixture.receipt()).publicationHandoffs).toEqual(captured.publicationHandoffs);
+    const archive = new ForgeCheckoutEvidence(fixture.dataDir);
+    const [manifest] = await archive.list();
+    expect(manifest).toMatchObject({ workerId: fixture.worker.id, attemptId: fixture.worker.attemptId, commitSha: fixture.worker.headSha,
+      files: [{ path: valuable, bytes: Buffer.byteLength("Validated evidence"), sha256: createHash("sha256").update("Validated evidence").digest("hex") }] });
+    expect(manifest?.files).toHaveLength(1);
+  });
+
+  it.each(["content", "inode", "filesystem"])("preserves captured outputs with changed %s after device reassignment", async changed => {
+    vi.spyOn(FilesystemIdentity, "filesystemIdentity").mockResolvedValue({ filesystemType: "ef53", filesystemId: "f00d1234" });
+    const fixture = await RetentionFixture.create("issue", false, { initiallyRetained: false });
+    const checkout = fixture.workspace.worktreePath;
+    await fs.unlink(path.join(checkout, "research.txt"));
+    await fs.appendFile(path.join(checkout, ".git/info/exclude"), "\ntest-results/\n");
+    await fs.mkdir(path.join(checkout, "test-results/coverage"), { recursive: true });
+    const selected = "test-results/coverage/index.html";
+    await fs.writeFile(path.join(checkout, selected), "Original coverage");
+    await fs.writeFile(path.join(checkout, "test-results/000-first.html"), "Other disposable output");
+    await fs.writeFile(path.join(checkout, "test-results/valuable.json"), "Valuable evidence");
+    await fixture.declareDisposition(["test-results/000-first.html", "test-results/coverage"], ["test-results/valuable.json"]);
+    await fixture.restart();
+    reassignObservedDevice(changed === "filesystem" ? "/index.html" : undefined);
+    if (changed === "inode") await fs.rename(path.join(checkout, selected), path.join(fixture.root, "original.html"));
+    if (changed !== "filesystem") await fs.writeFile(path.join(checkout, selected), changed === "inode" ? "Original coverage" : "Changed coverage");
+
+    await fixture.service.poll();
+
+    const [worker] = await fixture.store.read();
+    expect(worker).toMatchObject({ status: "cleanup_failed" });
+    expect(worker?.error).toContain(changed === "filesystem" ? "filesystem boundary" : "contents changed");
+    expect(await fs.readFile(path.join(checkout, selected), "utf8")).toBe(changed === "content" ? "Changed coverage" : "Original coverage");
+    expect(await fs.readFile(path.join(checkout, "test-results/000-first.html"), "utf8")).toBe("Other disposable output");
+    expect(await fs.readFile(path.join(checkout, "test-results/valuable.json"), "utf8")).toBe("Valuable evidence");
+    expect(await new ForgeCheckoutEvidence(fixture.dataDir).list()).toEqual([]);
+  });
+
   it("preserves a completed checkout when its durable receipt fails, then retires it after explicit retry", async () => {
     const fixture = await RetentionFixture.create();
     await fs.unlink(path.join(fixture.workspace.worktreePath, "research.txt"));
@@ -1232,6 +1295,22 @@ class RetentionFixture {
     await this.service.dispose();
     await fs.rm(this.root, { recursive: true, force: true });
   }
+}
+
+function reassignObservedDevice(crossedPath?: string): void {
+  const reassigned = <T extends { dev: number | bigint }>(stat: T, extra = false): T => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+    dev: typeof stat.dev === "bigint" ? stat.dev + (extra ? 2n : 1n) : stat.dev + (extra ? 2 : 1),
+  });
+  const lstat = fs.lstat.bind(fs);
+  vi.spyOn(fs, "lstat").mockImplementation(async (...args: Parameters<typeof fs.lstat>) =>
+    reassigned(await lstat(...args), Boolean(crossedPath && String(args[0]).endsWith(crossedPath))));
+  const open = fs.open.bind(fs);
+  vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+    const handle = await open(...args);
+    const stat = handle.stat.bind(handle);
+    vi.spyOn(handle, "stat").mockImplementation(async (...options: Parameters<typeof handle.stat>) => reassigned(await stat(...options)));
+    return handle;
+  });
 }
 
 async function git(cwd: string, args: string[], environment?: NodeJS.ProcessEnv): Promise<string> {

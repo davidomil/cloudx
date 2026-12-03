@@ -294,8 +294,9 @@ async function directoryNames(directory: string, relative: string, budget: Inspe
 }
 
 function fingerprint(stat: BigIntStats, content?: string): string {
+  // The owned root proves filesystem identity; device numbers can change after remount.
   // Removing recorded children changes directory times, size and link count.
-  const metadata = [stat.dev, stat.ino, stat.birthtimeNs, stat.mode, stat.uid, stat.gid,
+  const metadata = [stat.ino, stat.birthtimeNs, stat.mode, stat.uid, stat.gid,
     ...(stat.isDirectory() ? [] : [stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs])].map(String);
   return createHash("sha256").update(JSON.stringify([metadata, content])).digest("hex");
 }
