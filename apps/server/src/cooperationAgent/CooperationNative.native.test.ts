@@ -150,6 +150,15 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
     await expect.poll(async () => JSON.parse(await fs.readFile(nativePath, "utf8")).deliveries.find((entry: { eventIds: string[] }) => entry.eventIds.includes("event-image"))?.state,
       { timeout: 10000 }).toBe("nativeAccepted");
     await expect.poll(() => receivedImage, { timeout: 10000 }).toBe(true);
+    await expect.poll(async () => {
+      const records = (await fs.readFile(originalIdentity.transcriptPath, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
+      const imagePrompt = records.find(record => record.type === "user" && record.promptId &&
+        JSON.stringify(record.message?.content).includes("CLOUDX_COOPERATION_EVENTS:event-image"));
+      const currentTurn = JSON.parse(await fs.readFile(nativePath, "utf8")).currentTurn;
+      const receipt = JSON.parse(await fs.readFile(path.join(probePaths.launchDir, ".cloudx-turn.json"), "utf8"));
+      return { native: currentTurn?.status, receipt: receipt.status,
+        exactPrompt: Boolean(imagePrompt?.promptId && currentTurn?.providerTurnId === imagePrompt.promptId && receipt.turnId === imagePrompt.promptId) };
+    }, { timeout: 10000 }).toEqual({ native: "completed", receipt: "completed", exactPrompt: true });
     const transcript = await fs.readFile(originalIdentity.transcriptPath, "utf8");
     expect(transcript).toContain('"operation":"enqueue"');
     expect(transcript).toContain("CLOUDX_COOPERATION_EVENTS:event-native");
