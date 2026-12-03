@@ -1715,8 +1715,8 @@ export class HardwareService {
   }
 
   /** Save dispatch intent and start the effect before the next public mutation can commit. */
-  private async recoveryEffect<T>(ref: ReservationRef, signal: AbortSignal, start: () => Promise<T>, prepare?: (next: HardwareStoredState, claim: HardwareReservationRecord) => void): Promise<T> {
-    let effect: Promise<T> | undefined;
+  private async recoveryEffect<T>(ref: ReservationRef, signal: AbortSignal, start: () => Promise<ProviderOutcome<T>>, prepare?: (next: HardwareStoredState, claim: HardwareReservationRecord) => void): Promise<ProviderOutcome<T>> {
+    let effect: Promise<ProviderOutcome<T>> | undefined;
     await this.change(async next => {
       const claim = next.reservations.find(held => sameRef(held, ref));
       requireHardware(claim?.state === "recovery_required" && claim.recovery && !["decision", "continued"].includes(claim.recovery.phase) && claim.lastOwnerObservation !== "confirmed_ended" && !this.hasNativeTabClosure(next, claim), "OWNER_CHANGED", "Recovery stopped before dispatch.");
@@ -1725,7 +1725,13 @@ export class HardwareService {
       signal.throwIfAborted();
       prepare?.(next, claim);
     }, false, async () => {
-      await this.recoveryOwner(ref, signal);
+      try { await this.recoveryOwner(ref, signal); }
+      catch (error) {
+        effect = Promise.resolve({ state: "failed", effects: "none", error: error instanceof HardwareError
+          ? { code: error.code, message: error.message }
+          : { code: "CANCELLED", message: "Managed dispatch was cancelled before the provider started." } });
+        return;
+      }
       effect = start();
     });
     return effect!;
@@ -1768,11 +1774,15 @@ export class HardwareService {
         if (closed.state !== "completed") { await this.saveRecoveryFailure(ref, "CLEANUP_UNCONFIRMED", "The old managed provider still requires cleanup. Keep its hold."); return; }
       }
       claim = await this.recoveryOwner(ref, signal);
-      access = { generation: ref.generation, cleanup: [] }; this.access.set(ref.reservationId, access);
       const provider = this.provider(claim.acquiredItem);
-      const opened = await this.recoveryEffect(ref, signal, () => bounded(signal, this.connectionDeadline(claim), child => provider.connect(provider.parseConfig(claim.acquiredItem.config), this.accessContext(claim, child, access!, true)), 2500));
+      let connectStarted = false;
+      const opened = await this.recoveryEffect(ref, signal, () => {
+        connectStarted = true;
+        access = { generation: ref.generation, cleanup: [] }; this.access.set(ref.reservationId, access);
+        return bounded(signal, this.connectionDeadline(claim), child => provider.connect(provider.parseConfig(claim.acquiredItem.config), this.accessContext(claim, child, access!, true)), 2500);
+      });
       if (opened.state !== "completed") {
-        const closed = await this.closeAccess(ref, new AbortController().signal);
+        const closed = connectStarted ? await this.closeAccess(ref, new AbortController().signal) : { state: "completed" as const, value: null };
         if (closed.state === "completed" && !this.stopping && !this.unavailableReason) await this.change(next => {
           const held = next.reservations.find(held => sameRef(held, ref));
           if (held) held.accessState = "closed";
@@ -1780,7 +1790,7 @@ export class HardwareService {
         await this.saveRecoveryFailure(ref, closed.state === "completed" ? opened.error.code : "CLEANUP_UNCONFIRMED", closed.state === "completed" ? opened.error.message : "Recovery could not confirm provider cleanup.", opened.diagnostics);
         return;
       }
-      requireHardware(opened.value && typeof opened.value.invoke === "function" && typeof opened.value.close === "function" && access.cleanup.length > 0, "INVALID_PROVIDER_OUTPUT", "Recovery requires a managed connection and registered cleanup.");
+      requireHardware(access && opened.value && typeof opened.value.invoke === "function" && typeof opened.value.close === "function" && access.cleanup.length > 0, "INVALID_PROVIDER_OUTPUT", "Recovery requires a managed connection and registered cleanup.");
       access.connection = opened.value;
     }
     claim = await this.recoveryOwner(ref, signal);

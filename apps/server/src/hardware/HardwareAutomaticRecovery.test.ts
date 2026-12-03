@@ -140,6 +140,34 @@ describe("owner-scoped automatic SSH recovery", () => {
     expect(await settle(f.service, opening.receipt)).toMatchObject({ state: "failed", error: { code: "SSH_CONNECTION_FAILED" }, reconciliation: { state: "completed", evidence: { accessRestored: true } } });
   });
 
+  it("keeps a rejected reconnect undispatched without inventing unresolved cleanup before the same owner retries", async () => {
+    const f = await fixture(), ref = await f.reserve();
+    f.login.mockResolvedValueOnce(offline());
+    const opening = await mutate(f.service, "hardware.access.open", ref, owner);
+    await settle(f.service, opening.receipt);
+    const write = HardwareStore.prototype.write;
+    let rejectedBeforeConnect = false;
+    const spy = vi.spyOn(HardwareStore.prototype, "write").mockImplementation(async function (this: HardwareStore, state) {
+      await write.call(this, state);
+      if (!rejectedBeforeConnect && f.close.mock.calls.length === 1 && f.connect.mock.calls.length === 1 && state.reservations[0]?.recovery?.phase === "checking") {
+        rejectedBeforeConnect = true;
+        f.ownerState("unknown");
+      }
+    });
+    await due(f.service);
+    expect(rejectedBeforeConnect).toBe(true);
+    expect(f.connect).toHaveBeenCalledTimes(1);
+    const held = (await claim(f.service))!;
+    expect(held).toMatchObject({ ...ref, state: "recovery_required", accessState: "closed", recovery: { phase: "decision", evidence: { code: "OWNER_CHANGED" } } });
+    spy.mockRestore(); f.ownerState("active");
+    await mutate(f.service, "hardware.recovery.retry", { ...ref, expectedHoldRevision: held.revision, originalRunId: held.recovery!.originalRunId });
+    await due(f.service);
+    expect(await claim(f.service)).toMatchObject({ ...ref, owner, state: "active", accessState: "open", recovery: { phase: "continued" } });
+    expect(f.connect).toHaveBeenCalledTimes(2);
+    expect(f.close).toHaveBeenCalledTimes(1);
+    expect(await settle(f.service, opening.receipt)).toMatchObject({ state: "failed", error: { code: "SSH_CONNECTION_FAILED" }, reconciliation: { state: "completed", evidence: { accessRestored: true } } });
+  });
+
   it("paces prolonged outages and retains one recovery chain without receipt or notification growth", async () => {
     const f = await fixture(), ref = await f.reserve();
     let observation = 0;

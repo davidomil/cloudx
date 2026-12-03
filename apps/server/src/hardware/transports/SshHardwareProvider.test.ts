@@ -852,6 +852,107 @@ describe.skipIf(!existsSync("/usr/sbin/sshd") || !existsSync("/usr/lib/openssh/s
     }
   }, 15_000);
 
+  it.each([false, true])("retries a native job never dispatched after an unknown-owner save without acknowledging effects (restart: %s)", async restart => {
+    const name = restart ? "restart" : "live";
+    const owner: HardwareOwner = { kind: "agent", tabId: `no-dispatch-${name}`, providerId: "codex", executionId: `execution-${name}` };
+    const operator: HardwareOwner = { kind: "user", userId: "local" };
+    let observation: "active" | "unknown" = "active";
+    const nativeProvider = new SshHardwareProvider({ pathPolicy: new PathPolicy([directory]) });
+    const connect = nativeProvider.connect.bind(nativeProvider);
+    const invocations: Parameters<HardwareConnection["invoke"]>[] = [];
+    const nativeConnections = vi.spyOn(nativeProvider, "connect").mockImplementation(async (...args) => {
+      const opened = await connect(...args);
+      if (opened.state === "completed") {
+        const invoke = opened.value.invoke.bind(opened.value);
+        vi.spyOn(opened.value, "invoke").mockImplementation((...input) => { invocations.push(input); return invoke(...input); });
+      }
+      return opened;
+    });
+    const options = { dataDir: path.join(directory, `no-dispatch-${name}`), pathPolicy: new PathPolicy([directory]), registry: { values: () => [nativeProvider], get: () => nativeProvider }, ownerState: () => observation };
+    let service = new HardwareService(options), sequence = 0;
+    const mutate = (action: string, input: JsonObject, candidate: HardwareOwner = owner) => service.execute(action, { requestId: `no-dispatch-${name}-${++sequence}`, ...input }, candidate) as Promise<HardwareMutationResult>;
+    const currentReceipt = async (requestId: string) => (await service.execute("hardware.receipt.get", { requestId }, owner) as { receipt: OperationReceipt }).receipt;
+    const tasksSettled = () => vi.waitFor(() => expect((service as unknown as { tasks: Map<string, unknown> }).tasks.size).toBe(0), { timeout: 5000 });
+    const due = async () => {
+      await (service as unknown as { change(update: (next: { reservations: HardwareReservationRecord[] }) => void): Promise<void> }).change(next => {
+        for (const held of next.reservations) if (held.recovery?.nextCheckAt) held.recovery.nextCheckAt = "2000-01-01T00:00:00.000Z";
+      });
+      await (service as unknown as { checkScheduledStatuses(): Promise<void> }).checkScheduledStatuses();
+      await tasksSettled();
+    };
+    const store = (service as unknown as { store: HardwareStore }).store;
+    const write = store.write.bind(store);
+    let armed = false, entered = false, release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const saveBarrier = vi.spyOn(store, "write").mockImplementation(async state => {
+      await write(state);
+      if (armed && !entered && state.reservations[0]?.recovery?.phase === "reconciling" && state.receipts.some(record => record.job?.dispatched && !record.job.settled)) {
+        entered = true;
+        await barrier;
+      }
+    });
+    const counter = path.join(directory, `no-dispatch-workload-${name}`);
+    try {
+      await service.init();
+      await mutate("hardware.items.create", { newGroupName: `No dispatch ${name}`, item: { name: `Native SSH ${name}`, description: "", enabled: true, physicalResourceId: "", typeId: "hardware.ssh", configVersion: 1, config: JSON.parse(JSON.stringify({ ...config, onlineCheckIntervalMs: null })), tagIds: [], notes: "", statuses: [], hooks: {} } }, operator);
+      const item = (await service.snapshot(operator)).items[0].item;
+      const claim = (await mutate("hardware.reserve", { hardwareId: item.id, expectedItemRevision: item.revision, purpose: "Retry proven undispatched native work" })).reservation!;
+      const ref = { reservationId: claim.reservationId, generation: claim.generation };
+      const opened = await mutate("hardware.access.open", ref);
+      await vi.waitFor(async () => expect((await currentReceipt(opened.receipt.requestId)).state).toBe("succeeded"), { timeout: 5000 });
+      armed = true;
+      const queued = await mutate("hardware.access.invoke", { ...ref, operationId: "ssh.job", input: { script: `printf x >> '${counter}'; printf retried`, timeoutMs: 1000, maxOutputBytes: 1024, recovery: { interrupted: "manual" } } });
+      await (service as unknown as { checkScheduledStatuses(): Promise<void> }).checkScheduledStatuses();
+      await vi.waitFor(() => expect(entered).toBe(true), { timeout: 5000 });
+      const savedIntent = JSON.parse(await fs.readFile(path.join(options.dataDir, "hardware/state.json"), "utf8")) as HardwareStoredState;
+      expect(savedIntent.receipts.find(record => record.receipt.runId === queued.receipt.runId)?.job?.dispatched).toBe(true);
+      expect(invocations).toHaveLength(0);
+      expect(existsSync(counter)).toBe(false);
+      observation = "unknown";
+      release();
+      await tasksSettled();
+      expect(invocations).toHaveLength(0);
+      expect(existsSync(counter)).toBe(false);
+      expect((await service.snapshot(operator)).reservations[0]).toMatchObject({ ...ref, owner, state: "recovery_required", recovery: { phase: "decision", evidence: { code: "OWNER_CHANGED" } } });
+      await expect(mutate("hardware.reserve", { hardwareId: item.id, expectedItemRevision: item.revision, purpose: "Competing claim before owner repair" }, operator)).rejects.toMatchObject({ code: "RESERVATION_CONFLICT" });
+      const failure = await currentReceipt(queued.receipt.requestId);
+      expect(failure.reconciliation).toBeUndefined();
+      expect(failure.resolution).toBeUndefined();
+      saveBarrier.mockRestore();
+      if (restart) {
+        await service.dispose();
+        service = new HardwareService(options);
+        await service.init();
+      }
+      observation = "active";
+      const held = (await service.snapshot(operator)).reservations[0];
+      expect(held).toMatchObject({ ...ref, owner, state: "recovery_required", recovery: { phase: "decision" } });
+      const retried = await mutate("hardware.recovery.retry", { ...ref, expectedHoldRevision: held.revision, originalRunId: held.recovery!.originalRunId }, operator);
+      expect(retried.receipt.state).toBe("succeeded");
+      for (let stage = 0; stage < 6; stage++) {
+        await due();
+        const current = (await service.snapshot(operator)).reservations[0];
+        if (current.state === "active" || current.recovery?.phase === "decision") break;
+      }
+      const recovered = (await service.snapshot(operator)).reservations[0];
+      expect(recovered).toMatchObject({ ...ref, owner, state: "active", accessState: "open", recovery: { phase: "continued" } });
+      expect(recovered.recovery?.evidence?.code).not.toBe("UNPROVED_EFFECTS");
+      expect(invocations).toHaveLength(1);
+      expect(invocations[0][3]).toMatchObject({ id: queued.receipt.runId, binding: `${ref.reservationId}:${ref.generation}` });
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+      expect(failure).toMatchObject({ state: "failed", error: { code: "OWNER_CHANGED" } });
+      const receipt = await currentReceipt(queued.receipt.requestId);
+      expect(receipt).toMatchObject({ state: "failed", error: failure.error, reconciliation: { state: "completed", result: { exitCode: 0, stdout: "retried" }, evidence: { state: "completed", job: { id: queued.receipt.runId, binding: `${ref.reservationId}:${ref.generation}` } } } });
+      expect(receipt.resolution).toBeUndefined();
+      await due();
+      expect(invocations).toHaveLength(1);
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+    } finally {
+      release(); saveBarrier.mockRestore();
+      await service.dispose(); nativeConnections.mockRestore();
+    }
+  }, 20_000);
+
   it("checks native SSH login and reports authentication, host-key, and network failures without an effect hold", async () => {
     await expect(provider.checkConnection(config, transportTestContext())).resolves.toMatchObject({ state: "completed", value: { online: true, diagnostics: { exitCode: 0 } } });
     const untrustedKey = path.join(directory, "untrusted-key");
