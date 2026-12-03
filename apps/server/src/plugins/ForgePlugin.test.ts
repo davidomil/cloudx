@@ -28,6 +28,9 @@ async function fixture() {
     reconcileOwnership: vi.fn(async () => ({ id: "worker" })),
     startIssue: vi.fn(async () => ({ id: "worker" })),
     saveBatch: vi.fn(async () => ({ id: "batch" })),
+    previewBatchRecovery: vi.fn(async () => ({ token: "a".repeat(64) })),
+    splitBatch: vi.fn(async () => ({ worker: { id: "batch" }, subsetWorker: { id: "subset" } })),
+    continueBatchRecovery: vi.fn(async () => ({ id: "batch" })),
     startBatch: vi.fn(async () => ({ id: "batch" })),
     deleteBatch: vi.fn(async () => {}),
     setAutoReview: vi.fn(async () => ({ id: "worker" })),
@@ -68,6 +71,28 @@ async function fixture() {
   return { plugin, config, settings, hooks, workflow, connections, logger };
 }
 describe("Forge plugin boundary", () => {
+  it.each(["ui", "http"] as const)("validates batch recovery selections through %s", async kind => {
+    const { hooks, workflow } = await fixture();
+    const caller = { caller: { kind } };
+    const selection = { id: "batch", numbers: [303] };
+    await expect(hooks.call("forge.batch.previewRecovery", selection, caller)).resolves.toEqual({ preview: { token: "a".repeat(64) } });
+    await expect(hooks.call("forge.batch.split", { ...selection, token: "a".repeat(64) }, caller)).resolves.toEqual({ worker: { id: "batch" }, subsetWorker: { id: "subset" } });
+    await hooks.call("forge.batch.continueRecovery", { id: "batch", purpose: "correct_report", windowId: "window", paneId: "pane" }, caller);
+    expect(workflow.previewBatchRecovery).toHaveBeenCalledExactlyOnceWith("batch", [303]);
+    expect(workflow.splitBatch).toHaveBeenCalledExactlyOnceWith("batch", "a".repeat(64), [303]);
+    expect(workflow.continueBatchRecovery).toHaveBeenCalledExactlyOnceWith("batch", "correct_report", { windowId: "window", paneId: "pane" });
+  });
+  it("rejects malformed and automation batch recovery before state changes", async () => {
+    const { hooks, workflow } = await fixture();
+    for (const input of [{}, { id: "batch", numbers: [] }, { id: "batch", numbers: [303, 303] }, { id: "batch", numbers: [0] }, { id: "batch", numbers: [303], force: true }])
+      await expect(hooks.call("forge.batch.previewRecovery", input, { caller: { kind: "ui" } })).rejects.toThrow(/invalid input/);
+    await expect(hooks.call("forge.batch.split", { id: "batch", numbers: [303], token: "invalid" }, { caller: { kind: "http" } })).rejects.toThrow(/invalid input/);
+    await expect(hooks.call("forge.batch.continueRecovery", { id: "batch", purpose: "approve", windowId: "w", paneId: "p" }, { caller: { kind: "ui" } })).rejects.toThrow(/invalid input/);
+    await expect(hooks.call("forge.batch.split", { id: "batch", numbers: [303], token: "a".repeat(64) }, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
+    expect(workflow.previewBatchRecovery).not.toHaveBeenCalled();
+    expect(workflow.splitBatch).not.toHaveBeenCalled();
+    expect(workflow.continueBatchRecovery).not.toHaveBeenCalled();
+  });
   it.each(["ui", "http"] as const)("cancels only the explicitly selected saved continuation through %s", async kind => {
     const { hooks, workflow } = await fixture();
     const continuationId = "11111111-1111-4111-8111-111111111111";

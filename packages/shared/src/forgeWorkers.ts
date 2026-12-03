@@ -123,10 +123,23 @@ export interface ForgeBatchIssueResult {
   changes: string;
   validation: string;
   blocker?: string;
+  blockerKind?: "decision" | "implementation" | "capability" | "execution";
+  implementation?: { commits: string[]; dependsOn: number[] };
 }
 export interface ForgeIssueBatch {
   issues: Array<{ number: number; title: string; url: string; state: "open" | "closed" }>;
   results?: ForgeBatchIssueResult[];
+  recovery?: {
+    id: string;
+    role: "retained" | "subset";
+    peerWorkerId: string;
+    sourceAttemptId: string;
+    sourceHeadSha: string;
+    selectedHeadSha: string;
+    validatedHeadSha?: string;
+    originalIssues: ForgeIssueBatch["issues"];
+    originalResults: ForgeBatchIssueResult[];
+  };
 }
 export interface ForgeIssueHandoff {
   headSha: string;

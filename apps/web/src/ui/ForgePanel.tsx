@@ -1,4 +1,5 @@
 import { ForgeCiAdmissionPanel } from "./ForgeCiAdmissionPanel.js";
+import { ForgeBatchRecoveryPanel } from "./ForgeBatchRecoveryPanel.js";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Check, ExternalLink, GitPullRequest, MessageSquare, Pause, Play, RefreshCw, Settings, Square, Monitor, Terminal, Trash2 } from "lucide-react";
 import { forgeWorkerIssueNumbers, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, isSettledCiAdmissionRecovery, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH } from "@cloudx/shared";
@@ -706,7 +707,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     <div className="forge-worker-heading"><strong>{worker.batch ? "Batch" : `${worker.kind === "issue" ? "Issue" : "Review"} #${worker.number}`} · {worker.title}</strong>{!archivedDraft ? <span className={`forge-status forge-status-${worker.status}`}>{forgeWorkerStatusLabel(worker)}</span> : null}</div>
     <p className="forge-muted">{worker.repository.projectPath}{worker.branch ? ` · ${worker.branch}` : ""}</p>
     <WorkerUsageLine workerId={worker.id} />
-    <BatchIssues worker={worker} />
+    {!archivedDraft ? <ForgeBatchRecoveryPanel worker={worker} workers={workers} request={request} runAction={runAction} placement={placement} disabled={busy || controlling} /> : <BatchIssues worker={worker} />}
     {!archivedDraft && worker.activity ? <p role="status" className="forge-notice">{activityText(worker.activity)}</p> : null}
     {!archivedDraft && !worker.activity && busy ? <p role="status" className="forge-muted">Worker action pending. Waiting for Forge to report its phase.</p> : null}
     {!archivedDraft && worker.error && worker.status !== "awaiting_publication" ? <p role="alert" className="forge-notice">{worker.error}</p> : null}

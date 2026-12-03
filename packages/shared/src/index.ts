@@ -1376,3 +1376,5 @@ export * from "./hardware.js";
 export * from "./codexStorage.js";
 
 export * from "./humanRequests.js";
+
+export * from "./forgeBatchRecovery.js";

@@ -3832,6 +3832,11 @@ a:hover svg {
 .forge-batch-members ul, .forge-batch-selection ul { padding-left: 20px; }
 .forge-batch-members li { margin: 8px 0; overflow-wrap: anywhere; }
 .forge-batch-members p { margin: 4px 0; }
+.forge-batch-recovery > section { margin: 12px 0; }
+.forge-batch-recovery fieldset { min-width: 0; margin: 12px 0; padding: 8px; border: 1px solid var(--color-border); }
+.forge-panel .forge-recovery-selection { flex-direction: row; align-items: center; min-height: 44px; gap: 8px; }
+.forge-panel .forge-recovery-selection input { flex: none; width: 18px; height: 18px; margin: 0; padding: 0; accent-color: var(--color-accent); }
+.forge-batch-recovery .cx-button { min-height: 44px; height: auto; white-space: normal; text-align: left; }
 .forge-item-workers, .forge-item-worker { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .forge-item-worker .forge-status { width: fit-content; }
 .forge-item-worker-error { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--color-warning); font-size: var(--font-size-xs); }
