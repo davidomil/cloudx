@@ -219,6 +219,7 @@ interface OwnedWorkspace extends ForgeWorkspace {
   baseCommit: string;
   batchSubset?: OwnedBatchSubset;
   checkoutAllocation?: DirectoryIdentity;
+  checkoutAllocationContents?: ForgeRemovalContents[];
   prepared: boolean;
   launchPending: boolean;
   launchPreparation?: { attemptId: string; tabId?: string };
@@ -480,7 +481,32 @@ export class ForgeRuntime {
     };
     try {
       if (allocation) {
-        await this.manifest(owned.id).write(owned);
+        const privatePath = path.dirname(allocation.childPath("entry"));
+        await allocation.assertCurrent();
+        const gitDirectory = await openOwnedDirectoryNoFollow(allocation.identity.path,
+          path.join(allocation.identity.path, ".git"), "Batch subset Git allocation");
+        try {
+          for (const args of [
+            ["init", "--template=", "--initial-branch=cloudx-preparing"],
+            ["config", "user.name", "CloudX issue worker"],
+            ["config", "user.email", "forge-worker@cloudx.local"],
+            ["remote", "add", "origin", access.cloneUrl],
+          ]) {
+            await allocation.assertCurrent();
+            await gitDirectory.assertCurrent();
+            await this.runGit(privatePath, args, signal);
+            await allocation.assertCurrent();
+            await gitDirectory.assertCurrent();
+          }
+          owned.gitDirectory = { ...gitDirectory.identity, path: path.join(worktreePath, ".git") };
+          owned.gitConfigHash = await this.configHash({ worktreePath: allocation.identity.path });
+          owned.checkoutAllocationContents = await captureForgeRemovalContents(allocation.identity, signal);
+          if (!isCheckoutAllocationContents(owned.checkoutAllocationContents))
+            throw new Error("The batch subset allocation acquired files before ownership was recorded; its contents were preserved.");
+          await allocation.assertCurrent();
+          await gitDirectory.assertCurrent();
+          await this.manifest(owned.id).write(owned);
+        } finally { await gitDirectory.close(); }
         await this.finishCheckoutAllocation(owned);
       }
       return await this.initializeWorkspace(owned, input, access, signal, subsetSource?.owned);
@@ -507,15 +533,24 @@ export class ForgeRuntime {
       assertDirectoryIdentity(allocation, staged, "Batch subset allocation");
       const directory = await openOwnedDirectoryNoFollow(path.dirname(allocation.path), allocation.path, "Batch subset allocation", allocation);
       try {
-        if ((await fs.readdir(path.dirname(directory.childPath("entry")))).length)
-          throw new Error("The batch subset allocation acquired files; its contents were preserved.");
+        await this.assertCheckoutAllocation(owned, directory.identity);
         await directory.assertCurrent();
         await renameNewCheckout(allocation, owned.worktreePath);
       } finally { await directory.close(); }
     }
     await this.assertIdentity(owned.worktree);
+    await this.assertCheckoutAllocation(owned, owned.worktree);
     owned.checkoutAllocation = undefined;
+    owned.checkoutAllocationContents = undefined;
     await this.manifest(owned.id).write(owned);
+  }
+
+  private async assertCheckoutAllocation(owned: OwnedWorkspace, directory: DirectoryIdentity): Promise<void> {
+    await this.assertIdentity({ ...owned.gitDirectory!, path: path.join(directory.path, ".git") });
+    if (owned.gitConfigHash !== await this.configHash({ worktreePath: directory.path }))
+      throw new Error("The batch subset allocation Git configuration changed; its contents were preserved.");
+    if (JSON.stringify(owned.checkoutAllocationContents) !== JSON.stringify(await captureForgeRemovalContents(directory)))
+      throw new Error("The batch subset allocation acquired files or changed Git state; its contents were preserved.");
   }
 
   private async initializeWorkspace(
@@ -528,37 +563,33 @@ export class ForgeRuntime {
     const role = owned.role;
     const baseBranch = input.baseBranch.trim();
     await this.manifest(input.id).write(owned);
-    await this.runOwnedGit(
-      owned,
-      ["init", "--template=", "--initial-branch=cloudx-preparing"],
-      signal,
-    );
-    owned.gitDirectory = await this.directory(
-      path.join(owned.worktreePath, ".git"),
-    );
-    await this.manifest(input.id).write(owned);
-    await this.runOwnedGit(
-      owned,
-      [
-        "config",
-        "user.name",
-        `CloudX ${input.review ? "reviewer" : "issue worker"}`,
-      ],
-      signal,
-    );
-    await this.runOwnedGit(
-      owned,
-      ["config", "user.email", `forge-${role}@cloudx.local`],
-      signal,
-    );
-    const remotes = subsetSource ? (await this.runGit(owned.worktreePath, ["remote"], signal)).trim().split("\n") : [];
-    if (!remotes.includes("origin"))
-      await this.runOwnedGit(owned, ["remote", "add", "origin", access.cloneUrl], signal);
-    else if ((await this.runGit(owned.worktreePath, ["remote", "get-url", "origin"], signal)).trim() !== access.cloneUrl)
-      throw new Error("The incomplete subset checkout changed origin; its files were preserved.");
     if (subsetSource) {
-      owned.gitConfigHash = await this.configHash(owned);
-      await this.manifest(owned.id).write(owned);
+      await this.assertCheckout(owned);
+    } else {
+      await this.runOwnedGit(
+        owned,
+        ["init", "--template=", "--initial-branch=cloudx-preparing"],
+        signal,
+      );
+      owned.gitDirectory = await this.directory(
+        path.join(owned.worktreePath, ".git"),
+      );
+      await this.manifest(input.id).write(owned);
+      await this.runOwnedGit(
+        owned,
+        [
+          "config",
+          "user.name",
+          `CloudX ${input.review ? "reviewer" : "issue worker"}`,
+        ],
+        signal,
+      );
+      await this.runOwnedGit(
+        owned,
+        ["config", "user.email", `forge-${role}@cloudx.local`],
+        signal,
+      );
+      await this.runOwnedGit(owned, ["remote", "add", "origin", access.cloneUrl], signal);
     }
     await this.runOwnedGit(
       owned,
@@ -3095,12 +3126,16 @@ export class ForgeRuntime {
       typeof value.baseCommit !== "string" ||
       (value.batchSubset !== undefined && (!isOwnedBatchSubset(value.batchSubset) || value.role !== "worker" ||
         value.batchSubset.sourceId === id || value.baseCommit !== "" && value.baseCommit !== value.batchSubset.baseSha)) ||
-      (value.checkoutAllocation !== undefined && (!value.batchSubset || value.prepared || value.cleaned || value.gitDirectory ||
+      (value.checkoutAllocation !== undefined && (!value.batchSubset || value.prepared || value.cleaned ||
         !isIdentity(value.checkoutAllocation) || !isDurableDirectoryIdentity(value.checkoutAllocation.durable) ||
+        !isIdentity(value.gitDirectory) || !isDurableDirectoryIdentity(value.gitDirectory.durable) ||
+        typeof value.gitConfigHash !== "string" || !/^[a-f0-9]{64}$/u.test(value.gitConfigHash) ||
+        !isCheckoutAllocationContents(value.checkoutAllocationContents) ||
         path.dirname(value.checkoutAllocation.path) !== path.dirname(value.worktreePath) ||
         !path.basename(value.checkoutAllocation.path).startsWith(`allocating-${id}-`) ||
         !isUuid(path.basename(value.checkoutAllocation.path).slice(`allocating-${id}-`.length)) ||
         !isIdentity(value.worktree) || !sameDirectoryIdentity({ ...value.checkoutAllocation, path: value.worktreePath }, value.worktree))) ||
+      (value.checkoutAllocationContents !== undefined && !value.checkoutAllocation) ||
       (value.role === "reviewer") !== (value.branch === "") ||
       (value.role === "reviewer" && value.branchOwned) ||
       (value.prepared &&
@@ -3264,7 +3299,7 @@ export class ForgeRuntime {
     };
   }
 
-  private async configHash(owned: OwnedWorkspace): Promise<string> {
+  private async configHash(owned: Pick<OwnedWorkspace, "worktreePath">): Promise<string> {
     const handle = await fs.open(
       path.join(owned.worktreePath, ".git", "config"),
       constants.O_RDONLY | constants.O_NOFOLLOW,
@@ -3551,6 +3586,11 @@ function safeId(id: string): string {
 
 function isCommitSha(value: unknown): value is string {
   return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(value);
+}
+
+function isCheckoutAllocationContents(value: unknown): value is ForgeRemovalContents[] {
+  return isForgeRemovalContents(value) && value.some(entry => entry.path === ".git") &&
+    value.every(entry => entry.path === ".git" || entry.path.startsWith(".git/"));
 }
 
 function isOwnedBatchSubset(value: unknown): value is OwnedBatchSubset {

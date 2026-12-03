@@ -45,6 +45,25 @@ async function sourceEvidence() {
     working: await git(source.worktreePath, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all") };
 }
 function subsetInput(id = "selected") { return { id, headSha: selectedSha, sourceHeadSha }; }
+async function interruptAllocation(phase: "before rename" | "after rename") {
+  const write = JsonStateFile.prototype.write;
+  let writes = 0;
+  const fault = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+    if (this.filePath === manifest("selected")) {
+      writes++;
+      if (phase === "before rename" && writes === 1) {
+        await write.call(this, value);
+        throw new Error("injected allocation interruption");
+      }
+      if (phase === "after rename" && writes === 2) throw new Error("injected allocation interruption");
+    }
+    return write.call(this, value);
+  });
+  try { await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toThrow("allocation interruption"); }
+  finally { fault.mockRestore(); }
+  const owned = JSON.parse(await fs.readFile(manifest("selected"), "utf8"));
+  return { owned, directory: phase === "before rename" ? owned.checkoutAllocation.path : owned.worktreePath };
+}
 
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-batch-recovery-"));
@@ -172,7 +191,8 @@ describe("owned batch recovery", () => {
     expect(stages).toHaveLength(1);
     const failedStage = path.join(checkouts, stages[0]!);
     const failedStageIdentity = await fs.stat(failedStage, { bigint: true });
-    expect(await fs.readdir(failedStage)).toEqual([]);
+    expect(await fs.readdir(failedStage)).toEqual([".git"]);
+    const failedStageConfig = await fs.readFile(path.join(failedStage, ".git", "config"), "utf8");
     expect(await sourceEvidence()).toEqual(before);
     runtime = new ForgeRuntime(dependencies);
     const target = await runtime.prepareBatchSubset(source, subsetInput());
@@ -180,7 +200,44 @@ describe("owned batch recovery", () => {
     expect(await git(target.worktreePath, "rev-parse", "HEAD")).toBe(selectedSha);
     expect(JSON.parse(await fs.readFile(manifest("selected"), "utf8"))).toMatchObject({ id: "selected", prepared: true });
     expect((await fs.stat(failedStage, { bigint: true })).ino).toBe(failedStageIdentity.ino);
-    expect(await fs.readdir(failedStage)).toEqual([]);
+    expect(await fs.readdir(failedStage)).toEqual([".git"]);
+    expect(await fs.readFile(path.join(failedStage, ".git", "config"), "utf8")).toBe(failedStageConfig);
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it("recovers the same successor after real Git init succeeds and its Git identity manifest write fails", async () => {
+    const nativeRuntime = new ForgeRuntime({ ...dependencies, git: undefined });
+    const before = await sourceEvidence();
+    const write = JsonStateFile.prototype.write;
+    let failed = false;
+    let initializedGitPath = "";
+    let initializedGitInode = "";
+    let initialConfig = "";
+    const fault = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      const owned = value as { gitDirectory?: { path: string }; checkoutAllocation?: { path: string } };
+      if (this.filePath === manifest("selected") && owned.gitDirectory && !failed) {
+        initializedGitPath = owned.checkoutAllocation ? path.join(owned.checkoutAllocation.path, ".git") : owned.gitDirectory.path;
+        expect(await fs.readFile(path.join(initializedGitPath, "HEAD"), "utf8")).toBe("ref: refs/heads/cloudx-preparing\n");
+        initialConfig = await fs.readFile(path.join(initializedGitPath, "config"), "utf8");
+        expect(initialConfig).toContain("[core]");
+        initializedGitInode = (await fs.stat(initializedGitPath, { bigint: true })).ino.toString();
+        failed = true;
+        throw Object.assign(new Error("injected post-init Git identity ENOSPC"), { code: "ENOSPC" });
+      }
+      return write.call(this, value);
+    });
+    try { await expect(nativeRuntime.prepareBatchSubset(source, subsetInput())).rejects.toMatchObject({ code: "ENOSPC" }); }
+    finally { fault.mockRestore(); }
+    expect(failed).toBe(true);
+    await expect(fs.lstat(path.join(dependencies.dataDir, "forge-workers", "checkouts", "selected"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.lstat(manifest("selected"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await sourceEvidence()).toEqual(before);
+    const resumed = await new ForgeRuntime({ ...dependencies, git: undefined }).prepareBatchSubset(source, subsetInput());
+    expect(await git(resumed.worktreePath, "rev-parse", "HEAD")).toBe(selectedSha);
+    expect(await fs.readFile(path.join(initializedGitPath, "config"), "utf8")).toBe(initialConfig);
+    expect(await fs.readFile(path.join(initializedGitPath, "HEAD"), "utf8")).toBe("ref: refs/heads/cloudx-preparing\n");
+    expect((await fs.stat(initializedGitPath, { bigint: true })).ino.toString()).toBe(initializedGitInode);
+    expect(path.dirname(initializedGitPath)).not.toBe(resumed.worktreePath);
     expect(await sourceEvidence()).toEqual(before);
   });
 
@@ -213,6 +270,108 @@ describe("owned batch recovery", () => {
     expect(await sourceEvidence()).toEqual(before);
   });
 
+  it.each([
+    ["before rename", "directory"], ["after rename", "directory"],
+    ["before rename", "symlink"], ["after rename", "symlink"],
+    ["before rename", "file"], ["after rename", "file"],
+  ] as const)("preserves a replacement Git entry %s: %s instead of adopting it", async (phase, kind) => {
+    const before = await sourceEvidence();
+    const { owned, directory } = await interruptAllocation(phase);
+    const gitPath = path.join(directory, ".git");
+    const preserved = path.join(root, "recorded-git");
+    await fs.rename(gitPath, preserved);
+    const foreign = path.join(root, "foreign-git");
+    await fs.mkdir(foreign);
+    await fs.writeFile(path.join(foreign, "evidence.txt"), "foreign Git evidence");
+    if (kind === "directory") await fs.rename(foreign, gitPath);
+    else if (kind === "symlink") await fs.symlink(foreign, gitPath);
+    else await fs.writeFile(gitPath, `gitdir: ${foreign}\n`);
+    const replacement = await fs.lstat(gitPath, { bigint: true });
+    await expect(new ForgeRuntime(dependencies).prepareBatchSubset(source, subsetInput())).rejects.toThrow();
+    expect((await fs.lstat(gitPath, { bigint: true })).ino).toBe(replacement.ino);
+    expect(await fs.readFile(path.join(kind === "file" ? foreign : gitPath, "evidence.txt"), "utf8")).toBe("foreign Git evidence");
+    if (kind === "file") expect(await fs.readFile(gitPath, "utf8")).toBe(`gitdir: ${foreign}\n`);
+    expect((await fs.stat(preserved, { bigint: true })).ino.toString()).toBe(owned.gitDirectory.ino);
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it.each([
+    ["before rename", "config"], ["after rename", "config"],
+    ["before rename", "HEAD"], ["after rename", "HEAD"],
+    ["before rename", "ref"], ["after rename", "ref"],
+    ["before rename", "missing HEAD"], ["after rename", "missing HEAD"],
+  ] as const)("preserves changed Git state %s: %s", async (phase, state) => {
+    const before = await sourceEvidence();
+    const { directory } = await interruptAllocation(phase);
+    const file = path.join(directory, ".git", state === "ref" ? "refs/heads/foreign" : state === "missing HEAD" ? "HEAD" : state);
+    if (state === "missing HEAD") await fs.unlink(file);
+    else await fs.appendFile(file, "foreign Git evidence\n");
+    const contents = state === "missing HEAD" ? undefined : await fs.readFile(file, "utf8");
+    await expect(new ForgeRuntime(dependencies).prepareBatchSubset(source, subsetInput())).rejects.toThrow(
+      state === "config" ? "Git configuration changed" : "allocation acquired files or changed Git state");
+    if (state === "missing HEAD") await expect(fs.lstat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    else expect(await fs.readFile(file, "utf8")).toBe(contents);
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it("holds unproven canonical Git ownership instead of repairing an incomplete record", async () => {
+    const before = await sourceEvidence();
+    const { owned, directory } = await interruptAllocation("before rename");
+    await fs.rename(directory, owned.worktreePath);
+    for (const key of ["checkoutAllocation", "checkoutAllocationContents", "gitDirectory", "gitConfigHash"]) delete owned[key];
+    await fs.writeFile(manifest("selected"), JSON.stringify(owned));
+    const config = await fs.readFile(path.join(owned.worktreePath, ".git", "config"), "utf8");
+    const gitInode = (await fs.stat(path.join(owned.worktreePath, ".git"), { bigint: true })).ino;
+    await expect(new ForgeRuntime(dependencies).prepareBatchSubset(source, subsetInput())).rejects.toThrow("unrecorded files or Git ownership");
+    expect(await fs.readFile(path.join(owned.worktreePath, ".git", "config"), "utf8")).toBe(config);
+    expect((await fs.stat(path.join(owned.worktreePath, ".git"), { bigint: true })).ino).toBe(gitInode);
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it.each(["directory", "symlink"])("rejects a private Git %s replacement during setup before recording ownership", async kind => {
+    const before = await sourceEvidence();
+    const originalGit = dependencies.git!;
+    let allocated = "";
+    const foreign = path.join(root, "foreign-git");
+    await fs.mkdir(foreign);
+    await fs.writeFile(path.join(foreign, "evidence.txt"), "foreign Git evidence");
+    dependencies.git = async (...args) => {
+      const result = await originalGit(...args);
+      if (args[1][0] === "init") {
+        allocated = await fs.realpath(args[0]);
+        await fs.rename(path.join(allocated, ".git"), path.join(allocated, ".git-preserved"));
+        if (kind === "directory") await fs.rename(foreign, path.join(allocated, ".git"));
+        else await fs.symlink(foreign, path.join(allocated, ".git"));
+      }
+      return result;
+    };
+    await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toThrow("Git allocation ownership changed");
+    expect(await fs.readFile(path.join(allocated, ".git", "evidence.txt"), "utf8")).toBe("foreign Git evidence");
+    expect(await fs.readFile(path.join(allocated, ".git-preserved", "HEAD"), "utf8")).toBe("ref: refs/heads/cloudx-preparing\n");
+    await expect(fs.lstat(manifest("selected"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.lstat(path.join(dependencies.dataDir, "forge-workers", "checkouts", "selected"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
+  it("preserves root evidence added during private initialization without recording or publishing it", async () => {
+    const before = await sourceEvidence();
+    const originalGit = dependencies.git!;
+    let allocated = "";
+    dependencies.git = async (...args) => {
+      const result = await originalGit(...args);
+      if (args[1][0] === "init") {
+        allocated = await fs.realpath(args[0]);
+        await fs.writeFile(path.join(allocated, "evidence.txt"), "private allocation evidence");
+      }
+      return result;
+    };
+    await expect(runtime.prepareBatchSubset(source, subsetInput())).rejects.toThrow("allocation acquired files before ownership was recorded");
+    expect(await fs.readFile(path.join(allocated, "evidence.txt"), "utf8")).toBe("private allocation evidence");
+    await expect(fs.lstat(manifest("selected"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.lstat(path.join(dependencies.dataDir, "forge-workers", "checkouts", "selected"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await sourceEvidence()).toEqual(before);
+  });
+
   it.each(["directory", "symlink"])("preserves an unknown final %s that appears after allocation is recorded", async kind => {
     const before = await sourceEvidence();
     const finalPath = path.join(dependencies.dataDir, "forge-workers", "checkouts", "selected");
@@ -235,7 +394,7 @@ describe("owned batch recovery", () => {
     const foreign = await fs.lstat(finalPath, { bigint: true });
     const interrupted = JSON.parse(await fs.readFile(manifest("selected"), "utf8"));
     expect((await fs.stat(interrupted.checkoutAllocation.path, { bigint: true })).ino.toString()).toBe(interrupted.checkoutAllocation.ino);
-    expect(await fs.readdir(interrupted.checkoutAllocation.path)).toEqual([]);
+    expect(await fs.readdir(interrupted.checkoutAllocation.path)).toEqual([".git"]);
     await expect(new ForgeRuntime(dependencies).prepareBatchSubset(source, subsetInput())).rejects.toMatchObject({ code: "EEXIST" });
     expect((await fs.lstat(finalPath, { bigint: true })).ino).toBe(foreign.ino);
     expect(await fs.readFile(path.join(external, "evidence.txt"), "utf8")).toBe("preserve external evidence");
