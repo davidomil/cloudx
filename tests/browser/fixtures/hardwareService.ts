@@ -6,6 +6,8 @@ import type {
   HardwareItemDraft,
   HardwareMutationResult,
   HardwareOwner,
+  HardwareJobEvidence,
+  HardwareReservationRecord,
   HardwareTypeDescriptor,
   JsonObject,
   OperationReceipt,
@@ -58,6 +60,9 @@ export class HardwareBrowserService {
   registrationGate?: Promise<void>;
   registrationOutcome?: ProviderOutcome<JsonObject>;
   invokeGate?: Promise<void>;
+  connectGate?: Promise<void>;
+  connectOutcome?: ProviderOutcome<never>;
+  jobReconciliationOutcome?: ProviderOutcome<HardwareJobEvidence>;
   readonly service: HardwareService;
   ssh!: HardwareItem;
   uart!: HardwareItem;
@@ -197,12 +202,39 @@ export class HardwareBrowserService {
           value: null,
         });
         context.registerCleanup(close);
+        await this.connectGate;
+        if (this.connectOutcome) return this.connectOutcome;
         return {
           state: "completed",
           value: {
             close,
             invoke: async (operationId, input) =>
               this.invoke(operationId, input),
+            inspectEnvironment: async () => ({
+              state: "completed",
+              value: {
+                machineId: "1".repeat(32),
+                bootId: "11111111-1111-4111-8111-111111111111",
+              },
+            }),
+            reconcileJob: async () =>
+              this.jobReconciliationOutcome ?? {
+                state: "completed",
+                value: {
+                  state: "completed",
+                  machineId: "1".repeat(32),
+                  bootId: "11111111-1111-4111-8111-111111111111",
+                  jobBootId: "11111111-1111-4111-8111-111111111111",
+                  result: {
+                    exitCode: 0,
+                    stdout: "aarch64\n",
+                    stderr: "",
+                    truncated: false,
+                    durationMs: 2,
+                    timedOut: false,
+                  },
+                },
+              },
           },
         };
       },
@@ -219,7 +251,7 @@ export class HardwareBrowserService {
         state: "unknown",
         error: { code: "FIXTURE_LOST", message: "Remote result is unknown." },
       };
-    if (operationId === "ssh.exec")
+    if (operationId === "ssh.exec" || operationId === "ssh.job")
       return {
         state: "completed",
         value: {
@@ -228,6 +260,7 @@ export class HardwareBrowserService {
           stderr: "",
           truncated: false,
           durationMs: 2,
+          ...(operationId === "ssh.job" ? { timedOut: false } : {}),
         },
       };
     if (operationId === "ssh.upload" || operationId === "ssh.download")
@@ -275,6 +308,22 @@ export class HardwareBrowserService {
       { requestId: randomUUID(), ...input },
       owner,
     ) as Promise<HardwareMutationResult>;
+  }
+  async scheduleRecovery() {
+    await (
+      this.service as unknown as {
+        change(
+          update: (next: { reservations: HardwareReservationRecord[] }) => void,
+        ): Promise<void>;
+      }
+    ).change((next) => {
+      for (const claim of next.reservations)
+        if (claim.recovery?.nextCheckAt)
+          claim.recovery.nextCheckAt = "2000-01-01T00:00:00.000Z";
+    });
+    await (
+      this.service as unknown as { checkScheduledStatuses(): Promise<void> }
+    ).checkScheduledStatuses();
   }
   async settled(receipt: OperationReceipt, owner = operator) {
     for (let attempt = 0; attempt < 200; attempt++) {

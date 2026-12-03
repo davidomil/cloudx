@@ -1,4 +1,4 @@
-import type { HardwareAccessDescription, HardwareConnectionResult, HardwareEndpointInspection, HardwareReservation, HardwareTypeDescriptor, JsonObject, ProviderOutcome } from "@cloudx/shared";
+import type { HardwareAccessDescription, HardwareConnectionResult, HardwareEndpointInspection, HardwareEnvironmentIdentity, HardwareJobEvidence, HardwareJobIdentity, HardwareReservation, HardwareTypeDescriptor, JsonObject, ProviderOutcome } from "@cloudx/shared";
 
 export interface HardwareAccessContext {
   reservation: HardwareReservation;
@@ -9,7 +9,9 @@ export interface HardwareAccessContext {
 }
 
 export interface HardwareConnection {
-  invoke(operationId: string, input: JsonObject, signal: AbortSignal): Promise<ProviderOutcome<JsonObject>>;
+  invoke(operationId: string, input: JsonObject, signal: AbortSignal, job?: HardwareJobIdentity): Promise<ProviderOutcome<JsonObject>>;
+  reconcileJob?(job: HardwareJobIdentity, input: JsonObject, signal: AbortSignal): Promise<ProviderOutcome<HardwareJobEvidence>>;
+  inspectEnvironment?(signal: AbortSignal): Promise<ProviderOutcome<HardwareEnvironmentIdentity>>;
   close(signal: AbortSignal): Promise<ProviderOutcome<null>>;
 }
 

@@ -9,7 +9,7 @@ const storageAction = "Retry Hardware storage reconciliation. Keep unresolved ef
 
 interface RecoveryDecision {
   request: HumanRequestCreate & { id: string };
-  action: "hardware.forceRelease" | "hardware.reconcile";
+  action: "hardware.forceRelease" | "hardware.reconcile" | "hardware.recovery.retry" | "hardware.recovery.acknowledge";
   input: Record<string, unknown>;
 }
 
@@ -67,7 +67,8 @@ export class HardwareHumanRequests {
 
   private async currentDecision(request: HumanRequest): Promise<RecoveryDecision | undefined> {
     return recoveryDecisions(await this.hardware.snapshot(operator)).find(decision => decision.request.id === request.id &&
-      decision.request.owner.id === request.owner.id && decision.request.kind === request.kind && decision.request.scope.key === request.scope.key && decision.request.scope.action === request.scope.action);
+      decision.request.owner.id === request.owner.id && decision.request.kind === request.kind && decision.request.scope.key === request.scope.key && decision.request.scope.action === request.scope.action &&
+      decision.request.scope.tabId === request.scope.tabId && decision.request.scope.executionId === request.scope.executionId && decision.request.scope.attemptId === request.scope.attemptId);
   }
   private receiptId(request: HumanRequest): string {
     return `human-recovery-${digest([request.id, request.answer!.submissionId])}`;
@@ -99,16 +100,53 @@ function recoveryDecisions(state: HardwareStateView): RecoveryDecision[] {
     }];
   }
   const holds: Array<HardwareReservation | HardwareCheckHold> = [...state.reservations, ...state.checkHolds];
-  return holds.filter(hold => hold.state === "recovery_required").map(hold => {
+  return holds.filter(hold => hold.state === "recovery_required" &&
+    (!("reservationId" in hold) || !hold.recovery || hold.recovery.phase === "decision")).map(hold => {
     const reservation = "reservationId" in hold;
     const target = reservation ? { kind: "reservation", reservationId: hold.reservationId, generation: hold.generation }
       : { kind: "system_check", runId: hold.runId, generation: hold.generation };
     const item = state.items.find(summary => summary.item.id === hold.hardwareId)?.item;
+    const ownerScope = reservation && hold.owner.kind === "agent"
+      ? { tabId: hold.owner.tabId, executionId: hold.owner.executionId, ...(hold.owner.attemptId ? { attemptId: hold.owner.attemptId } : {}) }
+      : {};
+    if (reservation && hold.recovery) {
+      const recovery = hold.recovery;
+      const blocked = state.receipts.find(receipt => receipt.runId === recovery.blockedRunId);
+      if (blocked?.state === "unknown" && !blocked.reconciliation && !blocked.resolution && recovery.waitingRunIds && recovery.waitingRunIds.length <= 32 &&
+        ["UNSAFE_LEGACY_EFFECTS", "UNPROVED_EFFECTS", "UNSAFE_RESTART"].includes(String(recovery.evidence?.code))) {
+        const waitingRunIds = [...recovery.waitingRunIds];
+        const continuation = waitingRunIds.length
+          ? `Allow only queued operations ${waitingRunIds.join(", ")} to continue despite the abandoned predecessor.`
+          : "Authorize no queued operations.";
+        const action = `Acknowledge possible file writes and external effects of only operation ${blocked.runId}. Abandon that operation without claiming success or replaying it. ${continuation} Retry authenticated readiness under reservation ${hold.reservationId}, generation ${hold.generation}, original recovery ${recovery.originalRunId}.`;
+        const key = `hardware:${digest([target, hold.revision, item?.revision, recovery, action, ownerScope])}`;
+        return {
+          request: { id: key, owner: { kind: "hardware", id: `${target.kind}:${hold.reservationId}`, label: `Hardware recovery · ${item?.name ?? hold.hardwareId}` },
+            scope: { key, ...ownerScope, issueNumbers: [], action }, kind: "approval", title: `Review uncertain effects for ${item?.name ?? hold.hardwareId}`,
+            question: `Approve this exact recovery action? ${action} Approval does not prove the original operation stopped, completed or succeeded. It does not authorize commands beyond the listed queued work.`,
+            reason: recovery.reason },
+          action: "hardware.recovery.acknowledge", input: { reservationId: hold.reservationId, generation: hold.generation,
+            expectedHoldRevision: hold.revision, originalRunId: recovery.originalRunId, blockedRunId: blocked.runId, waitingRunIds,
+            acceptUnresolvedEffects: true, reason: `Scoped human recovery approval ${key}` },
+        };
+      }
+      const action = `Retry authenticated readiness and read-only reconciliation for original operation ${recovery.originalRunId}, reservation ${hold.reservationId}, generation ${hold.generation}. Keep unresolved effects held.`;
+      const key = `hardware:${digest([target, hold.revision, item?.revision, recovery, action, ownerScope])}`;
+      return {
+        request: { id: key, owner: { kind: "hardware", id: `${target.kind}:${hold.reservationId}`, label: `Hardware recovery · ${item?.name ?? hold.hardwareId}` },
+          scope: { key, ...ownerScope, issueNumbers: [], action }, kind: "setup", title: `Review node recovery for ${item?.name ?? hold.hardwareId}`,
+          question: `Inspect original operation ${recovery.originalRunId}. Repair the reported credential, host identity or local readiness issue, or inspect the unsafe outcome, then answer to retry restricted reconciliation. This does not release the reservation, acknowledge unknown effects or rerun commands.`,
+          reason: recovery.reason,
+          questions: [{ id: "recovery", header: "Recovery", question: "What did you repair or verify for this original operation before retrying reconciliation?", allowFreeform: true }] },
+        action: "hardware.recovery.retry", input: { reservationId: hold.reservationId, generation: hold.generation,
+          expectedHoldRevision: hold.revision, originalRunId: recovery.originalRunId },
+      };
+    }
     const action = `Revoke Hardware ${reservation ? "reservation" : "check"} ${reservation ? hold.reservationId : hold.runId} generation ${hold.generation} and clear its hold after cleanup, explicitly accepting unresolved external activity.`;
-    const key = `hardware:${digest([target, hold.revision, item?.revision, action])}`;
+    const key = `hardware:${digest([target, hold.revision, item?.revision, action, ownerScope])}`;
     return {
       request: { id: key, owner: { kind: "hardware", id: `${target.kind}:${reservation ? hold.reservationId : hold.runId}`, label: `Hardware recovery · ${item?.name ?? hold.hardwareId}` },
-        scope: { key, issueNumbers: [], action }, kind: "approval", title: `Clear the recovery hold for ${item?.name ?? hold.hardwareId}`,
+        scope: { key, ...ownerScope, issueNumbers: [], action }, kind: "approval", title: `Clear the recovery hold for ${item?.name ?? hold.hardwareId}`,
         question: `Approve this exact recovery action? ${action} This does not prove that remote processes stopped or authorize new Hardware access.`,
         reason: hold.recoveryReason ?? "The previous Hardware activity has an uncertain outcome." },
       action: "hardware.forceRelease", input: { target, expectedHoldRevision: hold.revision,

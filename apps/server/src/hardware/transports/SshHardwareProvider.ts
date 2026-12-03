@@ -5,11 +5,12 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import type { HardwareAccessContext, HardwareConnection, HardwareConnectionCheckContext, HardwareTypeProvider } from "@cloudx/plugin-api";
-import { DEFAULT_SSH_ONLINE_CHECK_INTERVAL_MS, type HardwareAccessDescription, type HardwareConnectionResult, type HardwareEndpointInspection, type HardwareTypeDescriptor, type JsonObject, type ProviderOutcome, type SshConfig } from "@cloudx/shared";
+import { DEFAULT_SSH_ONLINE_CHECK_INTERVAL_MS, type HardwareAccessDescription, type HardwareConnectionResult, type HardwareEndpointInspection, type HardwareEnvironmentIdentity, type HardwareJobEvidence, type HardwareJobIdentity, type HardwareTypeDescriptor, type JsonObject, type ProviderOutcome, type SshConfig } from "@cloudx/shared";
 import type { PathPolicy } from "../../pathPolicy.js";
 import { BoundedProcessSet, type ProcessCommand, type ProcessResult } from "./BoundedProcess.js";
 import { SshAskpass } from "./SshAskpass.js";
 import { SshExecutionEvidence } from "./SshExecutionEvidence.js";
+import { SshManagedJob } from "./SshManagedJob.js";
 import { ManagedSshKeyStore } from "./ManagedSshKeyStore.js";
 import { byteLimitSchema, compileHardwareSchema, completed, deadlineSchema, failed, HardwareProviderError, MAX_HARDWARE_BYTES, objectSchema, unknown, validateHardwareValue } from "./HardwareValidation.js";
 
@@ -20,6 +21,8 @@ const transferOutput = objectSchema({ bytesTransferred: { type: "integer", minim
 const credentialRefSchema = { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:-]*$" };
 const registerKeyValidator = compileHardwareSchema(objectSchema({ credentialRefId: credentialRefSchema, timeoutMs: deadlineSchema }, ["timeoutMs"]), "SSH key registration");
 const setupKeyValidator = compileHardwareSchema(objectSchema({ hardwareId: credentialRefSchema, credentialRefId: credentialRefSchema, timeoutMs: deadlineSchema }), "SSH key setup");
+const scriptSchema = { type: "string", maxLength: MAX_HARDWARE_BYTES };
+const jobPolicySchema = objectSchema({ interrupted: { enum: ["manual", "restart_once"] }, preparation: objectSchema({ checkScript: scriptSchema, prepareScript: scriptSchema, verifyScript: scriptSchema }) }, ["interrupted"]);
 
 export const sshHardwareDescriptor: HardwareTypeDescriptor = {
   id: "hardware.ssh", ownerPluginId: "hardware", apiVersion: 1, configVersion: 1,
@@ -35,6 +38,9 @@ export const sshHardwareDescriptor: HardwareTypeDescriptor = {
     { id: "ssh.exec", description: "Execute an explicit remote Bash script supplied through stdin.",
       inputSchema: objectSchema({ script: { type: "string", maxLength: MAX_HARDWARE_BYTES }, timeoutMs: deadlineSchema, maxOutputBytes: byteLimitSchema }),
       outputSchema: objectSchema({ exitCode: { type: "integer", minimum: 0, maximum: 255 }, stdout: { type: "string" }, stderr: { type: "string" }, truncated: { type: "boolean" }, durationMs: { type: "integer", minimum: 0 } }) },
+    { id: "ssh.job", description: "Execute a durable foreground Bash job on Linux with Python 3. Reconcile its request-bound receipt after disconnect; never replay an existing job identity.",
+      inputSchema: objectSchema({ script: scriptSchema, timeoutMs: deadlineSchema, maxOutputBytes: byteLimitSchema, recovery: jobPolicySchema }),
+      outputSchema: objectSchema({ exitCode: { type: "integer", minimum: 0, maximum: 255 }, stdout: { type: "string" }, stderr: { type: "string" }, truncated: { type: "boolean" }, durationMs: { type: "integer", minimum: 0 }, timedOut: { type: "boolean" } }) },
     { id: "ssh.upload", description: "Upload one regular file using OpenSSH SFTP; publish the destination only after transfer completes.", inputSchema: transferInput, outputSchema: transferOutput },
     { id: "ssh.download", description: "Download one regular file using OpenSSH SFTP; publish the local destination only after transfer completes.", inputSchema: transferInput, outputSchema: transferOutput }
   ]
@@ -241,7 +247,7 @@ class SshConnection implements HardwareConnection {
   private closed = false;
   constructor(private readonly config: SshConfig, private readonly options: SshHardwareOptions, private readonly processes: SshProcesses, private readonly validators: Map<string, ReturnType<typeof compileHardwareSchema>>) {}
 
-  async invoke(operationId: string, input: JsonObject, signal: AbortSignal): Promise<ProviderOutcome<JsonObject>> {
+  async invoke(operationId: string, input: JsonObject, signal: AbortSignal, job?: HardwareJobIdentity): Promise<ProviderOutcome<JsonObject>> {
     if (this.closed) return failed("ACCESS_CLOSED", "SSH access is closed.");
     const validate = this.validators.get(operationId);
     if (!validate) return failed("INVALID_INPUT", `Unsupported SSH operation ${operationId}.`);
@@ -249,6 +255,13 @@ class SshConnection implements HardwareConnection {
       validateHardwareValue(validate, input, `${operationId} input`);
       if (signal.aborted) return failed("CANCELLED", "SSH operation was cancelled before dispatch.");
       if (operationId === "ssh.exec") return await this.exec(input, signal);
+      if (operationId === "ssh.job") {
+        if (!job) return failed("INVALID_INPUT", "Durable SSH jobs require the Hardware request identity and reservation binding.");
+        const outcome = await this.jobEvidence("launch", job, input, signal);
+        if (outcome.state !== "completed") return outcome;
+        if (outcome.value.state === "completed") return completed(outcome.value.result!);
+        return unknown(outcome.value.state === "running" ? "SSH_JOB_RUNNING" : "SSH_JOB_OUTCOME_UNKNOWN", outcome.value.reason ?? "The durable SSH job is still running. Reconcile its original identity before continuing.", { jobId: job.id, jobState: outcome.value.state, machineId: outcome.value.machineId, bootId: outcome.value.bootId, ...(outcome.value.jobBootId ? { jobBootId: outcome.value.jobBootId } : {}) });
+      }
       return await this.transfer(operationId, input, signal);
     } catch (error) {
       if (error instanceof HardwareProviderError) return failed(error.code, error.message);
@@ -259,6 +272,59 @@ class SshConnection implements HardwareConnection {
   async close(signal: AbortSignal): Promise<ProviderOutcome<null>> {
     this.closed = true;
     return this.processes.close(signal);
+  }
+
+  async reconcileJob(job: HardwareJobIdentity, input: JsonObject, signal: AbortSignal): Promise<ProviderOutcome<HardwareJobEvidence>> {
+    if (this.closed) return failed("ACCESS_CLOSED", "SSH access is closed.");
+    if (signal.aborted) return failed("CANCELLED", "SSH job reconciliation was cancelled before dispatch.");
+    return this.jobEvidence("inspect", job, input, signal);
+  }
+
+  async inspectEnvironment(signal: AbortSignal): Promise<ProviderOutcome<HardwareEnvironmentIdentity>> {
+    if (this.closed) return failed("ACCESS_CLOSED", "SSH access is closed.");
+    if (signal.aborted) return failed("CANCELLED", "SSH environment inspection was cancelled before dispatch.");
+    try {
+      const command = SshManagedJob.environmentCommand();
+      let identity: HardwareEnvironmentIdentity | undefined, evidenceError: unknown;
+      const result = await this.processes.runTransport("ssh", { executable: this.options.sshExecutable ?? "/usr/bin/ssh", args: [...sshArguments(this.config), "--", this.config.host, command.remoteCommand], stdin: command.stdin, timeoutMs: this.config.connectTimeoutMs + 1000, maxOutputBytes: command.maxOutputBytes, signal, inspectOutput: (stdout, _stderr, truncated) => {
+        try { identity = SshManagedJob.environmentEvidence(stdout.toString("utf8"), truncated); }
+        catch (error) { evidenceError = error; }
+      } }, passwordReference(this.config));
+      const diagnostics = { ...result, stdout: "" };
+      const failure = processFailure(diagnostics, "SSH environment inspection");
+      if (failure && failure.state !== "completed") return failure;
+      if (!result.remoteCompleted) return unknown("SSH_JOB_OUTCOME_UNKNOWN", "The SSH environment exchange did not confirm authenticated completion.", processDiagnostics(diagnostics));
+      if (evidenceError) throw evidenceError;
+      if (!identity) return unknown("SSH_JOB_EVIDENCE_INVALID", "The SSH environment receipt is absent.");
+      return completed(identity);
+    } catch (error) {
+      return unknown(error instanceof HardwareProviderError ? error.code : "SSH_JOB_OUTCOME_UNKNOWN", error instanceof HardwareProviderError ? error.message : "The SSH environment identity could not be verified.");
+    }
+  }
+
+  private async jobEvidence(action: "launch" | "inspect", identity: HardwareJobIdentity, input: JsonObject, signal: AbortSignal): Promise<ProviderOutcome<HardwareJobEvidence>> {
+    let dispatched = false;
+    try {
+      const job = new SshManagedJob(identity, input);
+      const command = job.command(action);
+      if (signal.aborted || this.closed) return failed("CANCELLED", "SSH job operation was cancelled before dispatch.");
+      dispatched = true;
+      let evidence: HardwareJobEvidence | undefined, evidenceError: unknown;
+      const result = await this.processes.runTransport("ssh", { executable: this.options.sshExecutable ?? "/usr/bin/ssh", args: [...sshArguments(this.config), "--", this.config.host, command.remoteCommand], stdin: command.stdin, timeoutMs: this.config.connectTimeoutMs + 1000 + (action === "launch" ? input.timeoutMs as number : 0), maxOutputBytes: command.maxOutputBytes, signal, inspectOutput: (stdout, _stderr, truncated, decode) => {
+        try { evidence = job.evidence(stdout.toString("utf8"), truncated, decode); }
+        catch (error) { evidenceError = error; }
+      } }, passwordReference(this.config));
+      const diagnostics = { ...result, stdout: "" };
+      const failure = processFailure(diagnostics, "Durable SSH job");
+      if (failure && failure.state !== "completed") return failure;
+      if (!result.remoteCompleted) return unknown("SSH_JOB_OUTCOME_UNKNOWN", "The durable SSH job exchange did not confirm authenticated completion.", processDiagnostics(diagnostics));
+      if (evidenceError) throw evidenceError;
+      if (!evidence) return unknown("SSH_JOB_EVIDENCE_INVALID", "The durable SSH job receipt is absent.");
+      return completed(evidence);
+    } catch (error) {
+      if (error instanceof HardwareProviderError && (!dispatched || error.code === "SSH_JOB_CAPACITY" || error.code === "SSH_JOB_ENVIRONMENT_CHANGED")) return failed(error.code, error.message, "none", error.details);
+      return unknown(error instanceof HardwareProviderError ? error.code : "SSH_JOB_OUTCOME_UNKNOWN", error instanceof HardwareProviderError ? error.message : "The durable SSH job receipt could not be verified.");
+    }
   }
 
   private async exec(input: JsonObject, signal: AbortSignal): Promise<ProviderOutcome<JsonObject>> {

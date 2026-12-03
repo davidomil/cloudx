@@ -12,7 +12,7 @@ const CONNECTION_RECOVERY_BYTES = 96 * 1024;
 export const HARDWARE_OPERATION_RESERVE = 4 * 1024 * 1024 + 128 * 1024;
 
 const cleanupActions = new Set(["hardware.release", "hardware.forceRelease", "hardware.access.close"]);
-const bookkeepingActions = new Set(["hardware.reconcile"]);
+const bookkeepingActions = new Set(["hardware.reconcile", "hardware.recovery.retry", "hardware.recovery.acknowledge"]);
 type HardwareHold = HardwareStoredState["reservations"][number] | HardwareStoredState["checkHolds"][number];
 type CapacityUse = "ordinary" | "cleanup" | "bookkeeping";
 
@@ -42,7 +42,7 @@ export class HardwareCapacity {
   }
 
   accountedBytes(state: HardwareStoredState, use: CapacityUse = "ordinary"): number {
-    const running = state.receipts.filter(record => record.receipt.state === "running"), final = running.filter(record => record.finalCleanupTarget);
+    const running = state.receipts.filter(record => record.receipt.state === "running" || record.job && !record.job.settled), final = running.filter(record => record.finalCleanupTarget);
     const completion = running.reduce((sum, record) => sum + this.completionReserve(record), 0);
     const allowance = (hold: HardwareHold) => use === "ordinary" ? HARDWARE_CLEANUP_RESERVE : HARDWARE_CLEANUP_COMPLETION + (use === "cleanup" ? FINAL_ADMISSION_MARGIN : this.finalAdmissionBytes(state, hold));
     const holds = [...state.reservations, ...state.checkHolds];
@@ -109,7 +109,7 @@ export class HardwareCapacity {
     // A valid receipt result is at most 2 MiB. Status observations can also be saved
     // on the item. Cleanup saves at most 64 KiB of text (384 KiB after JSON escaping),
     // plus bounded reason/error strings, owner/target metadata, and history.
-    return cleanupActions.has(record.action) ? HARDWARE_CLEANUP_COMPLETION : HARDWARE_OPERATION_RESERVE;
+    return cleanupActions.has(record.action) || record.action === "hardware.recovery.acknowledge" ? HARDWARE_CLEANUP_COMPLETION : HARDWARE_OPERATION_RESERVE;
   }
 
   private exceeded(state: HardwareStoredState, message: string): never {

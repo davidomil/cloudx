@@ -62,7 +62,41 @@ New Codex, Claude, and Forge launches receive four system skills: `hardware-disc
 
 Use SSH Run script, Upload, or Download with explicit deadlines and output bounds. A no-overwrite upload requires the server’s SFTP hard-link extension and filesystem support. Failed transfers can leave a named remote staging directory for inspection. UART reads and writes bounded exact bytes with explicit line endings and RTS/DTR controls. Opening a UART can affect the attached board; use its documented procedure before sensitive work.
 
-An SSH connection, authentication, or host-key rejection proven to occur before remote dispatch fails without a recovery hold. Inspect the saved receipt diagnostics for the client error. The reservation remains usable for another explicit operation after you fix the endpoint or trust configuration. Hardware does not retry automatically. If remote completion cannot be confirmed, the resource stays held for recovery; closing access does not settle those remote effects.
+A connection failure proven to occur before dispatch keeps its original failed receipt. For a network outage during managed open, Hardware keeps the exact reservation and starts owner-scoped recovery. Rejected host keys, missing credentials, disabled endpoints and ownership conflicts require a specific operator action. Local client preparation failures with no remote dispatch leave the reservation usable for an explicit corrected request. If a legacy command or transfer has unknown effects, it stays held; closing access does not settle those effects.
+
+## Continue work after an outage
+
+Hardware and the active owning terminal show **Offline; waiting**, **Online; reconciling**, **Recovered; continued**, or **Needs your decision**. Recovery shows the node, original operation and failure, owner, last authenticated contact and next check. The owning agent can also run the helper's `context` command to read its exact claims and linked receipts. Browser closure does not stop the server-side checks.
+
+Recovery checks use the acquired endpoint, configured credentials and unchanged host-key verification. They run under the held reservation and physical-resource lane. They do not compete with public connection tests or other aliases. At most two recovery checks run concurrently. Offline checks start after five seconds and increase to a five-minute maximum. One latest diagnostic replaces the previous observation; repeated outages do not create new request receipts or repeated history notifications. Progress is saved in Hardware state and restored after restart only while the same execution remains authorized.
+
+For work that must survive an SSH disconnect, invoke the advertised `ssh.job` operation through managed access. For example, use this `input` with a unique outer request ID and the current reservation reference:
+
+```json
+{
+  "script": "run-verified-experiment",
+  "timeoutMs": 600000,
+  "maxOutputBytes": 65536,
+  "recovery": {
+    "interrupted": "manual",
+    "preparation": {
+      "checkScript": "verify-model-cache",
+      "prepareScript": "restore-verified-model-cache",
+      "verifyScript": "verify-model-cache"
+    }
+  }
+}
+```
+
+These are remote Bash scripts supplied by the owning workflow. Replace the example commands with its verified preparation. A zero check skips preparation. A nonzero check runs preparation and then verification; both must exit zero before the workload starts. A boot change between verification and dispatch stops continuation for a scoped decision. Retrying that scope rechecks the declared preparation on the new boot.
+
+`ssh.job` requires Linux procfs, a stable `/etc/machine-id`, `/usr/bin/python3`, and private writable state in the remote account's `~/.local/state/cloudx/hardware-jobs`. The job binds its request, reservation generation, script digest, machine and boot to a durable launch receipt. A detached runner bounds output and enforces the original remote deadline. A running job reconnects to the same runner identity and output. A completed job requires its atomic completion receipt and matching output digests. A bare PID, missing output or an output file does not establish completion. Do not use the managed script to start independent detached work.
+
+Use `interrupted: "restart_once"` only when repeating the workload after a verified boot interruption is safe despite prior file writes and external effects. A new boot does not reverse those effects. Hardware records one distinct restart identity and reruns only the declared check/preparation/verification before that restart. An interrupted restart requires a decision. Verified completed reports are consumed without replaying the workload. This recovery does not restore a model cache unless the workflow declared its preparation.
+
+Up to 32 already-declared jobs can wait on one reservation. Legacy `ssh.exec` and file transfers are not replayed or inferred successful. A verified nonzero workload exit also stops waiting work for review. The remote store keeps at most 128 job directories and bounded output; capacity exhaustion reports a specific decision. Preserve or remove reviewed remote receipts before submitting more jobs. No automatic deletion discards uncertain evidence.
+
+Original unknown receipts remain unknown. Their `reconciliation` field carries later verified evidence and result. An operator can explicitly acknowledge the possible effects of one named operation and abandon it without claiming success. The approval names the exact generation, hold revision, blocker and already-declared waiting job IDs. It authorizes only that listed continuation despite the abandoned predecessor. Local cleanup and the original live owner are rechecked before continuation. Other unknown operations need separate decisions. Manual force release remains available when ownership, cleanup or evidence cannot support continuation.
 
 ## Release and recover
 
@@ -84,7 +118,7 @@ Use **Inspect diagnostics** or **Download evidence** before repair. The export i
 
 On the CloudX host, identify the configured `CLOUDX_DATA_DIR`. Preserve its `hardware` directory and service journal. Inspect `journalctl --user -u cloudx.service -n 100 --no-pager`. Check available bytes, inodes, filesystem write access, and directory permissions. Repair the reported condition. If another service owns the writer lease, identify and stop that duplicate process. Do not delete `state.json` or `.writer-lock`. For corrupt state, stop CloudX and preserve the original files before reviewed repair. Do not substitute empty state or roll back reservation generations, request receipts, or history.
 
-After repair, select **Reconcile storage**. Only the operator can run this action. It requires the exclusive writer lease, readable valid state, settled local tasks, and a successful durable save. It does not replay operations or hooks. It retains reservations and unknown activity. An idle connection still owned by this process can remain known; a missing or superseded handle remains uncertain. Inspect the current exact generation before release. Unknown activity requires explicit acceptance through Force release.
+After repair, select **Reconcile storage**. Only the operator can run this action. It requires the exclusive writer lease, readable valid state, settled local tasks, and a successful durable save. It does not replay operations or hooks. It retains reservations and unknown activity. An idle connection still owned by this process can remain known; a missing or superseded handle remains uncertain. Inspect the current exact generation before release. Unknown activity requires its exact scoped recovery decision or the manual Force release path; storage reconciliation alone does not acknowledge it.
 
 Startup must also discard interrupted SSH registration passwords from the legacy secret file before Hardware admits effects. This cleanup runs under the Hardware writer lease. If it fails, diagnostics and recovery remain available. Repair storage and permissions for `secrets/config-secrets.json`, then select **Reconcile storage** to finish the pending cleanup. A later reconciliation in the same process preserves newly staged in-memory passwords after startup cleanup has succeeded.
 
@@ -94,6 +128,6 @@ If reconciliation fails, admission stays closed and diagnostics remain available
 
 ## Inspect retained outcomes
 
-Completed output and history have default bounds of 30 days and 10,000 entries; completed result payloads also share a 16 MiB budget. The panel shows applied retention settings and explicitly marks pruned output. Live and unknown receipts remain retained. The compact request identity and terminal outcome remain available so pruning cannot replay an old operation.
+Completed output and history have default bounds of 30 days and 10,000 entries; completed result payloads also share a 16 MiB budget. The panel shows applied retention settings and explicitly marks pruned output. Live and unknown receipt identities remain retained. Reconciled result output follows the completed-output budget while its original uncertainty and reconciliation proof remain available. Settled job source and preparation input are removed from local Hardware state. The compact request identity and terminal outcome remain available so pruning cannot replay an old operation.
 
 Hardware returns `CAPACITY_EXCEEDED` at 100,000 retained requests or when new work would consume space needed for saved outcomes or cleanup. Receipt inspection remains available. If ordinary cleanup cannot fit, automatic owner cleanup leaves a recovery hold. Inspect the hold and use Force release with explicit acknowledgement of unresolved activity. The store retains old request identities, including across restart; this version has no identity archival command.

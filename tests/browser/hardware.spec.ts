@@ -2186,6 +2186,7 @@ test("monitor navigates to a Forge worker and requires explicit recovery overrid
   await page
     .getByRole("region", { name: "Hold details", exact: true })
     .getByRole("button", { name: "Open owner tab", exact: true })
+    .first()
     .click();
   await expect(page.locator("output")).toHaveText(
     "Opened owner: fixture-claude",
@@ -2228,6 +2229,160 @@ test("monitor navigates to a Forge worker and requires explicit recovery overrid
   await expect(
     page.locator(".hardware-content [aria-label='Operation receipt']").first(),
   ).toBeVisible();
+});
+
+test("automatic node recovery shows the original failure and owner while safe work continues without force release", async ({
+  page,
+}, info) => {
+  const actions: string[] = [];
+  page.on("request", (request) => {
+    if (
+      request.method() === "POST" &&
+      request.url().endsWith("/api/hardware/actions")
+    )
+      actions.push(request.postDataJSON().action);
+  });
+  lab.connectOutcome = {
+    state: "failed",
+    effects: "none",
+    error: {
+      code: "SSH_CONNECTION_FAILED",
+      message: "The node refused SSH before command dispatch.",
+    },
+  };
+  const reserved = await lab.mutate(
+    "hardware.reserve",
+    {
+      hardwareId: lab.ssh.id,
+      expectedItemRevision: lab.ssh.revision,
+      purpose: "Resume safe validation",
+    },
+    worker,
+  );
+  const ref = {
+    reservationId: reserved.reservation!.reservationId,
+    generation: reserved.reservation!.generation,
+  };
+  const opening = await lab.mutate("hardware.access.open", ref, worker);
+  expect(await lab.settled(opening.receipt, worker)).toMatchObject({
+    state: "failed",
+    error: { code: "SSH_CONNECTION_FAILED" },
+  });
+  await refresh(page);
+  await button(page, "Select Atlas SSH").click();
+  const recovery = page.getByRole("region", {
+    name: "Node recovery",
+    exact: true,
+  });
+  await expect(recovery.getByRole("status")).toHaveText("Offline; waiting");
+  await expect(recovery).toContainText(
+    "The node refused SSH before command dispatch.",
+  );
+  await expect(recovery).toContainText("Claude worker");
+  await expect(recovery).toContainText("No successful contact recorded");
+  const originalLink = recovery.getByRole("link", {
+    name: opening.receipt.requestId,
+    exact: true,
+  });
+  await originalLink.click();
+  const originalReceipt = recovery
+    .locator("details")
+    .filter({
+      has: page.getByText("Original operation receipt", { exact: true }),
+    })
+    .getByRole("article", {
+      name: "Operation receipt",
+      exact: true,
+    });
+  await expect(originalReceipt).toBeVisible();
+  await expect(originalReceipt).toContainText("SSH_CONNECTION_FAILED");
+  await recovery.getByRole("status").scrollIntoViewIfNeeded();
+  await screenshot(page, info, "automatic-node-offline-waiting");
+
+  let continueJob!: () => void;
+  lab.invokeGate = new Promise<void>((resolve) => {
+    continueJob = resolve;
+  });
+  try {
+    const queued = await lab.mutate(
+      "hardware.access.invoke",
+      {
+        ...ref,
+        operationId: "ssh.job",
+        input: {
+          script: "uname -m",
+          timeoutMs: 60_000,
+          maxOutputBytes: 4096,
+          recovery: { interrupted: "manual" },
+        },
+      },
+      worker,
+    );
+    lab.connectOutcome = undefined;
+    await lab.scheduleRecovery();
+    await expect
+      .poll(
+        () =>
+          lab.invocations.filter((value) => value.operationId === "ssh.job")
+            .length,
+      )
+      .toBe(1);
+    await refresh(page);
+    await expect(recovery.getByRole("status")).toHaveText(
+      "Online; reconciling",
+    );
+    await expect(recovery).toContainText(
+      "The node refused SSH before command dispatch.",
+    );
+    await expect(recovery).toContainText("Claude worker");
+    await recovery.getByRole("status").scrollIntoViewIfNeeded();
+    await screenshot(page, info, "automatic-node-online-reconciling");
+    continueJob();
+    await expect
+      .poll(
+        async () =>
+          (await lab.service.snapshot(operator)).reservations[0]?.recovery
+            ?.phase,
+      )
+      .toBe("continued");
+    await refresh(page);
+    await expect(recovery.getByRole("status")).toHaveText(
+      "Recovered; continued",
+    );
+    await expect(recovery).toContainText(
+      "The node refused SSH before command dispatch.",
+    );
+    await expect(recovery).toContainText("No automatic check scheduled");
+    await originalLink.click();
+    await expect(originalReceipt).toContainText("SSH_CONNECTION_FAILED");
+    await expect(
+      originalReceipt.getByRole("region", {
+        name: "Verified reconciliation",
+        exact: true,
+      }),
+    ).toContainText("accessRestored");
+    expect(await lab.settled(queued.receipt, worker)).toMatchObject({
+      state: "succeeded",
+      result: { exitCode: 0, stdout: "aarch64\n" },
+    });
+    expect(
+      (await lab.service.snapshot(operator)).reservations[0],
+    ).toMatchObject({
+      ...ref,
+      owner: worker,
+      state: "active",
+      accessState: "open",
+    });
+    expect(
+      lab.invocations.filter((value) => value.operationId === "ssh.job"),
+    ).toHaveLength(1);
+    expect(actions).not.toContain("hardware.forceRelease");
+    expect(actions).not.toContain("hardware.reserve");
+    await recovery.getByRole("status").scrollIntoViewIfNeeded();
+    await screenshot(page, info, "automatic-node-recovered-continued");
+  } finally {
+    continueJob();
+  }
 });
 
 test("stale item drafts stay on their original revision and held identity fields remain locked", async ({

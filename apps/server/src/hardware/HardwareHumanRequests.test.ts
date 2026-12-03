@@ -3,8 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
+import { isRecord } from "@cloudx/shared";
 import type { HardwareTypeProvider } from "@cloudx/plugin-api";
-import type { HardwareItem, HardwareMutationResult, HardwareOwner, HumanRequest, HumanRequestDelivery, OperationReceipt } from "@cloudx/shared";
+import type { HardwareItem, HardwareMutationResult, HardwareOwner, HardwareRecovery, HumanRequest, HumanRequestDelivery, OperationReceipt } from "@cloudx/shared";
 import { HumanRequestService } from "../requests/HumanRequestService.js";
 import { HardwareService } from "./HardwareService.js";
 import { HardwareHumanRequests } from "./HardwareHumanRequests.js";
@@ -140,4 +141,171 @@ it("binds a system-check recovery approval to the exact checking generation", as
   await vi.waitFor(async () => expect((await f.hardware.snapshot(user)).checkHolds).toEqual([]));
   expect(f.invoke).not.toHaveBeenCalled();
   expect((await f.hardware.snapshot(user)).history.filter(event => event.kind === "override_requested")).toHaveLength(1);
+});
+
+it.each(["waiting", "checking", "reconciling", "continued"] as const)("does not request force release during automatic %s recovery", async phase => {
+  const f = await fixture();
+  const previous = await f.recovery();
+  const snapshot = await f.hardware.snapshot(user);
+  const claim = snapshot.reservations[0];
+  claim.recovery = { phase, originalRunId: snapshot.receipts.find(receipt => receipt.state === "unknown")!.runId,
+    reason: "The owner-scoped recovery chain is waiting for authenticated readiness.", attempts: 2, updatedAt: "2026-11-27T21:14:46Z" };
+  vi.spyOn(f.hardware, "snapshot").mockResolvedValue(snapshot);
+  await f.adapter.synchronize();
+  await f.adapter.synchronize();
+  expect(f.requests.list().filter(request => request.status === "waiting")).toEqual([]);
+  expect(f.requests.list().find(request => request.id === previous.id)?.status).toBe("superseded");
+  expect(f.close).not.toHaveBeenCalled();
+  expect(f.invoke).toHaveBeenCalledOnce();
+});
+
+it("answers a terminal recovery request by retrying only the exact restricted reconciliation scope", async () => {
+  const f = await fixture();
+  await f.recovery();
+  const snapshot = await f.hardware.snapshot(user);
+  const claim = snapshot.reservations[0];
+  claim.recovery = { phase: "decision", originalRunId: snapshot.receipts.find(receipt => receipt.state === "unknown")!.runId,
+    reason: "The configured SSH credential is missing. Repair that credential before recovery can continue.", attempts: 1, updatedAt: "2026-11-27T21:14:46Z" };
+  vi.spyOn(f.hardware, "snapshot").mockResolvedValue(snapshot);
+  await f.adapter.synchronize();
+  const request = f.requests.list().find(request => request.status === "waiting")!;
+  expect(request.kind).toBe("setup");
+  await f.adapter.synchronize();
+  expect(f.requests.list().filter(request => request.status === "waiting").map(request => request.id)).toEqual([request.id]);
+  expect(request.reason).toBe(claim.recovery.reason);
+  expect(request.scope.action).toContain(claim.recovery.originalRunId);
+  expect(request.scope.action).toContain(`generation ${claim.generation}`);
+  expect(request.question).toContain("does not release the reservation, acknowledge unknown effects or rerun commands");
+  const execute = f.hardware.execute.bind(f.hardware);
+  let receipt: OperationReceipt | undefined;
+  const dispatch = vi.spyOn(f.hardware, "execute").mockImplementation(async (action, input, owner) => {
+    if (!isRecord(input)) return execute(action, input, owner);
+    if (action === "hardware.recovery.retry") {
+      receipt = { runId: "restricted-recovery", requestId: String(input.requestId), state: "succeeded", startedAt: "2026-11-27T21:15:46Z" };
+      return { receipt, replayed: false };
+    }
+    if (action === "hardware.receipt.get" && receipt?.requestId === input.requestId) return { receipt };
+    return execute(action, input, owner);
+  });
+  await f.requests.answer(request.id, { revision: request.revision, scopeKey: request.scope.key, submissionId: randomUUID(),
+    answers: { recovery: "Restored the exact configured credential after reviewing the original receipt." } });
+  expect(dispatch.mock.calls.filter(([action]) => action === "hardware.recovery.retry")).toEqual([["hardware.recovery.retry", {
+    requestId: receipt!.requestId, reservationId: claim.reservationId, generation: claim.generation,
+    expectedHoldRevision: claim.revision, originalRunId: claim.recovery.originalRunId,
+  }, user]]);
+  expect(dispatch.mock.calls.some(([action]) => action === "hardware.forceRelease")).toBe(false);
+  expect(f.close).not.toHaveBeenCalled();
+  expect(f.invoke).toHaveBeenCalledOnce();
+  expect(f.requests.list().find(value => value.id === request.id)?.delivery.state).toBe("delivered");
+});
+
+it.each(["generation", "originalRunId", "revision"] as const)("rejects an old recovery answer after its %s changes", async field => {
+  const f = await fixture();
+  await f.recovery();
+  const snapshot = await f.hardware.snapshot(user);
+  const claim = snapshot.reservations[0];
+  claim.recovery = { phase: "decision", originalRunId: "original-job", reason: "The remote effect requires inspection.", attempts: 1, updatedAt: "2026-11-27T21:14:46Z" } satisfies HardwareRecovery;
+  vi.spyOn(f.hardware, "snapshot").mockImplementation(async () => structuredClone(snapshot));
+  await f.adapter.synchronize();
+  const request = f.requests.list().find(request => request.status === "waiting")!;
+  if (field === "originalRunId") claim.recovery.originalRunId = "replacement-job";
+  else claim[field]++;
+  await f.adapter.synchronize();
+  expect(f.requests.list().find(value => value.id === request.id)?.status).toBe("superseded");
+  await expect(f.requests.answer(request.id, { revision: request.revision, scopeKey: request.scope.key, submissionId: randomUUID(),
+    answers: { recovery: "Inspected the old operation." } })).rejects.toThrow("changed");
+  expect(f.close).not.toHaveBeenCalled();
+});
+
+async function uncertainNodeDecision(code = "UNPROVED_EFFECTS") {
+  const f = await fixture();
+  await f.recovery();
+  const snapshot = await f.hardware.snapshot(user), claim = snapshot.reservations[0];
+  const blocked = snapshot.receipts.find(receipt => receipt.state === "unknown")!;
+  claim.recovery = { phase: "decision", originalRunId: "original-opening", blockedRunId: blocked.runId, waitingRunIds: ["queued-prepare", "queued-download"],
+    reason: "The original operation may have written files or caused external effects.", evidence: { code }, attempts: 1, updatedAt: "2026-11-27T21:14:46Z" };
+  vi.spyOn(f.hardware, "snapshot").mockImplementation(async () => structuredClone(snapshot));
+  await f.adapter.synchronize();
+  const request = f.requests.list().find(value => value.status === "waiting")!;
+  return { ...f, snapshot, claim, blocked, request };
+}
+
+it.each(["UNSAFE_LEGACY_EFFECTS", "UNPROVED_EFFECTS", "UNSAFE_RESTART"])("scopes %s approval to the blocked operation and only the listed waiting work", async code => {
+  const f = await uncertainNodeDecision(code);
+  expect(f.request.kind).toBe("approval");
+  expect(f.request.scope.action).toContain(f.blocked.runId);
+  expect(f.request.scope.action).toContain("queued-prepare, queued-download");
+  expect(f.request.scope.action).toContain(`generation ${f.claim.generation}`);
+  expect(f.request.question).toContain("possible file writes and external effects");
+  expect(f.request.question).toContain("abandon");
+  expect(f.request.question).toContain("despite the abandoned predecessor");
+  const execute = f.hardware.execute.bind(f.hardware);
+  let receipt: OperationReceipt | undefined;
+  const dispatch = vi.spyOn(f.hardware, "execute").mockImplementation(async (action, input, owner) => {
+    if (!isRecord(input)) return execute(action, input, owner);
+    if (action === "hardware.recovery.acknowledge") {
+      receipt = { runId: "scoped-acknowledgement", requestId: String(input.requestId), state: "succeeded", startedAt: "2026-11-27T21:15:46Z" };
+      return { receipt, replayed: false };
+    }
+    if (action === "hardware.receipt.get" && receipt?.requestId === input.requestId) return { receipt };
+    return execute(action, input, owner);
+  });
+  await f.requests.answer(f.request.id, f.answer(f.request, "approve"));
+  expect(dispatch.mock.calls.filter(([action]) => action === "hardware.recovery.acknowledge")).toEqual([["hardware.recovery.acknowledge", {
+    requestId: receipt!.requestId, reservationId: f.claim.reservationId, generation: f.claim.generation, expectedHoldRevision: f.claim.revision,
+    originalRunId: f.claim.recovery!.originalRunId, blockedRunId: f.blocked.runId, waitingRunIds: ["queued-prepare", "queued-download"],
+    acceptUnresolvedEffects: true, reason: `Scoped human recovery approval ${f.request.id}`,
+  }, user]]);
+  expect(dispatch.mock.calls.some(([action]) => action === "hardware.forceRelease" || action === "hardware.recovery.retry")).toBe(false);
+  expect(f.blocked).toMatchObject({ state: "unknown", error: { code: "OUTCOME_UNKNOWN" } });
+  expect(f.blocked.reconciliation).toBeUndefined();
+  expect(f.close).not.toHaveBeenCalled();
+  expect(f.invoke).toHaveBeenCalledOnce();
+});
+
+it.each(["decline", "request_changes"] as const)("does not dispatch a scoped acknowledgement after %s", async decision => {
+  const f = await uncertainNodeDecision();
+  const dispatch = vi.spyOn(f.hardware, "execute");
+  await f.requests.answer(f.request.id, f.answer(f.request, decision));
+  expect(dispatch.mock.calls.some(([action]) => action === "hardware.recovery.acknowledge")).toBe(false);
+  expect(f.blocked.state).toBe("unknown");
+  expect(f.invoke).toHaveBeenCalledOnce();
+});
+
+it.each(["blocked operation", "waiting work"])("supersedes scoped approval when its %s changes", async field => {
+  const f = await uncertainNodeDecision();
+  if (field === "blocked operation") f.claim.recovery!.blockedRunId = "different-operation";
+  else f.claim.recovery!.waitingRunIds!.push("unreviewed-operation");
+  await f.adapter.synchronize();
+  expect(f.requests.list().find(request => request.id === f.request.id)?.status).toBe("superseded");
+  await expect(f.requests.answer(f.request.id, f.answer(f.request, "approve"))).rejects.toThrow("changed");
+  expect(f.invoke).toHaveBeenCalledOnce();
+});
+
+it.each(["SSH_HOST_KEY_CHANGED", "CREDENTIAL_UNAVAILABLE", "CLEANUP_UNCONFIRMED", "OWNER_CHANGED"])("keeps %s as a repair request without offering effect acknowledgement", async code => {
+  const f = await uncertainNodeDecision(code);
+  expect(f.request.kind).toBe("setup");
+  expect(f.request.scope.action).toContain("read-only reconciliation");
+});
+
+it("does not offer acknowledgement when the blocked receipt already has verified completion", async () => {
+  const f = await uncertainNodeDecision();
+  f.blocked.reconciliation = { at: "2026-11-27T21:15:46Z", state: "completed", evidence: { accessRestored: true } };
+  await f.adapter.synchronize();
+  expect(f.requests.list().find(request => request.id === f.request.id)?.status).toBe("superseded");
+  expect(f.requests.list().find(request => request.status === "waiting")?.kind).toBe("setup");
+});
+
+it("carries exact agent ownership into the request scope and supersedes a replaced attempt", async () => {
+  const f = await uncertainNodeDecision();
+  f.claim.owner = { kind: "agent", tabId: "owning-tab", providerId: "codex", executionId: "owning-execution", workerId: "owning-worker", attemptId: "owning-attempt" };
+  await f.adapter.synchronize();
+  const request = f.requests.list().find(value => value.status === "waiting")!;
+  expect(request.scope).toMatchObject({ tabId: "owning-tab", executionId: "owning-execution", attemptId: "owning-attempt" });
+  f.claim.owner.attemptId = "replacement-attempt";
+  await f.adapter.synchronize();
+  expect(f.requests.list().find(value => value.id === request.id)?.status).toBe("superseded");
+  await expect(f.requests.answer(request.id, f.answer(request, "approve"))).rejects.toThrow("changed");
+  expect(f.requests.list().find(value => value.status === "waiting")?.scope.attemptId).toBe("replacement-attempt");
+  expect(f.invoke).toHaveBeenCalledOnce();
 });

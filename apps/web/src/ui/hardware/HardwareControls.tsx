@@ -10,6 +10,7 @@ import type {
   StatusDefinition,
   StatusValue,
 } from "@cloudx/shared";
+import { reservationStateLabel } from "./hardwareModel.js";
 
 export type HardwareRun = (
   action: string,
@@ -279,6 +280,39 @@ export function ReceiptView({ receipt }: { receipt: OperationReceipt }) {
       {receipt.result ? (
         <pre>{JSON.stringify(receipt.result, null, 2)}</pre>
       ) : null}
+      {receipt.reconciliation ? (
+        <section aria-label="Verified reconciliation">
+          <h4>Verified reconciliation</h4>
+          <p>
+            Recorded at{" "}
+            <time dateTime={receipt.reconciliation.at}>
+              {new Date(receipt.reconciliation.at).toLocaleString()}
+            </time>
+            . The original operation outcome remains {receipt.state}.
+          </p>
+          <pre>{JSON.stringify(receipt.reconciliation.evidence, null, 2)}</pre>
+          {receipt.reconciliation.result ? (
+            <pre>{JSON.stringify(receipt.reconciliation.result, null, 2)}</pre>
+          ) : null}
+        </section>
+      ) : null}
+      {receipt.resolution ? (
+        <section aria-label="Operator acknowledgement">
+          <h4>Operator acknowledgement</h4>
+          <p>
+            The operator accepted possible effects and abandoned this operation.
+            Its original outcome remains {receipt.state}.
+          </p>
+          <p>{receipt.resolution.reason}</p>
+          <p>
+            Recorded at{" "}
+            <time dateTime={receipt.resolution.at}>
+              {new Date(receipt.resolution.at).toLocaleString()}
+            </time>{" "}
+            under approval <code>{receipt.resolution.requestId}</code>.
+          </p>
+        </section>
+      ) : null}
     </article>
   );
 }
@@ -298,7 +332,11 @@ export function SshConnectionStatus({
   const ownCheck =
     summary.checkHold?.hardwareId === summary.item.id &&
     summary.checkHold.connectionCheck;
-  const checking = Boolean(ownCheck && summary.checkHold?.state === "checking");
+  const nodeRecovery = summary.reservation?.recovery;
+  const checking = Boolean(
+    (ownCheck && summary.checkHold?.state === "checking") ||
+    nodeRecovery?.phase === "checking",
+  );
   const recovery = Boolean(
     ownCheck && summary.checkHold?.state === "recovery_required",
   );
@@ -311,11 +349,15 @@ export function SshConnectionStatus({
             DEFAULT_SSH_ONLINE_CHECK_INTERVAL_MS,
         );
   const held = Boolean(summary.reservation || summary.checkHold);
-  const next = held
-    ? "paused while group is held"
-    : check && interval !== null
-      ? new Date(Date.parse(check.checkedAt) + interval).toLocaleString()
-      : "due";
+  const next = nodeRecovery
+    ? nodeRecovery.nextCheckAt
+      ? new Date(nodeRecovery.nextCheckAt).toLocaleString()
+      : "no automatic check scheduled"
+    : held
+      ? "paused while group is held"
+      : check && interval !== null
+        ? new Date(Date.parse(check.checkedAt) + interval).toLocaleString()
+        : "due";
   return (
     <span
       className="hardware-observation-container hardware-ssh-status"
@@ -327,10 +369,12 @@ export function SshConnectionStatus({
         className={`hardware-observation ${check?.online && !stale && !checking && !recovery ? "positive" : "warning"}`}
         title={check?.error?.message}
       >
-        {checking
-          ? "Checking SSH login…"
-          : `SSH login: ${!check || recovery ? "Unknown" : check.online ? "Online" : "Failed"}`}
-        {stale && !checking ? " · stale" : ""}
+        {nodeRecovery
+          ? `SSH recovery: ${reservationStateLabel(summary.reservation!)}`
+          : checking
+            ? "Checking SSH login…"
+            : `SSH login: ${!check || recovery ? "Unknown" : check.online ? "Online" : "Failed"}`}
+        {stale && !checking && !nodeRecovery ? " · stale" : ""}
       </span>
       {detailed ? (
         <small className="hardware-observation-details">
@@ -340,12 +384,15 @@ export function SshConnectionStatus({
             ? ` · Expires: ${new Date(check.expiresAt).toLocaleString()}`
             : ""}
           {check?.error ? ` · ${check.error.code}: ${check.error.message}` : ""}
+          {nodeRecovery ? ` · ${nodeRecovery.reason}` : ""}
           {recovery
             ? ` · ${summary.checkHold?.recoveryReason ?? "Inspect the connection check hold before trying again."}`
             : ""}
-          {interval === null
-            ? " · Automatic checks disabled"
-            : ` · Automatic checks every ${interval / 1000} seconds · Next check: ${next}`}
+          {nodeRecovery
+            ? ` · Owner-scoped recovery · Next check: ${next}`
+            : interval === null
+              ? " · Automatic checks disabled"
+              : ` · Automatic checks every ${interval / 1000} seconds · Next check: ${next}`}
         </small>
       ) : null}
     </span>

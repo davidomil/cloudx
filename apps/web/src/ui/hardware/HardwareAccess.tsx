@@ -19,8 +19,15 @@ import {
   ReceiptView,
   type HardwareRun,
 } from "./HardwareControls.js";
-import { ownerLabel, sameOwner, uartBytes, uartText } from "./hardwareModel.js";
+import {
+  ownerLabel,
+  reservationStateLabel,
+  sameOwner,
+  uartBytes,
+  uartText,
+} from "./hardwareModel.js";
 import { SshKeyRegistration } from "./SshKeyRegistration.js";
+import { HardwareNodeRecovery } from "./HardwareNodeRecovery.js";
 
 export function HardwareAccess({
   state,
@@ -115,10 +122,13 @@ export function HardwareAccess({
         {claim ? (
           <code>
             {claim.reservationId} · generation {claim.generation} ·{" "}
-            {claim.state}
+            {reservationStateLabel(claim)}
           </code>
         ) : null}
       </div>
+      {claim ? (
+        <HardwareNodeRecovery reservation={claim} state={state} />
+      ) : null}
       <p className="hardware-banner hardware-notes">
         <strong>Notes for agents:</strong>{" "}
         {summary.item.notes || "No notes provided."}

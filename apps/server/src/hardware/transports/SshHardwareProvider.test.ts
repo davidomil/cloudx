@@ -6,15 +6,17 @@ import net from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { HardwareConnection } from "@cloudx/plugin-api";
-import type { HardwareMutationResult, JsonObject, OperationReceipt, SshConfig } from "@cloudx/shared";
+import type { HardwareMutationResult, HardwareOwner, HardwareReservationRecord, JsonObject, OperationReceipt, SshConfig } from "@cloudx/shared";
 import { PathPolicy } from "../../pathPolicy.js";
 import { HardwareService } from "../HardwareService.js";
 import { SshHardwareProvider, serializeSftpPath, sshArguments } from "./SshHardwareProvider.js";
 import { BoundedProcessSet } from "./BoundedProcess.js";
 import { ManagedSshKeyStore } from "./ManagedSshKeyStore.js";
 import { transportTestContext } from "./TransportTestContext.js";
+import { SshManagedJob } from "./SshManagedJob.js";
 
 const exec = promisify(execFile);
 const signal = () => new AbortController().signal;
@@ -379,6 +381,44 @@ process.stdin.on('end',()=>{
   });
 });
 
+describe("durable SSH receipt password redaction", () => {
+  it.each([
+    ["id", "printf id; printf id >&2", "[redacted]", "[redacted]"],
+    ["state", "printf state", "[redacted]", ""],
+    ["aWQ=", "printf id", "id", ""],
+    ["machineId", "printf machineId", "[redacted]", ""]
+  ])("parses protocol bytes before redacting password %s", async (password, script, stdout, stderr) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-job-password-"));
+    const executable = path.join(root, "ssh");
+    const remoteHome = path.join(root, "remote-home");
+    await fs.mkdir(remoteHome);
+    await fs.writeFile(executable, `#!${process.execPath}\n` + `
+const fs = require('node:fs');
+const {spawn} = require('node:child_process');
+const args = process.argv.slice(2);
+fs.writeFileSync(args[args.indexOf('-E') + 1], 'Authenticated to test endpoint.\\ndebug1: Exit status 0\\n');
+const child = spawn('/bin/bash', ['--noprofile', '--norc', '-c', args.at(-1)], {env: {PATH: '/usr/bin:/bin', HOME: ${JSON.stringify(remoteHome)}}, stdio: ['pipe', 'inherit', 'inherit']});
+process.stdin.pipe(child.stdin);
+child.on('exit', code => process.exitCode = code);
+`, { mode: 0o700 });
+    const type = new SshHardwareProvider({ pathPolicy: new PathPolicy([root]), sshExecutable: executable });
+    const context = { ...transportTestContext(), resolveCredential: async () => password };
+    try {
+      const opened = await type.connect({ host: "fixture.test", port: 22, username: "tester", auth: { kind: "password", credentialRefId: "fixture-password" }, connectTimeoutMs: 1000 }, context);
+      expect(opened.state).toBe("completed");
+      if (opened.state !== "completed") throw new Error(JSON.stringify(opened));
+      expect(await opened.value.inspectEnvironment!(signal())).toMatchObject({ state: "completed", value: { machineId: expect.any(String), bootId: expect.any(String) } });
+      const input = { script, timeoutMs: 1000, maxOutputBytes: 4096, recovery: { interrupted: "manual" } };
+      const identity = { id: "original-id", binding: "reservation:1" };
+      expect(await opened.value.invoke("ssh.job", input, signal(), identity)).toMatchObject({ state: "completed", value: { exitCode: 0, stdout, stderr } });
+      expect(await opened.value.reconcileJob!(identity, input, signal())).toMatchObject({ state: "completed", value: { state: "completed", result: { stdout, stderr } } });
+    } finally {
+      for (const close of context.cleanups) await close(signal());
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe.skipIf(!existsSync("/usr/sbin/sshd") || !existsSync("/usr/lib/openssh/sftp-server"))("SSH provider through isolated loopback OpenSSH server", () => {
   let directory: string;
   let sshd: ChildProcess;
@@ -386,9 +426,12 @@ describe.skipIf(!existsSync("/usr/sbin/sshd") || !existsSync("/usr/lib/openssh/s
   let provider: SshHardwareProvider;
   let connection: HardwareConnection;
   let sshdErrors = "";
+  let remoteHome: string;
 
   beforeAll(async () => {
     directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-ssh-"));
+    remoteHome = path.join(directory, "remote-home");
+    await fs.mkdir(remoteHome);
     const hostKey = path.join(directory, "host-key");
     const identity = path.join(directory, "client-key");
     await exec("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", hostKey]);
@@ -399,7 +442,7 @@ describe.skipIf(!existsSync("/usr/sbin/sshd") || !existsSync("/usr/lib/openssh/s
     const sshdConfig = path.join(directory, "sshd_config");
     await fs.writeFile(sshdConfig, [
       `Port ${port}`, "ListenAddress 127.0.0.1", `HostKey ${hostKey}`, `PidFile ${directory}/sshd.pid`, `AuthorizedKeysFile ${directory}/authorized_keys`,
-      "StrictModes no", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "PubkeyAuthentication yes", "UsePAM no", "PermitRootLogin yes", `AllowUsers ${username}`, "Subsystem sftp /usr/lib/openssh/sftp-server", "LogLevel ERROR"
+      "StrictModes no", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "PubkeyAuthentication yes", "UsePAM no", "PermitRootLogin yes", `AllowUsers ${username}`, `SetEnv HOME=${remoteHome}`, "Subsystem sftp /usr/lib/openssh/sftp-server", "LogLevel ERROR"
     ].join("\n") + "\n");
     await exec("/usr/sbin/sshd", ["-t", "-f", sshdConfig]);
     sshd = spawn("/usr/sbin/sshd", ["-D", "-e", "-f", sshdConfig], { stdio: ["ignore", "ignore", "pipe"] });
@@ -429,6 +472,142 @@ describe.skipIf(!existsSync("/usr/sbin/sshd") || !existsSync("/usr/lib/openssh/s
     const escaped = marker.replace(/'/g, "'\\''");
     await expect(connection.invoke("ssh.exec", { script: `printf '%s' '${escaped}'`, timeoutMs: 3000, maxOutputBytes: 1024 }, signal())).resolves.toMatchObject({ state: "completed", value: { stdout: marker } });
   });
+
+  it("verifies the prepared environment immediately before durable dispatch and consumes a completed receipt once", async () => {
+    const environment = await connection.inspectEnvironment!(signal());
+    expect(environment.state).toBe("completed");
+    if (environment.state !== "completed") throw new Error(JSON.stringify(environment));
+    const counter = path.join(directory, "native-durable-executions");
+    const input = { script: `printf x >> '${counter}'; printf result; exit 255`, timeoutMs: 1000, maxOutputBytes: 1024, recovery: { interrupted: "manual" } };
+    const identity = { id: "native-durable", binding: "reservation:7", expectedMachineId: environment.value.machineId, expectedBootId: environment.value.bootId };
+    const changed = { ...identity, expectedBootId: "00000000-0000-4000-8000-000000000000" };
+    expect(await connection.invoke("ssh.job", input, signal(), changed)).toMatchObject({ state: "failed", effects: "none", error: { code: "SSH_JOB_ENVIRONMENT_CHANGED" }, diagnostics: environment.value });
+    expect(existsSync(counter)).toBe(false);
+    const job = new SshManagedJob(identity, input);
+    expect(existsSync(path.join(remoteHome, ".local/state/cloudx/hardware-jobs", job.directoryName))).toBe(false);
+    const result = { exitCode: 255, stdout: "result", stderr: "", truncated: false, timedOut: false };
+    expect(await connection.invoke("ssh.job", input, signal(), identity)).toMatchObject({ state: "completed", value: result });
+    expect(await connection.invoke("ssh.job", input, signal(), identity)).toMatchObject({ state: "completed", value: result });
+    expect(await connection.reconcileJob!(identity, input, signal())).toMatchObject({ state: "completed", value: { state: "completed", ...environment.value, result } });
+    expect(await fs.readFile(counter, "utf8")).toBe("x");
+  });
+
+  it("reattaches to one durable job after an actual SSH transport disconnect and a new provider connection", async () => {
+    const sockets = new Set<net.Socket>();
+    const proxy = net.createServer(client => {
+      const upstream = net.connect(config.port, "127.0.0.1");
+      for (const socket of [client, upstream]) { sockets.add(socket); socket.on("error", () => {}); socket.on("close", () => sockets.delete(socket)); }
+      client.pipe(upstream); upstream.pipe(client);
+      client.on("close", () => upstream.destroy()); upstream.on("close", () => client.destroy());
+    });
+    const context = transportTestContext();
+    const counter = path.join(directory, "native-reconnected-executions");
+    const identity = { id: "native-disconnected", binding: "reservation:7" };
+    const input = { script: `printf x >> '${counter}'; printf started; sleep 2; printf finished`, timeoutMs: 4000, maxOutputBytes: 1024, recovery: { interrupted: "manual" } };
+    try {
+      await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+      const port = (proxy.address() as net.AddressInfo).port;
+      const knownHostsFile = path.join(directory, "durable-proxy-known-hosts");
+      await fs.writeFile(knownHostsFile, (await fs.readFile(config.knownHostsFile!, "utf8")).replace(`]:${config.port}`, `]:${port}`));
+      const endpoint = { ...config, port, knownHostsFile };
+      const opened = await provider.connect(endpoint, context);
+      if (opened.state !== "completed") throw new Error(JSON.stringify(opened));
+      const launched = opened.value.invoke("ssh.job", input, signal(), identity);
+      await waitForFile(counter);
+      for (const socket of sockets) socket.destroy();
+      expect(await launched).toMatchObject({ state: "unknown", diagnostics: { stdout: "", exitCode: 255 } });
+      expect(await opened.value.close(signal())).toMatchObject({ state: "completed" });
+      const reconnected = await new SshHardwareProvider({ pathPolicy: new PathPolicy([directory]) }).connect(endpoint, context);
+      if (reconnected.state !== "completed") throw new Error(JSON.stringify(reconnected));
+      expect(await reconnected.value.reconcileJob!(identity, input, signal())).toMatchObject({ state: "completed", value: { state: "running", result: { stdout: "started" } } });
+      expect(await reconnected.value.invoke("ssh.job", input, signal(), identity)).toMatchObject({ state: "unknown", error: { code: "SSH_JOB_RUNNING" } });
+      await vi.waitFor(async () => expect(await reconnected.value.reconcileJob!(identity, input, signal())).toMatchObject({ state: "completed", value: { state: "completed", result: { exitCode: 0, stdout: "startedfinished" } } }), { timeout: 4000 });
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>(resolve => proxy.close(() => resolve()));
+      for (const close of context.cleanups) await close(signal());
+    }
+  }, 10_000);
+
+  it("continues queued safe work after authenticated recovery and a service restart while retaining the physical alias claim", async () => {
+    const sockets = new Set<net.Socket>();
+    const proxy = net.createServer(client => {
+      const upstream = net.connect(config.port, "127.0.0.1");
+      for (const socket of [client, upstream]) { sockets.add(socket); socket.on("error", () => {}); socket.on("close", () => sockets.delete(socket)); }
+      client.pipe(upstream); upstream.pipe(client);
+      client.on("close", () => upstream.destroy()); upstream.on("close", () => client.destroy());
+    });
+    const owner = { kind: "agent" as const, tabId: "native-recovery", providerId: "codex" as const, executionId: "native-execution" };
+    const operator = { kind: "user" as const, userId: "local" };
+    const serviceOptions = { dataDir: path.join(directory, "native-recovery-state"), pathPolicy: new PathPolicy([directory]), registry: { values: () => [provider], get: () => provider }, ownerState: () => "active" as const };
+    let service = new HardwareService(serviceOptions), sequence = 0;
+    const mutate = (action: string, input: JsonObject, candidate: HardwareOwner = owner) => service.execute(action, { requestId: `native-recovery-${++sequence}`, ...input }, candidate) as Promise<HardwareMutationResult>;
+    const currentReceipt = async (requestId: string) => (await service.execute("hardware.receipt.get", { requestId }, owner) as { receipt: OperationReceipt }).receipt;
+    const settle = (result: HardwareMutationResult) => vi.waitFor(async () => {
+      const saved = await currentReceipt(result.receipt.requestId);
+      expect(saved.state).not.toBe("running"); return saved;
+    }, { timeout: 4000 });
+    const due = async () => {
+      await (service as unknown as { change(update: (next: { reservations: HardwareReservationRecord[] }) => void): Promise<void> }).change(next => {
+        for (const held of next.reservations) if (held.recovery?.nextCheckAt) held.recovery.nextCheckAt = "2000-01-01T00:00:00.000Z";
+      });
+      await (service as unknown as { checkScheduledStatuses(): Promise<void> }).checkScheduledStatuses();
+      await vi.waitFor(() => expect((service as unknown as { tasks: Map<string, unknown> }).tasks.size).toBe(0), { timeout: 4000 });
+    };
+    try {
+      await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+      const port = (proxy.address() as net.AddressInfo).port;
+      const knownHostsFile = path.join(directory, "automatic-proxy-known-hosts");
+      await fs.writeFile(knownHostsFile, (await fs.readFile(config.knownHostsFile!, "utf8")).replace(`]:${config.port}`, `]:${port}`));
+      const endpoint = { ...config, port, knownHostsFile, connectTimeoutMs: 1000, onlineCheckIntervalMs: null };
+      await service.init();
+      await mutate("hardware.groups.create", { name: "Automatic recovery" }, operator);
+      const group = (await service.snapshot(operator)).groups[0];
+      const itemInput = { description: "", enabled: true, physicalResourceId: group.id, typeId: "hardware.ssh", configVersion: 1, config: JSON.parse(JSON.stringify(endpoint)), tagIds: [], notes: "", statuses: [], hooks: {} };
+      await mutate("hardware.items.create", { item: { ...itemInput, name: "Native SSH" } }, operator);
+      await mutate("hardware.items.create", { item: { ...itemInput, name: "Physical SSH alias" } }, operator);
+      const [item, alias] = (await service.snapshot(operator)).items.map(record => record.item);
+      const claim = (await mutate("hardware.reserve", { hardwareId: item.id, expectedItemRevision: item.revision, purpose: "Continue safe native work" })).reservation!;
+      const ref = { reservationId: claim.reservationId, generation: claim.generation };
+      expect((await settle(await mutate("hardware.access.open", ref))).state).toBe("succeeded");
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>(resolve => proxy.close(() => resolve()));
+      const counter = path.join(directory, "automatic-native-executions");
+      const script = `printf x >> '${counter}'; printf continued`;
+      const queued = await mutate("hardware.access.invoke", { ...ref, operationId: "ssh.job", input: { script, timeoutMs: 1000, maxOutputBytes: 1024, recovery: { interrupted: "manual" } } });
+      await due();
+      expect(existsSync(counter)).toBe(false);
+      expect((await service.snapshot(operator)).reservations[0]).toMatchObject({ ...ref, state: "recovery_required", recovery: { phase: "waiting" } });
+      await expect(mutate("hardware.reserve", { hardwareId: alias.id, expectedItemRevision: alias.revision, purpose: "Competing alias" }, { ...owner, executionId: "replacement" })).rejects.toMatchObject({ code: "RESERVATION_CONFLICT" });
+      await service.dispose();
+      service = new HardwareService(serviceOptions);
+      await service.init();
+      await new Promise<void>(resolve => proxy.listen(port, "127.0.0.1", resolve));
+      for (let stage = 0; stage < 6; stage++) {
+        await due();
+        if ((await service.snapshot(operator)).reservations[0].state === "active") break;
+      }
+      expect((await service.snapshot(operator)).reservations[0]).toMatchObject({ ...ref, owner, state: "active", accessState: "open", recovery: { phase: "continued" } });
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+      const receipt = await currentReceipt(queued.receipt.requestId);
+      expect(receipt.reconciliation?.result ?? receipt.result).toMatchObject({ exitCode: 0, stdout: "continued" });
+      const proof = receipt.reconciliation!.evidence;
+      expect(proof).toMatchObject({ state: "completed", job: { id: queued.receipt.runId, binding: `${ref.reservationId}:${ref.generation}`, scriptDigest: createHash("sha256").update(script).digest("hex"), jobDigest: expect.stringMatching(/^[a-f0-9]{64}$/) }, outputDigests: { stdout: createHash("sha256").update("continued").digest("hex"), stderr: createHash("sha256").update("").digest("hex") } });
+      expect(proof).not.toHaveProperty("result");
+      expect(JSON.stringify(proof)).not.toContain(script);
+      const saved = JSON.parse(await fs.readFile(path.join(serviceOptions.dataDir, "hardware/state.json"), "utf8")).receipts.find((record: { receipt: OperationReceipt }) => record.receipt.runId === queued.receipt.runId);
+      expect(saved).not.toHaveProperty("job");
+      expect(saved.receipt.reconciliation.evidence).toEqual(proof);
+      await due();
+      expect(await fs.readFile(counter, "utf8")).toBe("x");
+      expect((await service.snapshot(operator)).checkHolds).toEqual([]);
+    } finally {
+      await service.dispose();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>(resolve => proxy.close(() => resolve()));
+    }
+  }, 15_000);
 
   it("checks native SSH login and reports authentication, host-key, and network failures without an effect hold", async () => {
     await expect(provider.checkConnection(config, transportTestContext())).resolves.toMatchObject({ state: "completed", value: { online: true, diagnostics: { exitCode: 0 } } });
