@@ -3,6 +3,8 @@ import type { HardwareAccessDescription, HardwareConnectionResult, HardwareEndpo
 export interface HardwareAccessContext {
   reservation: HardwareReservation;
   signal: AbortSignal;
+  /** Recheck authority after local preparation, immediately before starting a process. */
+  authorizeDispatch(signal: AbortSignal): Promise<void>;
   resolveCredential(refId: string): Promise<string>;
   recordEvent(event: { kind: string; detail: JsonObject }): Promise<void>;
   registerCleanup(close: (signal: AbortSignal) => Promise<ProviderOutcome<null>>): void;
@@ -15,7 +17,7 @@ export interface HardwareConnection {
   close(signal: AbortSignal): Promise<ProviderOutcome<null>>;
 }
 
-export type HardwareConnectionCheckContext = Pick<HardwareAccessContext, "signal" | "resolveCredential" | "registerCleanup">;
+export type HardwareConnectionCheckContext = Pick<HardwareAccessContext, "signal" | "authorizeDispatch" | "resolveCredential" | "registerCleanup">;
 
 export interface HardwareTypeProvider<Config> {
   readonly descriptor: HardwareTypeDescriptor;

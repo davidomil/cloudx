@@ -1,9 +1,4 @@
 .hardware-workflow-recovery {
-  flex: 0 0 auto;
-  min-height: 0;
-  max-height: 40%;
-  overflow: auto;
-  overscroll-behavior: contain;
   overflow-wrap: anywhere;
   padding: 0 8px;
   border-bottom: 1px solid var(--color-border);

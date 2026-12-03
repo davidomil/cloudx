@@ -12,6 +12,14 @@
   min-height: 0;
 }
 
+.terminal-context-panels {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 45%;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
 .terminal-shortcut-bar {
   display: none;
 }

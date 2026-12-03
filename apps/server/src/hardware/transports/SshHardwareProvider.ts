@@ -111,7 +111,7 @@ export class SshHardwareProvider implements HardwareTypeProvider<SshConfig> {
   }
 
   async checkConnection(config: SshConfig, context: HardwareConnectionCheckContext): Promise<ProviderOutcome<HardwareConnectionResult>> {
-    const processes = new SshProcesses(config, this.options, context.resolveCredential);
+    const processes = new SshProcesses(config, this.options, context.resolveCredential, context.authorizeDispatch);
     context.registerCleanup(signal => processes.close(signal));
     let result: HardwareConnectionResult;
     try {
@@ -134,7 +134,7 @@ export class SshHardwareProvider implements HardwareTypeProvider<SshConfig> {
   }
 
   async connect(config: SshConfig, context: HardwareAccessContext): Promise<ProviderOutcome<HardwareConnection>> {
-    const processes = new SshProcesses(config, this.options, context.resolveCredential);
+    const processes = new SshProcesses(config, this.options, context.resolveCredential, context.authorizeDispatch);
     const connection = new SshConnection(config, this.options, processes, this.operationValidators);
     context.registerCleanup((signal) => connection.close(signal));
     if (context.signal.aborted) return failed("CANCELLED", "SSH connection was cancelled before dispatch.");
@@ -182,7 +182,7 @@ export class SshHardwareProvider implements HardwareTypeProvider<SshConfig> {
   }
 
   async registerKey(config: SshConfig, input: JsonObject, context: HardwareConnectionCheckContext): Promise<ProviderOutcome<JsonObject>> {
-    const processes = new SshProcesses(config, this.options, context.resolveCredential);
+    const processes = new SshProcesses(config, this.options, context.resolveCredential, context.authorizeDispatch);
     context.registerCleanup(signal => processes.close(signal));
     let directory: string | undefined;
     let dispatched = false;
@@ -504,7 +504,7 @@ class SshProcesses {
   private readonly environment: Record<string, string>;
   private closing?: Promise<ProviderOutcome<null>>;
 
-  constructor(private readonly config: SshConfig, private readonly options: SshHardwareOptions, private readonly resolveCredential: HardwareAccessContext["resolveCredential"]) {
+  constructor(private readonly config: SshConfig, private readonly options: SshHardwareOptions, private readonly resolveCredential: HardwareAccessContext["resolveCredential"], private readonly authorizeDispatch: HardwareAccessContext["authorizeDispatch"]) {
     const socket = config.auth.kind === "agent" && config.auth.socketPath ? config.auth.socketPath : (options.environment ?? process.env).SSH_AUTH_SOCK;
     this.environment = { SSH_ASKPASS_REQUIRE: "never", ...(config.auth.kind !== "identity_file" && socket ? { SSH_AUTH_SOCK: socket } : {}) };
   }
@@ -585,8 +585,14 @@ class SshProcesses {
         throw new SshNoDispatchError("SSH_CLIENT_PREPARATION_FAILED", "Local SSH password channel preparation failed before remote command dispatch.");
       }
     }
-    try { return await this.processes.run({ ...command, signal, environment: { ...this.environment, ...command.environment, ...askpass?.environment }, secrets: secret ? [secret] : [] }); }
-    finally { await askpass?.close(); }
+    try {
+      try { await this.authorizeDispatch(signal); }
+      catch (error) {
+        const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" && ["OWNER_CHANGED", "STALE_RESERVATION", "ENDPOINT_CHANGED", "INVALID_PHASE", "STORE_UNAVAILABLE"].includes(error.code) ? error.code : "DISPATCH_NOT_AUTHORIZED";
+        throw new SshNoDispatchError(code, "Managed SSH dispatch is no longer authorized. No process was started.");
+      }
+      return await this.processes.run({ ...command, signal, environment: { ...this.environment, ...command.environment, ...askpass?.environment }, secrets: secret ? [secret] : [] });
+    } finally { await askpass?.close(); }
   }
 }
 

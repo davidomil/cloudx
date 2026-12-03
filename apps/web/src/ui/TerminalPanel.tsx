@@ -215,14 +215,18 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
     }, shortcut, readTerminalPreferences().shiftEnter);
   }} />;
   const hardwareRecovery = isAgentTab(tab) && <HardwareWorkflowRecovery tabId={tab.id} executionId={capabilities?.executionId} active={active} />;
-  return tab.pluginId === "codex-terminal" ? <div className="codex-terminal-view terminal-view">
-    <CodexNativeWorkPanel tab={tab} onRecover={onRecover} onDismiss={() => { if (active) viewRef.current?.terminal.focus(); }} />
-    <TerminalInputHelp provider={capabilities?.providerId} terminal={() => viewRef.current?.terminal} actions={tab.nativeWork ? <ControlButton size="compact" iconOnly aria-label={`Open native work details for ${tab.title}`} title="Native work details" onClick={() => openNativeWorkDetails(tab)}><Info size={14} aria-hidden="true" /></ControlButton> : undefined} />
-    {capabilities?.commandCapture && <CodexCommandDetails key={`${capabilities.providerId}:${capabilities.executionId ?? ""}`} tabId={tab.id} tabTitle={tab.title} providerLabel={capabilities.providerId ? agentProviderLabel(capabilities.providerId) : "Agent"} active={active && !needsRecovery} />}
-    {hardwareRecovery}
+  return <div className={tab.pluginId === "codex-terminal" ? "codex-terminal-view terminal-view" : "terminal-view"}>
+    <div className="terminal-context-panels" role="region" aria-label="Terminal context" tabIndex={0}>
+      {tab.pluginId === "codex-terminal" && <>
+        <CodexNativeWorkPanel tab={tab} onRecover={onRecover} onDismiss={() => { if (active) viewRef.current?.terminal.focus(); }} />
+        <TerminalInputHelp provider={capabilities?.providerId} terminal={() => viewRef.current?.terminal} actions={tab.nativeWork ? <ControlButton size="compact" iconOnly aria-label={`Open native work details for ${tab.title}`} title="Native work details" onClick={() => openNativeWorkDetails(tab)}><Info size={14} aria-hidden="true" /></ControlButton> : undefined} />
+        {capabilities?.commandCapture && <CodexCommandDetails key={`${capabilities.providerId}:${capabilities.executionId ?? ""}`} tabId={tab.id} tabTitle={tab.title} providerLabel={capabilities.providerId ? agentProviderLabel(capabilities.providerId) : "Agent"} active={active && !needsRecovery} />}
+      </>}
+      {hardwareRecovery}
+    </div>
     {content}
     {shortcuts}
-  </div> : <div className="terminal-view">{hardwareRecovery}{content}{shortcuts}</div>;
+  </div>;
 }
 
 function disposeTerminalViewInternal(tabId: string): void {

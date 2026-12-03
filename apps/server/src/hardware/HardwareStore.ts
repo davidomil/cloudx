@@ -298,7 +298,7 @@ export function validateHardwareState(value: unknown): HardwareStoredState {
           for (const id of ids as unknown[]) {
             hardwareId(id, "Waiting operation ID");
             const operation = linked(id);
-            requireHardware(operation && id !== recovery.blockedRunId && (key === "authorizedWaitingRunIds" || recovery.phase !== "decision" || operation.job && !operation.job.settled), "STORE_UNAVAILABLE", "Recovery waiting scope must name this reservation's distinct unsettled jobs.");
+            requireHardware(operation && (key === "authorizedWaitingRunIds" || id !== recovery.blockedRunId && (recovery.phase !== "decision" || operation.job && !operation.job.settled)), "STORE_UNAVAILABLE", "Recovery waiting scope must name this reservation's distinct unsettled jobs.");
           }
         } hardwareText(recovery.reason, "Recovery reason", 4096); hardwareInteger(recovery.attempts, "Recovery attempts", 0, 1_000_000); timestamp(recovery.updatedAt);
         for (const at of [recovery.lastContactAt, recovery.nextCheckAt]) if (at !== undefined) timestamp(at);

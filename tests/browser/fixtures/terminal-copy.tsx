@@ -1,7 +1,11 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Terminal } from "@xterm/xterm";
-import type { ForgeWorker, WorkspaceTab } from "@cloudx/shared";
+import {
+  parseCodexNativeWork,
+  type ForgeWorker,
+  type WorkspaceTab,
+} from "@cloudx/shared";
 import { TerminalPanel } from "../../../apps/web/src/ui/TerminalPanel.js";
 import { ForgeWorkerTerminalOverlay } from "../../../apps/web/src/ui/ForgeWorkerTerminalOverlay.js";
 import "@xterm/xterm/css/xterm.css";
@@ -32,6 +36,8 @@ function TerminalCopyFixture() {
   const [tabId, setTabId] = useState("copy-tab");
   const [sidebarClicks, setSidebarClicks] = useState(0);
   const view = new URLSearchParams(window.location.search).get("view");
+  const nativeFailure =
+    new URLSearchParams(window.location.search).get("native") === "failed";
   const split =
     new URLSearchParams(window.location.search).get("split") === "true";
   const tab: WorkspaceTab = {
@@ -44,6 +50,26 @@ function TerminalCopyFixture() {
     indicator: { color: "green", label: "Running", updatedAt: "2026-10-02" },
     createdAt: "2026-10-02",
     updatedAt: "2026-10-02",
+    ...(nativeFailure
+      ? {
+          nativeWork: parseCodexNativeWork({
+            version: 1,
+            tabId,
+            executionId: "recovery-execution",
+            threadId: "saved-conversation",
+            updatedAt: "2026-10-02",
+            turnStatus: "failed",
+            goalStatus: "blocked",
+            lastError: {
+              kind: "terminal",
+              message: `${"Retained native provider failure diagnostics. ".repeat(16)}Final native diagnostic.`,
+              code: "stream_error",
+              requestId: "native-final-diagnostic",
+              httpStatusCode: 200,
+            },
+          }),
+        }
+      : {}),
     ...(view === "forge"
       ? {
           ownerPluginId: "forge",

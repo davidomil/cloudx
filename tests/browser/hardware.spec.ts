@@ -2394,6 +2394,20 @@ test("automatic node recovery shows the original failure and owner while safe wo
 test("owning terminal keeps expanded recovery receipts scrollable and terminal input usable", async ({
   page,
 }, info) => {
+  await verifyExpandedRecoveryTerminal(page, info, false);
+});
+
+test("owning terminal keeps expanded recovery receipts scrollable and terminal input usable with native work details", async ({
+  page,
+}, info) => {
+  await verifyExpandedRecoveryTerminal(page, info, true);
+});
+
+async function verifyExpandedRecoveryTerminal(
+  page: Page,
+  info: TestInfo,
+  nativeFailure: boolean,
+) {
   const capture = async (name: string) => {
     const target = info.outputPath(`${name}.png`);
     await page.screenshot({ path: target, fullPage: true });
@@ -2471,12 +2485,24 @@ test("owning terminal keeps expanded recovery receipts scrollable and terminal i
       if (event.type === "input") input.push(event.data);
     });
   });
-  await page.goto(browserUrl.replace("hardware.html", "terminal-copy.html"));
+  await page.goto(
+    `${browserUrl.replace("hardware.html", "terminal-copy.html")}${nativeFailure ? "?native=failed" : ""}`,
+  );
   const pane = page.getByRole("region", { name: "Source pane", exact: true });
   await pane.evaluate((element) => {
     element.classList.add("pane-body");
     element.style.height = "600px";
   });
+  const nativeWork = pane.getByRole("region", {
+    name: "Native work for Codex",
+  });
+  if (nativeFailure) {
+    await expect(nativeWork).toBeVisible();
+    await expect(nativeWork.locator("details").first()).toHaveAttribute(
+      "open",
+      "",
+    );
+  }
   const recovery = page.getByRole("complementary", {
     name: "Workflow hardware recovery",
   });
@@ -2493,6 +2519,8 @@ test("owning terminal keeps expanded recovery receipts scrollable and terminal i
   const bounds = await pane.evaluate((element) => {
     const pane = element.getBoundingClientRect();
     const recovery = element.querySelector("aside")!;
+    const context =
+      element.querySelector(".terminal-context-panels") ?? recovery;
     const terminal = element
       .querySelector(".terminal-panel")!
       .getBoundingClientRect();
@@ -2501,19 +2529,34 @@ test("owning terminal keeps expanded recovery receipts scrollable and terminal i
       recoveryHeight: recovery.getBoundingClientRect().height,
       recoveryClient: recovery.clientHeight,
       recoveryScroll: recovery.scrollHeight,
+      contextHeight: context.getBoundingClientRect().height,
+      contextClient: context.clientHeight,
+      contextScroll: context.scrollHeight,
       terminalHeight: terminal.height,
       terminalBottom: terminal.bottom,
       paneBottom: pane.bottom,
+      nativeHeight:
+        element.querySelector(".codex-native-work")?.getBoundingClientRect()
+          .height ?? 0,
     };
   });
   await info.attach("expanded-recovery-layout", {
     body: JSON.stringify(bounds),
     contentType: "application/json",
   });
-  expect(bounds.recoveryHeight).toBeLessThanOrEqual(bounds.paneHeight / 2);
-  expect(bounds.recoveryScroll).toBeGreaterThan(bounds.recoveryClient);
+  expect(bounds.contextHeight).toBeLessThanOrEqual(bounds.paneHeight / 2);
+  expect(bounds.contextScroll).toBeGreaterThan(bounds.contextClient);
   expect(bounds.terminalHeight).toBeGreaterThanOrEqual(180);
   expect(bounds.terminalBottom).toBeLessThanOrEqual(bounds.paneBottom + 1);
+  if (nativeFailure) {
+    const finalNativeDiagnostic = nativeWork.getByText(
+      "native-final-diagnostic",
+      { exact: true },
+    );
+    await finalNativeDiagnostic.scrollIntoViewIfNeeded();
+    await expect(finalNativeDiagnostic).toBeInViewport();
+    await capture("workflow-expanded-native-diagnostics");
+  }
   await recovery.focus();
   await page.keyboard.press("Control+End");
   await expect
@@ -2527,7 +2570,8 @@ test("owning terminal keeps expanded recovery receipts scrollable and terminal i
         range.setStart(text, offset);
         range.setEnd(text, offset + diagnostic.length);
         const line = range.getBoundingClientRect();
-        const panel = element.getBoundingClientRect();
+        const context = element.closest(".terminal-context-panels") ?? element;
+        const panel = context.getBoundingClientRect();
         return line.top >= panel.top && line.bottom <= panel.bottom;
       }),
     )
@@ -2543,7 +2587,7 @@ test("owning terminal keeps expanded recovery receipts scrollable and terminal i
     "Terminal remains usable.",
   );
   await capture("workflow-expanded-recovery-terminal");
-});
+}
 
 test("stale item drafts stay on their original revision and held identity fields remain locked", async ({
   page,

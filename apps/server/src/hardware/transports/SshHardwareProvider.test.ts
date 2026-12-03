@@ -12,6 +12,7 @@ import type { HardwareConnection } from "@cloudx/plugin-api";
 import type { HardwareMutationResult, HardwareOwner, HardwareReservationRecord, JsonObject, OperationReceipt, SshConfig } from "@cloudx/shared";
 import { PathPolicy } from "../../pathPolicy.js";
 import { HardwareService } from "../HardwareService.js";
+import type { HardwareStore, HardwareStoredState } from "../HardwareStore.js";
 import { SshHardwareProvider, serializeSftpPath, sshArguments } from "./SshHardwareProvider.js";
 import { BoundedProcessSet } from "./BoundedProcess.js";
 import { ManagedSshKeyStore } from "./ManagedSshKeyStore.js";
@@ -262,6 +263,36 @@ process.stdin.on('end',()=>{
     await expect(check(config.host, { ...context(), resolveCredential: async () => { throw new Error("private-password"); } })).resolves.toMatchObject({ state: "completed", value: { online: false, error: { code: "CREDENTIAL_UNAVAILABLE" } } });
     await expect(check(config.host, context(AbortSignal.abort()))).resolves.toMatchObject({ state: "completed", value: { online: false, error: { code: "CANCELLED" } } });
     await expect(fs.stat(capture)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each([
+    ["known owner loss", "OWNER_CHANGED"],
+    ["unexpected authorization failure", "DISPATCH_NOT_AUTHORIZED"],
+  ])("closes the prepared password channel without spawning SSH after %s", async (reason, code) => {
+    await fs.rm(capture, { force: true });
+    let channel: SshAskpass | undefined;
+    const create = SshAskpass.create.bind(SshAskpass);
+    const captureChannel = vi.spyOn(SshAskpass, "create").mockImplementation(async (...args) => channel = await create(...args));
+    const privateDetails = "private authorization resolver detail";
+    const authorizeDispatch = vi.fn(async () => {
+      expect(channel).toBeDefined();
+      expect((await fs.stat(channel!.environment.SSH_ASKPASS!)).isFile()).toBe(true);
+      expect((await fs.stat(channel!.environment.CLOUDX_SSH_ASKPASS_SOCKET!)).isSocket()).toBe(true);
+      throw reason === "known owner loss" ? Object.assign(new Error(privateDetails), { code: "OWNER_CHANGED" }) : new Error(privateDetails);
+    });
+    const checkContext = { ...context(), authorizeDispatch };
+    try {
+      const result = await check(config.host, checkContext);
+      expect(result).toMatchObject({ state: "completed", value: { online: false, error: { code, message: "Managed SSH dispatch is no longer authorized. No process was started." } } });
+      expect(authorizeDispatch).toHaveBeenCalledOnce();
+      expect(JSON.stringify(result)).not.toContain(privateDetails);
+      expect(JSON.stringify(result)).not.toContain("private-password");
+      await expect(fs.stat(capture)).rejects.toMatchObject({ code: "ENOENT" });
+      for (const location of [channel!.directory, channel!.environment.SSH_ASKPASS!, channel!.environment.CLOUDX_SSH_ASKPASS_SOCKET!]) await expect(fs.stat(location)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      captureChannel.mockRestore();
+      for (const close of checkContext.cleanups) await close(signal());
+    }
   });
 
   it("reports local endpoint and spawn failures as completed negative checks", async () => {
@@ -744,6 +775,80 @@ describe.skipIf(!existsSync("/usr/sbin/sshd") || !existsSync("/usr/lib/openssh/s
       await service.dispose();
       for (const socket of sockets) socket.destroy();
       await new Promise<void>(resolve => proxy.close(() => resolve()));
+    }
+  }, 15_000);
+
+  it.each([
+    ["endpoint inspection", "confirmed_ended"],
+    ["endpoint inspection", "unknown"],
+    ["durable dispatch save", "confirmed_ended"],
+    ["local SSH client preparation", "confirmed_ended"],
+  ] as const)("fences native durable dispatch during %s when the exact owner becomes %s without a monitor event", async (boundary, endedObservation) => {
+    const name = `${boundary.replaceAll(" ", "-")}-${endedObservation}`;
+    const owner: HardwareOwner = { kind: "agent", tabId: `late-owner-${name}`, providerId: "codex", executionId: `execution-${name}` };
+    const operator: HardwareOwner = { kind: "user", userId: "local" };
+    let observation: "active" | "confirmed_ended" | "unknown" = "active";
+    const ownerState = vi.fn(async (candidate: HardwareOwner) => { expect(candidate).toEqual(owner); return observation; });
+    const nativeProvider = new SshHardwareProvider({ pathPolicy: new PathPolicy([directory]) });
+    const dataDir = path.join(directory, `late-owner-${name}`);
+    const service = new HardwareService({ dataDir, pathPolicy: new PathPolicy([directory]), registry: { values: () => [nativeProvider], get: () => nativeProvider }, ownerState });
+    const store = (service as unknown as { store: HardwareStore }).store;
+    const write = store.write.bind(store), inspect = nativeProvider.inspectEndpoint.bind(nativeProvider), writeFile = fs.writeFile.bind(fs);
+    let armed = false, entered = false, release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const pauseDispatch = async () => { entered = true; await barrier; };
+    const savedState = async () => JSON.parse(await fs.readFile(path.join(dataDir, "hardware/state.json"), "utf8")) as HardwareStoredState;
+    const reconciling = (state: HardwareStoredState) => state.reservations[0]?.recovery?.phase === "reconciling";
+    const dispatched = (state: HardwareStoredState) => state.receipts.some(record => record.job?.dispatched && !record.job.settled);
+    const endpointBarrier = vi.spyOn(nativeProvider, "inspectEndpoint").mockImplementation(async endpoint => {
+      if (armed && !entered && boundary === "endpoint inspection") {
+        const state = await savedState();
+        if (reconciling(state) && !dispatched(state)) await pauseDispatch();
+      }
+      return inspect(endpoint);
+    });
+    const saveBarrier = vi.spyOn(store, "write").mockImplementation(async state => {
+      if (armed && !entered && boundary === "durable dispatch save" && reconciling(state) && dispatched(state)) await pauseDispatch();
+      return write(state);
+    });
+    const preparationBarrier = vi.spyOn(fs, "writeFile").mockImplementation(async (file, data, options) => {
+      if (armed && !entered && boundary === "local SSH client preparation" && typeof file === "string" && path.basename(file) === "ssh" && path.basename(path.dirname(file)).startsWith("cloudx-ssh-client-")) {
+        const state = await savedState();
+        if (reconciling(state) && dispatched(state)) await pauseDispatch();
+      }
+      return writeFile(file, data, options);
+    });
+    let sequence = 0;
+    const mutate = (action: string, input: JsonObject, candidate: HardwareOwner = owner) => service.execute(action, { requestId: `late-owner-${name}-${++sequence}`, ...input }, candidate) as Promise<HardwareMutationResult>;
+    const counter = path.join(directory, `late-owner-workload-${name}`);
+    try {
+      await service.init();
+      await mutate("hardware.items.create", { newGroupName: `Late owner ${name}`, item: { name: `Native SSH ${name}`, description: "", enabled: true, physicalResourceId: "", typeId: "hardware.ssh", configVersion: 1, config: JSON.parse(JSON.stringify({ ...config, onlineCheckIntervalMs: null })), tagIds: [], notes: "", statuses: [], hooks: {} } }, operator);
+      const item = (await service.snapshot(operator)).items[0].item;
+      const claim = (await mutate("hardware.reserve", { hardwareId: item.id, expectedItemRevision: item.revision, purpose: "Fence late owner loss" })).reservation!;
+      const ref = { reservationId: claim.reservationId, generation: claim.generation };
+      const opened = await mutate("hardware.access.open", ref);
+      await vi.waitFor(async () => expect((await service.execute("hardware.receipt.get", { requestId: opened.receipt.requestId }, owner) as { receipt: OperationReceipt }).receipt.state).toBe("succeeded"), { timeout: 5000 });
+      armed = true;
+      const queued = await mutate("hardware.access.invoke", { ...ref, operationId: "ssh.job", input: { script: `printf x >> '${counter}'`, timeoutMs: 1000, maxOutputBytes: 1024, recovery: { interrupted: "manual" } } });
+      await (service as unknown as { checkScheduledStatuses(): Promise<void> }).checkScheduledStatuses();
+      await vi.waitFor(() => expect(entered).toBe(true), { timeout: 5000 });
+      expect(ownerState.mock.settledResults.at(-1)).toEqual({ type: "fulfilled", value: "active" });
+      expect(existsSync(counter)).toBe(false);
+      observation = endedObservation;
+      release();
+      await vi.waitFor(() => expect((service as unknown as { tasks: Map<string, unknown> }).tasks.size).toBe(0), { timeout: 5000 });
+      expect(existsSync(counter)).toBe(false);
+      expect((await service.snapshot(operator)).reservations[0]).toMatchObject({ ...ref, owner, state: "recovery_required", recovery: { phase: "decision", evidence: { code: "OWNER_CHANGED" } } });
+      const receipt = (await service.execute("hardware.receipt.get", { requestId: queued.receipt.requestId }, owner) as { receipt: OperationReceipt }).receipt;
+      expect(receipt.state).not.toBe("succeeded");
+      expect(receipt.reconciliation).toBeUndefined();
+      expect(receipt.resolution).toBeUndefined();
+      await expect(mutate("hardware.reserve", { hardwareId: item.id, expectedItemRevision: item.revision, purpose: "Competing native claim" }, operator)).rejects.toMatchObject({ code: "RESERVATION_CONFLICT" });
+    } finally {
+      release();
+      endpointBarrier.mockRestore(); saveBarrier.mockRestore(); preparationBarrier.mockRestore();
+      await service.dispose();
     }
   }, 15_000);
 

@@ -813,7 +813,7 @@ describe("reviewed recovery authority boundaries", () => {
     await mutate(f.service, "hardware.recovery.retryPreparation", { ...ref, expectedHoldRevision: held.revision, originalRunId: held.recovery!.originalRunId, blockedRunId: operation.receipt.runId });
     await due(f.service); await due(f.service);
     expect((await claim(f.service))!.recovery).toMatchObject({ phase: "decision", blockedRunId: operation.receipt.runId, evidence: { code: "PREPARATION_FAILED", preparationAttempt: 1 } });
-    expect((await claim(f.service))!.recovery!.authorizedWaitingRunIds).toBeUndefined();
+    expect((await claim(f.service))!.recovery!.authorizedWaitingRunIds).toEqual([operation.receipt.runId]);
     await f.service.dispose();
     const restored = await f.createService(); await due(restored);
     expect((await claim(restored))!.recovery!.phase).toBe("decision");

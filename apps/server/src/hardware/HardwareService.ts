@@ -309,7 +309,6 @@ export class HardwareService {
         if (password && password !== savedPassword(item ?? undefined)) replacedPassword = password;
         if (previous?.enabled && item && !item.enabled) for (const claim of next.reservations) {
           if (claim.hardwareId !== item.id || !claim.recovery || claim.recovery.phase === "continued") continue;
-          delete claim.recovery.authorizedWaitingRunIds;
           this.recoveryPhase(next, claim, "decision", "The node was disabled. Automatic recovery has stopped; its waiting work and original receipts remain held.", { code: "ENDPOINT_CHANGED" });
           cancelled.push(refOf(claim));
         }
@@ -757,6 +756,11 @@ export class HardwareService {
         }
         const context = {
           signal: childSignal,
+          authorizeDispatch: async (dispatchSignal: AbortSignal) => {
+            this.assertAdmission(); childSignal.throwIfAborted(); dispatchSignal.throwIfAborted();
+            this.currentConnectionCheck(work);
+            this.requireRevision(this.requireItem(this.state, work.item.id).revision, work.item.revision);
+          },
           resolveCredential: async (id: string) => { requireHardware(this.options.resolveCredential, "CREDENTIAL_UNAVAILABLE", "The configured hardware credential cannot be resolved."); return this.options.resolveCredential(id); },
           registerCleanup: (close: Access["cleanup"][number]) => { this.currentConnectionCheck(work); childSignal.throwIfAborted(); run.cleanup.push(close); },
         };
@@ -856,7 +860,6 @@ export class HardwareService {
       if (action === "hardware.access.close") {
         cancelRef = refOf(claim);
         if (claim.recovery && claim.recovery.phase !== "continued") {
-          delete claim.recovery.authorizedWaitingRunIds;
           this.recoveryPhase(next, claim, "decision", "Managed access was closed. Automatic recovery has stopped.");
         }
       }
@@ -1013,6 +1016,14 @@ export class HardwareService {
 
   private accessContext(claim: HardwareReservationRecord, signal: AbortSignal, access: Access, recovering = false): HardwareAccessContext {
     return { reservation: publicClaim(claim), signal,
+      authorizeDispatch: async dispatchSignal => {
+        await this.assertOwnerActive(claim.owner);
+        this.assertAdmission(); dispatchSignal.throwIfAborted();
+        const current = this.currentClaim(refOf(claim), ["active", "recovery_required"]);
+        requireHardware(current.lastOwnerObservation !== "confirmed_ended" && !this.hasNativeTabClosure(this.state, current) && (current.state === "active" || current.recovery && !["decision", "continued"].includes(current.recovery.phase)), "OWNER_CHANGED", "The exact execution no longer permits managed dispatch.");
+        const item = this.requireItem(this.state, current.hardwareId);
+        requireHardware(item.enabled && canonical(item.config) === canonical(current.acquiredItem.config), "ENDPOINT_CHANGED", "The node was disabled or its configuration changed before dispatch.");
+      },
       resolveCredential: async id => { requireHardware(this.options.resolveCredential, "CREDENTIAL_UNAVAILABLE", "The configured hardware credential cannot be resolved."); const value = await this.options.resolveCredential(id);
         await this.assertOwnerActive(claim.owner);
         const current = this.currentClaim(refOf(claim), ["active", "recovery_required"]);
@@ -1168,7 +1179,7 @@ export class HardwareService {
     catch { return "unknown"; }
   }
 
-  private async change<T>(update: (next: HardwareStoredState) => T | Promise<T>, internal = false, afterSave?: () => void): Promise<T> {
+  private async change<T>(update: (next: HardwareStoredState) => T | Promise<T>, internal = false, afterSave?: () => void | Promise<void>): Promise<T> {
     const mutation = this.tail.then(async () => {
       if (!internal) this.assertAdmission();
       else { requireHardware(this.ready && !this.unavailableReason, "STORE_UNAVAILABLE", this.unavailableReason ?? "Hardware store is closed."); this.store.assertHeld(); }
@@ -1184,7 +1195,7 @@ export class HardwareService {
         throw error;
       }
       this.state = next;
-      afterSave?.();
+      await afterSave?.();
       if (this.connectionChecks.size) { const ids = new Set(next.items.map(item => item.id)); for (const id of this.connectionChecks.keys()) if (!ids.has(id)) this.connectionChecks.delete(id); }
       this.notifyChange();
       return clone(result);
@@ -1554,7 +1565,6 @@ export class HardwareService {
     if (phase === "continued" || phase === "decision") delete recovery.nextCheckAt;
     if (phase === "continued") { delete recovery.authorizedWaitingRunIds; delete recovery.waitingRunIds; delete recovery.blockedRunId; }
     if (phase === "decision") {
-      delete recovery.authorizedWaitingRunIds;
       recovery.blockedRunId = typeof evidence?.runId === "string" ? evidence.runId : recovery.blockedRunId ?? recovery.originalRunId;
       recovery.waitingRunIds = next.receipts.filter(record => record.job && !record.job.settled && record.receipt.runId !== recovery.blockedRunId && record.receipt.reservation && sameRef(record.receipt.reservation, claim)).map(record => record.receipt.runId);
     }
@@ -1574,7 +1584,7 @@ export class HardwareService {
       requireHardware(claim?.state === "recovery_required" && claim.recovery?.phase === "decision" && claim.recovery.originalRunId === input.originalRunId, "STALE_RESERVATION", "The exact recovery decision changed. Read its current scope.");
       this.requireRevision(claim.revision, input.expectedHoldRevision);
       requireHardware(claim.recovery.evidence?.code !== "PREPARATION_FAILED", "INVALID_PHASE", "A failed preparation requires its explicit new-attempt approval, not read-only reconciliation.");
-      if (claim.recovery.evidence?.code === "JOB_EXIT_FAILED") claim.recovery.authorizedWaitingRunIds = clone(claim.recovery.waitingRunIds ?? []);
+      if (claim.recovery.evidence?.code === "JOB_EXIT_FAILED") claim.recovery.authorizedWaitingRunIds ??= clone(claim.recovery.waitingRunIds ?? []);
       this.recoveryPhase(next, claim, "waiting", "The operator reviewed this exact recovery. Continue only its declared scope; unknown effects remain protected.");
       // A scoped retry can recheck preparation on the current boot. It cannot replay a dispatched stage.
       if (claim.recovery!.evidence?.code === "SSH_JOB_ENVIRONMENT_CHANGED") {
@@ -1601,7 +1611,7 @@ export class HardwareService {
       requireHardware(![...this.tasks.values()].some(task => task.ref && sameRef(task.ref, claim)), "OPERATION_IN_PROGRESS", "Wait for the managed check to settle before approving new preparation.");
       await this.assertOwnerActive(claim.owner);
       requireHardware(claim.lastOwnerObservation !== "confirmed_ended" && !["owner", "hook", "cleanup"].includes(claim.recoveryCause ?? ""), "OWNER_CHANGED", "This preparation approval cannot restore an ended owner or settle other effects.");
-      claim.recovery.authorizedWaitingRunIds = [blocked.receipt.runId, ...(claim.recovery.waitingRunIds ?? [])];
+      claim.recovery.authorizedWaitingRunIds ??= [blocked.receipt.runId, ...(claim.recovery.waitingRunIds ?? [])];
       const job = blocked.job;
       job.preparationAttempt = (job.preparationAttempt ?? 0) + 1;
       job.stage = "check"; job.dispatched = false; delete job.environment;
@@ -1691,7 +1701,7 @@ export class HardwareService {
     await this.assertOwnerActive(claim.owner);
     this.assertAdmission(); signal.throwIfAborted();
     claim = this.currentClaim(ref, ["recovery_required"]);
-    requireHardware(claim.recovery && !["decision", "continued"].includes(claim.recovery.phase) && claim.lastOwnerObservation !== "confirmed_ended", "OWNER_CHANGED", "The recovery owner changed before dispatch.");
+    requireHardware(claim.recovery && !["decision", "continued"].includes(claim.recovery.phase) && claim.lastOwnerObservation !== "confirmed_ended" && !this.hasNativeTabClosure(this.state, claim), "OWNER_CHANGED", "The recovery owner changed before dispatch.");
     const item = this.requireItem(this.state, claim.hardwareId);
     requireHardware(item.enabled && canonical(item.config) === canonical(claim.acquiredItem.config), "ENDPOINT_CHANGED", "The node was disabled or its configuration changed. Keep its waiting work held.");
     return claim;
@@ -1714,8 +1724,8 @@ export class HardwareService {
       await this.assertRecoveryEndpoint(next, claim);
       signal.throwIfAborted();
       prepare?.(next, claim);
-    }, false, () => {
-      this.assertAdmission(); signal.throwIfAborted();
+    }, false, async () => {
+      await this.recoveryOwner(ref, signal);
       effect = start();
     });
     return effect!;
