@@ -34,6 +34,8 @@ async function fixture() {
     syncAndReview: vi.fn(async () => ({ id: "worker" })),
     rebaseAndResolve: vi.fn(async () => ({ id: "worker" })),
     continueWorker: vi.fn(async () => ({ id: "worker" })),
+    cancelContinuation: vi.fn(async () => ({ id: "worker" })),
+    recoverCiAdmission: vi.fn(async () => ({ id: "worker" })),
     recoverPublication: vi.fn(async () => ({ id: "worker" })),
     omitDiscussionReply: vi.fn(async () => ({ id: "worker" })),
     dashboard: vi.fn(async () => ({ workers: [] })),
@@ -66,6 +68,25 @@ async function fixture() {
   return { plugin, config, settings, hooks, workflow, connections, logger };
 }
 describe("Forge plugin boundary", () => {
+  it.each(["ui", "http"] as const)("cancels only the explicitly selected saved continuation through %s", async kind => {
+    const { hooks, workflow } = await fixture();
+    const continuationId = "11111111-1111-4111-8111-111111111111";
+    await expect(hooks.call("forge.worker.cancelContinuation", { id: "worker", continuationId }, { caller: { kind } }))
+      .resolves.toEqual({ worker: { id: "worker" } });
+    expect(workflow.cancelContinuation).toHaveBeenCalledExactlyOnceWith("worker", continuationId);
+    expect(workflow.continueWorker).not.toHaveBeenCalled();
+  });
+
+  it("rejects malformed cancellation and automation callers before touching a saved continuation", async () => {
+    const { hooks, workflow } = await fixture();
+    for (const input of [{}, { id: "" }, { id: 1 }, { id: "worker" }, { id: "worker", continuationId: "" },
+      { id: "worker", continuationId: 1 }, { id: "worker", continuationId: "invalid" },
+      { id: "worker", force: true }, { id: "worker", message: "replacement" }])
+      await expect(hooks.call("forge.worker.cancelContinuation", input, { caller: { kind: "ui" } })).rejects.toThrow(/invalid input/);
+    await expect(hooks.call("forge.worker.cancelContinuation", { id: "worker" }, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
+    expect(workflow.cancelContinuation).not.toHaveBeenCalled();
+  });
+
   it.each(["ui", "http"] as const)("requires an explicit recorded publication recovery through %s", async kind => {
     const { hooks, workflow } = await fixture();
     const placement = { windowId: "window", paneId: "pane" };
@@ -88,6 +109,18 @@ describe("Forge plugin boundary", () => {
     ]) await expect(hooks.call("forge.worker.recoverPublication", invalid, { caller: { kind: "ui" } })).rejects.toThrow(/invalid input/);
     await expect(hooks.call("forge.worker.recoverPublication", input, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
     expect(workflow.recoverPublication).not.toHaveBeenCalled();
+  });
+
+  it.each(["ui", "http"] as const)("admits only explicit CI admission recovery through %s", async kind => {
+    const { hooks, workflow } = await fixture();
+    const input = { id: "worker", action: "recover", headSha: "a".repeat(40), targetHeadSha: "b".repeat(40) };
+    await expect(hooks.call("forge.worker.recoverCiAdmission", input, { caller: { kind } })).resolves.toEqual({ worker: { id: "worker" } });
+    expect(workflow.recoverCiAdmission).toHaveBeenCalledWith("worker", { action: "recover", headSha: input.headSha, targetHeadSha: input.targetHeadSha });
+    await hooks.call("forge.worker.recoverCiAdmission", { ...input, action: "reconcile" }, { caller: { kind } });
+    for (const invalid of [{ ...input, headSha: "invalid" }, { ...input, targetHeadSha: undefined }, { ...input, action: "retry" }, { ...input, force: true }])
+      await expect(hooks.call("forge.worker.recoverCiAdmission", invalid, { caller: { kind } })).rejects.toThrow(/invalid input/);
+    await expect(hooks.call("forge.worker.recoverCiAdmission", input, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
+    expect(workflow.recoverCiAdmission).toHaveBeenCalledTimes(2);
   });
 
   it("saves bounded batch membership and starts the saved worker once per request", async () => {

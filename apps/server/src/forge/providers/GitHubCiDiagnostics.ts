@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import type { ForgeChangeRequest, ForgeCiDiagnostic } from "@cloudx/shared";
+import { MAX_FORGE_CI_DIAGNOSTIC_JOBS } from "@cloudx/shared";
 import { ForgeHttpClient, hasNextPage } from "./ForgeHttpClient.js";
 import { ForgeProviderError } from "./ForgeProvider.js";
 import { boolean, integer, invalid, list, record, string } from "./validation.js";
-import { ciDiagnostic, ciEvidenceFailure, ciId, ciJobName, ciSha, ciUrl, classifyDiagnostic, finishCiDiagnostic, maxCiFailureJobs, type CiJob } from "./ciEvidence.js";
+import { CiLogBudget, ciDiagnostic, ciEvidenceFailure, ciId, ciJobName, ciSha, ciUrl, classifyDiagnostic, finishCiDiagnostic, maxCiCurrentRuns, maxCiDependencyJobs, maxCiInventoryJobs, maxCiRequiredFailures, type CiJob } from "./ciEvidence.js";
 
 import { GitHubWorkflowDependencies } from "./GitHubWorkflowDependencies.js";
 
@@ -28,6 +29,15 @@ export class GitHubCiDiagnostics {
   async collect(change: ForgeChangeRequest): Promise<ForgeCiDiagnostic> {
     const diagnostic = ciDiagnostic(this.http.repository, change);
     const retryableJobs = new Set<CiJob>();
+    const logBudget = new CiLogBudget();
+    const inspectedJobs = new Set<string>();
+    const runEvidence = new Map<number, {
+      failure: RequiredFailure;
+      run: Record<string, unknown>;
+      identities: Map<number, string>;
+      gates: Array<{ workflow: GitHubWorkflowDependencies; id: number; dependencies: string[] }>;
+      artifactSteps: Array<{ workflow: GitHubWorkflowDependencies; id: number; failedStep: NonNullable<CiJob["failedStep"]> }>;
+    }>();
     try {
       if (!change.targetHeadSha) throw new ForgeProviderError("CI repair requires a current target head.");
       if (change.checks?.reason === "superseded_merge_identity") {
@@ -40,7 +50,7 @@ export class GitHubCiDiagnostics {
       }
       const failures = await this.requiredFailures(change, diagnostic);
       if (!failures || !failures.length) return finishCiDiagnostic(diagnostic);
-      if (failures.length > maxCiFailureJobs) throw new ForgeProviderError("Too many failed CI jobs to diagnose safely.");
+      if (failures.length > maxCiRequiredFailures) throw new ForgeProviderError("Too many required CI failures to diagnose safely.");
       for (const failure of failures) {
         const run = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         if (!this.currentRun(run, failure, change)) {
@@ -53,6 +63,11 @@ export class GitHubCiDiagnostics {
         }
         if (!["failure", "timed_out"].includes(string(run.conclusion)))
           throw new ForgeProviderError("The CI run does not confirm a terminal failure.");
+        let snapshot = runEvidence.get(failure.runId);
+        if (!snapshot) {
+          snapshot = { failure, run, identities: new Map(), gates: [], artifactSteps: [] };
+          runEvidence.set(failure.runId, snapshot);
+        }
         const jobs = await this.jobs(failure);
         const job = jobs.find(job => this.checkId(job) === failure.checkId);
         if (!job || ciId(job.run_id) !== failure.runId || ciSha(job.head_sha) !== ciSha(run.head_sha) ||
@@ -61,6 +76,12 @@ export class GitHubCiDiagnostics {
         if (job.name !== failure.name) throw new ForgeProviderError("The required check and workflow job names differ.");
         const identities = new Map<number, string>();
         const dependencyIdentities = new Map<number, string>();
+        const observeDependency = (dependency: Record<string, unknown>): void => {
+          if (ciId(dependency.run_id) !== failure.runId || ciSha(dependency.head_sha) !== change.headSha ||
+              dependency.run_attempt !== undefined && ciId(dependency.run_attempt) !== failure.runAttempt)
+            throw new ForgeProviderError("A CI dependency does not match this run attempt and source.");
+          dependencyIdentities.set(ciId(dependency.id), this.jobIdentity(dependency));
+        };
         const active = new Set<number>();
         const completed = new Set<number>();
         const resolvedGates = new Set<number>();
@@ -80,7 +101,8 @@ export class GitHubCiDiagnostics {
         const inspect = async (producer: Record<string, unknown>, gate?: CiJob["requiredGate"]): Promise<boolean> => {
           const jobId = ciId(producer.id);
           if (active.has(jobId)) throw new ForgeProviderError("Aggregate dependencies form a cycle.");
-          if (!identities.has(jobId) && identities.size >= maxCiFailureJobs * 2)
+          inspectedJobs.add(`${failure.runId}:${failure.runAttempt}:${jobId}`);
+          if (inspectedJobs.size > maxCiDependencyJobs)
             throw new ForgeProviderError("Too many failed CI dependencies to diagnose safely.");
           if (ciId(producer.run_id) !== failure.runId || ciSha(producer.head_sha) !== change.headSha ||
               producer.run_attempt !== undefined && ciId(producer.run_attempt) !== failure.runAttempt ||
@@ -100,20 +122,25 @@ export class GitHubCiDiagnostics {
               if (inspected) completed.add(jobId);
               return inspected;
             }
-            if (diagnostic.jobs.length >= maxCiFailureJobs)
-              throw new ForgeProviderError("Too many failed CI dependencies to diagnose safely.");
+            // An aggregate gate needs one temporary slot until its leaves are resolved.
+            if (diagnostic.jobs.length > MAX_FORGE_CI_DIAGNOSTIC_JOBS)
+              throw new ForgeProviderError("Too many failed CI leaves to retain safely.");
             const evidence: CiJob = {
               runId: String(failure.runId), runAttempt: failure.runAttempt, jobId: String(jobId),
               name: ciJobName(producer.name), url: ciUrl(producer.html_url), conclusion: string(producer.conclusion),
               classification: "unknown", ...(gate ? { requiredGate: gate } : {}),
             };
-            const failedStep = this.failedStep(producer);
+            const failedSteps = this.failedSteps(producer);
+            const failedStep = failedSteps.length === 1 ? { name: failedSteps[0].name, number: failedSteps[0].number } : undefined;
+            const providerTimeout = failedSteps.some(step => step.conclusion === "timed_out");
             if (failedStep) evidence.failedStep = failedStep;
             diagnostic.jobs.push(evidence);
-            const collected = await this.http.ciLogEvidence(`${this.path}/actions/jobs/${jobId}/logs`);
+            const collected = await this.http.ciLogEvidence(`${this.path}/actions/jobs/${jobId}/logs`, logBudget);
             Object.assign(evidence, { log: collected.log, classification: collected.classification });
+            if (providerTimeout && !["credentials", "policy"].includes(evidence.classification))
+              evidence.classification = "infrastructure";
             if (["credentials", "policy"].includes(evidence.classification) ||
-                evidence.classification === "infrastructure" && !collected.artifactTransportFailure) {
+                evidence.classification === "infrastructure" && (providerTimeout || !collected.artifactTransportFailure)) {
               classifyDiagnostic(diagnostic);
               return false;
             }
@@ -127,8 +154,8 @@ export class GitHubCiDiagnostics {
             }
             if (collected.artifactTransportFailure && failedStep && evidence.classification !== "code") {
               if (!await loadWorkflow(testedSha)) return false;
-              if (workflow!.pinnedArtifactStep(producer, failedStep, jobs)) {
-                const step = await this.http.ciLogEvidence(`${this.path}/actions/jobs/${jobId}/steps/${failedStep.number}/logs`);
+              if (workflow!.pinnedArtifactStep(producer, failedStep, jobs, observeDependency)) {
+                const step = await this.http.ciLogEvidence(`${this.path}/actions/jobs/${jobId}/steps/${failedStep.number}/logs`, logBudget);
                 if (step.artifactTransportFailure && !["code", "credentials", "policy"].includes(step.classification)) {
                   evidence.classification = "infrastructure";
                   retryableJobs.add(evidence);
@@ -150,12 +177,7 @@ export class GitHubCiDiagnostics {
               return true;
             }
             if (!await loadWorkflow(testedSha)) return false;
-            const dependencies = workflow!.failedDependencies(producer, jobs, dependency => {
-              if (ciId(dependency.run_id) !== failure.runId || ciSha(dependency.head_sha) !== change.headSha ||
-                  dependency.run_attempt !== undefined && ciId(dependency.run_attempt) !== failure.runAttempt)
-                throw new ForgeProviderError("An aggregate dependency does not match this run attempt and source.");
-              dependencyIdentities.set(ciId(dependency.id), this.jobIdentity(dependency));
-            });
+            const dependencies = workflow!.failedDependencies(producer, jobs, observeDependency);
             resolvedGates.add(jobId);
             if (!dependencies.length) {
               evidence.testedSha ??= workflowSha;
@@ -172,6 +194,8 @@ export class GitHubCiDiagnostics {
           }
         };
         const inspected = await inspect(job);
+        if (diagnostic.jobs.length > MAX_FORGE_CI_DIAGNOSTIC_JOBS)
+          throw new ForgeProviderError("Too many failed CI leaves to retain safely.");
         const runTestedSha = diagnostic.jobs.at(-1)?.testedSha;
         if (inspected) {
           const testedShas = new Set(diagnostic.jobs.map(job => job.testedSha));
@@ -180,7 +204,7 @@ export class GitHubCiDiagnostics {
         const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         const currentJobs = await this.jobs(failure);
         if (!this.currentRun(current, failure, change) || current.status !== "completed" || current.conclusion !== run.conclusion ||
-            workflow && (current.path !== run.path || current.workflow_id !== run.workflow_id) ||
+            current.path !== run.path || current.workflow_id !== run.workflow_id ||
             [...identities, ...dependencyIdentities].some(([id, identity]) => {
               const matches = currentJobs.filter(job => ciId(job.id) === id);
               return matches.length !== 1 || this.jobIdentity(matches[0]) !== identity;
@@ -197,6 +221,7 @@ export class GitHubCiDiagnostics {
               diagnostic.state = "obsolete"; diagnostic.reason = "Artifact action dependencies changed while reading failure evidence.";
               return finishCiDiagnostic(diagnostic);
             }
+            snapshot.artifactSteps.push({ workflow, id, failedStep });
           }
           for (const id of resolvedGates) {
             const previous = jobs.find(job => ciId(job.id) === id)!;
@@ -207,10 +232,39 @@ export class GitHubCiDiagnostics {
               diagnostic.state = "obsolete"; diagnostic.reason = "Aggregate dependencies changed while reading failure evidence.";
               return finishCiDiagnostic(diagnostic);
             }
+            snapshot.gates.push({ workflow, id, dependencies: before });
           }
+        }
+        for (const [id, identity] of [...identities, ...dependencyIdentities]) {
+          const previous = snapshot.identities.get(id);
+          if (previous && previous !== identity) {
+            diagnostic.state = "obsolete"; diagnostic.reason = "A shared CI dependency changed while reading the complete failure set.";
+            return finishCiDiagnostic(diagnostic);
+          }
+          snapshot.identities.set(id, identity);
         }
         if (!inspected) return finishCiDiagnostic(diagnostic);
         if (!await this.testedCurrentCommit(runTestedSha!, change, diagnostic)) return finishCiDiagnostic(diagnostic);
+      }
+      // Earlier roots must still match after the last leaf was scanned.
+      for (const { failure, run, identities, gates, artifactSteps } of runEvidence.values()) {
+        const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
+        const currentJobs = await this.jobs(failure);
+        if (!this.currentRun(current, failure, change) || current.status !== "completed" || current.conclusion !== run.conclusion ||
+            current.path !== run.path || current.workflow_id !== run.workflow_id ||
+            [...identities].some(([id, identity]) => {
+              const selected = currentJobs.filter(job => ciId(job.id) === id);
+              return selected.length !== 1 || this.jobIdentity(selected[0]) !== identity;
+            }) || gates.some(({ workflow, id, dependencies }) => {
+              const selected = currentJobs.find(job => ciId(job.id) === id)!;
+              return JSON.stringify(workflow.failedDependencies(selected, currentJobs).map(job => this.jobIdentity(job)).sort()) !== JSON.stringify(dependencies);
+            }) || artifactSteps.some(({ workflow, id, failedStep }) => {
+              const selected = currentJobs.find(job => ciId(job.id) === id)!;
+              return !workflow.pinnedArtifactStep(selected, failedStep, currentJobs);
+            })) {
+          diagnostic.state = "obsolete"; diagnostic.reason = "CI run or dependency identities changed before the complete failure set was verified.";
+          return finishCiDiagnostic(diagnostic);
+        }
       }
       const latest = await this.requiredFailures(change, diagnostic);
       if (!latest || JSON.stringify(latest) !== JSON.stringify(failures)) {
@@ -232,6 +286,7 @@ export class GitHubCiDiagnostics {
     let pending = false;
     let cancelledRequired = false;
     const observedRuns = new Map<number, WorkflowRunIdentity>();
+    let contextCount = 0;
     for (let page = 0; page < 20; page++) {
       const response = record((await this.http.request("/graphql", {
         method: "POST", graphql: true, body: {
@@ -251,7 +306,10 @@ export class GitHubCiDiagnostics {
       if (ciSha(commit.oid) !== change.headSha) return invalid();
       if (commit.statusCheckRollup === null) break;
       const contexts = record(record(commit.statusCheckRollup).contexts);
-      for (const value of list(contexts.nodes)) {
+      const nodes = list(contexts.nodes);
+      contextCount += nodes.length;
+      if (contextCount > maxCiInventoryJobs) throw new ForgeProviderError("Required CI context evidence exceeds the supported inventory bound.");
+      for (const value of nodes) {
         const context = record(value);
         const required = boolean(context.isRequired);
         if (context.__typename === "CheckRun" && context.checkSuite !== null) {
@@ -289,9 +347,9 @@ export class GitHubCiDiagnostics {
       if (!next || next === cursor || page === 19) throw new ForgeProviderError("Required CI context evidence exceeds the supported bound.");
       cursor = next;
     }
+    if (observedRuns.size > maxCiCurrentRuns)
+      throw new ForgeProviderError("Too many current CI runs to inspect safely.");
     if (!failures.length && !pending && !cancelledRequired) {
-      if (observedRuns.size > maxCiFailureJobs)
-        throw new ForgeProviderError("Too many current CI runs to inspect safely.");
       for (const observed of observedRuns.values()) {
         const run = record((await this.http.request(`${this.path}/actions/runs/${observed.runId}`)).body);
         if (!this.currentRun(run, observed, change)) {
@@ -329,14 +387,13 @@ export class GitHubCiDiagnostics {
       ciSha(job.head_sha), ciJobName(job.name), ciUrl(job.html_url), job.status, job.conclusion, job.steps]);
   }
 
-  private failedStep(job: Record<string, unknown>): CiJob["failedStep"] {
-    if (job.steps === undefined) return;
+  private failedSteps(job: Record<string, unknown>): { name: string; number: number; conclusion: string }[] {
+    if (job.steps === undefined) return [];
     const steps = list(job.steps).map(record);
     if (new Set(steps.map(step => ciId(step.number))).size !== steps.length)
       throw new ForgeProviderError("GitHub returned duplicate workflow step identities.");
-    const failed = steps.filter(step => step.status === "completed" && ["failure", "timed_out"].includes(String(step.conclusion)));
-    if (failed.length !== 1) return;
-    return { name: ciJobName(failed[0].name), number: ciId(failed[0].number) };
+    return steps.filter(step => step.status === "completed" && ["failure", "timed_out"].includes(String(step.conclusion)))
+      .map(step => ({ name: ciJobName(step.name), number: ciId(step.number), conclusion: string(step.conclusion) }));
   }
 
   private async workflowRevision(run: Record<string, unknown>, change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<string | undefined> {
@@ -409,6 +466,7 @@ export class GitHubCiDiagnostics {
     for (let page = 1; page <= 20; page++) {
       const response = await this.http.request(`${this.path}/actions/runs/${failure.runId}/attempts/${failure.runAttempt}/jobs?per_page=100&page=${page}`);
       jobs.push(...list(record(response.body).jobs).map(record));
+      if (jobs.length > maxCiInventoryJobs) throw new ForgeProviderError("The CI run exceeds the job inventory bound.");
       if (!hasNextPage(response.headers)) {
         if (new Set(jobs.map(job => ciId(job.id))).size !== jobs.length) throw new ForgeProviderError("GitHub returned duplicate workflow job identities.");
         return jobs;

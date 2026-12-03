@@ -12,13 +12,13 @@ import { ForgeDisposableResources, type ContainerIdentity, type DisposableContai
 const chunkBytes = 64 * 1024;
 type ExportFailure = "interrupted" | "input-limit" | "generated-limit";
 
-function header(filePath: string, bytes: number): Buffer {
+function header(filePath: string, bytes: number): Uint8Array {
   const entry = new Header({ path: filePath, type: "File", size: bytes, mode: 0o600 });
   entry.encode();
   return entry.block!;
 }
 
-async function* reportTar(failure: ExportFailure | undefined, firstReportChunk: Promise<void>): AsyncGenerator<Buffer> {
+async function* reportTar(failure: ExportFailure | undefined, firstReportChunk: Promise<void>): AsyncGenerator<Uint8Array> {
   const chunk = Buffer.alloc(chunkBytes, 0x61);
   if (failure === "generated-limit") yield header("evidence/node_modules/generated.bin", 512 * 1024 * 1024);
   const reportBytes = chunkBytes * 2;

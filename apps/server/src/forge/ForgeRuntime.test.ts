@@ -11,11 +11,14 @@ import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PluginSessionNotStartedError } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
 import type { AgentOwner, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, ForgeChangeRequest, ForgeReviewRevision, ForgeTurnCompletion, ForgeWorker, WorkspaceTab } from "@cloudx/shared";
 
 import { PathPolicy } from "../pathPolicy.js";
+import { JsonStateFile } from "../jsonStateFile.js";
+import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
+import { RetainedSnapshotFixture } from "./fixtures/RetainedSnapshotFixture.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { WorkspaceCleanupService } from "../workspace/WorkspaceCleanupService.js";
 import * as filesystemEvidence from "../filesystemIdentity.js";
@@ -44,6 +47,8 @@ let repositoryPath: string;
 let origin: string;
 let headSha: string;
 let runtime: ForgeRuntime;
+let retainedSnapshotFixture: RetainedSnapshotFixture | undefined;
+let fixtureProofTeardown: (() => Promise<void>) | undefined;
 const codingModel = { model: "gpt-6-astra", reasoningEffort: "xhigh" as const };
 const expectedRepository = {
   provider: "github" as const,
@@ -70,6 +75,8 @@ async function gitWithEnvironment(cwd: string, args: string[], environment?: Nod
 }
 
 function dependencies({ trustRepository = true } = {}): ForgeRuntimeDependencies {
+  const fixtureRoot = root;
+  const fixtureOrigin = origin;
   return {
     isRepositoryTrusted: vi.fn(() => trustRepository),
     gitAccess: vi.fn(async () => ({
@@ -82,13 +89,13 @@ function dependencies({ trustRepository = true } = {}): ForgeRuntimeDependencies
         args.map((argument) =>
           argument === "https://github.com/cloudx/test.git" &&
           ["fetch", "push", "ls-remote"].includes(args[0]!)
-            ? origin
+            ? fixtureOrigin
             : argument,
         ),
         environment,
       ),
-    dataDir: path.join(root, "data"),
-    pathPolicy: new PathPolicy([root]),
+    dataDir: path.join(fixtureRoot, "data"),
+    pathPolicy: new PathPolicy([fixtureRoot]),
     sessions: {
       getTab: vi.fn(),
       getSession: vi.fn(() => ({ attachTerminal: async () => ({ screen: { data: "Saved terminal output", cols: 100, rows: 30 }, dispose() {} }) }) as unknown as ReturnType<ForgeRuntimeDependencies["sessions"]["getSession"]>),
@@ -234,9 +241,18 @@ beforeEach(async () => {
   runtime = new ForgeRuntime(dependencies());
 });
 
-afterEach(async () => {
-  vi.unstubAllEnvs();
-  await fs.rm(root, { recursive: true, force: true });
+afterEach(async ({ task }) => {
+  const owned = retainedSnapshotFixture;
+  const proofTeardown = fixtureProofTeardown;
+  retainedSnapshotFixture = undefined;
+  fixtureProofTeardown = undefined;
+  try {
+    await proofTeardown?.();
+    if (owned) await owned.close(task.result?.state);
+    else await fs.rm(root, { recursive: true, force: true });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 function captureRuntimeLogs() {
@@ -245,6 +261,195 @@ function captureRuntimeLogs() {
   const logger: ForgeLogger = { debug: vi.fn(write), info: vi.fn(write), warn: vi.fn(write), error: vi.fn(write) };
   return { logger, records };
 }
+
+describe("Retained snapshot fixture lifecycle", () => {
+  const releaseGates: (() => void)[] = [];
+
+  function gate() {
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    releaseGates.push(release);
+    return { waiting, release };
+  }
+
+  async function fixture(options: { drainMs?: number } = {}) {
+    const directory = path.join(root, "owned-fixture");
+    await fs.mkdir(directory);
+    const cancellation = new AbortController();
+    const owned = new RetainedSnapshotFixture(directory, cancellation.signal, { ...options, name: "Controlled lifecycle regression" });
+    const report = async () => JSON.parse(await fs.readFile(owned.diagnosticFile, "utf8"));
+    const pending: Promise<unknown>[] = [];
+    const run = (body: () => Promise<void>) => { const result = owned.run(body); pending.push(result); return result; };
+    const close = (state?: string) => { const result = owned.close(state); pending.push(result); return result; };
+    fixtureProofTeardown = async () => {
+      for (const release of releaseGates.splice(0)) release();
+      close("controlled proof teardown");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        // Some proofs expect body/cleanup rejection. Join those results too.
+        // If a gate cannot drain, throw before the outer hook removes root.
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Controlled fixture work is still active; preserve ${directory}.`)), 6_000);
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+    };
+    return { owned, cancellation, directory, report, run, close };
+  }
+
+  it.each(["snapshot setup", "archive verification"])("joins a cancelled %s writer before root removal and rejects later work", async phase => {
+    const f = await fixture();
+    const entered = gate();
+    const writer = gate();
+    const lateWork = vi.fn();
+    let writers = 0;
+    const body = f.run(async () => {
+      await f.owned.phase(phase, async () => {
+        writers++;
+        entered.release();
+        await writer.waiting;
+        await fs.writeFile(path.join(f.directory, "last-write"), "Settled before removal");
+        writers--;
+      });
+      await f.owned.phase("must not start", lateWork);
+    });
+    await entered.waiting;
+    const timeout = new Error("Test timed out in 5000ms.");
+    f.cancellation.abort(timeout);
+    const closing = f.close("fail");
+    expect(f.close("fail")).toBe(closing);
+    await fs.access(f.directory);
+    expect(writers).toBe(1);
+    writer.release();
+    await expect(body).rejects.toBe(timeout);
+    await closing;
+    expect(writers).toBe(0);
+    expect(lateWork).not.toHaveBeenCalled();
+    await expect(f.owned.phase("late phase", lateWork)).rejects.toThrow();
+    expect(() => f.owned.service(lateWork)).toThrow();
+    expect(lateWork).not.toHaveBeenCalled();
+    await expect(fs.access(f.directory)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await f.report()).toMatchObject({
+      bodyState: "fail", primaryFailure: { message: timeout.message },
+      cleanup: { state: "passed", directoryRemoved: true },
+      ownedWork: { bodySettled: true, activePhases: [], disposalStates: [] },
+    });
+  });
+
+  it("drains workflow polling and service disposal before removing the root", async () => {
+    const f = await fixture();
+    const polling = gate();
+    const writer = gate();
+    const disposing = gate();
+    const disposed = gate();
+    const dispose = vi.fn(async () => {
+      disposing.release();
+      writer.release();
+      await disposed.waiting;
+    });
+    f.owned.service(() => ({ dispose }));
+    const body = f.run(() => f.owned.phase("workflow polling", async () => {
+      polling.release();
+      await writer.waiting;
+      await fs.writeFile(path.join(f.directory, "poll-result"), "Polling settled");
+    }));
+    await polling.waiting;
+    f.cancellation.abort(new Error("Run cancelled."));
+    const closing = f.close("fail");
+    await disposing.waiting;
+    await expect(body).rejects.toThrow("Run cancelled.");
+    await fs.access(f.directory);
+    disposed.release();
+    await closing;
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(await f.report()).toMatchObject({ cleanup: { state: "passed" }, ownedWork: { bodySettled: true, activePhases: [], disposalStates: ["fulfilled"] } });
+    await expect(fs.access(f.directory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("retains an undrained writer and records the timeout without attempting removal", async () => {
+    const f = await fixture({ drainMs: 20 });
+    const entered = gate();
+    const writer = gate();
+    const body = f.run(() => f.owned.phase("gated snapshot", async () => {
+      entered.release();
+      await writer.waiting;
+      await fs.writeFile(path.join(f.directory, "retained-write"), "Preserved owned work");
+    }));
+    await entered.waiting;
+    f.cancellation.abort(new Error("Test timed out in 5000ms."));
+    try {
+      await expect(f.close("fail")).rejects.toThrow("cleanup incomplete");
+      await fs.access(f.directory);
+      expect(await f.report()).toMatchObject({
+        primaryFailure: { message: "Test timed out in 5000ms." },
+        cleanup: { state: "incomplete", directoryRemoved: false, error: { message: "Fixture drain deadline exceeded." } },
+        ownedWork: { bodySettled: false, activePhases: ["gated snapshot"] },
+      });
+    } finally {
+      writer.release();
+      await expect(body).rejects.toThrow("Test timed out");
+    }
+    expect(await fs.readFile(path.join(f.directory, "retained-write"), "utf8")).toBe("Preserved owned work");
+  });
+
+  it("removes a settled failed body without replacing its assertion failure", async () => {
+    const f = await fixture();
+    const assertion = new Error("Original snapshot assertion failed.");
+    await expect(f.run(() => f.owned.phase("assert recovered object", async () => { throw assertion; }))).rejects.toBe(assertion);
+    await f.close("fail");
+    await expect(fs.access(f.directory)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await f.report()).toMatchObject({ primaryFailure: { message: assertion.message }, cleanup: { state: "passed", directoryRemoved: true }, ownedWork: { bodySettled: true, activePhases: [] } });
+  });
+
+  it("records incomplete removal separately from the primary assertion failure", async () => {
+    const f = await fixture();
+    const assertion = new Error("Original snapshot assertion failed.");
+    await expect(f.run(async () => { throw assertion; })).rejects.toBe(assertion);
+    const remove = fs.rm;
+    const removal = vi.spyOn(fs, "rm").mockImplementation(async (directory, options) => {
+      if (directory === f.directory) throw Object.assign(new Error("Directory is not empty."), { code: "ENOTEMPTY" });
+      return remove(directory, options);
+    });
+    try {
+      await expect(f.close("fail")).rejects.toThrow("cleanup incomplete");
+      await fs.access(f.directory);
+      expect(await f.report()).toMatchObject({
+        primaryFailure: { message: assertion.message },
+        cleanup: { state: "incomplete", directoryRemoved: false, error: { code: "ENOTEMPTY" } },
+        ownedWork: { bodySettled: true, activePhases: [] },
+      });
+      expect(removal).toHaveBeenCalledOnce();
+    } finally { removal.mockRestore(); }
+  });
+
+  it("preserves the assertion failure and the root when owned service shutdown fails", async () => {
+    const f = await fixture();
+    const assertion = new Error("Original snapshot assertion failed.");
+    f.owned.service(() => ({ dispose: async () => { throw new Error("Shutdown was not confirmed."); } }));
+    await expect(f.run(async () => { throw assertion; })).rejects.toBe(assertion);
+    await expect(f.close("fail")).rejects.toThrow("cleanup incomplete");
+    await fs.access(f.directory);
+    expect(await f.report()).toMatchObject({
+      primaryFailure: { message: assertion.message },
+      cleanup: { state: "incomplete", directoryRemoved: false, error: { message: "Owned service disposal failed." } },
+      ownedWork: { bodySettled: true, activePhases: [], disposalStates: ["rejected"] },
+    });
+  });
+
+  it("keeps large failure evidence within the verifier's 64 KiB fixture limit", async () => {
+    const f = await fixture();
+    const detail = new Error("\u0001".repeat(50_000));
+    detail.stack = "\u0001".repeat(50_000);
+    const assertion = new AggregateError(Array(20).fill(detail), detail.message);
+    await expect(f.run(async () => { throw assertion; })).rejects.toBe(assertion);
+    await f.close("fail");
+    const evidence = await fs.readFile(f.owned.diagnosticFile);
+    expect(evidence.byteLength).toBeLessThan(64 * 1024);
+    expect(JSON.parse(evidence.toString()).primaryFailure).toMatchObject({ truncated: true, causes: Array(3).fill(expect.objectContaining({ truncated: true })) });
+  });
+});
 
 describe("ForgeRuntime diagnostics", () => {
   it("correlates preparation, launch and cleanup without logging prompts or Git secrets", async () => {
@@ -1362,9 +1567,226 @@ describe("ForgeRuntime publication recovery verification", () => {
   });
 });
 
+describe("ForgeRuntime CI admission source lease", () => {
+  async function published() {
+    const workspace = await prepare();
+    await runtime.publishBranch(workspace, undefined, headSha);
+    return workspace;
+  }
+
+  it("holds the verified published source without changing retained working files or checkout ownership", async () => {
+    const workspace = await published();
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Unpublished source\n");
+    await fs.writeFile(path.join(workspace.worktreePath, "notes.txt"), "Retained diagnostics\n");
+    const manifestPath = path.join(root, "data/forge-workers/workspaces", `${workspace.id}.json`);
+    const manifest = await fs.readFile(manifestPath);
+    const index = await fs.readFile(path.join(workspace.worktreePath, ".git/index"));
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const operation = vi.fn(async () => ({ runId: "pr-run-1" }));
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).resolves.toEqual({ runId: "pr-run-1" });
+
+    expect(operation).toHaveBeenCalledOnce();
+    expect(await fs.readFile(manifestPath)).toEqual(manifest);
+    expect(await fs.readFile(path.join(workspace.worktreePath, ".git/index"))).toEqual(index);
+    expect(await fs.readFile(path.join(workspace.worktreePath, "README.md"), "utf8")).toBe("Unpublished source\n");
+    expect(await fs.readFile(path.join(workspace.worktreePath, "notes.txt"), "utf8")).toBe("Retained diagnostics\n");
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "ls-remote")).toHaveLength(2);
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["push", "fetch", "reset", "checkout"].includes(args[0]!))).toBe(false);
+    expect(deps.workspaceCommands.createTab).not.toHaveBeenCalled();
+  });
+
+  it.each(["local head", "remote head", "branch", "origin", "workspace"])("rejects a changed %s before the provider operation", async source => {
+    const workspace = await published();
+    if (source === "local head") await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: concurrent local change");
+    if (source === "remote head") {
+      await git(repositoryPath, "commit", "--allow-empty", "-m", "TEST: concurrent remote change");
+      await git(repositoryPath, "push", "origin", `HEAD:refs/heads/${workspace.branch}`);
+    }
+    if (source === "branch") await git(workspace.worktreePath, "switch", "-c", "other-branch");
+    if (source === "origin") await git(workspace.worktreePath, "remote", "set-url", "origin", "https://github.com/cloudx/other.git");
+    if (source === "workspace") workspace.worktreePath = repositoryPath;
+    const operation = vi.fn();
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow(source === "local head"
+      ? "differs from the published commit" : source === "remote head" ? "published branch changed"
+      : source === "branch" ? "changed branch" : source === "origin" ? "origin changed" : "ownership does not match");
+
+    expect(operation).not.toHaveBeenCalled();
+  });
+
+  it.each(["unprepared", "unowned branch", "cleaned", "review", "pending launch", "pending Git"])("blocks a checkout with %s ownership", async state => {
+    const workspace = state === "review" ? await prepare("review-1", true) : await published();
+    const manifestPath = path.join(root, "data/forge-workers/workspaces", `${workspace.id}.json`);
+    const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+    if (state === "unprepared") manifest.prepared = false;
+    if (state === "unowned branch") manifest.branchOwned = false;
+    if (state === "cleaned") manifest.cleaned = true;
+    if (state === "pending launch") manifest.launchPending = true;
+    if (state === "pending Git") manifest.gitPending = true;
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
+    const operation = vi.fn();
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow(state === "pending launch"
+      ? "worker launch is unresolved" : state === "pending Git" ? "Git operation is unresolved" : "owned issue checkout");
+
+    expect(operation).not.toHaveBeenCalled();
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(headSha);
+  });
+
+  it.each(["MERGE_HEAD", "CHERRY_PICK_HEAD", "index.lock", "rebase-merge"])("preserves an active %s Git operation without calling the provider", async marker => {
+    const workspace = await published();
+    const operationPath = path.join(workspace.worktreePath, ".git", marker);
+    if (marker === "rebase-merge") await fs.mkdir(operationPath);
+    else await fs.writeFile(operationPath, `${headSha}\n`);
+    const operation = vi.fn();
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow("Git operation is already in progress");
+
+    expect(operation).not.toHaveBeenCalled();
+    await fs.access(operationPath);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(headSha);
+  });
+
+  it("preserves a real unresolved merge and its conflicting source", async () => {
+    const workspace = await prepare();
+    await git(workspace.worktreePath, "switch", "-c", "conflicting-work");
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Other branch content\n");
+    await git(workspace.worktreePath, "commit", "-am", "TEST: other branch source");
+    await git(workspace.worktreePath, "switch", workspace.branch);
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Published issue content\n");
+    await git(workspace.worktreePath, "commit", "-am", "TEST: issue source");
+    const publishedHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    await runtime.publishBranch(workspace, undefined, publishedHead);
+    await expect(git(workspace.worktreePath, "merge", "conflicting-work")).rejects.toThrow();
+    const conflict = await fs.readFile(path.join(workspace.worktreePath, "README.md"));
+    const mergeHead = await fs.readFile(path.join(workspace.worktreePath, ".git/MERGE_HEAD"));
+    const operation = vi.fn();
+
+    await expect(runtime.withCiAdmissionLease(workspace, publishedHead, operation)).rejects.toThrow("Git operation is already in progress");
+
+    expect(operation).not.toHaveBeenCalled();
+    expect(await fs.readFile(path.join(workspace.worktreePath, "README.md"))).toEqual(conflict);
+    expect(await fs.readFile(path.join(workspace.worktreePath, ".git/MERGE_HEAD"))).toEqual(mergeHead);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(publishedHead);
+  });
+
+  it.each(["local", "remote"])("detects a %s head change during the provider operation and preserves it", async source => {
+    const workspace = await published();
+    let changedHead!: string;
+    const operation = vi.fn(async () => {
+      const cwd = source === "local" ? workspace.worktreePath : repositoryPath;
+      await git(cwd, "commit", "--allow-empty", "-m", "TEST: changed during provider operation");
+      changedHead = await git(cwd, "rev-parse", "HEAD");
+      if (source === "remote") await git(cwd, "push", "origin", `HEAD:refs/heads/${workspace.branch}`);
+    });
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow(source === "local"
+      ? "differs from the published commit" : "published branch changed");
+
+    expect(operation).toHaveBeenCalledOnce();
+    expect(await git(source === "local" ? workspace.worktreePath : origin, "rev-parse", source === "local" ? "HEAD" : `refs/heads/${workspace.branch}`)).toBe(changedHead);
+  });
+
+  it("rechecks the source after an unknown provider outcome without repeating the operation", async () => {
+    const workspace = await published();
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const unknown = new Error("Provider outcome is unknown");
+    const operation = vi.fn(async () => { throw unknown; });
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toBe(unknown);
+
+    expect(operation).toHaveBeenCalledOnce();
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "ls-remote")).toHaveLength(2);
+  });
+
+  it("serializes cleanup and concurrent admission requests across runtime instances", async () => {
+    const workspace = await published();
+    const { logger, records } = captureRuntimeLogs();
+    const deps = { ...dependencies(), logger };
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const leasing = runtime.withCiAdmissionLease(workspace, headSha, async () => { entered(); await held; return "completed"; });
+    await started;
+    const other = new ForgeRuntime(deps);
+    const concurrentOperation = vi.fn(async () => "next");
+    const concurrent = other.withCiAdmissionLease(workspace, headSha, concurrentOperation);
+    const cleanup = other.cleanup({ ...workspace, expectedHeadSha: headSha });
+    try {
+      expect(records.filter(record => record.event === "runtime.queued")).toHaveLength(2);
+      expect(records.some(record => record.event === "runtime.started")).toBe(false);
+      expect(concurrentOperation).not.toHaveBeenCalled();
+      await fs.access(workspace.worktreePath);
+    } finally {
+      release();
+    }
+
+    await expect(leasing).resolves.toBe("completed");
+    await expect(concurrent).resolves.toBe("next");
+    await cleanup;
+    expect(concurrentOperation).toHaveBeenCalledOnce();
+    await expect(fs.access(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
 describe("ForgeRuntime publication handoff", () => {
   const ready = (headSha: string, retainedPaths: string[]) => ({
     headSha, status: "ready" as const, retainedPaths, details: "These working files are intentionally excluded from publication.",
+  });
+
+  it.each(["tracked", "missing", "untracked", "link", "nested link", "over budget", "retained", "overlapping roots", "control character"])("rejects a %s disposable disposition before recording deletion authority", async invalid => {
+    const workspace = await prepare();
+    await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
+    await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\ntest-results/\n");
+    await fs.mkdir(path.join(workspace.worktreePath, "test-results/coverage"), { recursive: true });
+    await fs.writeFile(path.join(workspace.worktreePath, "test-results/coverage/index.html"), "Coverage");
+    let disposableGeneratedPaths = ["test-results/coverage"];
+    let retainedEvidencePaths: string[] = [];
+    let retainedPaths: string[] = [];
+    if (invalid === "tracked") disposableGeneratedPaths = ["README.md"];
+    if (invalid === "missing") disposableGeneratedPaths = ["test-results/missing"];
+    if (invalid === "untracked") {
+      await fs.writeFile(path.join(workspace.worktreePath, "untracked.txt"), "Local source");
+      disposableGeneratedPaths = retainedPaths = ["untracked.txt"];
+    }
+    if (invalid === "link") {
+      await fs.symlink("coverage", path.join(workspace.worktreePath, "test-results/link"));
+      disposableGeneratedPaths = ["test-results/link"];
+    }
+    if (invalid === "nested link") await fs.symlink("index.html", path.join(workspace.worktreePath, "test-results/coverage/link"));
+    if (invalid === "over budget") {
+      const file = await fs.open(path.join(workspace.worktreePath, "test-results/coverage/huge.html"), "w");
+      try { await file.truncate(512 * 1024 * 1024 + 1); } finally { await file.close(); }
+    }
+    if (invalid === "retained") retainedEvidencePaths = ["test-results/coverage/index.html"];
+    if (invalid === "overlapping roots") disposableGeneratedPaths.push("test-results/coverage/index.html");
+    if (invalid === "control character") disposableGeneratedPaths = ["test-results/\u0085"];
+    await expect(runtime.preparePublication(workspace, "invalid-disposition", {
+      ...ready(headSha, retainedPaths), disposableGeneratedPaths, retainedEvidencePaths,
+    })).rejects.toBeInstanceOf(ForgeHandoffError);
+    expect(await fs.readFile(path.join(workspace.worktreePath, "test-results/coverage/index.html"), "utf8")).toBe("Coverage");
+    expect(JSON.parse(await fs.readFile(path.join(root, "data/forge-workers/workspaces", `${workspace.id}.json`), "utf8")).publicationHandoffs).toBeUndefined();
+  });
+
+  it.each(["attempt", "commit"])("does not apply disposable authority from another completed %s", async binding => {
+    const workspace = await prepare();
+    await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
+    await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\ntest-results/\n");
+    await fs.mkdir(path.join(workspace.worktreePath, "test-results/coverage"), { recursive: true });
+    await fs.writeFile(path.join(workspace.worktreePath, "test-results/coverage/index.html"), "Coverage");
+    await runtime.preparePublication(workspace, "original-attempt", { ...ready(headSha, []), disposableGeneratedPaths: ["test-results/coverage"] });
+    await runtime.publishBranch(workspace);
+    const completedHead = binding === "commit" ? "f".repeat(40) : headSha;
+    await expect(runtime.cleanup({ ...workspace, expectedHeadSha: completedHead,
+      retireEvidence: { attemptId: binding === "attempt" ? "other-attempt" : "original-attempt", commitSha: completedHead, paths: [] },
+    })).rejects.toThrow();
+    expect(await fs.readFile(path.join(workspace.worktreePath, "test-results/coverage/index.html"), "utf8")).toBe("Coverage");
   });
 
   it("retains clean files with both index flags without clearing their local state", async () => {
@@ -2049,10 +2471,10 @@ describe("ForgeRuntime publication handoff", () => {
     expect(await fs.readFile(path.join(workspace.worktreePath, "notes.txt"), "utf8")).toBe("Keep notes\n");
   });
 
-  it.each(["MERGE_HEAD", "rebase-merge", "index.lock"])("requires worker continuation for a ready report with unfinished %s state", async state => {
+  it.each(["MERGE_HEAD", "rebase-merge", "sequencer", "index.lock"])("requires worker continuation for a ready report with unfinished %s state", async state => {
     const workspace = await prepare();
     const pendingPath = path.join(workspace.worktreePath, ".git", state);
-    if (state === "rebase-merge") await fs.mkdir(pendingPath);
+    if (state === "rebase-merge" || state === "sequencer") await fs.mkdir(pendingPath);
     else await fs.writeFile(pendingPath, state === "MERGE_HEAD" ? headSha : "Lock ownership");
     await expect(runtime.preparePublication(workspace, "attempt", ready(headSha, []))).rejects.toBeInstanceOf(ForgeHandoffError);
     await expect(runtime.publishBranch(workspace)).rejects.toThrow("Git operation is already in progress");
@@ -2083,6 +2505,14 @@ describe("ForgeRuntime owned branch updates", () => {
   async function ownership(id: string) {
     const file = path.join(root, "data", "forge-workers", "workspaces", `${id}.json`);
     return { file, value: JSON.parse(await fs.readFile(file, "utf8")) };
+  }
+
+  async function alreadyPublishedIssue() {
+    const { workspace, publishedHead } = await publishedIssue();
+    await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: externally published update");
+    const nextHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    await git(workspace.worktreePath, "push", origin, `HEAD:refs/heads/${workspace.branch}`);
+    return { workspace, publishedHead, nextHead };
   }
 
   async function completedCiRepair() {
@@ -2274,6 +2704,138 @@ describe("ForgeRuntime owned branch updates", () => {
     expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
   });
 
+  it("adopts an already-published clean head without a saved intent and stays idempotent after restart", async () => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
+    const previousPublication = (await ownership(workspace.id)).value.branchPublication;
+    expect((await ownership(workspace.id)).value.publishedSync).toBeUndefined();
+    vi.mocked(deps.git).mockClear();
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      runtime = new ForgeRuntime(deps);
+      await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
+      expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
+      expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-sync/${publishedHead}`)).toBe(publishedHead);
+      expect((await ownership(workspace.id)).value).toMatchObject({
+        publishedSync: { expectedLocalHeadSha: publishedHead, expectedRemoteHeadSha: nextHead, confirmed: true },
+        branchPublication: previousPublication,
+      });
+    }
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["reset", "push"].includes(args[0]!))).toBe(false);
+    expect(await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all")).toBe("");
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(nextHead);
+  });
+
+  it("preserves a pending cherry-pick sequence instead of adopting its clean published intermediate head", async () => {
+    const { workspace, publishedHead } = await publishedIssue(true);
+    const firstPick = await advanceTarget("README.md", "Picked first change\n");
+    const pendingPick = await advanceTarget("pending.txt", "Remaining sequence work\n");
+    await git(workspace.worktreePath, "fetch", origin, "main");
+    await expect(git(workspace.worktreePath, "cherry-pick", firstPick, pendingPick)).rejects.toThrow();
+    await fs.writeFile(path.join(workspace.worktreePath, "README.md"), "Published issue work\nPicked first change\n");
+    await git(workspace.worktreePath, "add", "README.md");
+    await git(workspace.worktreePath, "commit", "-m", "TEST: resolve first pick manually");
+    const intermediateHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    await git(workspace.worktreePath, "push", origin, `HEAD:refs/heads/${workspace.branch}`);
+
+    const gitDirectory = path.join(workspace.worktreePath, ".git");
+    await expect(fs.lstat(path.join(gitDirectory, "CHERRY_PICK_HEAD"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all")).toBe("");
+    const index = await fs.readFile(path.join(gitDirectory, "index"));
+    const sequence = path.join(gitDirectory, "sequencer");
+    const readSequence = async () => Object.fromEntries(await Promise.all((await fs.readdir(sequence)).sort()
+      .map(async name => [name, await fs.readFile(path.join(sequence, name))])));
+    const pendingSequence = await readSequence();
+    expect(pendingSequence.todo!.toString()).toContain(await git(workspace.worktreePath, "rev-parse", "--short", pendingPick));
+    await expect(fs.lstat(path.join(workspace.worktreePath, "pending.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) runtime = new ForgeRuntime(dependencies());
+      await expect(runtime.syncPublishedBranch(workspace, publishedHead, intermediateHead)).rejects.toThrow("Git operation is already in progress");
+      expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(intermediateHead);
+      expect(await fs.readFile(path.join(gitDirectory, "index"))).toEqual(index);
+      expect(await readSequence()).toEqual(pendingSequence);
+      expect((await ownership(workspace.id)).value.publishedSync).toBeUndefined();
+      expect(await git(origin, "rev-parse", workspace.branch)).toBe(intermediateHead);
+    }
+  });
+
+  it.each(["dirty", "staged", "deleted", "untracked", "unpublished commit", "wrong branch", "changed origin", "changed access", "pending git", "uncertain publication", "replaced checkout"])("refuses already-published adoption with %s", async condition => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
+    if (condition === "dirty" || condition === "staged") {
+      await fs.writeFile(path.join(workspace.worktreePath, "issue.txt"), "Unpublished edits");
+      if (condition === "staged") await git(workspace.worktreePath, "add", "issue.txt");
+    }
+    if (condition === "deleted") await fs.unlink(path.join(workspace.worktreePath, "issue.txt"));
+    if (condition === "untracked") {
+      await fs.mkdir(path.join(workspace.worktreePath, "notes"));
+      await fs.writeFile(path.join(workspace.worktreePath, "notes", "unpublished\nnotes.txt"), "Retained notes");
+    }
+    if (condition === "unpublished commit") await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: unpublished work");
+    if (condition === "wrong branch") await git(workspace.worktreePath, "checkout", "-b", "other");
+    if (condition === "changed origin") await git(workspace.worktreePath, "remote", "set-url", "origin", "https://github.com/cloudx/other.git");
+    if (condition === "changed access") vi.mocked(deps.gitAccess).mockResolvedValue({ cloneUrl: "https://github.com/cloudx/other.git", authorization: "Basic fixture-secret" });
+    if (condition === "pending git") await fs.writeFile(path.join(workspace.worktreePath, ".git", "CHERRY_PICK_HEAD"), nextHead);
+    if (condition === "uncertain publication") {
+      const saved = await ownership(workspace.id);
+      saved.value.branchPublication = { headSha: nextHead, confirmed: false };
+      await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    }
+    if (condition === "replaced checkout") {
+      await fs.rename(workspace.worktreePath, `${workspace.worktreePath}-preserved`);
+      await git(root, "clone", "--branch", workspace.branch, origin, workspace.worktreePath);
+    }
+    const localHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    const localStatus = await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all");
+    const index = await fs.readFile(path.join(workspace.worktreePath, ".git", "index"));
+
+    await expect(runtime.syncPublishedBranch(workspace, publishedHead, nextHead)).rejects.toThrow();
+
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(localHead);
+    expect(await git(workspace.worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all")).toBe(localStatus);
+    expect(await fs.readFile(path.join(workspace.worktreePath, ".git", "index"))).toEqual(index);
+    expect((await ownership(workspace.id)).value.publishedSync).toBeUndefined();
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(nextHead);
+  });
+
+  it.each(["remote before fetch", "remote after fetch", "local head", "working files", "git operation"])("rejects already-published adoption when %s changes during verification", async condition => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
+    let concurrentHead = nextHead;
+    deps.git = async (...args) => {
+      if (condition === "remote before fetch" && args[1][0] === "fetch")
+        await git(workspace.worktreePath, "push", "--force", origin, `${publishedHead}:refs/heads/${workspace.branch}`);
+      const result = await executeGit(...args);
+      if (args[1][0] === "fetch") {
+        if (condition === "remote after fetch") await git(workspace.worktreePath, "push", "--force", origin, `${publishedHead}:refs/heads/${workspace.branch}`);
+        if (condition === "local head") {
+          await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: concurrent local work");
+          concurrentHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+        }
+        if (condition === "working files") await fs.writeFile(path.join(workspace.worktreePath, "notes.txt"), "Concurrent notes");
+        if (condition === "git operation") await fs.writeFile(path.join(workspace.worktreePath, ".git", "CHERRY_PICK_HEAD"), nextHead);
+      }
+      return result;
+    };
+
+    await expect(runtime.syncPublishedBranch(workspace, publishedHead, nextHead)).rejects.toThrow(condition.startsWith("remote")
+      ? "published branch changed" : condition === "local head" ? "Worker head differs"
+      : condition === "working files" ? "working files" : "Git operation is already in progress");
+
+    expect((await ownership(workspace.id)).value.publishedSync?.confirmed).not.toBe(true);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(concurrentHead);
+    if (condition === "local head") expect(await git(workspace.worktreePath, "rev-parse", "HEAD^")).toBe(nextHead);
+    if (condition === "working files") expect(await fs.readFile(path.join(workspace.worktreePath, "notes.txt"), "utf8")).toBe("Concurrent notes");
+    if (condition === "git operation") expect(await fs.readFile(path.join(workspace.worktreePath, ".git", "CHERRY_PICK_HEAD"), "utf8")).toBe(nextHead);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(condition.startsWith("remote") ? publishedHead : nextHead);
+  });
+
   it("recovers a completed synchronization whose caller lost its result", async () => {
     const deps = dependencies();
     const executeGit = deps.git!;
@@ -2292,6 +2854,33 @@ describe("ForgeRuntime owned branch updates", () => {
     runtime = new ForgeRuntime(deps);
     await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
     expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-sync/${publishedHead}`)).toBe(publishedHead);
+    expect((await ownership(workspace.id)).value.publishedSync).toEqual({ expectedLocalHeadSha: publishedHead, expectedRemoteHeadSha: nextHead, confirmed: true });
+    runtime = new ForgeRuntime(deps);
+    await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
+  });
+
+  it("resumes an already-published adoption intent after its final remote observation was lost", async () => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
+    deps.git = async (...args) => {
+      const result = await executeGit(...args);
+      if (args[1][0] === "ls-remote") throw new Error("Remote observation was lost");
+      return result;
+    };
+
+    await expect(runtime.syncPublishedBranch(workspace, publishedHead, nextHead)).rejects.toThrow("Remote observation was lost");
+    expect((await ownership(workspace.id)).value.publishedSync).toEqual({ expectedLocalHeadSha: publishedHead, expectedRemoteHeadSha: nextHead });
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
+
+    deps.git = vi.fn(executeGit);
+    runtime = new ForgeRuntime(deps);
+    await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
+    expect((await ownership(workspace.id)).value.publishedSync?.confirmed).toBe(true);
+    expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-sync/${publishedHead}`)).toBe(publishedHead);
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["reset", "push"].includes(args[0]!))).toBe(false);
   });
 
   it("preserves ignored files that do not collide with the published update", async () => {
@@ -3843,14 +4432,18 @@ describe("ForgeRuntime Codex tabs", () => {
     expect(dispose).toHaveBeenCalledTimes(failure === "unsupported session" ? 0 : 1);
   });
 
-  async function nativeWorker() {
+  async function nativeWorker(withExecution = false) {
     const deps = dependencies();
     runtime = new ForgeRuntime(deps);
     const workspace = await prepare();
     const tab = workerTab(workspace);
     vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
     vi.mocked(deps.sessions.listTabs).mockReturnValue([tab]);
-    vi.mocked(deps.workspaceCommands.createTab).mockResolvedValue({ tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>);
+    let execution: import("@cloudx/plugin-api").TerminalExecutionBinding | undefined;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      if (withExecution) execution = await options!.prepareTerminalExecution!(tab.id);
+      return { tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>;
+    });
     const request = {
       id: workspace.id, attemptId: "attempt-1", worktreePath: workspace.worktreePath,
       templateId: "worker", ...codingModel, prompt: "Resolve the issue.", windowId: "window", paneId: "pane",
@@ -3862,8 +4455,23 @@ describe("ForgeRuntime Codex tabs", () => {
       threadId: randomUUID(), turnId: randomUUID(), status: "completed",
     };
     const receipt = (value: unknown) => fs.writeFile(tracking.receiptPath, JSON.stringify(value));
-    return { deps, workspace, tab, request, tracking, completion, receipt };
+    return { deps, workspace, tab, request, tracking, completion, receipt, execution };
   }
+
+  it("blocks CI admission recovery until the native worker has stopped", async () => {
+    const { deps, workspace, tab } = await nativeWorker();
+    const operation = vi.fn(async () => "PR event requested");
+
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).rejects.toThrow("Stop the worker process");
+
+    expect(operation).not.toHaveBeenCalled();
+    expect(deps.sessions.executePluginAction).not.toHaveBeenCalled();
+    await runtime.pause(tab.id);
+    await runtime.publishBranch(workspace, undefined, headSha);
+    await expect(runtime.withCiAdmissionLease(workspace, headSha, operation)).resolves.toBe("PR event requested");
+    expect(operation).toHaveBeenCalledOnce();
+    expect(deps.workspaceCommands.createTab).toHaveBeenCalledOnce();
+  });
 
   it("waits for its native turn before successful shutdown and retains the receipt after retirement", async () => {
     const { deps, workspace, tab, request, tracking, completion, receipt } = await nativeWorker();
@@ -3976,12 +4584,11 @@ describe("ForgeRuntime Codex tabs", () => {
   });
 
   it("recovers an existing native worker tab and completes it through the same process controls", async () => {
-    const { deps, workspace, tab, completion, receipt } = await nativeWorker();
-    const options = vi.mocked(deps.workspaceCommands.createTab).mock.calls[0]![1]!;
-    const execution = await options.prepareTerminalExecution!(tab.id);
+    const { deps, workspace, tab, completion, receipt, execution: ownedExecution } = await nativeWorker(true);
+    const execution = ownedExecution!;
     const stat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
     const supervisor = { executionId: execution.executionId, bootId: execution.bootId,
-      pidNamespace: execution.pidNamespace, pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] };
+      pidNamespace: execution.pidNamespace, owner: execution.owner, pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] };
     await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor));
     await receipt(completion);
     vi.mocked(deps.sessions.executePluginAction).mockImplementation(async (_tabId, action, input) => {
@@ -4005,12 +4612,11 @@ describe("ForgeRuntime Codex tabs", () => {
   });
 
   it("keeps publication blocked until matching supervisor evidence confirms every descendant stopped", async () => {
-    const { deps, workspace, tab, completion, receipt } = await nativeWorker();
-    const options = vi.mocked(deps.workspaceCommands.createTab).mock.calls[0]![1]!;
-    const execution = await options.prepareTerminalExecution!(tab.id);
+    const { deps, workspace, tab, completion, receipt, execution: ownedExecution } = await nativeWorker(true);
+    const execution = ownedExecution!;
     const stat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
     const supervisor = { executionId: execution.executionId, bootId: execution.bootId,
-      pidNamespace: execution.pidNamespace, pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] };
+      pidNamespace: execution.pidNamespace, owner: execution.owner, pid: process.pid, started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] };
     await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor));
     await receipt(completion);
     await expect(runtime.finish(tab.id, completion)).rejects.toThrow("descendants stopped");
@@ -4198,15 +4804,16 @@ describe("ForgeRuntime Codex tabs", () => {
 
   it("preserves reviewer resources when preparatory process shutdown cannot be verified", async () => {
     const deps = dependencies({ trustRepository: true });
-    deps.reviewConversations = { prepare: vi.fn(async (_launch, options) => {
+    deps.reviewConversations = { prepare: vi.fn(async (launch, options) => {
       await options.save(conversationBinding());
+      await launch.prepareExecution!();
       throw new AppServerOwnershipError("Reviewer process shutdown is unconfirmed.");
     }) };
     runtime = new ForgeRuntime(deps);
     const workspace = await prepare("review-ownership-failed", true);
     const fixture = installReviewTabs(deps, workspace);
 
-    await expect(runtime.launch(fixture.request)).rejects.toThrow("shutdown is unconfirmed");
+    await expect(runtime.launch(fixture.request)).rejects.toThrow("preparation cleanup is incomplete");
 
     expect((await fs.stat(fixture.launchPath())).isDirectory()).toBe(true);
     expect((await fs.stat(path.dirname(fixture.lastTab().contextPath!))).isDirectory()).toBe(true);
@@ -4383,7 +4990,7 @@ describe("ForgeRuntime Codex tabs", () => {
         windowId: "window-1",
         paneId: "pane-1",
       }),
-      { ownerPluginId: "forge", authorizeProjectTrust: expect.any(Function), prepareTerminalExecution: expect.any(Function),
+      { ownerPluginId: "forge", prepareLaunch: expect.any(Function), prepareExecution: expect.any(Function), recordExecutionNotDispatched: expect.any(Function), authorizeProjectTrust: expect.any(Function), prepareTerminalExecution: expect.any(Function),
         agentTurn: { workerId: workspace.id, attemptId: request.attemptId,
           receiptPath: path.join(deps.dataDir, "forge-workers", "turns", workspace.id, `${request.attemptId}.json`) } },
     );
@@ -4418,9 +5025,7 @@ describe("ForgeRuntime Codex tabs", () => {
       windowId: "window-1",
       paneId: "pane-1",
     };
-    await expect(runtime.launch(request)).rejects.toThrow(
-      "Unknown worker personality template",
-    );
+    await expect(runtime.launch(request)).rejects.toMatchObject({ reason: "personality_template_missing" });
     expect(deps.workspaceCommands.createTab).not.toHaveBeenCalled();
     const tab = workerTab(workspace);
     vi.mocked(deps.workspaceCommands.createTab).mockResolvedValue({
@@ -4572,6 +5177,308 @@ describe("ForgeRuntime Codex tabs", () => {
     expect((await fs.stat(workspace.worktreePath)).isDirectory()).toBe(true);
   });
 
+  it("retires failed reviewer preparation with proved no dispatch and keeps the current-head conversation", async () => {
+    const deps = dependencies();
+    deps.reviewConversations = { prepare: vi.fn(async (_launch, options) => {
+      await options.save(conversationBinding());
+      throw new Error("Preparation failed before any helper dispatch");
+    }) };
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare("preparation-review", true);
+    const tabs = installReviewTabs(deps, workspace);
+    await expect(runtime.launch(tabs.request)).rejects.toThrow("Preparation failed before any helper dispatch");
+    const tabId = tabs.lastTab().id;
+    const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tabId}.json`), "utf8"));
+    expect(record).toMatchObject({ closed: true, quiescent: true, preparationExecutions: [] });
+    expect(record.execution).toBeUndefined();
+    const stored = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`), "utf8"));
+    expect(stored.launchPending).toBe(false);
+    expect(stored.reviewConversation.threadId).toBe(conversationBinding().threadId);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(headSha);
+    vi.mocked(deps.reviewConversations.prepare).mockImplementation(async (_launch, options) => options.binding!.threadId!);
+    await expect(new ForgeRuntime(deps).launch({ ...tabs.request, attemptId: "attempt-2" })).resolves.toBe("review-tab-2");
+    expect(deps.reviewConversations.prepare).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ binding: expect.objectContaining({ threadId: stored.reviewConversation.threadId }) }), undefined);
+  });
+
+  it.each(["persist", "spawn", "acknowledgement"])("protects interrupted preparation at the %s boundary until exact completion", async boundary => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const request = { id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" };
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    const tabFile = path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`);
+    const supervisor = () => ({ executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner,
+      pid: process.pid, started: "0" });
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      await options!.prepareLaunch!(tab.id);
+      execution = await options!.prepareExecution!(tab.id);
+      expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({ workerId: workspace.id, attemptId: request.attemptId, preparationExecutions: [execution] });
+      if (boundary !== "persist") await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor()));
+      if (boundary === "acknowledgement") await fs.writeFile(path.join(execution.directory, "complete.json"), JSON.stringify({ ...supervisor(), exitCode: 0 }));
+      throw new AppServerOwnershipError("Original preparation exception");
+    });
+    if (boundary === "acknowledgement") {
+      await expect(runtime.launch(request)).rejects.toThrow("Original preparation exception");
+      expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({ closed: true, quiescent: true });
+    } else {
+      const failure = await runtime.launch(request).catch(error => error);
+      expect(failure).toBeInstanceOf(PluginSessionLaunchCleanupError);
+      expect(failure.launchError.message).toBe("Original preparation exception");
+      expect(failure.cleanupError.message).toMatch(/ownership is unresolved/);
+      runtime = new ForgeRuntime(deps);
+      expect((await runtime.recover(workspace.id)).tabIds).toEqual([tab.id]);
+      await expect(runtime.close(tab.id)).rejects.toThrow("ownership is unresolved");
+      await expect(runtime.launch({ ...request, attemptId: "duplicate" })).rejects.toThrow("Stop the worker process");
+      await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor()));
+      await fs.writeFile(path.join(execution.directory, "complete.json"), JSON.stringify({ ...supervisor(), exitCode: 0 }));
+      await fs.writeFile(path.join(workspace.worktreePath, "retained.txt"), "working files");
+      await runtime.close(tab.id);
+      expect((await runtime.recover(workspace.id)).tabIds).toEqual([]);
+      expect(await fs.readFile(path.join(workspace.worktreePath, "retained.txt"), "utf8")).toBe("working files");
+    }
+    expect(deps.workspaceCommands.createTab).toHaveBeenCalledOnce();
+  });
+
+  it.each(["before-write", "after-write"])("records no dispatch when execution persistence fails %s before returning the binding", async boundary => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const original = JsonStateFile.prototype.write;
+    let failed = false;
+    const write = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      if (!failed && this.filePath.endsWith(`/tabs/${tab.id}.json`) && (value as { preparationExecutions?: unknown[] }).preparationExecutions?.length) {
+        failed = true;
+        if (boundary === "after-write") await original.call(this, value);
+        throw Object.assign(new Error("Injected ownership write failure"), { code: "EIO" });
+      }
+      await original.call(this, value);
+    });
+    const spawn = vi.fn();
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      await options!.prepareLaunch!(tab.id);
+      const execution = await options!.prepareExecution!(tab.id);
+      spawn(execution);
+      return { tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>;
+    });
+    try {
+      await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("Injected ownership write failure");
+      expect(spawn).not.toHaveBeenCalled();
+      const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`), "utf8"));
+      expect(record).toMatchObject({ closed: true, quiescent: true, preparationExecutions: [{ notDispatched: true }] });
+      expect((await new ForgeRuntime(deps).recover(workspace.id)).tabIds).toEqual([]);
+      await expect(fs.stat(record.preparationExecutions[0].directory)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { write.mockRestore(); }
+  });
+
+  it.each(["preparation", "launch acknowledgement"])("retains the exact %s execution when its original diagnostic cannot be persisted", async boundary => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const launchError = new Error("Original failure must stay separate from diagnostic persistence.");
+    const diagnosticError = Object.assign(new Error("Diagnostic storage is unavailable."), { code: "EIO" });
+    const recordFailure = vi.fn(async () => { throw diagnosticError; });
+    const controller = new AbortController();
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      execution = await options!.prepareExecution!(tab.id);
+      if (boundary === "preparation") throw launchError;
+      controller.abort(launchError);
+      return { tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>;
+    });
+    const request = { id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane", recordFailure };
+
+    const error = await runtime.launch(request, controller.signal).catch(error => error);
+
+    expect(error).toBeInstanceOf(PluginSessionOwnershipError);
+    expect(error).toBeInstanceOf(ForgeDiagnosticPersistenceError);
+    expect(error.launchError).toBe(launchError);
+    expect(error.diagnosticError).toBe(diagnosticError);
+    expect(recordFailure).toHaveBeenCalledExactlyOnceWith(launchError);
+    expect(deps.sessions.executePluginAction).not.toHaveBeenCalled();
+    expect(deps.sessions.discardPreparedTab).not.toHaveBeenCalled();
+    const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`), "utf8"));
+    expect(record).toMatchObject({ workerId: workspace.id, attemptId: "attempt-1", closed: false, quiescent: false, preparationExecutions: [execution] });
+    expect(record.preparationExecutions[0].notDispatched).toBeUndefined();
+    expect((await fs.stat(execution.directory)).isDirectory()).toBe(true);
+    await expect(new ForgeRuntime(deps).close(tab.id)).rejects.toThrow("launch receipt is missing");
+    await expect(new ForgeRuntime(deps).launch(request)).rejects.toThrow(/launch is unresolved|Stop the worker process/);
+    expect(deps.workspaceCommands.createTab).toHaveBeenCalledOnce();
+  });
+
+  it("persists consumer no-dispatch evidence for the exact handed-off execution and rejects retired callbacks", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const tabFile = path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`);
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    let recordNotDispatched!: NonNullable<import("@cloudx/plugin-api").PluginSessionLaunchOptions["recordExecutionNotDispatched"]>;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      execution = await options!.prepareExecution!(tab.id);
+      recordNotDispatched = options!.recordExecutionNotDispatched!;
+      await recordNotDispatched(tab.id, execution.executionId);
+      expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({
+        tabId: tab.id, workerId: workspace.id, attemptId: "attempt-1",
+        preparationExecutions: [{ ...execution, notDispatched: true }],
+      });
+      throw new Error("Consumer prevented process dispatch.");
+    });
+
+    await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("Consumer prevented process dispatch.");
+
+    expect(JSON.parse(await fs.readFile(tabFile, "utf8"))).toMatchObject({ closed: true, quiescent: true });
+    expect((await new ForgeRuntime(deps).recover(workspace.id)).tabIds).toEqual([]);
+    await expect(recordNotDispatched(tab.id, execution.executionId)).rejects.toThrow("no longer accepts process dispatch evidence");
+  });
+
+  it.each(["worker", "attempt", "tab", "execution", "process receipts"])("rejects consumer no-dispatch evidence with a different %s", async mismatch => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const tabFile = path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`);
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      const execution = await options!.prepareExecution!(tab.id);
+      if (mismatch === "worker" || mismatch === "attempt") {
+        const record = JSON.parse(await fs.readFile(tabFile, "utf8"));
+        record[mismatch === "worker" ? "workerId" : "attemptId"] = "another-owner";
+        await fs.writeFile(tabFile, JSON.stringify(record));
+      }
+      if (mismatch === "process receipts") await fs.writeFile(path.join(execution.directory, "ready.json"), "{}");
+      await expect(options!.recordExecutionNotDispatched!(mismatch === "tab" ? "another-tab" : tab.id, mismatch === "execution" ? randomUUID() : execution.executionId))
+        .rejects.toThrow(mismatch === "process receipts" ? "Process receipts conflict" : /does not match/);
+      throw new Error("The ownership mismatch must remain protected.");
+    });
+
+    await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("preparation cleanup is incomplete");
+
+    const record = JSON.parse(await fs.readFile(tabFile, "utf8"));
+    expect(record.closed).toBe(false);
+    expect(record.preparationExecutions[0].notDispatched).toBeUndefined();
+    expect((await fs.stat(record.preparationExecutions[0].directory)).isDirectory()).toBe(true);
+  });
+
+  it("keeps handed-off execution ownership protected when consumer no-dispatch proof cannot be persisted", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    const original = JsonStateFile.prototype.write;
+    const failure = new Error("No-dispatch proof persistence failed.");
+    const write = vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
+      if ((value as { preparationExecutions?: { notDispatched?: true }[] }).preparationExecutions?.some(execution => execution.notDispatched)) throw failure;
+      await original.call(this, value);
+    });
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      const execution = await options!.prepareExecution!(tab.id);
+      await expect(options!.recordExecutionNotDispatched!(tab.id, execution.executionId)).rejects.toBe(failure);
+      throw new Error("Consumer could not record prevented dispatch.");
+    });
+    try {
+      await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("preparation cleanup is incomplete");
+      const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`), "utf8"));
+      expect(record.closed).toBe(false);
+      expect(record.preparationExecutions[0].notDispatched).toBeUndefined();
+      await expect(new ForgeRuntime(deps).close(tab.id)).rejects.toThrow("launch receipt is missing");
+    } finally { write.mockRestore(); }
+  });
+
+  it.each([{}, { attemptId: 7 }, { attemptId: "valid", tabId: "../outside" }])("rejects malformed no-dispatch launch proof %j", async launchPreparation => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const file = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
+    const record = JSON.parse(await fs.readFile(file, "utf8"));
+    Object.assign(record, { launchPending: true, launchPreparation });
+    await fs.writeFile(file, JSON.stringify(record));
+    await expect(new ForgeRuntime(deps).recover(workspace.id)).rejects.toThrow("ownership record is missing or invalid");
+    expect(JSON.parse(await fs.readFile(file, "utf8")).launchPending).toBe(true);
+  });
+
+  it("serializes Resume and cancellation with delayed launch results and rejects retired callbacks", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    let release!: () => void;
+    let claimed!: () => void;
+    const entered = new Promise<void>(resolve => { claimed = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let callbacks!: NonNullable<Parameters<ForgeRuntimeDependencies["workspaceCommands"]["createTab"]>[1]>;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      callbacks = options!;
+      await options!.prepareLaunch!(tab.id);
+      claimed();
+      await gate;
+      return { tab } as Awaited<ReturnType<typeof deps.workspaceCommands.createTab>>;
+    });
+    const controller = new AbortController();
+    const launching = runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" }, controller.signal).catch(error => error);
+    await entered;
+    const recovering = new ForgeRuntime(deps).recover(workspace.id);
+    const closing = new ForgeRuntime(deps).close(tab.id);
+    controller.abort(new Error("Cancelled during preparation"));
+    release();
+    expect((await launching).message).toBe("Cancelled during preparation");
+    expect((await recovering).tabIds).toEqual([]);
+    await closing;
+    await expect(callbacks.prepareExecution!(tab.id)).rejects.toThrow();
+    await expect(callbacks.prepareTerminalExecution!(tab.id)).rejects.toThrow();
+    const record = JSON.parse(await fs.readFile(path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`), "utf8"));
+    expect(record).toMatchObject({ closed: true, quiescent: true, preparationExecutions: [] });
+    expect(record.execution).toBeUndefined();
+  });
+
+  it.each(["pause", "finish"] as const)("serializes %s with retirement across runtime instances", async action => {
+    const f = await nativeWorker();
+    await f.receipt(f.completion);
+    let stopped!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { stopped = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(f.deps.sessions.executePluginAction).mockImplementation(async () => { stopped(); await gate; return {}; });
+    const closing = runtime.close(f.tab.id);
+    await entered;
+    const other = new ForgeRuntime(f.deps);
+    const delayed = (action === "pause" ? other.pause(f.tab.id) : other.finish(f.tab.id, f.completion)).catch(error => error);
+    release();
+    await closing;
+    expect(await delayed).toBeInstanceOf(Error);
+    const record = JSON.parse(await fs.readFile(path.join(f.deps.dataDir, "forge-workers", "tabs", `${f.tab.id}.json`), "utf8"));
+    expect(record).toMatchObject({ closed: true, quiescent: true });
+    expect(f.deps.sessions.executePluginAction).toHaveBeenCalledOnce();
+  });
+
+  it("does not release another worker attempt from matching process receipts", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare();
+    const tab = workerTab(workspace);
+    vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
+      execution = await options!.prepareExecution!(tab.id);
+      throw new Error("Uncertain dispatch");
+    });
+    await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("preparation cleanup is incomplete");
+    const file = path.join(deps.dataDir, "forge-workers", "tabs", `${tab.id}.json`);
+    const record = JSON.parse(await fs.readFile(file, "utf8"));
+    record.attemptId = "another-attempt";
+    await fs.writeFile(file, JSON.stringify(record));
+    await expect(new ForgeRuntime(deps).close(tab.id)).rejects.toThrow(/exact tab and attempt owner|record is invalid/);
+    expect((await fs.stat(execution.directory)).isDirectory()).toBe(true);
+  });
+
   it("persists execution ownership before spawn and refuses a second agent until retirement", async () => {
     const deps = dependencies();
     runtime = new ForgeRuntime(deps);
@@ -4585,7 +5492,7 @@ describe("ForgeRuntime Codex tabs", () => {
       throw new Error("Server died before the process was spawned");
     });
     const request = { id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" };
-    await expect(runtime.launch(request)).rejects.toThrow("Server died");
+    await expect(runtime.launch(request)).rejects.toThrow("preparation cleanup is incomplete");
     runtime = new ForgeRuntime(deps);
     expect((await runtime.recover(workspace.id)).tabIds).toEqual([tab.id]);
     await expect(runtime.close(tab.id)).rejects.toThrow("launch receipt is missing");
@@ -4608,6 +5515,11 @@ describe("ForgeRuntime Codex tabs", () => {
     const workspace = await prepare();
     vi.mocked(deps.workspaceCommands.createTab).mockRejectedValue(new Error("Server died before preparing a tab"));
     await expect(runtime.launch({ id: workspace.id, worktreePath: workspace.worktreePath, templateId: "worker", ...codingModel, attemptId: "attempt-1", prompt: "Resolve", windowId: "window", paneId: "pane" })).rejects.toThrow("Server died");
+    const legacyFile = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
+    const legacy = JSON.parse(await fs.readFile(legacyFile, "utf8"));
+    legacy.launchPending = true;
+    delete legacy.launchPreparation;
+    await fs.writeFile(legacyFile, JSON.stringify(legacy));
     await expect(new ForgeRuntime(deps).recover(workspace.id)).rejects.toThrow("Reboot the host");
     const file = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
     const owned = JSON.parse(await fs.readFile(file, "utf8"));
@@ -4656,6 +5568,11 @@ describe("ForgeRuntime Codex tabs", () => {
         paneId: "pane",
       }),
     ).rejects.toThrow("Interrupted during launch");
+    const legacyFile = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
+    const legacy = JSON.parse(await fs.readFile(legacyFile, "utf8"));
+    legacy.launchPending = true;
+    delete legacy.launchPreparation;
+    await fs.writeFile(legacyFile, JSON.stringify(legacy));
     runtime = new ForgeRuntime(deps);
     await expect(runtime.recover(workspace.id)).rejects.toThrow(
       "before its process ownership was recorded",
@@ -4687,7 +5604,7 @@ describe("ForgeRuntime hardware ownership", () => {
     vi.mocked(deps.sessions.getTab).mockReturnValue(tab);
     vi.mocked(deps.sessions.listTabs).mockReturnValue([tab]);
     vi.mocked(deps.sessions.discardPreparedTab).mockImplementation(async () => { vi.mocked(deps.sessions.listTabs).mockReturnValue([]); });
-    let execution!: { executionId: string; directory: string; bootId: string; pidNamespace: string };
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
     vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (_request, options) => {
       execution = await options!.prepareTerminalExecution!(tab.id);
       expect((await readTab()).hardwareOwner).toEqual(ownerAtLaunch);
@@ -4700,7 +5617,7 @@ describe("ForgeRuntime hardware ownership", () => {
     const completion: ForgeTurnCompletion = { workerId: workspace.id, attemptId, threadId: randomUUID(), turnId: randomUUID(), status: "completed" };
     await fs.writeFile(tracking.receiptPath, JSON.stringify(completion));
     const processStat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
-    const supervisor = { executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace,
+    const supervisor = { executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner,
       pid: process.pid, started: processStat.slice(processStat.lastIndexOf(")") + 2).split(" ")[19] };
     await fs.writeFile(path.join(execution.directory, "ready.json"), JSON.stringify(supervisor));
     const confirmQuiescence = () => fs.writeFile(path.join(execution.directory, "complete.json"), JSON.stringify({ ...supervisor, exitCode: 0 }));
@@ -4818,8 +5735,14 @@ describe("Legacy filesystem ownership reconciliation", () => {
     runtime = new ForgeRuntime(deps);
     const workspace = await prepare("review-legacy", true);
     const tabs = installReviewTabs(deps, workspace, sourceHome);
+    const createTab = vi.mocked(deps.workspaceCommands.createTab).getMockImplementation()!;
+    let execution!: import("@cloudx/plugin-api").TerminalExecutionBinding;
+    vi.mocked(deps.workspaceCommands.createTab).mockImplementation(async (request, options) => {
+      const result = await createTab(request, options);
+      execution = await options!.prepareTerminalExecution!(result.tab.id);
+      return result;
+    });
     const tabId = await runtime.launch(tabs.request);
-    const execution = await vi.mocked(deps.workspaceCommands.createTab).mock.calls[0]![1]!.prepareTerminalExecution!(tabId);
     const workspaceFile = path.join(deps.dataDir, "forge-workers", "workspaces", `${workspace.id}.json`);
     const tabFile = path.join(deps.dataDir, "forge-workers", "tabs", `${tabId}.json`);
     const sourceFile = path.join(tabs.launchPath(), ".cloudx-source.json");
@@ -5290,8 +6213,11 @@ describe("Forge completed retained checkout reconciliation", () => {
     return { manifest, owned };
   }
 
-  async function completedWorkflow(workspace: ForgeWorkspace, retainedPaths: string[], review = false) {
-    const dataDir = path.join(root, "data");
+  async function completedWorkflow(workspace: ForgeWorkspace, retainedPaths: string[], review = false, scope?: { root: string; headSha: string; runtime: ForgeRuntime; owner: RetainedSnapshotFixture }) {
+    const fixtureRoot = scope?.root ?? root;
+    const fixtureHead = scope?.headSha ?? headSha;
+    const fixtureRuntime = scope?.runtime ?? runtime;
+    const dataDir = path.join(fixtureRoot, "data");
     const store = new ForgeWorkflowStore(new PluginDataStore(dataDir));
     const reports = new ForgeWorkerReports(dataDir);
     const attemptId = randomUUID();
@@ -5302,19 +6228,19 @@ describe("Forge completed retained checkout reconciliation", () => {
     await new ForgeWorkerHistoryStore(dataDir).write(workspace.id, history);
     const worker: ForgeWorker = { id: workspace.id, kind: review ? "review" : "issue", number: review ? 7 : 178,
       title: "Preexisting retained checkout", repository: expectedRepository, repositoryPath: workspace.repositoryPath,
-      baseBranch: "main", templateId: "worker", status: "completed", headSha, attemptId,
+      baseBranch: "main", templateId: "worker", status: "completed", headSha: fixtureHead, attemptId,
       retainedWorkspace: { worktreePath: workspace.worktreePath, retainedPaths }, autoPost: false,
       startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     await store.write([worker]);
     const provider = { getIssue: vi.fn(async (number: number) => ({ number, state: "closed" })),
-      getChangeRequestStatus: vi.fn(async (number: number) => ({ number, state: "merged", merged: true, headSha,
+      getChangeRequestStatus: vi.fn(async (number: number) => ({ number, state: "merged", merged: true, headSha: fixtureHead,
         headBranch: workspace.branch, baseBranch: "main", linkedIssues: [] })) };
     const deps: ForgeWorkflowDependencies = {
       settings: () => ({ repository: expectedRepository, baseBranch: "main", workerTemplateId: "worker", reviewTemplateId: "worker", workerModel: "gpt-6-astra", workerReasoningEffort: "xhigh", reviewModel: "gpt-6-astra", reviewReasoningEffort: "xhigh", maxRunMinutes: 60 }),
-      refreshPublicationCredentials: async () => {}, runtime, store, reports, notify: vi.fn(),
+      refreshPublicationCredentials: async () => {}, runtime: fixtureRuntime, store, reports, notify: vi.fn(),
       provider: () => provider as unknown as ReturnType<ForgeWorkflowDependencies["provider"]>,
     };
-    return { service: new ForgeWorkflowService(deps), deps, store, reports, provider, attemptId, report, history };
+    return { service: scope ? scope.owner.service(() => new ForgeWorkflowService(deps)) : new ForgeWorkflowService(deps), deps, store, reports, provider, attemptId, report, history };
   }
 
   async function legacyDiagnosticSnapshot(kind: "source-only" | "repository" = "source-only", state: "ready" | "removing" | "removed" = "ready") {
@@ -5560,76 +6486,120 @@ describe("Forge completed retained checkout reconciliation", () => {
     } finally { await f.service.dispose(); }
   });
 
-  it.each([false, true])("retires every registered snapshot across attempts after authoritative completion (review: %s)", async review => {
-    const workspace = await prepare(randomUUID(), review);
-    const manifestPath = path.join(root, "data", "forge-workers", "workspaces", `${workspace.id}.json`);
-    await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
-    await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\nnode_modules/\n");
-    const attempts = [randomUUID(), randomUUID()];
-    const sourceOnly = await runtime.createDiagnosticSnapshot(workspace, attempts[0]!, { kind: "source-only", commitSha: headSha });
-    const dependencyPath = path.join(workspace.worktreePath, "node_modules");
-    await fs.mkdir(dependencyPath);
-    await fs.writeFile(path.join(dependencyPath, "generated.bin"), "Disposable installed dependencies");
-    await fs.symlink(dependencyPath, path.join(workspace.worktreePath, sourceOnly.path, "node_modules"));
-    const repositoryCopies: { path: string; object: string; bytes: Buffer; ref: string; refreshedIndex?: Buffer }[] = [];
-    for (let index = 0; index < 3; index++) {
-      const objectFile = path.join(root, `diagnostic-object-${index}`);
-      await fs.writeFile(objectFile, `Unpublished object unique to diagnostic copy ${index}\n`);
-      const object = await git(workspace.worktreePath, "hash-object", "-w", objectFile);
-      const ref = `refs/diagnostic/object-${index}`;
-      await git(workspace.worktreePath, "update-ref", ref, object);
-      const snapshot = await runtime.createDiagnosticSnapshot(workspace, attempts[index % 2]!, { kind: "repository", commitSha: headSha });
-      const relativeObject = path.join(".git", "objects", object.slice(0, 2), object.slice(2));
-      const source = path.join(workspace.worktreePath, snapshot.path);
-      let refreshedIndex: Buffer | undefined;
-      if (index < 2) {
-        const originalIndex = await fs.readFile(path.join(source, ".git/index"));
-        expect(await gitWithEnvironment(source, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], { GIT_OPTIONAL_LOCKS: "1" })).toBe("");
-        refreshedIndex = await fs.readFile(path.join(source, ".git/index"));
-        expect(refreshedIndex).not.toEqual(originalIndex);
-      }
-      repositoryCopies.push({ path: snapshot.path, object, bytes: await fs.readFile(path.join(source, relativeObject)), ref, refreshedIndex });
-      await git(workspace.worktreePath, "update-ref", "-d", ref);
-    }
-    const reportPath = ".cloudx/validation/snapshot-completion.log";
-    await fs.mkdir(path.dirname(path.join(workspace.worktreePath, reportPath)), { recursive: true });
-    await fs.writeFile(path.join(workspace.worktreePath, reportPath), "All diagnostic attempts validated");
-    const f = await completedWorkflow(workspace, [".cloudx", "node_modules"], review);
-    try {
-      await f.service.dispose();
-      runtime = new ForgeRuntime(dependencies());
-      f.deps.runtime = runtime;
-      f.service = new ForgeWorkflowService(f.deps);
-      await f.service.poll();
-      expect(await f.store.read()).toEqual([]);
-      await expect(fs.lstat(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
-      const owned = JSON.parse(await fs.readFile(manifestPath, "utf8"));
-      expect(owned.diagnosticSnapshots).toHaveLength(4);
-      expect(owned.diagnosticSnapshots.every((snapshot: { state: string }) => snapshot.state === "removed")).toBe(true);
-      for (const [index, copy] of repositoryCopies.entries()) {
-        const snapshot = owned.diagnosticSnapshots.find((entry: { path: string }) => entry.path === copy.path);
-        expect(snapshot).toMatchObject({ attemptId: attempts[index % 2], recovery: { state: "verified" } });
-        expect(snapshot.recovery.archivePath.startsWith(`${workspace.worktreePath}/`)).toBe(false);
-        const restored = path.join(root, `verified-attempt-${index}`);
-        await fs.mkdir(restored);
-        await extractTar({ file: snapshot.recovery.archivePath, cwd: restored, strict: true });
-        const relativeObject = path.join(".git", "objects", copy.object.slice(0, 2), copy.object.slice(2));
-        expect(await fs.readFile(path.join(restored, relativeObject))).toEqual(copy.bytes);
-        expect(await fs.readFile(path.join(restored, ".git", copy.ref), "utf8")).toBe(`${copy.object}\n`);
-        if (copy.refreshedIndex) expect(await fs.readFile(path.join(restored, ".git/index"))).toEqual(copy.refreshedIndex);
-        expect(await git(restored, `--git-dir=${restored}/.git`, "rev-parse", "HEAD")).toBe(headSha);
-      }
-      const evidence = new ForgeCheckoutEvidence(path.join(root, "data"));
-      const [archive] = await evidence.list();
-      const chunks: Buffer[] = [];
-      for await (const chunk of await evidence.fileStream(archive!.archiveId, reportPath)) chunks.push(chunk);
-      expect(Buffer.concat(chunks).toString()).toBe("All diagnostic attempts validated");
-      expect(await f.reports.read(f.attemptId)).toEqual(f.report);
-      expect(await f.service.workerHistory(workspace.id)).toEqual(f.history);
-      await f.service.poll();
-      expect(await f.store.read()).toEqual([]);
-    } finally { await f.service.dispose(); }
-  });
+  it.for([false, true])(
+    "retires every registered snapshot across attempts after authoritative completion (review: %s)",
+    // Real four-snapshot integration: see the measured bounds in testing-map.md.
+    { timeout: 10_000 },
+    async (review, { signal }) => {
+      const fixtureRoot = root;
+      const fixtureHead = headSha;
+      const fixtureDependencies = dependencies();
+      const snapshotRuntime = runtime;
+      const fixture = (retainedSnapshotFixture = new RetainedSnapshotFixture(fixtureRoot, signal, { name: `Snapshot retirement (review: ${review})` }));
+      await fixture.run(async () => {
+        const workspace = await fixture.phase("prepare workspace", () => prepare(randomUUID(), review));
+        const manifestPath = path.join(fixtureRoot, "data", "forge-workers", "workspaces", `${workspace.id}.json`);
+        const attempts = [randomUUID(), randomUUID()];
+        await fixture.phase("source-only snapshot and dependencies", async () => {
+          await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
+          await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\nnode_modules/\n");
+          const sourceOnly = await snapshotRuntime.createDiagnosticSnapshot(workspace, attempts[0]!, {
+            kind: "source-only",
+            commitSha: fixtureHead,
+          });
+          const dependencyPath = path.join(workspace.worktreePath, "node_modules");
+          await fs.mkdir(dependencyPath);
+          await fs.writeFile(path.join(dependencyPath, "generated.bin"), "Disposable installed dependencies");
+          await fs.symlink(dependencyPath, path.join(workspace.worktreePath, sourceOnly.path, "node_modules"));
+        });
+        const repositoryCopies: { path: string; object: string; bytes: Buffer; ref: string; refreshedIndex?: Buffer }[] =
+          [];
+        for (let index = 0; index < 3; index++)
+          await fixture.phase(`repository snapshot ${index + 1}`, async () => {
+            const objectFile = path.join(fixtureRoot, `diagnostic-object-${index}`);
+            await fs.writeFile(objectFile, `Unpublished object unique to diagnostic copy ${index}\n`);
+            const object = await git(workspace.worktreePath, "hash-object", "-w", objectFile);
+            const ref = `refs/diagnostic/object-${index}`;
+            await git(workspace.worktreePath, "update-ref", ref, object);
+            const snapshot = await snapshotRuntime.createDiagnosticSnapshot(workspace, attempts[index % 2]!, {
+              kind: "repository",
+              commitSha: fixtureHead,
+            });
+            const relativeObject = path.join(".git", "objects", object.slice(0, 2), object.slice(2));
+            const source = path.join(workspace.worktreePath, snapshot.path);
+            let refreshedIndex: Buffer | undefined;
+            if (index < 2) {
+              const originalIndex = await fs.readFile(path.join(source, ".git/index"));
+              expect(
+                await gitWithEnvironment(
+                  source,
+                  ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+                  { GIT_OPTIONAL_LOCKS: "1" },
+                ),
+              ).toBe("");
+              refreshedIndex = await fs.readFile(path.join(source, ".git/index"));
+              expect(refreshedIndex).not.toEqual(originalIndex);
+            }
+            repositoryCopies.push({
+              path: snapshot.path,
+              object,
+              bytes: await fs.readFile(path.join(source, relativeObject)),
+              ref,
+              refreshedIndex,
+            });
+            await git(workspace.worktreePath, "update-ref", "-d", ref);
+          });
+        const reportPath = ".cloudx/validation/snapshot-completion.log";
+        const f = await fixture.phase("completed workflow setup", async () => {
+          await fs.mkdir(path.dirname(path.join(workspace.worktreePath, reportPath)), { recursive: true });
+          await fs.writeFile(path.join(workspace.worktreePath, reportPath), "All diagnostic attempts validated");
+          return completedWorkflow(workspace, [".cloudx", "node_modules"], review, { root: fixtureRoot, headSha: fixtureHead, runtime: snapshotRuntime, owner: fixture });
+        });
+        await fixture.phase("authoritative completion after restart", async () => {
+          await f.service.dispose();
+          f.deps.runtime = new ForgeRuntime(fixtureDependencies);
+          f.service = fixture.service(() => new ForgeWorkflowService(f.deps));
+          await f.service.poll();
+          expect(await f.store.read()).toEqual([]);
+          await expect(fs.lstat(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+        });
+        const owned = await fixture.phase("retirement receipt", async () => {
+          const owned = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+          expect(owned.diagnosticSnapshots).toHaveLength(4);
+          expect(owned.diagnosticSnapshots.every((snapshot: { state: string }) => snapshot.state === "removed")).toBe(
+            true,
+          );
+          return owned;
+        });
+        for (const [index, copy] of repositoryCopies.entries())
+          await fixture.phase(`verify recovered repository ${index + 1}`, async () => {
+            const snapshot = owned.diagnosticSnapshots.find((entry: { path: string }) => entry.path === copy.path);
+            expect(snapshot).toMatchObject({ attemptId: attempts[index % 2], recovery: { state: "verified" } });
+            expect(snapshot.recovery.archivePath.startsWith(`${workspace.worktreePath}/`)).toBe(false);
+            const restored = path.join(fixtureRoot, `verified-attempt-${index}`);
+            await fs.mkdir(restored);
+            await extractTar({ file: snapshot.recovery.archivePath, cwd: restored, strict: true });
+            const relativeObject = path.join(".git", "objects", copy.object.slice(0, 2), copy.object.slice(2));
+            expect(await fs.readFile(path.join(restored, relativeObject))).toEqual(copy.bytes);
+            expect(await fs.readFile(path.join(restored, ".git", copy.ref), "utf8")).toBe(`${copy.object}\n`);
+            if (copy.refreshedIndex)
+              expect(await fs.readFile(path.join(restored, ".git/index"))).toEqual(copy.refreshedIndex);
+            expect(await git(restored, `--git-dir=${restored}/.git`, "rev-parse", "HEAD")).toBe(fixtureHead);
+          });
+        await fixture.phase("evidence history and repeated completion", async () => {
+          const evidence = new ForgeCheckoutEvidence(path.join(fixtureRoot, "data"));
+          const [archive] = await evidence.list();
+          const chunks: Buffer[] = [];
+          for await (const chunk of await evidence.fileStream(archive!.archiveId, reportPath)) chunks.push(chunk);
+          expect(Buffer.concat(chunks).toString()).toBe("All diagnostic attempts validated");
+          expect(await f.reports.read(f.attemptId)).toEqual(f.report);
+          expect(await f.service.workerHistory(workspace.id)).toEqual(f.history);
+          await f.service.poll();
+          expect(await f.store.read()).toEqual([]);
+        });
+      });
+    },
+  );
 
   it("reports all changed diagnostic copies while preserving other repositories and retiring verified source", async () => {
     const workspace = await prepare(randomUUID());

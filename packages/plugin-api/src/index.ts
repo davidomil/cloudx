@@ -1,4 +1,5 @@
 import {
+  MAX_FORGE_EXECUTION_FAILURE_CAUSES,
   UI_RENDERER_STATUS_DOT,
   type AgentSwitchRequest,
   type CodexNativeWork,
@@ -8,6 +9,7 @@ import {
   type DirectoryOwnershipAvailability,
   type DirectoryOwnershipPreview,
   type DirectoryOwnershipReconciliation,
+  type ForgeExecutionPreconditionReason,
   type CloudxRule,
   type CloudxSkill,
   type HookDescriptor,
@@ -176,14 +178,18 @@ export type PluginRuleContribution = Omit<CloudxRule, "scope"> & {
 };
 
 export interface PluginSessionLaunchOptions {
+  prepareLaunch?: (tabId: string) => Promise<void>;
   authorizeProjectTrust?: () => Promise<string>;
   prepareAgentSession?: (launch: PreparedAgentLaunch) => Promise<string>;
+  prepareExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
+  recordExecutionNotDispatched?: (tabId: string, executionId: string) => Promise<void>;
   prepareTerminalExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
   agentTurn?: { workerId: string; attemptId: string; receiptPath: string };
   ownerPluginId?: PluginId;
 }
 
 export interface TerminalExecutionBinding {
+  owner?: { workerId: string; attemptId: string; tabId: string };
   executionId: string;
   directory: string;
   bootId: string;
@@ -191,6 +197,8 @@ export interface TerminalExecutionBinding {
 }
 
 export interface PreparedAgentLaunch {
+  prepareExecution?: () => Promise<TerminalExecutionBinding>;
+  recordExecutionNotDispatched?: (executionId: string) => Promise<void>;
   tabId: string;
   cwd: string;
   command: string;
@@ -206,6 +214,32 @@ export class PluginSessionNotStartedError extends Error {
 }
 
 export class PluginSessionOwnershipError extends Error {}
+
+export class PluginSessionPreconditionError extends Error {
+  constructor(readonly reason: ForgeExecutionPreconditionReason) {
+    super("Worker launch requires a configuration change.");
+    this.name = "PluginSessionPreconditionError";
+  }
+}
+
+export class PluginSessionLaunchCleanupError extends PluginSessionOwnershipError {
+  readonly launchError: unknown;
+  readonly cleanupError: unknown;
+  readonly cleanupErrors: readonly unknown[];
+  readonly cleanupErrorsTruncated: boolean;
+
+  constructor(launchError: unknown, cleanupError: unknown, message: string) {
+    super(message, { cause: new AggregateError([launchError, cleanupError]) });
+    this.name = "PluginSessionLaunchCleanupError";
+    const previous = launchError instanceof PluginSessionLaunchCleanupError ? launchError : undefined;
+    this.launchError = previous ? previous.launchError : launchError;
+    this.cleanupError = previous ? previous.cleanupError : cleanupError;
+    const cleanups = previous ? [...previous.cleanupErrors] : [];
+    if (!cleanups.includes(cleanupError)) cleanups.push(cleanupError);
+    this.cleanupErrorsTruncated = (previous?.cleanupErrorsTruncated ?? false) || cleanups.length > MAX_FORGE_EXECUTION_FAILURE_CAUSES;
+    this.cleanupErrors = Object.freeze(cleanups.slice(0, MAX_FORGE_EXECUTION_FAILURE_CAUSES));
+  }
+}
 
 export class PluginSessionMissingError extends Error {}
 

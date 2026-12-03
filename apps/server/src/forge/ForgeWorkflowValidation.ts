@@ -1,11 +1,14 @@
-import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, isForgeTurnCompletion, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH } from "@cloudx/shared";
+import { parseCiAdmission, parseCiAdmissionRecovery } from "./ForgeCiAdmissionValidation.js";
+import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, FORGE_EXECUTION_PRECONDITION_REASONS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH, isForgeTurnCompletion } from "@cloudx/shared";
 import type {
   ForgeAutoReview,
   ForgeBatchIssueResult,
   ForgeCiDiagnostic,
   ForgeCiRepair,
+  ForgeExecutionFailure,
   ForgeIssueBatch,
   ForgeIssueCompletionReport,
+  ForgePublicationHandoff,
   ForgePublicationObservation,
   ForgeReviewComment,
   ForgeReviewDraft,
@@ -60,6 +63,26 @@ function retainedEvidencePaths(value: unknown): string[] {
     throw new Error("Retained evidence must not name Git metadata.");
   return paths;
 }
+function disposableGeneratedPaths(value: unknown): string[] {
+  const paths = retainedEvidencePaths(value);
+  if (paths.some(path => /[\u0000-\u001f\u007f-\u009f]/u.test(path)))
+    throw new Error("Disposable generated paths must not contain control characters.");
+  if (paths.some(root => paths.some(path => path.startsWith(`${root}/`))))
+    throw new Error("Disposable generated paths must not overlap each other.");
+  return paths;
+}
+function parseHandoffPaths(input: Record<string, unknown>): Omit<ForgePublicationHandoff, "headSha"> {
+  const paths = {
+    retainedPaths: retainedPaths(input.retainedPaths),
+    ...(input.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: retainedEvidencePaths(input.retainedEvidencePaths) }),
+    ...(input.disposableGeneratedPaths === undefined ? {} : { disposableGeneratedPaths: disposableGeneratedPaths(input.disposableGeneratedPaths) }),
+  };
+  const retained = [...paths.retainedPaths, ...paths.retainedEvidencePaths ?? []];
+  if (paths.disposableGeneratedPaths?.some(disposable => retained.some(path =>
+    disposable === path || disposable.startsWith(`${path}/`) || path.startsWith(`${disposable}/`))))
+    throw new Error("Disposable generated paths must not overlap retained paths or evidence.");
+  return paths;
+}
 function parseIssueHandoff(value: unknown): NonNullable<ForgeIssueCompletionReport["handoff"]> {
   const input = object(value);
   if (input.status !== "ready" && input.status !== "needs_work")
@@ -67,8 +90,7 @@ function parseIssueHandoff(value: unknown): NonNullable<ForgeIssueCompletionRepo
   return {
     headSha: commitSha(input.headSha, "issue handoff commit"),
     status: input.status,
-    retainedPaths: retainedPaths(input.retainedPaths),
-    ...(input.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: retainedEvidencePaths(input.retainedEvidencePaths) }),
+    ...parseHandoffPaths(input),
     details: nonblankText(input.details, "issue handoff details", 100_000),
   };
 }
@@ -307,20 +329,21 @@ function batchEntries(value: unknown): Record<string, unknown>[] {
 }
 
 function parseBatchIssueResults(value: unknown): ForgeBatchIssueResult[] {
-  return batchEntries(value).map(result => {
+  return batchEntries(value).map((result, index) => {
+    const field = (name: string) => `issueResults[${index}].${name} (issue #${result.number})`;
     const status = result.status;
     if (status !== "completed" && status !== "blocked" && status !== "unfinished")
-      throw new Error("Invalid batch issue result status.");
-    const blocker = result.blocker === undefined ? undefined : nonblankText(result.blocker, "batch issue blocker", 20_000);
+      throw new Error(`${field("status")} must be completed, blocked or unfinished.`);
+    const blocker = result.blocker === undefined ? undefined : nonblankText(result.blocker, `${field("blocker")}: provide a nonblank blocker and required action`, 20_000);
     if (status === "completed" && blocker)
-      throw new Error("A completed batch issue cannot have a blocker.");
+      throw new Error(`${field("blocker")}: A completed batch issue cannot have a blocker. Omit this field.`);
     if (status !== "completed" && !blocker)
-      throw new Error("Incomplete batch issues must explain their blocker or remaining work.");
+      throw new Error(`${field("blocker")}: Incomplete batch issues must explain their blocker or remaining work. Add the literal blocker field with the concrete reason and required action.`);
     return {
       number: batchIssueNumber(result.number),
       status,
-      changes: nonblankText(result.changes, "batch issue changes", 20_000),
-      validation: nonblankText(result.validation, "batch issue validation", 20_000),
+      changes: nonblankText(result.changes, field("changes"), 20_000),
+      validation: nonblankText(result.validation, field("validation"), 20_000),
       ...(blocker ? { blocker } : {}),
     };
   });
@@ -396,8 +419,8 @@ function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnost
   if (state !== "actionable" && state !== "blocked" && state !== "pending" && state !== "obsolete")
     throw new Error("Invalid CI diagnostic state.");
   const testedSha = input.testedSha === undefined ? undefined : commitSha(input.testedSha, "CI tested commit");
-  if (!Array.isArray(input.jobs) || input.jobs.length > 10)
-    throw new Error("CI diagnostics can contain at most 10 failing jobs.");
+  if (!Array.isArray(input.jobs) || input.jobs.length > MAX_FORGE_CI_DIAGNOSTIC_JOBS)
+    throw new Error(`CI diagnostics can contain at most ${MAX_FORGE_CI_DIAGNOSTIC_JOBS} failing jobs.`);
   const jobs: ForgeCiDiagnostic["jobs"] = input.jobs.map(raw => {
     const job = object(raw);
     if (!Number.isSafeInteger(job.runAttempt) || Number(job.runAttempt) < 1)
@@ -417,7 +440,7 @@ function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnost
       requiredGate = {
         jobId: nonblankText(gate.jobId, "CI required gate identity", 256),
         name: nonblankText(gate.name, "CI required gate name", 4096), url: gateUrl,
-        log: nonblankText(gate.log, "CI required gate log", 32_000),
+        log: nonblankText(gate.log, "CI required gate log", MAX_FORGE_CI_JOB_LOG_LENGTH),
       };
       if (requiredGate.jobId === job.jobId) throw new Error("CI producers must differ from their required gate.");
     }
@@ -437,12 +460,14 @@ function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnost
       jobId: nonblankText(job.jobId, "CI job identity", 256), name: nonblankText(job.name, "CI job name", 4096),
       url, conclusion: nonblankText(job.conclusion, "CI job conclusion", 128),
       ...(job.testedSha === undefined ? {} : { testedSha: commitSha(job.testedSha, "CI job tested commit") }), classification,
-      ...(job.log === undefined ? {} : { log: text(job.log, "CI job log", 32_000) }),
+      ...(job.log === undefined ? {} : { log: text(job.log, "CI job log", MAX_FORGE_CI_JOB_LOG_LENGTH) }),
       ...(requiredGate ? { requiredGate } : {}),
       ...(failedStep ? { failedStep } : {}),
       ...(job.retryableFailure === undefined ? {} : { retryableFailure: "artifact_transport" as const }),
     };
   });
+  if (jobs.reduce((length, job) => length + (job.log?.length ?? 0) + (job.requiredGate?.log.length ?? 0), 0) > MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH)
+    throw new Error(`CI diagnostic logs can contain at most ${MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH} characters in total.`);
   const jobIdentities = jobs.map(job => JSON.stringify([job.runId, job.runAttempt, job.jobId]));
   if (new Set(jobIdentities).size !== jobIdentities.length)
     throw new Error("CI job attempt identities must be unique.");
@@ -492,6 +517,38 @@ function parseCiRecovery(value: unknown, worker: ForgeWorker): NonNullable<Forge
   if (new Set(actions.map(action => JSON.stringify([action.runId, action.runAttempt]))).size !== actions.length)
     throw new Error("CI recovery run attempt actions must be unique.");
   return { actions };
+}
+
+function parseContinuation(value: unknown): NonNullable<ForgeWorker["pendingContinuation"]> {
+  const continuation = object(value);
+  const id = continuation.id === undefined ? undefined : text(continuation.id, "saved continuation identity", 36);
+  if (id !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(id))
+    throw new Error("Invalid saved continuation identity.");
+  if (continuation.ciRepair !== undefined && continuation.ciRepair !== true)
+    throw new Error("Invalid CI repair continuation intent.");
+  let humanRequests: NonNullable<ForgeWorker["pendingContinuation"]>["humanRequests"];
+  if (continuation.humanRequests !== undefined) {
+    if (!Array.isArray(continuation.humanRequests) || !continuation.humanRequests.length || continuation.humanRequests.length > 100)
+      throw new Error("A saved human continuation must identify its scoped requests.");
+    humanRequests = continuation.humanRequests.map(value => {
+      const request = object(value);
+      if (Object.keys(request).some(key => !["requestId", "submissionId", "scopeKey"].includes(key)))
+        throw new Error("Invalid saved human continuation scope.");
+      return { requestId: nonblankText(request.requestId, "saved human request", 256),
+        submissionId: nonblankText(request.submissionId, "saved human submission", 256),
+        scopeKey: nonblankText(request.scopeKey, "saved human scope", 4096) };
+    });
+    if (new Set(humanRequests.map(request => request.requestId)).size !== humanRequests.length)
+      throw new Error("A saved human continuation must identify each request once.");
+  }
+  return {
+    ...(id === undefined ? {} : { id }),
+    message: nonblankText(continuation.message, "pending recovery message", 20_000),
+    ...(humanRequests ? { humanRequests } : {}),
+    ...(continuation.ciRepair === true ? { ciRepair: true as const } : {}),
+    ...(continuation.deliveryAttemptId === undefined ? {} : { deliveryAttemptId: nonblankText(continuation.deliveryAttemptId, "recovery delivery attempt", 36) }),
+    ...(continuation.previousError === undefined ? {} : { previousError: text(continuation.previousError, "recovery error") }),
+  };
 }
 
 function parseCiRepair(value: unknown, worker: ForgeWorker): ForgeCiRepair {
@@ -589,19 +646,21 @@ function parsePendingPublication(
   let handoff: NonNullable<ForgeWorker["pendingPublication"]>["handoff"];
   if (input.handoff !== undefined) {
     const saved = object(input.handoff);
-    handoff = { headSha: commitSha(saved.headSha, "publication handoff commit"), retainedPaths: retainedPaths(saved.retainedPaths),
-      ...(saved.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: retainedEvidencePaths(saved.retainedEvidencePaths) }) };
+    handoff = { headSha: commitSha(saved.headSha, "publication handoff commit"), ...parseHandoffPaths(saved) };
     if (input.baseUpdate !== undefined || headSha !== undefined && headSha.toLowerCase() !== handoff.headSha.toLowerCase())
       throw new Error("Publication must preserve the handoff commit.");
   }
   const capturedPaths = new Set(handoff?.retainedPaths);
   const capturedEvidence = new Set(handoff?.retainedEvidencePaths);
+  const capturedDisposable = new Set(handoff?.disposableGeneratedPaths);
   if (report.handoff && (report.handoff.status !== "ready" || !handoff ||
     report.handoff.headSha.toLowerCase() !== handoff.headSha.toLowerCase() ||
     report.handoff.retainedPaths.length !== handoff.retainedPaths.length ||
     report.handoff.retainedPaths.some(path => !capturedPaths.has(path)) ||
     (report.handoff.retainedEvidencePaths ?? []).length !== capturedEvidence.size ||
-    report.handoff.retainedEvidencePaths?.some(path => !capturedEvidence.has(path))))
+    report.handoff.retainedEvidencePaths?.some(path => !capturedEvidence.has(path)) ||
+    (report.handoff.disposableGeneratedPaths ?? []).length !== capturedDisposable.size ||
+    report.handoff.disposableGeneratedPaths?.some(path => !capturedDisposable.has(path))))
     throw new Error("Publication handoff must match the ready issue report.");
   let baseUpdate: NonNullable<ForgeWorker["pendingPublication"]>["baseUpdate"];
   if (input.baseUpdate !== undefined) {
@@ -666,6 +725,40 @@ function parsePendingPublication(
     repliedDiscussionIds: [...replied] as string[],
     ...(replyingTo !== undefined ? { replyingToDiscussionId: replyingTo as string } : {}),
   };
+}
+
+function parseExecutionFailure(value: unknown, phase: "launch" | "cleanup"): ForgeExecutionFailure {
+  const input = object(value);
+  if (Object.keys(input).some(key => !["attemptId", "occurredAt", "causes", "truncated", "recovery", "precondition"].includes(key)) ||
+      typeof input.truncated !== "boolean" || !Array.isArray(input.causes) || !input.causes.length || input.causes.length > MAX_FORGE_EXECUTION_FAILURE_CAUSES ||
+      input.attemptId !== undefined && (typeof input.attemptId !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(input.attemptId)) ||
+      input.precondition !== undefined && !FORGE_EXECUTION_PRECONDITION_REASONS.includes(input.precondition as NonNullable<ForgeExecutionFailure["precondition"]>) ||
+      input.recovery !== undefined && input.recovery !== "wait" && input.recovery !== "restore_evidence" && input.recovery !== "host_reboot" && input.recovery !== "repository_settings")
+    throw new Error("Invalid saved execution failure.");
+  const causes: ForgeExecutionFailure["causes"] = input.causes.map((raw, index) => {
+    const cause = object(raw);
+    if (Object.keys(cause).some(key => !["type", "code", "parent", "relation", "frames"].includes(key)) ||
+        !FORGE_EXECUTION_ERROR_TYPES.includes(cause.type as ForgeExecutionFailure["causes"][number]["type"]) ||
+        cause.code !== undefined && !FORGE_EXECUTION_ERROR_CODES.includes(cause.code as NonNullable<ForgeExecutionFailure["causes"][number]["code"]>) ||
+        index === 0 && (cause.parent !== undefined || cause.relation !== undefined) ||
+        index > 0 && (!Number.isSafeInteger(cause.parent) || Number(cause.parent) < 0 || Number(cause.parent) >= index || cause.relation !== "cause" && cause.relation !== "aggregate" && (phase !== "cleanup" || cause.relation !== "cleanup" || cause.parent !== 0)))
+      throw new Error("Invalid saved execution failure cause.");
+    if (cause.frames !== undefined) {
+      if (!Array.isArray(cause.frames) || cause.frames.length > MAX_FORGE_EXECUTION_FAILURE_FRAMES)
+        throw new Error("Invalid saved execution failure frames.");
+      for (const rawFrame of cause.frames) {
+        const frame = object(rawFrame);
+        if (Object.keys(frame).some(key => !["path", "line", "column"].includes(key)) ||
+            typeof frame.path !== "string" || frame.path.length > 512 || !/^(apps|packages)\/[a-zA-Z0-9_-]+\/(src|dist)\/[a-zA-Z0-9_./-]+\.[cm]?[jt]sx?$/.test(frame.path) || frame.path.split("/").some(part => !part || part === "." || part === "..") ||
+            !Number.isSafeInteger(frame.line) || Number(frame.line) < 1 || Number(frame.line) > 9_999_999 ||
+            !Number.isSafeInteger(frame.column) || Number(frame.column) < 1 || Number(frame.column) > 9_999_999)
+          throw new Error("Invalid saved execution failure frame.");
+      }
+    }
+    return structuredClone(cause) as unknown as ForgeExecutionFailure["causes"][number];
+  });
+  return { ...(input.attemptId ? { attemptId: String(input.attemptId) } : {}), occurredAt: isoTimestamp(input.occurredAt, "execution failure timestamp"), causes,
+    truncated: input.truncated, ...(input.precondition ? { precondition: input.precondition as ForgeExecutionFailure["precondition"] } : {}), ...(input.recovery ? { recovery: input.recovery as ForgeExecutionFailure["recovery"] } : {}) };
 }
 
 export function parseWorkers(value: unknown): ForgeWorker[] {
@@ -756,6 +849,15 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     ))
       throw new Error("A saved merge attempt requires an issue worker with a published request and commit.");
     const parsed = structuredClone(worker) as unknown as ForgeWorker;
+    if (worker.executionFailures !== undefined) {
+      const failures = object(worker.executionFailures);
+      if (!Object.values(failures).some(value => value !== undefined) || Object.keys(failures).some(key => !["launch", "cleanup"].includes(key)))
+        throw new Error("Invalid saved execution failures.");
+      parsed.executionFailures = {
+        ...(failures.launch !== undefined ? { launch: parseExecutionFailure(failures.launch, "launch") } : {}),
+        ...(failures.cleanup !== undefined ? { cleanup: parseExecutionFailure(failures.cleanup, "cleanup") } : {}),
+      };
+    }
     if (worker.humanWait !== undefined) {
       const wait = object(worker.humanWait);
       if (!Number.isSafeInteger(wait.remainingMs) || Number(wait.remainingMs) < 0 ||
@@ -808,33 +910,30 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
       if (!worker.mergeAttempted) throw new Error("Merge rejection reconciliation requires the original attempted merge.");
       parsed.mergeRejectionPending = { observedAt: isoTimestamp(rejection.observedAt, "merge rejection observation"), reason: text(rejection.reason, "merge rejection reason") };
     }
-    if (worker.pendingContinuation !== undefined) {
-      const continuation = object(worker.pendingContinuation);
-      if (continuation.ciRepair !== undefined && continuation.ciRepair !== true)
-        throw new Error("Invalid CI repair continuation intent.");
-      let humanRequests: NonNullable<ForgeWorker["pendingContinuation"]>["humanRequests"];
-      if (continuation.humanRequests !== undefined) {
-        if (!Array.isArray(continuation.humanRequests) || !continuation.humanRequests.length || continuation.humanRequests.length > 100)
-          throw new Error("A saved human continuation must identify its scoped requests.");
-        humanRequests = continuation.humanRequests.map(value => {
-          const request = object(value);
-          if (Object.keys(request).some(key => !["requestId", "submissionId", "scopeKey"].includes(key)))
-            throw new Error("Invalid saved human continuation scope.");
-          return { requestId: nonblankText(request.requestId, "saved human request", 256),
-            submissionId: nonblankText(request.submissionId, "saved human submission", 256),
-            scopeKey: nonblankText(request.scopeKey, "saved human scope", 4096) };
-        });
-        if (new Set(humanRequests.map(request => request.requestId)).size !== humanRequests.length)
-          throw new Error("A saved human continuation must identify each request once.");
-      }
-      parsed.pendingContinuation = {
-        message: nonblankText(continuation.message, "pending recovery message", 20_000),
-        ...(humanRequests ? { humanRequests } : {}),
-        ...(continuation.ciRepair === true ? { ciRepair: true as const } : {}),
-        ...(continuation.deliveryAttemptId === undefined ? {} : { deliveryAttemptId: nonblankText(continuation.deliveryAttemptId, "recovery delivery attempt", 36) }),
-        ...(continuation.previousError === undefined ? {} : { previousError: text(continuation.previousError, "recovery error") }),
-      };
+    if (worker.pendingContinuation !== undefined) parsed.pendingContinuation = parseContinuation(worker.pendingContinuation);
+    if (worker.cancelledContinuations !== undefined) {
+      if (!Array.isArray(worker.cancelledContinuations) || worker.cancelledContinuations.length > MAX_FORGE_CANCELLED_CONTINUATIONS)
+        throw new Error("Invalid cancelled continuation history.");
+      parsed.cancelledContinuations = worker.cancelledContinuations.map(value => {
+        const cancelled = object(value);
+        const continuation = parseContinuation(cancelled.continuation);
+        const ciRepair = cancelled.ciRepair === undefined ? undefined : parseCiRepair(cancelled.ciRepair, parsed);
+        const attemptId = cancelled.attemptId === undefined ? undefined : nonblankText(cancelled.attemptId, "cancelled continuation attempt", 36);
+        if (continuation.deliveryAttemptId || continuation.humanRequests || ciRepair?.phase === "launching" ||
+            attemptId !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(attemptId) ||
+            Object.keys(cancelled).some(key => !["cancelledAt", "continuation", "ciRepair", "error", "attemptId"].includes(key)))
+          throw new Error("Cancelled continuation history must preserve an undelivered request.");
+        return {
+          cancelledAt: isoTimestamp(cancelled.cancelledAt, "continuation cancellation"), continuation,
+          ...(ciRepair ? { ciRepair } : {}), ...(attemptId ? { attemptId } : {}),
+          ...(cancelled.error === undefined ? {} : { error: text(cancelled.error, "cancelled continuation error") }),
+        };
+      });
     }
+    const continuationIds = [parsed.pendingContinuation, ...(parsed.cancelledContinuations ?? []).map(cancelled => cancelled.continuation)]
+      .flatMap(continuation => continuation?.id ? [continuation.id.toLowerCase()] : []);
+    if (new Set(continuationIds).size !== continuationIds.length)
+      throw new Error("Saved continuation identities must be unique.");
     if (worker.recoveryContext !== undefined) {
       const recovery = object(worker.recoveryContext);
       const update = object(recovery.baseUpdate);
@@ -883,7 +982,7 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     if (worker.status === "draft" && (!parsed.batch || [
       "repositoryPath", "worktreePath", "branch", "tabId", "attemptId", "completion", "retainedWorkspace",
       "publicationState", "publicationFailure", "publicationRecovery", "pendingPublication", "changeNumber", "changeUrl", "headSha", "mergeAttempted",
-      "mergeConflict", "ciRepair", "ciRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "humanWait", "humanContinuation",
+      "mergeConflict", "ciRepair", "ciRecovery", "ciAdmission", "ciAdmissionRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "humanWait", "humanContinuation",
     ].some(key => worker[key] !== undefined) || parsed.batch.results !== undefined))
       throw new Error("A draft batch cannot own execution or publication state.");
     if (worker.completion !== undefined) {
@@ -1020,6 +1119,8 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
       parsed.ciRepair = parseCiRepair(worker.ciRepair, parsed);
     if (worker.ciRecovery !== undefined)
       parsed.ciRecovery = parseCiRecovery(worker.ciRecovery, parsed);
+    if (worker.ciAdmission !== undefined) parsed.ciAdmission = parseCiAdmission(worker.ciAdmission);
+    if (worker.ciAdmissionRecovery !== undefined) parsed.ciAdmissionRecovery = parseCiAdmissionRecovery(worker.ciAdmissionRecovery, parsed);
     if (parsed.providerRetryAt && (
       parsed.kind !== "issue" || parsed.status !== "paused" || !parsed.autoReview?.enabled ||
       parsed.mergeAttempted || ["creating", "uncertain"].includes(parsed.publicationState ?? "") ||

@@ -11,6 +11,8 @@ describe("Pinned workflow dependencies", () => {
     const workflow = new GitHubWorkflowDependencies(await fs.readFile(".github/workflows/ci.yml", "utf8"));
     const names = ["Repository policy", "TypeScript (build, type-check, test)", "Codex native recovery (installer)",
       "Codex native recovery (0.156.1)", "Codex native recovery (0.166.0)", "Codex native recovery (0.172.0)", "Terminal stress (Node 22, 2 CPUs, 7 GiB)", "Pinned lifecycle revisions",
+      "Claude Code native contract (2.1.325)",
+      "Claude Code native contract (2.1.331)",
       "Clean installation", "Installed previous-version upgrade", "Python services (pytest)",
       "Browser smoke (desktop and mobile)", "Isolated full verifier", "Trusted merge identity"];
     const jobs = names.map(name => terminal(name, name === failedName ? "failure" : "success"));

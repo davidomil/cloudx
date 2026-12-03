@@ -1,16 +1,16 @@
 import path from "node:path";
-import type { ForgeWorker } from "@cloudx/shared";
+import type { ForgeBatchIssueResult, ForgeIssueCompletionReport, ForgeWorker } from "@cloudx/shared";
 import { parseWorkerReport } from "./ForgeWorkflowValidation.js";
 
 export const FORGE_BATCH_RESULT_SCHEMA = {
   type: "object",
   required: ["number", "status", "changes", "validation"],
   properties: {
-    number: { type: "integer", minimum: 1 },
+    number: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
     status: { enum: ["completed", "blocked", "unfinished"] },
-    changes: { type: "string", minLength: 1 },
-    validation: { type: "string", minLength: 1 },
-    blocker: { type: "string", minLength: 1, pattern: "\\S" },
+    changes: { type: "string", minLength: 1, maxLength: 20_000, pattern: "\\S" },
+    validation: { type: "string", minLength: 1, maxLength: 20_000, pattern: "\\S" },
+    blocker: { type: "string", minLength: 1, maxLength: 20_000, pattern: "\\S" },
   },
   allOf: [{
     if: { properties: { status: { enum: ["blocked", "unfinished"] } }, required: ["status"] },
@@ -38,14 +38,44 @@ export function validateProducedWorkerReport(value: unknown, worker: ForgeWorker
   return report;
 }
 
+export function forgeIssueReportExamples(worker: ForgeWorker): Record<ForgeBatchIssueResult["status"], ForgeIssueCompletionReport> {
+  const example = (status: ForgeBatchIssueResult["status"]): ForgeIssueCompletionReport => {
+    const incomplete = status !== "completed";
+    return {
+      kind: "issue", title: "Change title", body: "Summary of changes and actual validation performed.",
+      discussionReplies: [], resolvedDiscussionIds: [],
+      ...(worker.batch ? { issueResults: worker.batch.issues.map((issue, index) => {
+        const outcome = index === worker.batch!.issues.length - 1 ? status : "completed";
+        return { number: issue.number, status: outcome,
+          changes: outcome === "completed" ? "Implementation committed." : "Describe the committed work and remaining implementation.",
+          validation: outcome === "completed" ? "Affected regression passes; record its actual command and outcome." : "Describe actual validation and the checks that remain.",
+          ...(outcome !== "completed" ? { blocker: outcome === "blocked"
+            ? "The required validation environment is unavailable. Provide that environment and run the affected regression."
+            : "Implementation and validation remain. Finish the implementation and run the affected regression." } : {}),
+        };
+      }) } : {}),
+      handoff: { headSha: "a".repeat(40), status: incomplete ? "needs_work" : "ready", retainedPaths: [], retainedEvidencePaths: [],
+        details: incomplete ? "Describe the remaining work, required action, retained files and validation gaps."
+          : "Describe validation of the intended commit and why any remaining files are retained.",
+      },
+      ...(worker.rebaseRecovery?.phase === "resolving" ? { rebase: {
+        outcome: incomplete ? "blocked" : "resolved", validation: incomplete ? "failed" : "passed",
+        details: "Describe the resolution and actual test outcomes, or the blocker and required action.",
+      } } : {}),
+    };
+  };
+  return { completed: example("completed"), blocked: example("blocked"), unfinished: example("unfinished") };
+}
+
 export function forgeWorkerReportInstructions(worker: ForgeWorker, reportPath: string): string {
   const helper = path.resolve(import.meta.dirname, "../../../../scripts/forge-report.mjs");
   const command = `node '${helper.replaceAll("'", "'\\''")}' ${worker.id} ${worker.attemptId} '<candidate JSON file>'`;
   return [
     `Write the candidate report to a JSON file, then submit it through ${command}, with CLOUDX_SERVER_URL already provided. The helper validates the current attempt, report and batch results before atomically saving ${JSON.stringify(reportPath)}. Correct validation errors before finishing the turn. Do not write the completion path directly.`,
     worker.batch && worker.kind === "issue"
-      ? `Each issueResults entry must satisfy this JSON Schema: ${JSON.stringify(FORGE_BATCH_RESULT_SCHEMA)}. For status blocked or unfinished, the literal blocker field is required; it must explain the concrete blocker and required action. Prose in changes, validation or handoff.details does not replace blocker. Example: {"number":${worker.batch.issues[0].number},"status":"unfinished","changes":"Proposal committed; implementation remains.","validation":"Proposal reviewed; implementation not tested.","blocker":"Approve or revise the specified proposal before implementation."}. Use handoff.status needs_work for any incomplete issue. A user decision must use the structured CloudX request path before ending the turn; it is not a completed issue or a ready handoff.`
+      ? `Each issueResults entry must satisfy this JSON Schema: ${JSON.stringify(FORGE_BATCH_RESULT_SCHEMA)}. For status blocked or unfinished, the literal blocker field is required; it must explain the concrete blocker and required action. Prose in changes, validation or handoff.details does not replace blocker. Omit blocker for completed members. Use handoff.status needs_work for any incomplete issue. A user decision must use the structured CloudX request path before ending the turn; it is not a completed issue or a ready handoff.`
       : "",
+    worker.kind === "issue" ? `Report examples: ${JSON.stringify(forgeIssueReportExamples(worker))}. Replace example text with the actual work and validation. Set handoff.headSha to the full intended commit from git rev-parse HEAD; the example SHA is illustrative.` : "",
     "After successful report submission, give your final response and finish the turn. CloudX waits for native turn completion before stopping this tab and retains the report.",
   ].filter(Boolean).join(" ");
 }

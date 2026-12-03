@@ -7,7 +7,7 @@ import { parse, stringify } from "smol-toml";
 import { Terminal } from "@xterm/headless";
 
 import { CODEX_REASONING_EFFORTS, type TabIndicatorUpdate, type WorkspaceTab } from "@cloudx/shared";
-import { PluginSessionNotStartedError } from "@cloudx/plugin-api";
+import { PluginSessionNotStartedError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
 
 import { CLOUDX_CODEX_DEFAULT_ARGS, CODEX_CLOSE_ON_EXIT_GRACE_MS, CODEX_TERMINAL_ACTIONS, CodexTerminalPlugin, CodexTerminalSession, DEFAULT_TERMINAL_REPLAY_BYTES, TERMINAL_ACTIONS, TerminalIntegrationParser, buildCodexLaunchArgs, materializeCodexTemplate } from "./CodexTerminalPlugin.js";
 import { codexResumeInput } from "../agents/resumeInput.js";
@@ -21,6 +21,7 @@ import { CodexConversationForks } from "./CodexConversationForks.js";
 import { codexNativeWorkPath } from "./CodexNativeWork.js";
 import { AgentAccountStore } from "../agents/AgentAccountStore.js";
 import { readCodexLaunchPreferences, writeCodexLaunchPreferences, type CodexLaunchPreferences } from "./CodexLaunchPreferences.js";
+import { ForgeExecutionRecovery } from "../forge/ForgeExecution.js";
 
 class FakeTerminalProcess implements TerminalProcess {
   written = "";
@@ -101,6 +102,45 @@ const tab: WorkspaceTab = {
 };
 
 describe("CodexTerminalPlugin", () => {
+  it("owns configuration and provider probes before the final terminal dispatch", async () => {
+    await withProjectTrustFixture(async ({ root, home, factory, plugin }) => {
+      const binary = path.join(root, "codex-fixture");
+      await fs.writeFile(binary, '#!/bin/sh\nprintf "codex-cli 0.116.0\\n"\n', { mode: 0o755 });
+      await fs.writeFile(path.join(home, "config.toml"), '[features]\nghost_commit = true\n');
+      vi.stubEnv("CLOUDX_ASSISTANT_BIN", binary);
+      const recovery = new ForgeExecutionRecovery(path.join(root, "data"));
+      const executions: Awaited<ReturnType<ForgeExecutionRecovery["prepare"]>>[] = [];
+      const order: string[] = [];
+      await plugin.createSession({
+        tab, cwd: root, controls: { setTabIndicator: vi.fn(), closeTab: vi.fn() },
+        prepareExecution: async () => {
+          expect(factory.spawns).toBe(0);
+          order.push("probe");
+          const execution = await recovery.prepare();
+          executions.push(execution);
+          return execution;
+        },
+        prepareAgentSession: async () => { order.push("conversation"); return "01a08470-d118-7b72-b1df-439e72e5c744"; },
+        prepareTerminalExecution: async () => { order.push("terminal"); return recovery.prepare(); },
+      });
+      expect(order).toEqual(["probe", "conversation", "probe", "terminal"]);
+      expect(factory.spawns).toBe(1);
+      for (const execution of executions) await recovery.assertEnded(execution);
+    });
+  });
+
+  it("preserves uncertain configuration-probe ownership without dispatching the terminal", async () => {
+    await withProjectTrustFixture(async ({ root, home, factory, plugin }) => {
+      await fs.writeFile(path.join(home, "config.toml"), '[features]\nghost_commit = true\n');
+      const failure = new PluginSessionOwnershipError("Configuration probe ownership is unresolved.");
+      await expect(plugin.createSession({
+        tab, cwd: root, controls: { setTabIndicator: vi.fn(), closeTab: vi.fn() },
+        prepareExecution: async () => { throw failure; },
+      })).rejects.toBe(failure);
+      expect(factory.spawns).toBe(0);
+    });
+  });
+
   it("launches each Codex execution with its own Hardware helper context and enforces it through the login shell", async () => {
     await withProjectTrustFixture(async ({ root, factory, plugin }) => {
       const runtimeContext = { pluginRuntime: { hardware: { directory: path.join(root, "hardware-agent"), helperPath: path.join(root, "hardware-helper.mjs") } } };

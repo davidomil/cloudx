@@ -9,7 +9,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import type { RawData, WebSocket } from "ws";
 
-import { AGENT_ACCOUNT_ID_PATTERN, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot } from "@cloudx/shared";
+import { AGENT_ACCOUNT_ID_PATTERN, HUMAN_REQUEST_ID_MAX_LENGTH, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot } from "@cloudx/shared";
 import type { HookCallContext } from "@cloudx/plugin-api";
 import type {
   ApplyWorkspaceLayoutTemplateRequest,
@@ -85,6 +85,7 @@ import { registerHumanRequestRoutes } from "./requests/HumanRequestRoutes.js";
 import { HardwareHumanRequests } from "./hardware/HardwareHumanRequests.js";
 import { registerForgeHumanRequestRoutes } from "./forge/ForgeHumanRequestRoutes.js";
 import { registerForgeWorkerReportRoutes } from "./forge/ForgeWorkerReportRoutes.js";
+import { registerForgeValidationOperatorRoutes } from "./forge/ForgeValidationOperatorRoutes.js";
 import { ForgeWorkflowService } from "./forge/ForgeWorkflowService.js";
 import { ForgeRuntime } from "./forge/ForgeRuntime.js";
 import { ForgeDisposableResources } from "./forge/ForgeDisposableResources.js";
@@ -241,6 +242,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   await fs.promises.mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const logs = services?.logs ?? new CloudxLogService();
   const app = Fastify({
+    routerOptions: { maxParamLength: HUMAN_REQUEST_ID_MAX_LENGTH },
     logger: {
       level: config.logLevel,
       stream: { write(message: string) {
@@ -451,6 +453,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   }
   if (services.hardware && services.hardwareContexts) await registerHardwareRoutes(app, services.hardware, services.hardwareContexts,
     { agentReadiness: () => hardwareAgentReadiness(services.sessions, new AgentLaunchRecords(config.dataDir)), sshPasswords: services.hardwarePasswords });
+  if (services.hardwareContexts) registerForgeValidationOperatorRoutes(app, services.hardwareContexts, services.sessions);
 
   app.addContentTypeParser(/^audio\/.*/, { parseAs: "buffer", bodyLimit: config.voiceAudioUploadMaxBytes }, (_request, body, done) => {
     done(null, body);

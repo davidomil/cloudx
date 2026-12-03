@@ -1,13 +1,45 @@
-import type { ForgeRepository, ForgeReviewComment, ForgeReviewPublication, ForgeReviewSubmission } from "./forge.js";
+import { isSettledCiAdmissionRecovery, type ForgeCiAdmissionRecovery } from "./forgeCiAdmissionRecovery.js";
+import type { ForgeCiAdmission, ForgeRepository, ForgeReviewComment, ForgeReviewPublication, ForgeReviewSubmission } from "./forge.js";
 
 export const FORGE_PLUGIN_ID = "forge";
 // Plugin metadata key on a tab that runs a Forge worker; holds { workerId }.
 export const FORGE_WORKER_METADATA_KEY = "forge-workers";
 export const MAX_FORGE_REVIEW_HISTORY = 1000;
 export const MAX_FORGE_CONTINUATION_MESSAGE_LENGTH = 20_000;
+export const MAX_FORGE_CANCELLED_CONTINUATIONS = 1000;
 export const MAX_FORGE_BATCH_ISSUES = 50;
 export const MAX_FORGE_CI_REPAIR_ATTEMPTS = 2;
 export const MAX_FORGE_CI_RECOVERY_ATTEMPTS = 2;
+export const MAX_FORGE_CI_DIAGNOSTIC_JOBS = 32;
+export const MAX_FORGE_CI_JOB_LOG_LENGTH = 32_000;
+export const MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH = 1_024_000;
+export const MAX_FORGE_EXECUTION_FAILURE_CAUSES = 8;
+export const MAX_FORGE_EXECUTION_FAILURE_FRAMES = 4;
+export const FORGE_EXECUTION_ERROR_TYPES = [
+  "Error", "AggregateError", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError",
+  "AbortError", "TimeoutError", "PluginSessionNotStartedError", "PluginSessionOwnershipError", "AppServerOwnershipError", "ForgeExecutionOwnershipError", "PluginSessionLaunchCleanupError", "PluginSessionPreconditionError", "ForgeDiagnosticPersistenceError", "unknown",
+] as const;
+export const FORGE_EXECUTION_ERROR_CODES = [
+  "EACCES", "EADDRINUSE", "ECONNREFUSED", "ECONNRESET", "EEXIST", "EIO", "EISDIR", "EMFILE", "ENOENT",
+  "ENOSPC", "ENOTDIR", "ENOTEMPTY", "ENOTFOUND", "EPERM", "EPIPE", "ETIMEDOUT", "ABORT_ERR",
+  "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", "ERR_INVALID_ARG_TYPE", "ERR_INVALID_ARG_VALUE", "ERR_STREAM_DESTROYED",
+] as const;
+export const FORGE_EXECUTION_PRECONDITION_REASONS = ["claude_bypass_consent", "claude_bypass_disabled", "personality_template_missing"] as const;
+export type ForgeExecutionPreconditionReason = typeof FORGE_EXECUTION_PRECONDITION_REASONS[number];
+export interface ForgeExecutionFailure {
+  attemptId?: string;
+  occurredAt: string;
+  causes: Array<{
+    type: typeof FORGE_EXECUTION_ERROR_TYPES[number];
+    code?: typeof FORGE_EXECUTION_ERROR_CODES[number];
+    parent?: number;
+    relation?: "cause" | "aggregate" | "cleanup";
+    frames?: Array<{ path: string; line: number; column: number }>;
+  }>;
+  truncated: boolean;
+  recovery?: "wait" | "restore_evidence" | "host_reboot" | "repository_settings";
+  precondition?: ForgeExecutionPreconditionReason;
+}
 export interface ForgeCiDiagnostic {
   repository: ForgeRepository;
   changeNumber: number;
@@ -101,12 +133,14 @@ export interface ForgeIssueHandoff {
   status: "ready" | "needs_work";
   retainedPaths: string[];
   retainedEvidencePaths?: string[];
+  disposableGeneratedPaths?: string[];
   details: string;
 }
 export interface ForgePublicationHandoff {
   headSha: string;
   retainedPaths: string[];
   retainedEvidencePaths?: string[];
+  disposableGeneratedPaths?: string[];
 }
 export interface ForgeRetainedWorkspace {
   worktreePath: string;
@@ -215,6 +249,8 @@ export interface ForgeWorker {
   attemptId?: string;
   completion?: ForgeWorkerCompletion;
   executionSettings?: ForgeExecutionSettings;
+  /** Safe launch and cleanup evidence retained independently across service restarts. */
+  executionFailures?: { launch?: ForgeExecutionFailure; cleanup?: ForgeExecutionFailure };
   modelCapacityRecovery?: {
     retries: number;
     retryAt?: string;
@@ -233,6 +269,8 @@ export interface ForgeWorker {
   };
   ciRepair?: ForgeCiRepair;
   ciRecovery?: ForgeCiRecovery;
+  ciAdmission?: ForgeCiAdmission;
+  ciAdmissionRecovery?: ForgeCiAdmissionRecovery;
   rebaseRecovery?: {
     branch: string;
     baseBranch: string;
@@ -285,12 +323,20 @@ export interface ForgeWorker {
     state: "preparing" | "launching" | "delivered";
   };
   pendingContinuation?: {
+    id?: string;
     message: string;
     previousError?: string;
     deliveryAttemptId?: string;
     ciRepair?: true;
     humanRequests?: { requestId: string; submissionId: string; scopeKey: string }[];
   };
+  cancelledContinuations?: Array<{
+    cancelledAt: string;
+    continuation: NonNullable<ForgeWorker["pendingContinuation"]>;
+    ciRepair?: ForgeCiRepair;
+    error?: string;
+    attemptId?: string;
+  }>;
   recoveryContext?: {
     operation: "branch_update";
     reason: string;
@@ -383,7 +429,26 @@ export function forgeWorkerContinuationBlocker(worker: ForgeWorker, workers: rea
   }
 }
 
+export function forgeWorkerContinuationCancellationBlocker(worker: ForgeWorker): string | undefined {
+  if (worker.activity) return `${worker.activity.phase}. Wait for this action to finish before cancelling the saved continuation.`;
+  if (worker.ciAdmissionRecovery && !isSettledCiAdmissionRecovery(worker.ciAdmissionRecovery))
+    return "Reconcile the saved PR CI admission recovery before cancelling its saved continuation.";
+  if (!worker.pendingContinuation) return "This worker has no saved continuation to cancel.";
+  if (worker.pendingContinuation.humanRequests || worker.humanContinuation)
+    return "Use the scoped human request controls to cancel its saved answer continuation.";
+  if (worker.pendingContinuation.deliveryAttemptId || worker.ciRepair?.phase === "launching")
+    return "The saved continuation may have reached the native turn. Reconcile its matching native identity before cancelling or starting another turn.";
+  if (!worker.pendingContinuation.id)
+    return "This saved continuation has no selection identity. It cannot be cancelled.";
+  if (!["paused", "stopped", "failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
+    return "Pause this worker and reconcile its native turn before cancelling the saved continuation.";
+  if ((worker.cancelledContinuations?.length ?? 0) >= MAX_FORGE_CANCELLED_CONTINUATIONS)
+    return "The cancelled continuation history limit has been reached. Inspect this worker before cancelling another message.";
+}
+
 function continuationStateBlocker(worker: ForgeWorker): string | undefined {
+  if (worker.ciAdmissionRecovery && !isSettledCiAdmissionRecovery(worker.ciAdmissionRecovery))
+    return "Reconcile the saved PR CI admission recovery before continuing. The saved continuation remains undelivered.";
   if (worker.retainedWorkspace)
     return "This completed checkout is retained for file recovery. Start a new worker to do further work.";
   if (["starting", "running"].includes(worker.status))

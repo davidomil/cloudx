@@ -8,7 +8,7 @@ import { ForgeProviderError, forgeRequestTimeoutMs, type ForgeDiagnosticObserver
 import { ForgeRequestFailures, httpFailure } from "./ForgeRequestFailures.js";
 import { list } from "./validation.js";
 import { readBoundedBody } from "./responseBody.js";
-import { readCiLog, type CiLogEvidence } from "./ciEvidence.js";
+import { readCiLog, type CiLogBudget, type CiLogEvidence } from "./ciEvidence.js";
 
 interface ForgeRequestOptions {
   method?: string;
@@ -42,20 +42,22 @@ export class ForgeHttpClient {
     return (await this.ciLogEvidence(path)).log;
   }
 
-  async ciLogEvidence(path: string): Promise<CiLogEvidence> {
+  async ciLogEvidence(path: string, budget?: CiLogBudget): Promise<CiLogEvidence> {
     const prefix = this.repository.provider === "github"
       ? `/repos/${this.repository.projectPath.split("/").map(encodeURIComponent).join("/")}/actions/jobs/`
       : `/projects/${encodeURIComponent(this.repository.projectPath)}/jobs/`;
     const logPath = this.repository.provider === "github" ? /^\d+\/(?:steps\/[1-9]\d*\/)?logs$/ : /^\d+\/trace$/;
     if (!path.startsWith(prefix) || !logPath.test(path.slice(prefix.length)))
       throw new ForgeProviderError("CI logs require a job in the configured repository.");
-    return (await this.performRequest(path, {}, true)).body as CiLogEvidence;
+    budget?.startLog();
+    return (await this.performRequest(path, {}, true, budget)).body as CiLogEvidence;
   }
 
   private async performRequest(
     path: string,
     options: ForgeRequestOptions,
     ciLog = false,
+    ciLogBudget?: CiLogBudget,
   ): Promise<{ body: unknown; headers: Headers; status: number }> {
     const role = options.role ?? this.readRole;
     const method = (options.method ?? "GET").toUpperCase();
@@ -160,7 +162,7 @@ export class ForgeHttpClient {
     }
     try {
       if (ciLog) {
-        const text = await readCiLog(response, secrets, this.repository.projectPath);
+        const text = await readCiLog(response, secrets, this.repository.projectPath, ciLogBudget);
         if (signal.aborted) throw signal.reason;
         return { body: text, headers: response.headers, status: response.status };
       }
@@ -176,13 +178,15 @@ export class ForgeHttpClient {
     }
   }
 
-  async all(path: string, options: { requireCompletePages?: boolean } = {}): Promise<unknown[]> {
+  async all(path: string, options: { requireCompletePages?: boolean; maxItems?: number } = {}): Promise<unknown[]> {
     const values: unknown[] = [];
     for (let page = 1; page <= 20; page++) {
       const response = await this.request(
         `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`,
       );
       const items = list(response.body);
+      if (options.maxItems !== undefined && values.length + items.length > options.maxItems)
+        throw new ForgeProviderError("The CI job inventory exceeds the supported bound.");
       values.push(...items);
       const next = options.requireCompletePages
         ? hasCompleteNextPage(response.headers, this.repository.apiUrl, page)

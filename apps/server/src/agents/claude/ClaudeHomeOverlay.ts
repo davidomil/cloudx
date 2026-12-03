@@ -28,6 +28,7 @@ import { assertClaudeInstructionSourceCompatibility } from "./ClaudeInstructionP
 import { ClaudeGlobalPreferences } from "./ClaudeGlobalPreferences.js";
 import { assertClaudeCatalogOwnership, assertClaudeManagedCompatibility, CLAUDE_MANAGED_SETTING_SOURCES, CLAUDE_MANAGED_SOURCE_ENV_KEYS } from "./ClaudeManagedPolicy.js";
 import { readClaudeSkillSnapshot, writeClaudeSkillSnapshot, type ClaudeSkillSnapshot } from "./ClaudeSkillSnapshot.js";
+import type { AgentCliRunner } from "../agentCli.js";
 import { assertClaudeConversationNavigationCompatibility, ClaudeConversationPolicies } from "./ClaudeConversationPolicies.js";
 
 export const CLAUDE_FORGE_TURN_BINDING = ".cloudx-forge-turn.json";
@@ -49,6 +50,7 @@ interface ClaudeSkillSource {
 // so a value there would replace the selected account.
 
 export interface ClaudeHomeOverlayOptions {
+  runCli?: AgentCliRunner;
   dataDir: string;
   tabId: string;
   // Home holding the account's credentials.
@@ -120,8 +122,8 @@ export function claudeOverlayPath(dataDir: string, tabId: string): string {
 
 export async function materializeClaudeHomeOverlay(options: ClaudeHomeOverlayOptions): Promise<ClaudeHomeOverlay> {
   const mode = options.launchMode ?? "native-project";
-  await assertClaudeInstructionSourceCompatibility(options.providerHome, options.cwd);
-  await assertClaudeHookCompatibility(options.providerHome, options.cwd, undefined, mode);
+  await assertClaudeInstructionSourceCompatibility(options.providerHome, options.cwd, undefined, options.runCli);
+  await assertClaudeHookCompatibility(options.providerHome, options.cwd, undefined, mode, options.runCli);
   const configDir = claudeOverlayPath(options.dataDir, options.tabId);
   const accountPolicy = options.accountPolicy ?? resolveClaudeAccountPolicy(options.launchEnv ?? {}, configDir, options.launchEnv?.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: options.launchEnv.ANTHROPIC_API_KEY } : {});
   await assertClaudeAccountCompatibility(accountPolicy);
@@ -129,18 +131,19 @@ export async function materializeClaudeHomeOverlay(options: ClaudeHomeOverlayOpt
   const systemRules = await listCloudxSystemRules(rulesSkillsRoot);
   const systemSkills = await listCloudxSystemSkills(rulesSkillsRoot);
   const generated = generatedSkills(rulesSkillsRoot, options.resolved, systemSkills);
-  await assertClaudeCatalogOwnership(options.providerHome, generated.map(skill => skill.directory), undefined, { cwd: options.cwd, mode });
-  if (options.conversationPolicy) await assertClaudeConversationNavigationCompatibility({ providerHome: options.providerHome, cwd: options.cwd, env: options.launchEnv, mode });
+  await assertClaudeCatalogOwnership(options.providerHome, generated.map(skill => skill.directory), undefined, { cwd: options.cwd, mode, runCli: options.runCli });
+  if (options.conversationPolicy) await assertClaudeConversationNavigationCompatibility({ providerHome: options.providerHome, cwd: options.cwd, env: options.launchEnv, mode, runCli: options.runCli });
   const policy = await claudeSkillPolicy({
     providerHome: options.providerHome,
     cwd: options.cwd,
     allowedSkills: options.allowedSkills ?? [],
     cloudxSkillNames: generated.map(skill => skill.directory),
-    launchMode: mode
+    launchMode: mode,
+    runCli: options.runCli
   });
   const userSettings = await settingsSnapshot(options.providerHome);
   if (mode === "cloudx-managed") await assertClaudeManagedCompatibility({ providerHome: options.providerHome, cwd: options.cwd,
-    nativeVersion: options.nativeVersion, env: options.launchEnv, userSettings: userSettings.settings,
+    nativeVersion: options.nativeVersion, runCli: options.runCli, env: options.launchEnv, userSettings: userSettings.settings,
     skillNames: [...generated.map(skill => skill.directory), ...policy.selected.map(skill => skill.name)] });
   const snapshots = await selectedSkillSnapshots(options.providerHome, generated, policy, mode);
   await fsp.mkdir(path.dirname(configDir), { recursive: true, mode: 0o700 });

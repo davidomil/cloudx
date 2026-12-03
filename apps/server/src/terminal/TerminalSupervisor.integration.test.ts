@@ -128,7 +128,7 @@ describe.skipIf(process.platform !== "linux")("terminal descendant ownership", (
       directories.push(receiptDirectory);
       const ready = JSON.parse(await fs.readFile(path.join(receiptDirectory, "ready.json"), "utf8"));
       if (execution) expect(ready).toEqual({
-        executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace,
+        executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner,
         pid: supervisor!.pid, started: supervisor!.started
       });
 
@@ -236,7 +236,7 @@ describe.skipIf(process.platform !== "linux")("terminal descendant ownership", (
     expect(await terminalExit(terminal)).toEqual({ exitCode: 19 });
     await terminal.terminate();
     const ready = JSON.parse(await fs.readFile(path.join(execution.directory, "ready.json"), "utf8"));
-    expect(ready).toMatchObject({ executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace });
+    expect(ready).toMatchObject({ executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner });
     expect(JSON.parse(await fs.readFile(path.join(execution.directory, "complete.json"), "utf8"))).toEqual({ ...ready, exitCode: 19 });
 
     await expect(new NodePtyTerminalProcessFactory().spawn(process.execPath, ["-e", ""], options)).rejects.toThrow("must be empty before launch");
@@ -480,6 +480,7 @@ async function executionBinding(directory: string): Promise<TerminalExecutionBin
   await fs.mkdir(receipts);
   return {
     executionId: "test-durable-execution", directory: receipts,
+    owner: { workerId: "worker", attemptId: "attempt", tabId: "tab" },
     bootId: (await fs.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim(),
     pidNamespace: await fs.readlink("/proc/self/ns/pid")
   };

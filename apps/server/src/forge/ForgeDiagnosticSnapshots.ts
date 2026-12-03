@@ -354,7 +354,7 @@ function changedContents(snapshot: OwnedDiagnosticSnapshot, original: ForgeRemov
 async function committedArchiveContents(file: string, signal?: AbortSignal): Promise<Map<string, SourceContent>> {
   const contents = new Map<string, SourceContent>();
   let policyError: Error | undefined;
-  await list({ file, strict: true, onReadEntry: entry => {
+  await list({ file, strict: true, onEntry: async entry => {
     const relative = entry.path.replace(/\/$/u, "");
     if (signal?.aborted || !relative || path.posix.normalize(relative) !== relative || path.posix.isAbsolute(relative) ||
       relative.includes("\\") || relative.split("/").some(part => !part || part === ".." || part === ".git") ||
@@ -370,8 +370,16 @@ async function committedArchiveContents(file: string, signal?: AbortSignal): Pro
     }
     else if (entry.type === "File") {
       const hash = createHash("sha256");
-      entry.on("data", chunk => hash.update(chunk));
-      entry.on("end", () => { content.sha256 = hash.digest("hex"); });
+      const reader = entry.body.getReader();
+      try {
+        for (;;) {
+          signal?.throwIfAborted();
+          const { done, value } = await reader.read();
+          if (done) break;
+          hash.update(value);
+        }
+      } finally { reader.releaseLock(); }
+      content.sha256 = hash.digest("hex");
     }
   } });
   signal?.throwIfAborted();

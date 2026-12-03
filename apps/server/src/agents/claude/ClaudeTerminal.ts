@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
-import { PluginSessionNotStartedError, type CreatePluginSessionInput, type PluginSession, type PluginSessionLaunchOptions, type PluginTabControls } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionOwnershipError, PluginSessionPreconditionError, type CreatePluginSessionInput, type PluginSession, type PluginSessionLaunchOptions, type PluginTabControls } from "@cloudx/plugin-api";
 import { isForgeTurnCompletion, readAgentSelection, type ClaudeLaunchMode, type AgentSelection, type TabIndicatorUpdate } from "@cloudx/shared";
 
 import {
@@ -23,7 +23,7 @@ import type { AgentAccountStore } from "../AgentAccountStore.js";
 import type { AgentUsageRecorder } from "../usage/AgentUsageRecorder.js";
 import { cooperationLaunchEnv } from "../../cooperationAgent/AgentCooperationContext.js";
 import { hardwareLaunchEnv } from "../../hardware/AgentHardwareContext.js";
-import { claudeAccountLaunch, readAgentProviderStatus } from "../agentCli.js";
+import { claudeAccountLaunch, preparationAgentCli, readAgentProviderStatus } from "../agentCli.js";
 import { AgentLaunchRecords } from "../AgentLaunchRecords.js";
 import { agentTurnReceiptPath, readClaudeTurnState } from "../agentTurn.js";
 import { codexResumeInput } from "../resumeInput.js";
@@ -85,6 +85,7 @@ export class ClaudeTerminal {
 
   async start(input: CreatePluginSessionInput, recovering: boolean, agent: AgentSelection): Promise<PluginSession> {
     const { accounts, dataDir } = this.options;
+    const runCli = preparationAgentCli(input);
     const executionId = randomUUID();
     const template = templateFromRuntimeContext(input.runtimeContext);
     const configDir = this.configDir(input.tab.id);
@@ -103,10 +104,12 @@ export class ClaudeTerminal {
       skillSelections = current.skills.map(skill => ({ name: skill.name, source: skill.origin, selected: skill.allowed, available: skill.available }));
       // Forge workers run unattended, like Codex workers with approvals off.
       settings = { permissionMode: input.agentTurn ? "bypassPermissions" : current.permissionMode, autoTrustWorkspace: current.autoTrustWorkspace };
-      if (settings.permissionMode === "bypassPermissions" && current.bypassDisabled)
+      if (settings.permissionMode === "bypassPermissions" && current.bypassDisabled) {
+        if (input.agentTurn) throw new PluginSessionPreconditionError("claude_bypass_disabled");
         throw new Error("Your Claude settings disable bypass permissions mode. Choose another permission mode in Settings → Claude, or change the policy.");
+      }
       if (input.agentTurn && !current.bypassAccepted)
-        throw new Error("Forge workers on Claude run without permission prompts. Accept Claude Code's bypass-permissions warning in Settings → Claude, then resume the worker.");
+        throw new PluginSessionPreconditionError("claude_bypass_consent");
       account = await accounts.resolve("claude", agent.accountId);
       accountLaunch = claudeAccountLaunch(buildToolEnv(this.env), configDir, await accounts.launchEnv(account));
       env = { ...accountLaunch.env, ...cooperationLaunchEnv(input.runtimeContext), ...hardwareLaunchEnv(input.runtimeContext, executionId) };
@@ -126,8 +129,9 @@ export class ClaudeTerminal {
         }
       }
       await pinClaudeExecutable(env, input.cwd);
-      const provider = await readAgentProviderStatus("claude", env);
+      const provider = await readAgentProviderStatus("claude", env, runCli);
       overlayInput = {
+        runCli: input.prepareExecution ? runCli : undefined,
         dataDir, tabId: input.tab.id, accountHome: accounts.home(account), providerHome: this.providerHome, executionId,
         resolved: template, cwd: input.cwd, userStatePath: claudeUserStatePath(this.env),
         trustProject: Boolean(await input.authorizeProjectTrust?.()) || settings.autoTrustWorkspace,
@@ -137,8 +141,9 @@ export class ClaudeTerminal {
       };
       overlay = await materializeClaudeHomeOverlay(overlayInput);
       applyTemplateEnv(env, template, overlay.rulesSkillsRoot, overlay.systemRules.map(rule => rule.id));
-      await verifyClaudeNativeAccount({ command: resolveClaudeCommand(env), cwd: input.cwd, env, settingsPath: overlay.settingsPath, configurationArgs: overlay.configurationArgs }, accountLaunch.policy);
+      await verifyClaudeNativeAccount({ command: resolveClaudeCommand(env), cwd: input.cwd, env, settingsPath: overlay.settingsPath, configurationArgs: overlay.configurationArgs }, accountLaunch.policy, runCli);
     } catch (error) {
+      if (error instanceof PluginSessionOwnershipError) throw error;
       throw new PluginSessionNotStartedError(error);
     }
 
@@ -159,6 +164,7 @@ export class ClaudeTerminal {
         newSessionId, cooperationMcpConfig, deferPrompt: Boolean(input.agentTurn)
       });
     } catch (error) {
+      if (error instanceof PluginSessionOwnershipError) throw error;
       throw new PluginSessionNotStartedError(error);
     }
 
@@ -177,7 +183,7 @@ export class ClaudeTerminal {
       unset: [...accountLaunch.enforced.unset, ...(mode.mode === "cloudx-managed" ? CLAUDE_MANAGED_SOURCE_ENV_KEYS : [])],
       rejectNonempty: ["CLAUDE_CODE_RESUME_INTERRUPTED_TURN"] };
     const launch = buildEnforcedLoginShellLaunch(resolveClaudeCommand(env), args, env, enforced);
-    const provider = await readAgentProviderStatus("claude", env);
+    const provider = await readAgentProviderStatus("claude", env, runCli);
     await new AgentLaunchRecords(dataDir).record({
       providerId: "claude", tabId: input.tab.id, executionId, command: resolveClaudeCommand(env),
       version: provider.version, accountId: account.id, cwd: input.cwd, args, env,
@@ -218,7 +224,9 @@ export class ClaudeTerminal {
           await waitForClaudePromptReceipt(input.agentTurn, sessionId, () => session.hasExited());
         }
       } catch (error) {
-        await session.terminate();
+        try { await session.terminate(); } catch (cleanupError) {
+          throw new PluginSessionLaunchCleanupError(error, cleanupError, "Claude launch failed and process ownership is unresolved. Local resources were preserved.");
+        }
         throw new PluginSessionNotStartedError(error);
       }
     }

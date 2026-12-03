@@ -218,6 +218,16 @@ export class ForgePlugin implements WorkspacePlugin {
         }),
       ),
       hook(
+        "worker.recoverCiAdmission",
+        "Recover missing PR CI with a controlled close and reopen",
+        "external",
+        { id, action: { type: "string", enum: ["recover", "reconcile"] }, headSha: { type: "string", pattern: "^[a-fA-F0-9]{40,64}$" }, targetHeadSha: { type: "string", pattern: "^[a-fA-F0-9]{40,64}$" } },
+        ["id", "action", "headSha", "targetHeadSha"],
+        async input => ({ worker: await this.service().workflow.recoverCiAdmission(String(input.id), {
+          action: input.action as "recover" | "reconcile", headSha: String(input.headSha), targetHeadSha: String(input.targetHeadSha),
+        }) }),
+      ),
+      hook(
         "worker.recoverPublication",
         "Check or recover issue publication",
         "external",
@@ -233,6 +243,16 @@ export class ForgePlugin implements WorkspacePlugin {
           { properties: { action: { const: "reconcile" } }, not: { required: ["recoveryId"] } },
           { properties: { action: { const: "create" } }, required: ["recoveryId"] },
         ] },
+      ),
+      hook(
+        "worker.cancelContinuation",
+        "Cancel undelivered saved continuation",
+        "write",
+        { id, continuationId: draftId },
+        ["id", "continuationId"],
+        async (input) => ({
+          worker: await this.service().workflow.cancelContinuation(String(input.id), String(input.continuationId)),
+        }),
       ),
       hook(
         "worker.continue",

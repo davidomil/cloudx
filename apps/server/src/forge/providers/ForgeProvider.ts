@@ -1,4 +1,6 @@
 import type {
+  ForgeCiAdmissionLease,
+  ForgeCiAdmissionSnapshot,
   ForgeChangeRequest,
   ForgeCiDiagnostic,
   ForgeChangeRequestStatus,
@@ -34,6 +36,8 @@ export interface ForgeProvider {
   getIssue(number: number): Promise<ForgeIssueDetail>;
   getChangeRequestStatus(number: number): Promise<ForgeChangeRequestStatus>;
   getChangeRequest(number: number): Promise<ForgeChangeRequest>;
+  inspectCiAdmissionRequest?(lease: ForgeCiAdmissionLease): Promise<ForgeCiAdmissionSnapshot>;
+  setCiAdmissionRequestState?(lease: ForgeCiAdmissionLease, state: "open" | "closed", reviewsDigest: string): Promise<ForgeCiAdmissionSnapshot>;
   getCiFailure(change: ForgeChangeRequest): Promise<ForgeCiDiagnostic>;
   getCiRun?(change: ForgeChangeRequest, runId: string, testedSha: string): Promise<ForgeCiRunState>;
   rerunFailedCi?(change: ForgeChangeRequest, runId: string, runAttempt: number, testedSha: string): Promise<void>;

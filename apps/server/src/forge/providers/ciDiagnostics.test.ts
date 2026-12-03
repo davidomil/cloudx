@@ -4,8 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { ForgeChangeRequest, ForgeRepository } from "@cloudx/shared";
 import { createForgeProvider, ForgeCredentials } from "./index.js";
 import { ForgeHttpClient } from "./ForgeHttpClient.js";
-import { maxCiLogBytes } from "./ciEvidence.js";
+import { maxCiCurrentRuns, maxCiLogBytes, maxCiRequiredFailures } from "./ciEvidence.js";
 import { playwrightAssertions, playwrightFailureReport } from "./playwrightFailure.fixture.js";
+import { fixtureSetupTimeout, timestampCiLog, vitestExpectedObject } from "./vitestAssertion.fixture.js";
 
 const source = "a".repeat(40);
 const target = "b".repeat(40);
@@ -138,6 +139,26 @@ function gitlabFixture(options: {
 }
 
 describe("GitHub required CI diagnostics", () => {
+  it.each([7, 1024])("diagnoses the captured multiline fixture timeout using actual provider identity across %i-byte chunks", async logChunkSize => {
+    const noise = "successful build output\n".repeat(5_000);
+    const fixture = githubFixture({ logChunkSize, log: noise + timestampCiLog(vitestExpectedObject) + noise,
+      run: { workflow_id: 19, path: ".github/workflows/ci.yml" },
+      job: { name: "test", steps: [
+        { number: 3, name: "Free unused runner SDKs before building the verifier", status: "completed", conclusion: "success" },
+        { number: 4, name: "Run with no network and read-only source", status: "completed", conclusion: "failure" },
+      ] },
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "actionable", repository: github, changeNumber: 7,
+      sourceHeadSha: source, targetHeadSha: target, testedSha: tested,
+      jobs: [{ runId: "100", runAttempt: 2, jobId: "501", name: "test", classification: "code", testedSha: tested,
+        failedStep: { number: 4, name: "Run with no network and read-only source" } }] });
+    expect(diagnostic.jobs[0].log).toContain(fixtureSetupTimeout);
+    expect(diagnostic.jobs[0].log).toContain("full stream scanned");
+    expect(diagnostic.jobs[0].log).not.toContain("[Operational blocker evidence]");
+    expect(fixture.fetcher.mock.calls.some(([url]) => String(url).includes("/actions/jobs/521/"))).toBe(false);
+  });
+
   it.each(playwrightAssertions)("offers repair for a real Playwright $name report while retaining verified job identity", async assertion => {
     const report = await playwrightFailureReport(assertion);
     const log = report.split("\n").map(line => `2026-11-02T06:50:53.6174080Z \x1b[1A\x1b[2K${line}`).join("\n");
@@ -164,7 +185,7 @@ describe("GitHub required CI diagnostics", () => {
     }
   });
 
-  it("binds a required failed job to this repository, request, source, base and run attempt before offering repair", async () => {
+  it("binds a required failed job to this repository, request, source, base and run attempt and verifies it after the complete set", async () => {
     const fixture = githubFixture();
     const diagnostic = await fixture.provider.getCiFailure(change);
     expect(diagnostic).toMatchObject({ repository: github, changeNumber: 7, sourceHeadSha: source, targetHeadSha: target, testedSha: tested, state: "actionable", jobs: [{
@@ -174,8 +195,8 @@ describe("GitHub required CI diagnostics", () => {
     const download = fixture.fetcher.mock.calls.find(([url]) => String(url) === logDownload)!;
     expect(download[1]).toMatchObject({ redirect: "manual", credentials: "omit", referrerPolicy: "no-referrer", headers: { Accept: "text/plain" } });
     expect(JSON.stringify(download[1])).not.toContain("worker-private-token");
-    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/actions/runs/100"))).toHaveLength(2);
-    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).includes("/attempts/2/jobs"))).toHaveLength(2);
+    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/actions/runs/100"))).toHaveLength(3);
+    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).includes("/attempts/2/jobs"))).toHaveLength(3);
   });
 
   it("collects a required timed-out test job with code evidence", async () => {
@@ -304,8 +325,8 @@ describe("GitHub required CI diagnostics", () => {
     expect(await githubFixture({ run: { pull_requests: [] } }).provider.getCiFailure(change)).toMatchObject({ state: "blocked", reason: expect.stringContaining("binding") });
   });
 
-  it("blocks duplicate required check identities and more than eight failures before fetching logs", async () => {
-    for (const checks of [[check, check], Array.from({ length: 9 }, (_, index) => ({ ...check, databaseId: 901 + index }))]) {
+  it("blocks duplicate required check identities and oversized required failure sets before fetching logs", async () => {
+    for (const checks of [[check, check], Array.from({ length: maxCiRequiredFailures + 1 }, (_, index) => ({ ...check, databaseId: 901 + index }))]) {
       const fixture = githubFixture({ checks });
       expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "blocked", jobs: [] });
       expect(fixture.fetcher.mock.calls.some(([url]) => String(url).endsWith("/logs"))).toBe(false);
@@ -365,7 +386,7 @@ describe("GitHub required CI diagnostics", () => {
   });
 
   it("bounds workflow-run inspection while required gates are absent", async () => {
-    const fixture = githubFixture({ checks: Array.from({ length: 9 }, (_, index) => ({ ...check, databaseId: 901 + index, isRequired: false,
+    const fixture = githubFixture({ checks: Array.from({ length: maxCiCurrentRuns + 1 }, (_, index) => ({ ...check, databaseId: 901 + index, isRequired: false,
       checkSuite: { workflowRun: { databaseId: 100 + index, runAttempt: 2 } } })) });
     expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "blocked", jobs: [], reason: expect.stringContaining("Too many current CI runs") });
     expect(fixture.fetcher.mock.calls.some(([url]) => String(url).includes("/actions/"))).toBe(false);
@@ -731,6 +752,8 @@ const productionJobNames = [
   "Isolated verifier (browser-1)", "Isolated verifier (browser-2)", "Merged isolated coverage",
   "Codex native recovery (0.166.0)",
   "Codex native recovery (0.172.0)",
+  "Claude Code native contract (2.1.325)",
+  "Claude Code native contract (2.1.331)",
 ];
 const productionJobs = productionJobNames.map((name, index) => ({
   ...hubJob, id: 501 + index, name,
@@ -829,6 +852,31 @@ describe("GitHub failed coverage producers behind default skipped jobs", () => {
 });
 
 describe("GitHub shared failed producers in the pinned CloudX workflow", () => {
+  it.each(["2.1.325", "2.1.331"])("diagnoses Claude %s through the required aggregate without selecting optional identity failures", async version => {
+    const producerName = `Claude Code native contract (${version})`;
+    const optional = { ...hubJob, id: 900, name: "Pending merge identity",
+      check_run_url: "https://api.github.com/repos/owner/repo/check-runs/1900",
+      html_url: "https://github.com/owner/repo/actions/runs/100/job/900" };
+    const jobs = [...productionJobs.map(job => ({ ...job,
+      conclusion: ["CI aggregate", producerName].includes(job.name) ? "failure" : "success",
+    })), optional];
+    const producer = jobs.find(job => job.name === producerName)!;
+    const fixture = productionAggregateFixture({ jobs,
+      logs: Object.fromEntries(jobs.map(job => [job.id, job.name === producerName
+        ? `${checkout}${codeFailure}` : job.name === "CI aggregate"
+          ? "CLAUDE_NATIVE_RESULT: failure\nError: CLAUDE_NATIVE_RESULT was failure; expected success\n"
+          : "Runner offline\n"])),
+    });
+
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "actionable", sourceHeadSha: source, targetHeadSha: target, testedSha: tested,
+      jobs: [{ jobId: String(producer.id), name: producerName, classification: "code", testedSha: tested,
+        requiredGate: { jobId: "501", name: "CI aggregate", log: expect.stringContaining("CLAUDE_NATIVE_RESULT") } }] });
+    expect(diagnostic.jobs).toHaveLength(1);
+    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/jobs/${producer.id}/logs`))).toHaveLength(1);
+    expect(fixture.fetcher.mock.calls.some(([url]) => String(url).endsWith("/jobs/900/logs"))).toBe(false);
+  });
+
   it.each([false, true])("retains one producer shared by required gates, including a checked-out full verifier: %s", async checkedOut => {
     const fixture = productionAggregateFixture();
     if (checkedOut) {
@@ -1063,11 +1111,11 @@ describe("GitHub independently failed aggregate jobs", () => {
       return original.fetcher(url, init);
     } });
     const diagnostic = await fixture.provider.getCiFailure(change);
-    expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.any(String), testedSha: tested, sourceHeadSha: source, targetHeadSha: target,
+    expect(diagnostic).toMatchObject({ state: failure === "missing dependency" ? "obsolete" : "blocked", reason: expect.any(String), testedSha: tested, sourceHeadSha: source, targetHeadSha: target,
       jobs: [{ jobId: "512", runId: "100", runAttempt: 2, classification: "infrastructure", testedSha: tested,
         failedStep: { name: artifactStep.name, number: 5 }, log: expect.stringContaining(artifactError.trim()) }] });
     expect(diagnostic.jobs.every(job => job.retryableFailure === undefined)).toBe(true);
-    expect(diagnostic.reason).toContain(failure.endsWith("dependency") ? "unambiguous" : failure === "required checks" ? "could not verify required CI evidence" : "unavailable");
+    expect(diagnostic.reason).toContain(failure === "missing dependency" ? "job or workflow identity changed" : failure === "duplicate dependency" ? "unambiguous" : failure === "required checks" ? "could not verify required CI evidence" : "unavailable");
   });
 
   it.each(["step", "sibling"])("invalidates changed %s evidence before returning retry eligibility", async movement => {
