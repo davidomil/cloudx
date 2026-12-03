@@ -752,6 +752,8 @@ const productionJobNames = [
   "Isolated verifier (browser-1)", "Isolated verifier (browser-2)", "Merged isolated coverage",
   "Codex native recovery (0.166.0)",
   "Codex native recovery (0.172.0)",
+  "Claude Code native contract (2.1.325)",
+  "Claude Code native contract (2.1.331)",
 ];
 const productionJobs = productionJobNames.map((name, index) => ({
   ...hubJob, id: 501 + index, name,
@@ -850,6 +852,31 @@ describe("GitHub failed coverage producers behind default skipped jobs", () => {
 });
 
 describe("GitHub shared failed producers in the pinned CloudX workflow", () => {
+  it.each(["2.1.325", "2.1.331"])("diagnoses Claude %s through the required aggregate without selecting optional identity failures", async version => {
+    const producerName = `Claude Code native contract (${version})`;
+    const optional = { ...hubJob, id: 900, name: "Pending merge identity",
+      check_run_url: "https://api.github.com/repos/owner/repo/check-runs/1900",
+      html_url: "https://github.com/owner/repo/actions/runs/100/job/900" };
+    const jobs = [...productionJobs.map(job => ({ ...job,
+      conclusion: ["CI aggregate", producerName].includes(job.name) ? "failure" : "success",
+    })), optional];
+    const producer = jobs.find(job => job.name === producerName)!;
+    const fixture = productionAggregateFixture({ jobs,
+      logs: Object.fromEntries(jobs.map(job => [job.id, job.name === producerName
+        ? `${checkout}${codeFailure}` : job.name === "CI aggregate"
+          ? "CLAUDE_NATIVE_RESULT: failure\nError: CLAUDE_NATIVE_RESULT was failure; expected success\n"
+          : "Runner offline\n"])),
+    });
+
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "actionable", sourceHeadSha: source, targetHeadSha: target, testedSha: tested,
+      jobs: [{ jobId: String(producer.id), name: producerName, classification: "code", testedSha: tested,
+        requiredGate: { jobId: "501", name: "CI aggregate", log: expect.stringContaining("CLAUDE_NATIVE_RESULT") } }] });
+    expect(diagnostic.jobs).toHaveLength(1);
+    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/jobs/${producer.id}/logs`))).toHaveLength(1);
+    expect(fixture.fetcher.mock.calls.some(([url]) => String(url).endsWith("/jobs/900/logs"))).toBe(false);
+  });
+
   it.each([false, true])("retains one producer shared by required gates, including a checked-out full verifier: %s", async checkedOut => {
     const fixture = productionAggregateFixture();
     if (checkedOut) {
