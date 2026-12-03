@@ -10,6 +10,83 @@ const lifecycle = { generation: "lifecycle-1", manifestDigest: "a".repeat(64) };
 const web = { generation: "web-1", manifestDigest: "b".repeat(64) };
 
 describe("lifecycle owner admission", () => {
+  it("S2 refuses a positive writer fence from a successful void settlement callback", async () => {
+    const settle = vi.fn(async () => {});
+    const owner = new LifecycleRuntime({
+      ...lifecycle,
+      readSelection: () => ({ lifecycle, web }),
+      settle,
+    });
+    await owner.openAdmission();
+    await expect(owner.fence()).rejects.toThrow("writer settlement authority");
+    expect(owner.identity().admission).toBe("draining");
+    await expect(owner.admit(web)).rejects.toThrow("admission");
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it("S2 closes idle domain producers synchronously and shares one attempt across duplicate fences", async () => {
+    const settle = vi.fn(async () => {});
+    const owner = new LifecycleRuntime({
+      ...lifecycle,
+      readSelection: () => ({ lifecycle, web }),
+      settle,
+    });
+    owner.domain("forge");
+    const hardware = owner.domain("hardware");
+    await owner.openAdmission();
+    const fencing = owner.fence();
+    expect(owner.fence()).toBe(fencing);
+    await expect(hardware.run(async () => {})).rejects.toThrow(
+      "admission is closed",
+    );
+    await expect(fencing).rejects.toThrow("writer settlement authority");
+    await expect(owner.fence()).rejects.toThrow("writer settlement authority");
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(() => owner.domain("late-writer")).toThrow("Cannot register");
+  });
+
+  it("S2 refuses global closure while accepted work can still enter another domain", async () => {
+    const settle = vi.fn(async () => {});
+    const owner = new LifecycleRuntime({
+      ...lifecycle,
+      readSelection: () => ({ lifecycle, web }),
+      settle,
+    });
+    const forge = owner.domain("forge");
+    const sessions = owner.domain("sessions");
+    await owner.openAdmission();
+    let finish!: () => void;
+    const effect = vi.fn();
+    const accepted = forge.run(async () => {
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      await sessions.run(async () => {
+        effect();
+      });
+    });
+    await Promise.resolve();
+    const attempt = owner.fence();
+    void attempt.catch(() => {});
+    try {
+      expect(owner.identity().admission).toBe("active");
+      await expect(attempt).rejects.toMatchObject({
+        statusCode: 409,
+        domains: [expect.objectContaining({ domainId: "forge", pending: 1 })],
+      });
+      expect(forge.snapshot().admission).toBe("open");
+      expect(sessions.snapshot().admission).toBe("open");
+      expect(settle).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await accepted;
+      await attempt.catch(() => {});
+    }
+    expect(effect).toHaveBeenCalledOnce();
+    await expect(owner.fence()).rejects.toThrow("writer settlement authority");
+    expect(owner.identity().admission).toBe("draining");
+    expect(settle).toHaveBeenCalledOnce();
+  });
   it("keeps the selected lifecycle owner active when only the web generation changes", async () => {
     let selection: RuntimeSelection = { lifecycle, web };
     const owner = new LifecycleRuntime({
@@ -62,7 +139,7 @@ describe("lifecycle owner admission", () => {
     expect(delayed.identity().admission).toBe("passive");
   });
 
-  it("closes admission before settling and never reopens a successfully fenced owner", async () => {
+  it("closes admission before local settlement and cannot infer writer release", async () => {
     let finish!: () => void;
     const settle = vi.fn(
       () =>
@@ -80,10 +157,10 @@ describe("lifecycle owner admission", () => {
     await expect(owner.admit(web)).rejects.toThrow("admission");
     expect(owner.identity().admission).toBe("draining");
     finish();
-    await fencing;
+    await expect(fencing).rejects.toThrow("writer settlement authority");
     expect(settle).toHaveBeenCalledTimes(1);
-    expect(owner.identity().admission).toBe("fenced");
-    await expect(owner.openAdmission()).rejects.toThrow("fenced");
+    expect(owner.identity().admission).toBe("draining");
+    await expect(owner.openAdmission()).rejects.toThrow("draining");
   });
 
   it("keeps active work with its owner when a safe handoff cannot settle", async () => {
@@ -101,8 +178,8 @@ describe("lifecycle owner admission", () => {
     await expect(owner.fence()).rejects.toThrow(
       "Hardware work is still active",
     );
-    expect(owner.identity().admission).toBe("active");
-    await expect(owner.admit(web)).resolves.toBeUndefined();
+    expect(owner.identity().admission).toBe("draining");
+    await expect(owner.admit(web)).rejects.toThrow("admission");
   });
 
   it("keeps admission closed after an uncertain settlement failure", async () => {
@@ -151,15 +228,14 @@ describe("lifecycle owner admission", () => {
           })
         ).statusCode,
       ).toBe(400);
-      expect(
-        (
-          await app.inject({
-            method: "POST",
-            url: "/internal/lifecycle/fence",
-            payload: {},
-          })
-        ).json(),
-      ).toMatchObject({ admission: "fenced" });
+      const fenced = await app.inject({
+        method: "POST",
+        url: "/internal/lifecycle/fence",
+        payload: {},
+      });
+      expect(fenced.statusCode).toBe(503);
+      expect(fenced.json().message).toContain("writer settlement authority");
+      expect(owner.identity().admission).toBe("draining");
     } finally {
       await app.close();
     }

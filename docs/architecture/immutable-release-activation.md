@@ -88,6 +88,8 @@ The [versioned Node 22.23.1 SQLite documentation](https://nodejs.org/download/re
 
 Operation diagnostics have a bounded tail and each persisted row has an 8 MiB ceiling. Status reads a bounded operation page and includes selected and unfinished operations. Operation/proof retention, aggregate metadata/WAL admission and incremental artifact collection still need a complete maintenance policy. The current collector must not be described as bounded background collection.
 
+Ordinary checkpoint-write failures remove only their still-owned temporary file. Refused exact-owned unlink or uncertain path ownership preserves the file and can still accumulate temporaries across explicit failed attempts. This correction does not establish a total metadata-retention budget or crash-orphan adoption policy.
+
 ### Validation and completion authority
 
 The [installation owner](../../scripts/release/release-owner.mjs) retains resolve/install/verify/ready/commit/observe stages. The S1 source slice adds [real host composition](../../scripts/release/host.mjs), a [contained validator](../../scripts/release/validation.mjs), a [preparation supervisor](../../scripts/release/candidate-supervisor.mjs) and one [system-manager adapter](../../scripts/release/systemd-candidate-manager.mjs). These classes are opt-in source for review. No installed client or service uses this factory yet.
@@ -128,7 +130,9 @@ The [standalone web entrypoint](../../apps/server/src/web-generation.ts) imports
 
 The real-composition fixture retains SessionStore, Forge and synthetic Hardware stores while replacing two gateways. It checks original records, accepted action counts, WebSocket continuity and disposer counts. A separate process fixture preserves and reattaches a real broker-owned shell across child-gateway replacement, using a synthetic backend. Neither fixture is a supported-host production adoption receipt.
 
-The opt-in request/terminal fence does not fence background pollers, direct/remote launches or every domain producer. There is no cross-domain exclusive-writer adoption receipt, stable public generation router, browser asset lease registry or complete reconnect contract yet. Do not perform a lifecycle cutover through this factory until those boundaries are implemented and tested.
+The partial [S2 producer inventory and admission contract](lifecycle-producer-admission.md) now extends the existing owner to Forge queued/direct actions and polling, Hardware request/scheduler/lane calls, and SessionStore producer/input paths. Accepted same-domain calls retain their context; delayed contexts are revoked. Global closure refuses while registered calls are active so an accepted cross-domain continuation is not cut off. An idle global close is synchronous. A void settlement callback no longer grants positive `fenced` status or reopens admission after failure.
+
+Producer coverage remains incomplete. Direct runtime/auxiliary writers, raw plugin sessions and provider callbacks, Hardware monitor/context/secret writers, documentation jobs, automation and updater/GC producers need further integration. The S2 inventory records missing original effect/tree/writer-release authorities; local idleness cannot replace them. There is no cross-domain exclusive-writer adoption receipt, stable public generation router, browser asset lease registry or complete reconnect contract yet. Do not perform a lifecycle cutover through this factory until those boundaries are implemented and tested.
 
 ### Artifacts and clients
 
@@ -137,7 +141,7 @@ Signed approval, reproducible component packing and verified missing-artifact in
 ## Remaining implementation and acceptance gates
 
 - Validate S1 containment and durable settlement on an approved isolated Node 22.23.1/systemd target, including real filesystem/network/IPC denial, resource limits, descendants and crash boundaries. Implement the separate domain execution/writer adapters; preparation receipts cannot authorize those resources.
-- Fence every domain producer and implement the stable ingress, generation/asset leases and reconnect cursors. Prove full domain continuity without duplicate commands, prompts, publication or Hardware effects.
+- Complete S2 producer coverage and original domain effect/tree/writer-release authorities. Resolve cross-domain accepted-work reservation and independent remote/archive owner protocols. Then implement stable ingress, generation/asset leases and reconnect cursors. Prove full domain continuity without duplicate commands, prompts, publication or Hardware effects.
 - Route production provider launches through durable bindings before defaults. Verify exact supported native writer sets, native update resistance, storage containment and bounded dormant rebinding.
 - Convert CloudX, Codex, Claude and combined Settings/CLI updates to one owner. Build approved reusable artifacts in CI. Complete byte/inode admission, root-floor policy, metadata retention and collection budgets.
 - Implement one-time legacy adoption with effective configuration checks and authoritative stop/settle/fence/release/start receipts. Only then delete the listed duplicate engines and snapshot/backup-cleanup callers. Preserve existing recovery files and user data.

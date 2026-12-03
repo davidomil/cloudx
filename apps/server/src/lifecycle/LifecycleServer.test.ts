@@ -114,7 +114,7 @@ describe("retained lifecycle composition", () => {
     expect(fixture.provider).not.toHaveBeenCalled();
 
     await expect(owner.runtime.fence()).rejects.toThrow("Hardware access is active");
-    expect(owner.runtime.identity()).toEqual(identity);
+    expect(owner.runtime.identity()).toEqual({ ...identity, admission: "draining" });
     await candidate.app.close();
     expect(fixture.transportClose).not.toHaveBeenCalled();
     await owner.app.close();
@@ -184,7 +184,56 @@ describe("retained lifecycle composition", () => {
     expect((await closed)[0]).toBe(1013);
     expect(write.mock.calls).toEqual([["before-switch"], ["second-input"], ["after-switch"]]);
     settle();
-    await fencing;
+    await expect(fencing).rejects.toThrow("writer settlement authority");
+  });
+
+  it("refuses queued input from an old socket after a session replacement", async () => {
+    const fixture = await domainFixture();
+    const owner = await startLifecycleServer(fixture.config, {
+      ...lifecycle, socketPath: fixture.socketPath, services: fixture.services,
+      readSelection: () => ({ lifecycle, web: first }), settle: async () => {},
+    });
+    cleanup.push(() => owner.app.close());
+    const window = fixture.services.workspace!.getActiveWindow();
+    const { tab } = await fixture.services.workspaceCommands!.createTab({
+      pluginId: "local-web", cwd: fixture.root, windowId: window.id, paneId: window.layout.activePaneId,
+    });
+    const original = fixture.services.sessions.getSession(tab.id);
+    const originalWrite = vi.fn();
+    original.write = originalWrite;
+    const connect = () => new WebSocket(`ws+unix://${fixture.socketPath}:/ws/terminal/${tab.id}`, {
+      headers: { ...browserHeaders, "x-cloudx-web-generation": first.generation, "x-cloudx-web-manifest": first.manifestDigest },
+    });
+    const socket = connect();
+    cleanup.push(async () => { socket.terminate(); });
+    await once(socket, "open");
+    let entered!: () => void, resume!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    const admit = owner.runtime.admit.bind(owner.runtime);
+    vi.spyOn(owner.runtime, "admit").mockImplementationOnce(async () => {
+      entered();
+      await blocked;
+      await admit();
+    });
+    const closed = once(socket, "close");
+    socket.send(JSON.stringify({ type: "input", data: "stale input" }));
+    try {
+      await waiting;
+      await fixture.services.sessions.restartTab(tab.id);
+    } finally { resume(); }
+    const successor = fixture.services.sessions.getSession(tab.id);
+    const successorWrite = vi.fn();
+    successor.write = successorWrite;
+    expect(successor).not.toBe(original);
+    expect((await closed)[0]).toBe(1011);
+    expect(originalWrite).not.toHaveBeenCalled();
+    expect(successorWrite).not.toHaveBeenCalled();
+    const attached = connect();
+    cleanup.push(async () => { attached.terminate(); });
+    await once(attached, "open");
+    attached.send(JSON.stringify({ type: "input", data: "fresh input" }));
+    await vi.waitFor(() => expect(successorWrite.mock.calls).toEqual([["fresh input"]]));
   });
 
   it.each(["unselected", "occupied", "public directory"])("refuses an %s lifecycle listener before owner startup", async condition => {

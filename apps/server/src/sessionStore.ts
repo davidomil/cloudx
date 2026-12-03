@@ -19,6 +19,7 @@ import type { WorkspaceLayoutStore } from "./workspace/WorkspaceLayoutStore.js";
 import type { SessionStateStore } from "./workspace/SessionStateStore.js";
 import type { HookRegistry } from "./hooks/HookRegistry.js";
 import type { TriggerRegistry } from "./triggers/TriggerRegistry.js";
+import type { LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.js";
 
 export interface SessionRuntimeContextResolver {
   runtimeContextFor(tab: WorkspaceTab, window?: WorkspaceWindow): Promise<WorkspaceRuntimeContext> | WorkspaceRuntimeContext;
@@ -84,6 +85,8 @@ export class SessionStore {
   private readonly siblingOpenings = new Map<string, Promise<void>>();
   private restoring = false;
   private preservingSessions = false;
+  private lifecycleAdmission?: LifecycleDomainAdmission;
+  private sessionWorkStarted = false;
 
   constructor(
     private readonly plugins: PluginRegistry,
@@ -96,7 +99,19 @@ export class SessionStore {
     private readonly savedSessions?: SessionStateStore
   ) {}
 
-  async restore(afterSetup?: Promise<unknown>): Promise<void> {
+  setLifecycleAdmission(admission: LifecycleDomainAdmission): void {
+    if (this.lifecycleAdmission || this.sessionWorkStarted || this.disposed)
+      throw new Error("Session lifecycle admission must be bound once before session work starts.");
+    if (admission.snapshot().domainId !== "sessions")
+      throw new Error("Session lifecycle admission requires the sessions domain.");
+    this.lifecycleAdmission = admission;
+  }
+
+  restore(afterSetup?: Promise<unknown>): Promise<void> {
+    return this.admitAction(undefined, () => this.restoreNow(afterSetup));
+  }
+
+  private async restoreNow(afterSetup?: Promise<unknown>): Promise<void> {
     if (this.tabs.size > 0) return;
     const saved = await this.savedSessions?.read();
     if (!saved) return;
@@ -179,6 +194,8 @@ export class SessionStore {
   }
 
   recoverTab(tabId: string, request: RecoverTabRequest): Promise<WorkspaceTab> {
+    try { this.assertProducerAdmission(); }
+    catch (error) { return Promise.reject(error); }
     if (this.disposed) return Promise.reject(new Error("Session store is disposed."));
     if (this.tabClosures.has(tabId)) return Promise.reject(new Error("The tab is closing."));
     if (this.tabOwnershipActions.has(tabId)) return Promise.reject(new Error("Directory ownership recovery is in progress."));
@@ -326,6 +343,8 @@ export class SessionStore {
   // Relaunches an agent tab on another provider or account. The current run
   // must be idle or ended; the plugin decides how context carries over.
   switchAgent(tabId: string, request: AgentSwitchRequest): Promise<WorkspaceTab> {
+    try { this.assertProducerAdmission(); }
+    catch (error) { return Promise.reject(error); }
     if (this.disposed) return Promise.reject(new Error("Session store is disposed."));
     if (this.tabClosures.has(tabId)) return Promise.reject(new Error("The tab is closing."));
     if (this.tabOwnershipActions.has(tabId) || this.tabRecoveries.has(tabId))
@@ -474,12 +493,18 @@ export class SessionStore {
     };
   }
 
-  async createTab(request: StartTabRequest): Promise<WorkspaceTab> {
-    const tab = await this.prepareTab(request);
-    return this.publishPreparedTab(tab.id);
+  createTab(request: StartTabRequest): Promise<WorkspaceTab> {
+    return this.admitAction(undefined, async () => {
+      const tab = await this.prepareTab(request);
+      return this.publishPreparedTab(tab.id);
+    });
   }
 
-  async prepareTab(request: StartTabRequest, runtimeWindow?: WorkspaceWindow, launchOptions?: PluginSessionLaunchOptions): Promise<WorkspaceTab> {
+  prepareTab(request: StartTabRequest, runtimeWindow?: WorkspaceWindow, launchOptions?: PluginSessionLaunchOptions): Promise<WorkspaceTab> {
+    return this.admitAction(undefined, () => this.prepareAdmittedTab(request, runtimeWindow, launchOptions));
+  }
+
+  private async prepareAdmittedTab(request: StartTabRequest, runtimeWindow?: WorkspaceWindow, launchOptions?: PluginSessionLaunchOptions): Promise<WorkspaceTab> {
     if (this.disposed) {
       throw new Error("Session store is disposed.");
     }
@@ -739,6 +764,15 @@ export class SessionStore {
   // Terminal input is dropped while the tab's native client is being relaunched.
   acceptsInput(tabId: string): boolean {
     return !this.switchingTabs.has(tabId) && !this.restartingNativeTabs.has(tabId);
+  }
+
+  writeInput(tabId: string, data: string, expectedSession: PluginSession): void {
+    this.assertProducerAdmission();
+    if (this.disposed) throw new Error("Session store is disposed.");
+    if (!this.acceptsInput(tabId)) return;
+    const session = this.getSession(tabId);
+    if (session !== expectedSession) throw new Error("Terminal input target changed. Reattach before sending input.");
+    session.write?.(data);
   }
 
   // The session for an action that may start work in the tab.
@@ -1105,6 +1139,18 @@ export class SessionStore {
   }
 
   private admitAction<T>(signal: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    this.sessionWorkStarted = true;
+    return this.lifecycleAdmission
+      ? this.lifecycleAdmission.run(() => this.admitLocalAction(signal, action))
+      : this.admitLocalAction(signal, action);
+  }
+
+  private assertProducerAdmission(): void {
+    this.sessionWorkStarted = true;
+    this.lifecycleAdmission?.assertOpen();
+  }
+
+  private admitLocalAction<T>(signal: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.disposed && !this.actionAdmission.getStore()?.active) {
       return Promise.reject(new Error("Session store is disposed."));
     }
@@ -1127,7 +1173,11 @@ export class SessionStore {
     return execution;
   }
 
-  async restartTab(tabId: string, reason = "Restarting tab."): Promise<WorkspaceTab> {
+  restartTab(tabId: string, reason = "Restarting tab."): Promise<WorkspaceTab> {
+    return this.admitAction(undefined, () => this.restartAdmittedTab(tabId, reason));
+  }
+
+  private async restartAdmittedTab(tabId: string, reason: string): Promise<WorkspaceTab> {
     if (this.restartingNativeTabs.has(tabId)) throw new Error("Native recovery is already in progress for this tab.");
     this.assertSessionOwnershipResolved(tabId);
     const current = this.getTab(tabId);

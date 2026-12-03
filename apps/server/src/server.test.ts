@@ -7973,6 +7973,7 @@ function terminalRouteTestServices(
     sessions: {
       getSession: () => session,
       acceptsInput: () => true,
+      writeInput: (_tabId: string, data: string, target: { write?(data: string): void }) => target.write?.(data),
       listTabs: () => [],
       getActiveTabId: () => undefined,
     },

@@ -263,6 +263,11 @@ export async function buildServer(config: AppConfig, services?: AppServices, lif
       : null
   });
   services ??= buildServices(config, app.log);
+  if (lifecycle) {
+    services.forge?.setLifecycleAdmission(lifecycle.domain("forge"));
+    services.hardware?.setLifecycleAdmission(lifecycle.domain("hardware"));
+    services.sessions.setLifecycleAdmission(lifecycle.domain("sessions"));
+  }
   services.logs = logs;
   services.codexStateSources ??= new CodexStateSources(config.dataDir);
   services.documentationIngestQueue ??= new DocumentationIngestQueue();
@@ -1476,7 +1481,7 @@ export async function buildServer(config: AppConfig, services?: AppServices, lif
       try {
         if (message.type === "input") {
           // Input during an agent switch could start a turn the switch then ends.
-          if (services.sessions.acceptsInput(tabId)) session.write?.(message.data);
+          services.sessions.writeInput(tabId, message.data, session);
         }
         if (message.type === "resize") {
           session.resize?.(message.cols, message.rows);

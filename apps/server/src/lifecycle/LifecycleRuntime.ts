@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { FastifyInstance } from "fastify";
+import { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
 
 export interface RuntimeBinding {
   generation: string;
@@ -90,6 +91,7 @@ export class LifecycleRuntime {
   private readonly processIdentity: RuntimeIdentity;
   private admission: LifecycleAdmission = "passive";
   private fencing?: Promise<void>;
+  private readonly domains = new Map<string, LifecycleDomainAdmission>();
 
   constructor(
     private readonly options: RuntimeBinding & {
@@ -102,6 +104,26 @@ export class LifecycleRuntime {
 
   identity(): RuntimeIdentity & { admission: LifecycleAdmission } {
     return { ...this.processIdentity, admission: this.admission };
+  }
+
+  domain(domainId: string): LifecycleDomainAdmission {
+    const existing = this.domains.get(domainId);
+    if (existing) return existing;
+    if (
+      this.fencing ||
+      this.admission === "draining" ||
+      this.admission === "fenced"
+    )
+      throw unavailable(
+        "Cannot register a new producer after lifecycle admission closes.",
+      );
+    const domain = new LifecycleDomainAdmission({
+      domainId,
+      ownerInstanceId: this.processIdentity.instanceId,
+      generation: this.processIdentity.generation,
+    });
+    this.domains.set(domainId, domain);
+    return domain;
   }
 
   async openAdmission(): Promise<void> {
@@ -121,30 +143,32 @@ export class LifecycleRuntime {
   }
 
   fence(): Promise<void> {
-    if (this.admission === "fenced") return Promise.resolve();
     if (this.fencing) return this.fencing;
-    const previous = this.admission;
+    const domains = [...this.domains.values()]
+      .map((domain) => domain.snapshot())
+      .filter((domain) => domain.pending > 0);
+    if (domains.length)
+      return Promise.reject(
+        Object.assign(
+          conflict(
+            "Lifecycle admission remains open while accepted producers are active.",
+          ),
+          { domains },
+        ),
+      );
     this.admission = "draining";
-    this.fencing = Promise.resolve()
-      .then(this.options.settle)
-      .then(
-        () => {
-          this.admission = "fenced";
-        },
-        (error) => {
-          if (
-            error &&
-            typeof error === "object" &&
-            "statusCode" in error &&
-            error.statusCode === 409
-          )
-            this.admission = previous;
-          throw error;
-        },
-      )
-      .finally(() => {
-        this.fencing = undefined;
-      });
+    for (const domain of this.domains.values()) domain.close();
+    this.fencing = (async () => {
+      await Promise.all(
+        [...this.domains.values()].map((domain) => domain.drain()),
+      );
+      await this.options.settle();
+      // The existing callback has no original domain/tree/effect/writer receipts.
+      // A successful local drain cannot authorize an exclusive writer handoff.
+      throw unavailable(
+        "Lifecycle writer settlement authority is unavailable.",
+      );
+    })();
     return this.fencing;
   }
 
@@ -214,7 +238,8 @@ export function registerLifecycleAdmission(
       pathname === "/internal/lifecycle" ||
       pathname === "/internal/lifecycle/admission" ||
       pathname === "/internal/lifecycle/fence"
-    ) return;
+    )
+      return;
     try {
       const binding = {
         generation: request.headers["x-cloudx-web-generation"],

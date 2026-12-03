@@ -54,6 +54,7 @@ import { appendForgeCleanupFailure, forgeErrorFields, forgeExecutionFailure, for
 import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 import { ciAdmissionBindings, ForgeCiAdmissionOperation } from "./ForgeCiAdmissionOperation.js";
 import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 
 export interface ForgeSettings {
   repository: ForgeRepository;
@@ -337,7 +338,17 @@ export class ForgeWorkflowService {
   private readonly stateListeners = new Set<(workers: ForgeWorker[]) => void>();
   private readonly nextAutoReviewCheckAt = new Map<string, number>();
   private readonly providerRecoveries = new Map<string, ProviderRecovery>();
+  private lifecycleAdmission?: LifecycleDomainAdmission;
+  private workStarted = false;
   constructor(private readonly deps: ForgeWorkflowDependencies) {}
+
+  setLifecycleAdmission(admission: LifecycleDomainAdmission): void {
+    if (this.lifecycleAdmission || this.workStarted || this.disposed)
+      throw new Error("Forge lifecycle admission must be bound once before startup.");
+    if (admission.snapshot().domainId !== "forge")
+      throw new Error("Forge requires its own lifecycle admission domain.");
+    this.lifecycleAdmission = admission;
+  }
 
   onStateChange(listener: (workers: ForgeWorker[]) => void): () => void {
     this.stateListeners.add(listener);
@@ -346,8 +357,14 @@ export class ForgeWorkflowService {
 
   start(): void {
     if (this.timer || this.disposed) return;
+    this.lifecycleAdmission?.assertOpen();
+    this.workStarted = true;
     const tick = () => {
       if (this.disposed) return;
+      if (this.lifecycleAdmission?.snapshot().admission === "closed") {
+        this.timer = undefined;
+        return;
+      }
       this.schedulePoll();
       this.timer = setTimeout(tick, 2000);
       this.timer.unref();
@@ -367,7 +384,7 @@ export class ForgeWorkflowService {
     for (const controller of this.operations.values())
       controller.abort(new Error("CloudX is shutting down."));
     await this.queue.drain();
-    await this.exclusive(async () => {
+    await this.inQueue(async () => {
       for (const worker of this.workers.filter(
         (w) => w.status === "running" || w.status === "starting" ||
           w.autoReview?.enabled && ["awaiting_review", "awaiting_merge"].includes(w.status),
@@ -411,7 +428,11 @@ export class ForgeWorkflowService {
     return this.deps.runtime.inspectWorkspaceCleanup(id);
   }
 
-  async discardCompletedWorkspace(id: string, remove: (directory: string, markDeleting: () => Promise<void>) => Promise<void>): Promise<void> {
+  discardCompletedWorkspace(id: string, remove: (directory: string, markDeleting: () => Promise<void>) => Promise<void>): Promise<void> {
+    return this.admitted(() => this.discardCompletedWorkspaceOwned(id, remove));
+  }
+
+  private async discardCompletedWorkspaceOwned(id: string, remove: (directory: string, markDeleting: () => Promise<void>) => Promise<void>): Promise<void> {
     await this.dashboard();
     this.requireCompletedCleanupWorker(id);
     if (!this.deps.runtime.discardWorkspace) throw new Error("Workspace cleanup is unavailable.");
@@ -454,8 +475,10 @@ export class ForgeWorkflowService {
   }
 
   async reconcileResourceCleanup(): Promise<void> {
-    await this.exclusive(async () => { this.nextCompletionCheckAt = 0; });
-    await this.poll();
+    return this.admitted(async () => {
+      await this.exclusive(async () => { this.nextCompletionCheckAt = 0; });
+      await this.poll();
+    });
   }
 
   withRunningWorkerResources<T>(id: string, attemptId: string, operation: (worker: ForgeWorker) => Promise<T>): Promise<T> {
@@ -479,17 +502,19 @@ export class ForgeWorkflowService {
   }
 
   async recoverDiagnosticSnapshot(id: string, snapshotPath: string): Promise<void> {
-    await this.workerAction(id, "Recovering diagnostic snapshot", async () => {
-      const worker = this.requireWorker(id);
-      if (!["completed", "cleanup_failed"].includes(worker.status) ||
-          worker.pendingPublication && !worker.pendingPublication.confirmed || worker.mergeAttempted ||
-          worker.tabId && this.deps.runtime.isActive(worker.tabId))
-        throw new Error("An active or unfinished consumer still needs this environment.");
-      if (!this.deps.runtime.recoverDiagnosticSnapshot)
-        throw new Error("Diagnostic snapshot recovery is unavailable in this runtime.");
-      await this.waitForWorkerIO(worker, "Preserving diagnostic snapshot", () => this.deps.runtime.recoverDiagnosticSnapshot!(id, snapshotPath));
+    return this.admitted(async () => {
+      await this.workerAction(id, "Recovering diagnostic snapshot", async () => {
+        const worker = this.requireWorker(id);
+        if (!["completed", "cleanup_failed"].includes(worker.status) ||
+            worker.pendingPublication && !worker.pendingPublication.confirmed || worker.mergeAttempted ||
+            worker.tabId && this.deps.runtime.isActive(worker.tabId))
+          throw new Error("An active or unfinished consumer still needs this environment.");
+        if (!this.deps.runtime.recoverDiagnosticSnapshot)
+          throw new Error("Diagnostic snapshot recovery is unavailable in this runtime.");
+        await this.waitForWorkerIO(worker, "Preserving diagnostic snapshot", () => this.deps.runtime.recoverDiagnosticSnapshot!(id, snapshotPath));
+      });
+      await this.reconcileResourceCleanup();
     });
-    await this.reconcileResourceCleanup();
   }
 
   async diagnosticSnapshots(id: string): Promise<ForgeDiagnosticSnapshotStatus[]> {
@@ -772,6 +797,9 @@ export class ForgeWorkflowService {
     return this.exclusive(() => this.createWorker(repository, "review", number, autoPost, placement));
   }
   setAutoReview(id: string, enabled: boolean, placement: ForgePlacement): Promise<ForgeWorker> {
+    return this.admitted(() => this.setAutoReviewOwned(id, enabled, placement));
+  }
+  private setAutoReviewOwned(id: string, enabled: boolean, placement: ForgePlacement): Promise<ForgeWorker> {
     const current = this.workers.find(worker => worker.id === id);
     if (current && this.unsettledCiAdmission(current))
       return Promise.reject(new Error("Reconcile the saved PR CI admission recovery before changing automatic review."));
@@ -963,10 +991,10 @@ export class ForgeWorkflowService {
     worker.baseBranch = change.baseBranch;
   }
   pause(id: string): Promise<ForgeWorker> {
-    return this.control(id, "paused");
+    return this.admitted(() => this.control(id, "paused"));
   }
   stop(id: string): Promise<ForgeWorker> {
-    return this.control(id, "stopped");
+    return this.admitted(() => this.control(id, "stopped"));
   }
   omitDiscussionReply(id: string, discussionId: string, headSha: string, body: string): Promise<ForgeWorker> {
     return this.workerAction(id, "Omitting discussion reply", async () => {
@@ -1780,11 +1808,13 @@ export class ForgeWorkflowService {
   }
   async poll(): Promise<void> {
     if (this.disposed) return;
-    if (!this.loaded) await this.pollJob("load", async () => {});
-    const results = await Promise.allSettled(this.schedulePoll());
-    for (const result of results) if (result.status === "rejected") throw result.reason;
-    // A review completed during this pass can advance its issue immediately.
-    if (!this.disposed) await this.pollJob("review-loops", () => this.advanceAutoReviews());
+    return this.admitted(async () => {
+      if (!this.loaded) await this.pollJob("load", async () => {});
+      const results = await Promise.allSettled(this.schedulePoll());
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+      // A review completed during this pass can advance its issue immediately.
+      if (!this.disposed) await this.pollJob("review-loops", () => this.advanceAutoReviews());
+    });
   }
   private schedulePoll(): Promise<void>[] {
     if (this.disposed) return [];
@@ -4532,6 +4562,9 @@ export class ForgeWorkflowService {
     }
   }
   private workerAction<T>(id: string, phase: string, operation: () => Promise<T>): Promise<T> {
+    return this.admitted(() => this.acceptedWorkerAction(id, phase, operation));
+  }
+  private acceptedWorkerAction<T>(id: string, phase: string, operation: () => Promise<T>): Promise<T> {
     if (this.disposed) return Promise.reject(new Error("Forge Workers is shutting down."));
     const worker = this.workers.find(candidate => candidate.id === id);
     const related = worker ? this.relatedWorkers(worker).map(member => member.id) : [id];
@@ -4721,6 +4754,13 @@ export class ForgeWorkflowService {
     if (migrated) await this.deps.store.write(workers);
   }
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    this.workStarted = true;
+    return this.admitted(() => this.inQueue(operation));
+  }
+  private admitted<T>(operation: () => Promise<T>): Promise<T> {
+    return this.lifecycleAdmission ? this.lifecycleAdmission.run(operation) : operation();
+  }
+  private inQueue<T>(operation: () => Promise<T>): Promise<T> {
     const queuedAt = Date.now();
     return this.queue.run(async () => {
       const owner = this.queue.current()!;
