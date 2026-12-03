@@ -74,6 +74,29 @@ const publicationRecoveryWorker: ForgeWorker = {
   ...worker, status: "failed", branch: "cloudx/forge/work-1", publicationState: "uncertain", publicationFailure,
   pendingPublication: { ...publishingWorker.pendingPublication!, previousHeadSha: undefined },
 };
+const completedRewriteReport = {
+  kind: "issue" as const, title: change.title, body: "The rewritten commit passes the deployment reproduction.",
+  discussionReplies: [], resolvedDiscussionIds: [],
+  handoff: { headSha: "c".repeat(40), status: "ready" as const, retainedPaths: [], details: "The deployment reproduction passes." },
+};
+const completedRewriteWorker: ForgeWorker = {
+  ...worker, tabId: undefined, status: "failed", branch: "cloudx/forge/work-1", worktreePath: "/repo/worker",
+  changeNumber: change.number, headSha: change.headSha,
+  error: "The completed commit rewrites the published head. Use Publish completed rewrite.",
+  completion: {
+    attemptId: "completed-attempt", deadlineAt: "2026-12-02T12:00:00.000Z", readyAt: "2026-12-02T11:00:00.000Z",
+    turn: { workerId: worker.id, attemptId: "completed-attempt", threadId: "thread", turnId: "turn", status: "completed" },
+    report: completedRewriteReport,
+  },
+  pendingPublication: {
+    report: completedRewriteReport, previousHeadSha: change.headSha,
+    handoff: { headSha: completedRewriteReport.handoff.headSha, retainedPaths: [] }, repliedDiscussionIds: [],
+  },
+  completedRewrite: {
+    repository, branch: "cloudx/forge/work-1", changeNumber: change.number, attemptId: "completed-attempt",
+    previousHeadSha: change.headSha, headSha: completedRewriteReport.handoff.headSha, phase: "blocked", handoffDigest: "d".repeat(64),
+  },
+};
 const conflictedWorker: ForgeWorker = {
   ...worker, status: "awaiting_merge", branch: change.headBranch, worktreePath: "/repo/worker",
   changeNumber: change.number, headSha: change.headSha,
@@ -139,6 +162,7 @@ function fixture(overrides: Partial<ForgeDashboard> = {}, handler?: HookHandler)
       "forge.worker.stop": { worker: { ...worker, status: "stopped" } },
       "forge.worker.resume": { worker },
       "forge.worker.recoverPublication": { worker },
+      "forge.worker.recoverCompletedRewrite": { worker },
       "forge.worker.continue": { worker },
       "forge.worker.cancelContinuation": { worker },
       "forge.worker.omitDiscussionReply": { worker },
@@ -2204,6 +2228,88 @@ describe("ForgePanel", () => {
     expect(f.calls.filter(call => call.hook.startsWith("forge.worker.") && call.hook !== "forge.worker.ownershipAvailability")).toEqual([
       { hook: "forge.worker.recoverPublication", input: { id: worker.id, action: "reconcile", windowId: "window-1", paneId: "pane-2" }, tabId: tab.id },
     ]);
+  });
+
+  it.each(["failed", "paused", "stopped"] as const)("publishes the exact saved completed rewrite from %s", async status => {
+    const selected = { ...completedRewriteWorker, status,
+      autoReview: { enabled: true, phase: "implementing" as const, placement: { windowId: "window-1", paneId: "pane-2" } } };
+    const f = fixture({ workers: [selected] });
+    const panel = await renderPanel(f);
+    const card = panel.querySelector('[aria-label="issue worker #7"]')!;
+    const recovery = card.querySelector('[aria-label="Completed rewrite recovery"]')!;
+    expect(recovery.textContent).toContain(`Original published commit: ${change.headSha}`);
+    expect(recovery.textContent).toContain(`Completed commit: ${completedRewriteReport.handoff.headSha}`);
+    expect(recovery.textContent).toContain("fresh Forge review and passing hosted CI");
+    expect(card.textContent).not.toContain("Retry publication");
+    await click(recovery, "Publish completed rewrite");
+    expect(f.calls.filter(call => call.hook.startsWith("forge.worker.") && call.hook !== "forge.worker.ownershipAvailability")).toEqual([
+      { hook: "forge.worker.recoverCompletedRewrite", input: {
+        workerId: selected.id, attemptId: selected.completion!.attemptId,
+        previousHeadSha: change.headSha, headSha: completedRewriteReport.handoff.headSha, windowId: "window-1", paneId: "pane-2",
+      }, tabId: tab.id },
+    ]);
+  });
+
+  it("shows a retired rewrite as retained history without publication controls", async () => {
+    const selected: ForgeWorker = { ...completedRewriteWorker, status: "completed", error: undefined,
+      branch: undefined, worktreePath: undefined, pendingPublication: undefined,
+      retainedWorkspace: { worktreePath: "/repo/worker", retainedPaths: [".git", "validation.log"] },
+      completedRewrite: { ...completedRewriteWorker.completedRewrite!, phase: "retired" } };
+    const panel = await renderPanel(fixture({ workers: [selected] }));
+    const recovery = panel.querySelector('[aria-label="Completed rewrite recovery"]')!;
+    expect(recovery.textContent).toContain("The issue closed and this rewrite was retired");
+    expect(recovery.textContent).toContain("Start a new worker if the issue reopens");
+    expect(recovery.textContent).toContain(`Original published commit: ${change.headSha}`);
+    expect(recovery.textContent).toContain(`Completed commit: ${completedRewriteReport.handoff.headSha}`);
+    expect(recovery.querySelector("button")).toBeNull();
+  });
+
+  it("reconciles an uncertain rewrite with the saved selection and prevents concurrent actions", async () => {
+    const selected = { ...completedRewriteWorker, completedRewrite: { ...completedRewriteWorker.completedRewrite!, phase: "publishing" as const } };
+    const pending = deferred<unknown>();
+    const f = fixture({ workers: [selected] }, hook => hook === "forge.worker.recoverCompletedRewrite" ? pending.promise : undefined);
+    const panel = await renderPanel(f);
+    const recovery = panel.querySelector('[aria-label="Completed rewrite recovery"]')!;
+    expect(recovery.textContent).toContain("Publication may have reached the remote");
+    expect(recovery.textContent).not.toContain("Publish completed rewrite");
+    await click(recovery, "Reconcile rewrite publication");
+    expect(button(recovery, "Reconcile rewrite publication").disabled).toBe(true);
+    await click(recovery, "Reconcile rewrite publication");
+    expect(f.calls.filter(call => call.hook === "forge.worker.recoverCompletedRewrite")).toHaveLength(1);
+    await act(async () => { pending.reject(new Error("The remote head changed. The completed work is retained.")); });
+    expect(panel.textContent).toContain("The remote head changed. The completed work is retained.");
+    expect(recovery.textContent).toContain(completedRewriteReport.handoff.headSha);
+  });
+
+  it.each([
+    { status: "running" }, { status: "awaiting_publication" }, { kind: "review" }, { changeNumber: 99 },
+    { branch: "another-branch" }, { repository: { ...repository, projectPath: "another/repo" } },
+    { pendingPublication: undefined }, { pendingPublication: { ...completedRewriteWorker.pendingPublication!, previousHeadSha: "e".repeat(40) } },
+    { pendingPublication: { ...completedRewriteWorker.pendingPublication!, handoff: { headSha: "e".repeat(40), retainedPaths: [] } } },
+    { pendingPublication: { ...completedRewriteWorker.pendingPublication!, baseUpdate: { expectedHeadSha: change.headSha, baseBranch: "main" } } },
+    { completion: { ...completedRewriteWorker.completion!, attemptId: "new-attempt" } },
+    { completion: { ...completedRewriteWorker.completion!, readyAt: undefined } },
+    { completion: { ...completedRewriteWorker.completion!, turn: { ...completedRewriteWorker.completion!.turn!, status: "running" } } },
+    { mergeAttempted: true }, { rebaseRecovery: { ...rebaseRecovery, phase: "publishing" } },
+    { ciRepair: { phase: "publishing", attempts: 1, attemptedHeads: [change.headSha] } },
+    { completedRewrite: undefined },
+    { completedRewrite: { ...completedRewriteWorker.completedRewrite!, phase: "reviewing" } },
+  ] satisfies Partial<ForgeWorker>[])("does not authorize a stale or unavailable completed rewrite %#", async overrides => {
+    const f = fixture({ workers: [{ ...completedRewriteWorker, ...overrides }] });
+    const panel = await renderPanel(f);
+    expect(Array.from(panel.querySelectorAll("button"), element => element.textContent?.trim()))
+      .not.toContain("Publish completed rewrite");
+  });
+
+  it.each([
+    { status: "running" }, { status: "paused" },
+    { draft: { ...reviewWorker.draft!, status: "posting" } },
+    { draft: { ...reviewWorker.draft!, status: "post_failed" } },
+  ] satisfies Partial<ForgeWorker>[])("keeps completed rewrite publication blocked by an unfinished reviewer %#", async overrides => {
+    const f = fixture({ workers: [completedRewriteWorker, { ...reviewWorker, ...overrides }] });
+    const panel = await renderPanel(f);
+    expect(Array.from(panel.querySelectorAll("button"), element => element.textContent?.trim()))
+      .not.toContain("Publish completed rewrite");
   });
 
   it("requires the recorded absent check and serializes explicit publication creation", async () => {

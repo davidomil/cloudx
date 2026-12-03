@@ -16,8 +16,8 @@ const archiveIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0
 const commitPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 
 export function generatedGitHistoryCommit(ref: string): string | undefined {
-  const beforeRebase = /^refs\/cloudx\/before-rebase\/([a-f0-9]{40}|[a-f0-9]{64})$/u.exec(ref);
-  if (beforeRebase) return beforeRebase[1];
+  const preservedHead = /^refs\/cloudx\/(?:before-rebase|before-sync|before-continuation-rewrite|completed-continuation-rewrite)\/([a-f0-9]{40}|[a-f0-9]{64})$/u.exec(ref);
+  if (preservedHead) return preservedHead[1];
   const review = /^refs\/cloudx\/reviews\/([a-f0-9]{40}|[a-f0-9]{64})\/([a-f0-9]{40}|[a-f0-9]{64})\/(head|base)$/u.exec(ref);
   if (!review || review[1]!.length !== review[2]!.length) return;
   return review[3] === "head" ? review[1] : review[2];

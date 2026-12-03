@@ -55,6 +55,7 @@ async function workers(
   options: {
     holdFirstContinuation?: boolean;
     holdFirstCancellation?: boolean;
+    holdFirstRewrite?: boolean;
     historyScreen?: ForgeWorkerHistory["screen"];
     issueWorker?: Partial<ForgeWorker>;
     secondWorker?: Partial<ForgeWorker>;
@@ -104,6 +105,10 @@ async function workers(
     [];
   const resumes: Array<{ input: Record<string, unknown>; tabId: string }> = [];
   const cancellations: Array<{
+    input: Record<string, unknown>;
+    tabId: string;
+  }> = [];
+  const rewritePublications: Array<{
     input: Record<string, unknown>;
     tabId: string;
   }> = [];
@@ -188,6 +193,25 @@ async function workers(
         const worker = entries.find((entry) => entry.id === body.input.id);
         return route.fulfill({ json: { worker } });
       }
+      case "forge.worker.recoverCompletedRewrite": {
+        rewritePublications.push(body);
+        if (options.holdFirstRewrite && rewritePublications.length === 1) {
+          held = route;
+          requested();
+          return;
+        }
+        const worker = entries.find(
+          (entry) => entry.id === body.input.workerId,
+        );
+        if (!worker?.completedRewrite)
+          throw new Error("Missing completed rewrite fixture");
+        worker.status = "awaiting_review";
+        worker.headSha = worker.completedRewrite.headSha;
+        worker.completedRewrite.phase = "reviewing";
+        delete worker.pendingPublication;
+        delete worker.error;
+        return route.fulfill({ json: { worker } });
+      }
       case "forge.worker.cancelContinuation": {
         cancellations.push(body);
         const worker = entries.find((entry) => entry.id === body.input.id);
@@ -250,6 +274,7 @@ async function workers(
     admissions,
     resumes,
     cancellations,
+    rewritePublications,
     continuations,
     historyRequests,
     pending,
@@ -306,6 +331,135 @@ function exhaustedRepair(): Partial<ForgeWorker> {
       },
     },
   };
+}
+
+for (const phase of ["blocked", "publishing"] as const) {
+  test(`recovers the exact completed rewrite from ${phase}`, async ({
+    page,
+  }, testInfo) => {
+    const repository = {
+      provider: "github" as const,
+      apiUrl: "https://api.github.com",
+      projectPath: "cloudx/example",
+    };
+    const previousHeadSha = "a".repeat(40);
+    const headSha = "b".repeat(40);
+    const report = {
+      kind: "issue" as const,
+      title: "Repair deployment",
+      body: "The deployment reproduction passes.",
+      discussionReplies: [],
+      resolvedDiscussionIds: [],
+      handoff: {
+        headSha,
+        status: "ready" as const,
+        retainedPaths: [],
+        details: "The deployment reproduction passes.",
+      },
+    };
+    const fixture = await workers(page, {
+      holdFirstRewrite: true,
+      issueWorker: {
+        status: "failed",
+        changeNumber: 12,
+        headSha: previousHeadSha,
+        branch: "cloudx/forge/issue-worker",
+        worktreePath: "/fixture/checkout",
+        error:
+          "The completed commit rewrites the published head. Use Publish completed rewrite.",
+        completion: {
+          attemptId: "completed-attempt",
+          deadlineAt: "2026-12-02T12:00:00.000Z",
+          readyAt: "2026-12-02T11:00:00.000Z",
+          report,
+          turn: {
+            workerId: "issue-worker",
+            attemptId: "completed-attempt",
+            threadId: "thread",
+            turnId: "turn",
+            status: "completed",
+          },
+        },
+        pendingPublication: {
+          report,
+          previousHeadSha,
+          handoff: { headSha, retainedPaths: [] },
+          repliedDiscussionIds: [],
+        },
+        completedRewrite: {
+          repository,
+          branch: "cloudx/forge/issue-worker",
+          changeNumber: 12,
+          attemptId: "completed-attempt",
+          previousHeadSha,
+          headSha,
+          phase,
+          handoffDigest: "c".repeat(64),
+        },
+      },
+    });
+    const card = page.getByRole("article", { name: "issue worker #7" });
+    const recovery = card.getByRole("region", {
+      name: "Completed rewrite recovery",
+    });
+    await expect(recovery).toContainText(
+      `Original published commit: ${previousHeadSha}`,
+    );
+    await expect(recovery).toContainText(`Completed commit: ${headSha}`);
+    await expect(recovery).toContainText(
+      "fresh Forge review and passing hosted CI",
+    );
+    const action = recovery.getByRole("button", {
+      name:
+        phase === "blocked"
+          ? "Publish completed rewrite"
+          : "Reconcile rewrite publication",
+      exact: true,
+    });
+    await expect(
+      card.getByRole("button", { name: "Retry publication", exact: true }),
+    ).toHaveCount(0);
+    await action.scrollIntoViewIfNeeded();
+    await expect(action).toBeInViewport({ ratio: 1 });
+    const screenshot = testInfo.outputPath(`completed-rewrite-${phase}.png`);
+    await page.screenshot({ path: screenshot });
+    await testInfo.attach("completed-rewrite", {
+      path: screenshot,
+      contentType: "image/png",
+    });
+    await action.click();
+    await fixture.pending;
+    await expect(action).toBeDisabled();
+    expect(fixture.rewritePublications).toEqual([
+      {
+        input: {
+          workerId: "issue-worker",
+          attemptId: "completed-attempt",
+          previousHeadSha,
+          headSha,
+          windowId: "window-1",
+          paneId: "pane-2",
+        },
+        tabId: "forge-tab",
+      },
+    ]);
+    await fixture.fail(
+      "The remote head changed. The completed work is retained.",
+    );
+    await expect(
+      page.getByRole("alert").filter({
+        hasText: "The remote head changed. The completed work is retained.",
+      }),
+    ).toBeVisible();
+    await expect(recovery).toContainText(headSha);
+    await action.click();
+    await expect(card).toContainText("awaiting review");
+    await expect(recovery).toContainText("reviewing");
+    await expect(action).toHaveCount(0);
+    expect(fixture.continuations).toHaveLength(0);
+    expect(fixture.resumes).toHaveLength(0);
+    expect(fixture.rewritePublications).toHaveLength(2);
+  });
 }
 
 test("cancels an undelivered saved repair and preserves history before an ordinary continuation", async ({

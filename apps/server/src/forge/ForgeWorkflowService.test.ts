@@ -22,7 +22,7 @@ import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js"
 import { ForgeDisposableResources, ForgeEvidenceCompletenessError, type ContainerIdentity, type DisposableContainerHost } from "./ForgeDisposableResources.js";
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
-import { ForgeBranchConflictError, ForgeHandoffError } from "./ForgeRuntime.js";
+import { ForgeBranchConflictError, ForgeCompletedRewriteError, ForgeHandoffError } from "./ForgeRuntime.js";
 import { ForgeExecutionOwnershipError, ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 import { GitHubProvider } from "./providers/GitHubProvider.js";
 import { GitLabProvider } from "./providers/GitLabProvider.js";
@@ -135,6 +135,7 @@ function fixture(issueNumber = 1) {
     prepareIssueRebase: vi.fn(async (_workspace: unknown, head: string, _base: string, _signal?: AbortSignal) => ({ targetHeadSha: "b".repeat(40), originalHeadSha: head })),
     completeIssueRebase: vi.fn(async (_workspace: unknown, _revision: unknown, _signal?: AbortSignal) => "c".repeat(40)),
     publishBranch: vi.fn(async () => change.headSha),
+    publishCompletedRewrite: vi.fn(async (_workspace: unknown, _source: unknown, headSha: string, _signal?: AbortSignal) => { change.headSha = headSha; return headSha; }),
   };
   const reports = {
     prepare: vi.fn(async (id: string, _context?: unknown) => ({
@@ -4948,17 +4949,15 @@ describe("Forge publication confirmation", () => {
     expect(f.provider.merge).not.toHaveBeenCalled();
   });
 
-  it("records the actual request head before pushing even when the last completed head differs", async () => {
+  it("preserves the known published source and rejects a concurrent request head before pushing", async () => {
     const f = await feedbackPublication();
     const currentHead = "c".repeat(40);
     f.change.headSha = currentHead;
-    f.runtime.publishBranch.mockImplementation(async () => {
-      expect(f.stored()[0].pendingPublication?.previousHeadSha).toBe(currentHead);
-      expect(f.stored()[0].headSha).toBe(f.previousHead);
-      return f.publishedHead;
-    });
+    f.runtime.publishBranch.mockClear();
     await f.service.poll();
-    expect(f.stored()[0]).toMatchObject({ status: "awaiting_publication", pendingPublication: { previousHeadSha: currentHead, headSha: f.publishedHead } });
+    expect(f.stored()[0]).toMatchObject({ status: "failed", pendingPublication: { previousHeadSha: f.previousHead } });
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.stored()[0].error).toContain("saved publication source");
   });
 
   it("waits when lightweight status pages mix only the previous and published heads", async () => {
@@ -12795,5 +12794,204 @@ describe("Mixed-status batch recovery", () => {
     expect(f.reports.remove).not.toHaveBeenCalled();
     expect(stored[0]!.completion!.turn!.status).toBe("running");
     expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
+});
+
+describe("Completed continuation rewrite recovery", () => {
+  async function retainedRewrite(withReply = false) {
+    const f = fixture();
+    f.runtime.isActive.mockReturnValue(false);
+    const worker = await f.service.startIssue(f.deps.settings().repository, 1, placement);
+    f.reports.read.mockResolvedValue({ kind: "issue", title: "Fix", body: "First validation passed." });
+    await f.service.poll();
+    const previousHeadSha = f.change.headSha;
+    f.reports.read.mockResolvedValue(undefined);
+    const continued = await f.service.continueWorker(worker.id, "Address feedback and integrate main.", placement);
+    expect(f.runtime.launch.mock.calls.at(-1)?.[0].prompt).toContain("Preserve that commit as an ancestor");
+    const headSha = "c".repeat(40);
+    f.reports.read.mockResolvedValue({ kind: "issue", title: "Fix", body: "Rewritten completion: validation passed.",
+      discussionReplies: withReply ? [{ discussionId: "rewrite-thread", body: "The exact rewritten commit passes validation." }] : [],
+      resolvedDiscussionIds: withReply ? ["rewrite-thread"] : [],
+      handoff: { headSha, status: "ready", retainedPaths: [], details: "Focused production regressions passed." } });
+    f.runtime.publishBranch.mockRejectedValueOnce(new ForgeCompletedRewriteError(previousHeadSha, headSha));
+    await f.service.poll();
+    const saved = f.stored().find(candidate => candidate.id === worker.id)!;
+    const input = { attemptId: continued.attemptId!, previousHeadSha, headSha };
+    expect(saved).toMatchObject({ status: "failed", headSha: previousHeadSha,
+      completedRewrite: { ...input, phase: "blocked" }, pendingPublication: { previousHeadSha, handoff: { headSha } } });
+    // The persisted checkpoint must round-trip with its original report and exact digest.
+    await f.deps.store.write(parseWorkers(f.stored()));
+    return { ...f, worker, saved, input };
+  }
+
+  it("pins the normal source and requires explicit recovery without rerunning completed work", async () => {
+    const f = await retainedRewrite();
+    expect(f.runtime.publishBranch).toHaveBeenLastCalledWith(expect.objectContaining({ id: f.worker.id }), expect.any(AbortSignal), f.input.headSha,
+      undefined, { repository: f.worker.repository, branch: f.worker.branch, attemptId: f.input.attemptId, previousHeadSha: f.input.previousHeadSha });
+    const publicationCalls = f.runtime.publishBranch.mock.calls.length;
+    const report = structuredClone(f.saved.completion!.report);
+    const restarted = new ForgeWorkflowService(f.deps);
+    await restarted.resume(f.worker.id, placement);
+    expect(f.runtime.publishBranch).toHaveBeenCalledTimes(publicationCalls);
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+    const recovered = await restarted.recoverCompletedRewrite(f.worker.id, f.input, placement);
+    expect(recovered).toMatchObject({ status: "awaiting_review", headSha: f.input.headSha, completedRewrite: { phase: "reviewing", ...f.input } });
+    expect(recovered.completion?.report).toEqual(report);
+    expect(recovered.ciRepair).toBeUndefined();
+    expect(recovered.rebaseRecovery).toBeUndefined();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.publishCompletedRewrite).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: f.worker.id }),
+      { repository: f.worker.repository, branch: f.worker.branch, attemptId: f.input.attemptId, previousHeadSha: f.input.previousHeadSha },
+      f.input.headSha, expect.any(AbortSignal));
+    expect(f.provider.merge).not.toHaveBeenCalled();
+    await expect(restarted.recoverCompletedRewrite(f.worker.id, f.input, placement)).rejects.toThrow(/Stop the issue/);
+    await restarted.resume(f.worker.id, placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.stored()[0].error).toContain("fresh Forge review");
+  });
+
+  it.each(["attemptId", "previousHeadSha", "headSha"] as const)("rejects a stale selected %s", async key => {
+    const f = await retainedRewrite();
+    await expect(f.service.recoverCompletedRewrite(f.worker.id, { ...f.input, [key]: key === "attemptId" ? randomUUID() : "d".repeat(40) }, placement))
+      .rejects.toThrow(/selected completed rewrite changed/);
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+    expect(f.stored()[0].completedRewrite?.phase).toBe("blocked");
+  });
+
+  it.each(["repository", "branch", "handoff", "completion", "report", "active worker", "active reviewer"] as const)("preserves the saved rewrite when %s no longer matches", async changed => {
+    const f = await retainedRewrite();
+    const saved = structuredClone(f.stored()[0]);
+    const workers = [saved];
+    if (changed === "repository") saved.repository.projectPath = "a/other";
+    if (changed === "branch") saved.branch = "cloudx/forge/other";
+    if (changed === "handoff") saved.pendingPublication!.handoff = undefined;
+    if (changed === "completion") saved.completion = undefined;
+    if (changed === "report") saved.pendingPublication!.report.body = "Changed after validation";
+    if (changed === "active worker") { saved.tabId = "live-worker"; f.runtime.isActive.mockReturnValue(true); }
+    if (changed === "active reviewer") workers.push({ ...saved, id: randomUUID(), kind: "review", number: saved.changeNumber!, status: "running",
+      completion: undefined, completedRewrite: undefined, pendingPublication: undefined, tabId: "live-reviewer" });
+    await f.deps.store.write(workers);
+    const restarted = new ForgeWorkflowService(f.deps);
+    await expect(restarted.recoverCompletedRewrite(f.worker.id, f.input, placement)).rejects.toThrow();
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+  });
+
+  it("does not adopt a moved remote as the source when publication is resumed", async () => {
+    const f = await retainedRewrite();
+    f.change.headSha = "d".repeat(40);
+    const recovered = await f.service.recoverCompletedRewrite(f.worker.id, f.input, placement);
+    expect(recovered).toMatchObject({ status: "failed", completedRewrite: { phase: "publishing" },
+      pendingPublication: { previousHeadSha: f.input.previousHeadSha } });
+    expect(recovered.error).toContain("saved publication source");
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+  });
+
+  it("retains authorization and evidence across unavailable credentials and restarted Resume", async () => {
+    const f = await retainedRewrite();
+    f.deps.refreshPublicationCredentials = vi.fn().mockRejectedValue(new Error("Worker credentials unavailable"));
+    const recovered = await f.service.recoverCompletedRewrite(f.worker.id, f.input, placement);
+    expect(recovered).toMatchObject({ status: "failed", error: "Worker credentials unavailable", completedRewrite: { phase: "publishing" } });
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+    const restarted = new ForgeWorkflowService(f.deps);
+    f.deps.refreshPublicationCredentials = vi.fn(async () => {});
+    await restarted.resume(f.worker.id, placement);
+    expect(f.runtime.publishCompletedRewrite).toHaveBeenCalledOnce();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.stored()[0]).toMatchObject({ status: "awaiting_review", completedRewrite: { phase: "reviewing" } });
+  });
+
+  it.each(["already resolved", "uncertain reply omitted"] as const)("keeps immutable completion evidence when a review reply is %s", async outcome => {
+    const f = await retainedRewrite(true);
+    const write = f.deps.store.write;
+    f.deps.store.write = async workers => write(parseWorkers(workers));
+    const completedReport = structuredClone(f.saved.completion!.report);
+    f.change.comments = [{ id: "comment", discussionId: "rewrite-thread", body: "Finding", author: "reviewer", resolved: outcome === "already resolved" }];
+    if (outcome === "uncertain reply omitted") f.provider.replyToDiscussion.mockRejectedValueOnce(new Error("Reply delivery unknown"));
+    const recovered = await f.service.recoverCompletedRewrite(f.worker.id, f.input, placement);
+    if (outcome === "uncertain reply omitted") {
+      expect(recovered).toMatchObject({ status: "failed", pendingPublication: { headSha: f.input.headSha, replyingToDiscussionId: "rewrite-thread" } });
+      await f.service.omitDiscussionReply(f.worker.id, "rewrite-thread", f.input.headSha, "The exact rewritten commit passes validation.");
+      const restarted = new ForgeWorkflowService(f.deps);
+      await restarted.resume(f.worker.id, placement);
+      expect(f.provider.replyToDiscussion).toHaveBeenCalledOnce();
+    } else expect(f.provider.replyToDiscussion).not.toHaveBeenCalled();
+    expect(f.stored()[0]).toMatchObject({ status: "awaiting_review", completedRewrite: { phase: "reviewing" }, completion: { report: completedReport } });
+    expect(f.provider.resolveDiscussion).not.toHaveBeenCalled();
+    expect(f.runtime.publishCompletedRewrite).toHaveBeenCalledOnce();
+  });
+
+  it.each(["blocked", "publishing"] as const)("retires a closed issue's %s checkpoint without invalidating the worker store", async phase => {
+    const f = await retainedRewrite();
+    if (phase === "publishing") {
+      f.deps.refreshPublicationCredentials = vi.fn().mockRejectedValue(new Error("Worker credentials unavailable"));
+      await f.service.recoverCompletedRewrite(f.worker.id, f.input, placement);
+    }
+    const rewrite = structuredClone(f.stored()[0].completedRewrite);
+    const retained = { worktreePath: f.worker.worktreePath!, retainedPaths: [".git", "validation.log"] };
+    f.runtime.cleanup.mockResolvedValue(retained);
+    const write = f.deps.store.write;
+    f.deps.store.write = workers => write(parseWorkers(workers));
+    f.issue.state = "closed";
+    await f.service.dispose();
+    const restarted = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => restarted.dispose());
+    await restarted.poll();
+
+    expect(f.stored()[0]).toMatchObject({ status: "completed", completedRewrite: { ...rewrite, phase: "retired" }, retainedWorkspace: retained });
+    expect(f.stored()[0].branch).toBeUndefined();
+    expect(f.stored()[0].worktreePath).toBeUndefined();
+    expect(f.stored()[0].pendingPublication).toBeUndefined();
+    f.runtime.recover.mockResolvedValue({ workspace: { id: f.worker.id, repositoryPath: f.worker.repositoryPath!,
+      worktreePath: retained.worktreePath, branch: f.worker.branch! }, tabIds: [] });
+    const reloaded = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => reloaded.dispose());
+    await reloaded.poll();
+    expect(parseWorkers(f.stored())[0]).toMatchObject({ status: "completed", completedRewrite: { ...rewrite, phase: "retired" }, retainedWorkspace: retained });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+  });
+
+  it.each(["closed", "reopened"] as const)("keeps retired cleanup recoverable when the issue is %s", async issueState => {
+    const f = await retainedRewrite();
+    const retained = { worktreePath: f.worker.worktreePath!, retainedPaths: [".git"] };
+    f.runtime.cleanup.mockResolvedValue(retained);
+    const write = f.deps.store.write;
+    let interrupted = false;
+    f.deps.store.write = async workers => {
+      const parsed = parseWorkers(workers);
+      if (!interrupted && parsed.some(worker => worker.status === "completed" && worker.completedRewrite?.phase === "retired")) {
+        interrupted = true;
+        throw new Error("Terminal checkpoint storage interrupted");
+      }
+      await write(parsed);
+    };
+    f.issue.state = "closed";
+    await f.service.dispose();
+    const retiring = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => retiring.dispose());
+    await retiring.poll();
+    expect(f.stored()[0]).toMatchObject({ status: "cleanup_failed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    f.runtime.recover.mockResolvedValue({ workspace: { id: f.worker.id, repositoryPath: f.worker.repositoryPath!,
+      worktreePath: retained.worktreePath, branch: f.worker.branch! }, tabIds: [] });
+    f.issue.state = issueState === "closed" ? "closed" : "open";
+    const restarted = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => restarted.dispose());
+    f.provider.getIssue.mockClear();
+    expect(await restarted.resume(f.worker.id, placement)).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    expect(f.provider.getIssue).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).toHaveBeenCalledTimes(2);
+    expect(parseWorkers(f.stored())[0]).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    await expect(restarted.resume(f.worker.id, placement)).rejects.toThrow(/retired/);
+    await expect(restarted.continueWorker(f.worker.id, "Continue reopened work", placement)).rejects.toThrow(/retired/);
+    await expect(restarted.recoverCompletedRewrite(f.worker.id, f.input, placement)).rejects.toThrow();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.publishCompletedRewrite).not.toHaveBeenCalled();
+    if (issueState === "reopened") {
+      const replacement = await restarted.startIssue(f.worker.repository, f.issue.number, placement);
+      expect(replacement).toMatchObject({ status: "running", number: f.issue.number });
+      expect(replacement.id).not.toBe(f.worker.id);
+      expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+      expect(parseWorkers(f.stored()).find(worker => worker.id === f.worker.id)).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
+    }
   });
 });

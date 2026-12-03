@@ -254,6 +254,23 @@ export class ForgePlugin implements WorkspacePlugin {
         ] },
       ),
       hook(
+        "worker.recoverCompletedRewrite",
+        "Publish or reconcile the saved completed rewrite",
+        "external",
+        {
+          workerId: { ...id, pattern: "\\S" }, attemptId: { ...id, pattern: "\\S" },
+          previousHeadSha: { type: "string", pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" },
+          headSha: { type: "string", pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" },
+          ...placement,
+        },
+        ["workerId", "attemptId", "previousHeadSha", "headSha", "windowId", "paneId"],
+        async input => ({
+          worker: await this.service().workflow.recoverCompletedRewrite(String(input.workerId), {
+            attemptId: String(input.attemptId), previousHeadSha: String(input.previousHeadSha), headSha: String(input.headSha),
+          }, place(input)),
+        }),
+      ),
+      hook(
         "worker.cancelContinuation",
         "Cancel undelivered saved continuation",
         "write",
