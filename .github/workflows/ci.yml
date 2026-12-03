@@ -458,6 +458,7 @@ jobs:
       - policy
       - typescript
       - codex-native
+      - claude-native
       - terminal-stress
       - lifecycle-revisions
       - clean-install
@@ -474,6 +475,7 @@ jobs:
           POLICY_RESULT: ${{ needs.policy.result }}
           TYPESCRIPT_RESULT: ${{ needs.typescript.result }}
           CODEX_NATIVE_RESULT: ${{ needs.codex-native.result }}
+          CLAUDE_NATIVE_RESULT: ${{ needs.claude-native.result }}
           TERMINAL_STRESS_RESULT: ${{ needs.terminal-stress.result }}
           LIFECYCLE_REVISIONS_RESULT: ${{ needs.lifecycle-revisions.result }}
           CLEAN_INSTALL_RESULT: ${{ needs.clean-install.result }}
