@@ -263,7 +263,7 @@ native("managed preflight rejects disabled personal hooks despite an enabling ex
     expect(requests).toBe(0);
     // Read the real native source merge without sending a prompt/model request.
     const settingsPath = path.join(root, "probe.json"); await write(settingsPath, "{}");
-    const probe = { command: claude!, settingsPath, cwd, env: { ...env, CLAUDE_CONFIG_DIR: providerHome } };
+    const probe = { diagnosticsDirectory: process.env.CLOUDX_CLAUDE_SETTINGS_DIAGNOSTICS_DIR, command: claude!, settingsPath, cwd, env: { ...env, CLAUDE_CONFIG_DIR: providerHome } };
     const managed = await inspectClaudeNativeSettings({ ...probe, configurationArgs: ["--setting-sources", "user"] });
     const nativeProject = await inspectClaudeNativeSettings(probe);
     expect(managed.version).toBe(expectedNativeVersion);

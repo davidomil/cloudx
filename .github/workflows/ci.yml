@@ -268,6 +268,7 @@ jobs:
         env:
           CLOUDX_NATIVE_CLAUDE_VERSION: ${{ matrix.claude }}
           CLOUDX_COOPERATION_NATIVE_DIAGNOSTICS_DIR: ${{ runner.temp }}/claude-native-diagnostics
+          CLOUDX_CLAUDE_SETTINGS_DIAGNOSTICS_DIR: ${{ runner.temp }}/claude-native-diagnostics
         run: |
           CLOUDX_NATIVE_CLAUDE="$RUNNER_TEMP/claude/bin/claude" npx vitest run apps/server/src/agents apps/server/src/cooperationAgent/CooperationNative.native.test.ts
       - name: Retain Claude native failure diagnostics
