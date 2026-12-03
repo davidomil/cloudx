@@ -197,6 +197,33 @@ describe("Claude Stop completion ownership", () => {
     expect(await f.turn()).toMatchObject({ turnId: "p2", status: "completed", promptGeneration: queued.promptGeneration });
   });
 
+  it("keeps a draft queued during feedback running when its user row is published after Enter", async () => {
+    const f = await StopFixture.create();
+    await f.prompt();
+    const firstStop = await f.stop();
+    await f.append(SUMMARY);
+    await f.complete(firstStop);
+
+    await f.hook("UserPromptSubmit", "feedback");
+    const active = await f.turn();
+    await f.hook("UserPromptSubmit", "feedback");
+    const queued = await f.turn();
+    expect(queued.promptGeneration).not.toBe(active.promptGeneration);
+    await f.append({ type: "user", sessionId: SESSION, promptId: "feedback", message: { role: "user", content: "Board feedback" } });
+
+    const feedbackStop = await f.stop("feedback");
+    await f.append(SUMMARY);
+    await f.complete(feedbackStop);
+    expect(await f.turn()).toMatchObject({ turnId: "feedback", status: "running", promptGeneration: queued.promptGeneration });
+    expect(await f.forge()).toMatchObject({ turnId: "p1", status: "completed" });
+
+    await f.append({ type: "user", sessionId: SESSION, promptId: "draft", message: { role: "user", content: "Queued draft" } });
+    const draftStop = await f.stop("draft");
+    await f.append(SUMMARY);
+    await f.complete(draftStop);
+    expect(await f.turn()).toMatchObject({ turnId: "draft", status: "completed", promptGeneration: queued.promptGeneration });
+  });
+
   it("keeps feedback without a submission hook distinct from a draft queued during its response", async () => {
     const f = await StopFixture.create();
     await f.prompt();
