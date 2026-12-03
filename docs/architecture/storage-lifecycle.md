@@ -61,6 +61,33 @@ receipts, directory identity and file hashes. Interrupted removal resumes only
 against that inventory. Unknown legacy ownership remains held. Retired payloads
 leave compact audit metadata; download views no longer offer them.
 
+Completed checkout handoffs can name `disposableGeneratedPaths`. Publication
+captures a bounded content and identity inventory for each existing ignored
+selection. Completed cleanup binds a private removal receipt to the same worker,
+commit, attempt, checkout and inventory. It claims each entry with Linux
+`renameat2(RENAME_NOREPLACE)` into a private flat slot before it deletes any
+entry. It never unlinks a source pathname or restores a slot over a successor.
+Files must acquire exclusive Linux leases before verification and keep those
+leases through deletion. Python 3 runs the bounded syscall helper. Unsupported
+leases, existing open descriptors, writable mappings and lease breaks stop
+removal. Empty directories use nonrecursive removal, so newly inserted children
+remain intact.
+
+A bounded append-only journal records and synchronizes each claim and purge
+intent. Restart reacquires leases and verifies surviving slots. Missing claimed
+entries, unknown slots, replaced ancestors and uncertain failures hold the
+remaining source and private slots for scoped recovery. Errors identify the
+private directory; operators must preserve its journal and contents while
+reviewing it. Completed empty slots and their journal remain ownership receipts.
+Only after verified disposal does cleanup discover valuable evidence. A directory name or
+an omitted retention path does not authorize this disposal. Retained coverage
+stays evidence. Known report roots include `.vitest-reports` and `blob-report`.
+Evidence limit errors identify the selected root and a scoped preservation action.
+Disposition inspection stops at 65,536 entries, 512 MiB of content reads,
+16 MiB of inventory, or 60 seconds. A failed verification preserves surviving
+bytes in source paths and/or bound private slots. Original pathnames can change
+after a claim.
+
 ## Documentation extraction
 
 PDF rendering keeps its scale and dimensions. New figures use the smaller of

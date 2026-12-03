@@ -1740,6 +1740,55 @@ describe("ForgeRuntime publication handoff", () => {
     headSha, status: "ready" as const, retainedPaths, details: "These working files are intentionally excluded from publication.",
   });
 
+  it.each(["tracked", "missing", "untracked", "link", "nested link", "over budget", "retained", "overlapping roots", "control character"])("rejects a %s disposable disposition before recording deletion authority", async invalid => {
+    const workspace = await prepare();
+    await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
+    await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\ntest-results/\n");
+    await fs.mkdir(path.join(workspace.worktreePath, "test-results/coverage"), { recursive: true });
+    await fs.writeFile(path.join(workspace.worktreePath, "test-results/coverage/index.html"), "Coverage");
+    let disposableGeneratedPaths = ["test-results/coverage"];
+    let retainedEvidencePaths: string[] = [];
+    let retainedPaths: string[] = [];
+    if (invalid === "tracked") disposableGeneratedPaths = ["README.md"];
+    if (invalid === "missing") disposableGeneratedPaths = ["test-results/missing"];
+    if (invalid === "untracked") {
+      await fs.writeFile(path.join(workspace.worktreePath, "untracked.txt"), "Local source");
+      disposableGeneratedPaths = retainedPaths = ["untracked.txt"];
+    }
+    if (invalid === "link") {
+      await fs.symlink("coverage", path.join(workspace.worktreePath, "test-results/link"));
+      disposableGeneratedPaths = ["test-results/link"];
+    }
+    if (invalid === "nested link") await fs.symlink("index.html", path.join(workspace.worktreePath, "test-results/coverage/link"));
+    if (invalid === "over budget") {
+      const file = await fs.open(path.join(workspace.worktreePath, "test-results/coverage/huge.html"), "w");
+      try { await file.truncate(512 * 1024 * 1024 + 1); } finally { await file.close(); }
+    }
+    if (invalid === "retained") retainedEvidencePaths = ["test-results/coverage/index.html"];
+    if (invalid === "overlapping roots") disposableGeneratedPaths.push("test-results/coverage/index.html");
+    if (invalid === "control character") disposableGeneratedPaths = ["test-results/\u0085"];
+    await expect(runtime.preparePublication(workspace, "invalid-disposition", {
+      ...ready(headSha, retainedPaths), disposableGeneratedPaths, retainedEvidencePaths,
+    })).rejects.toBeInstanceOf(ForgeHandoffError);
+    expect(await fs.readFile(path.join(workspace.worktreePath, "test-results/coverage/index.html"), "utf8")).toBe("Coverage");
+    expect(JSON.parse(await fs.readFile(path.join(root, "data/forge-workers/workspaces", `${workspace.id}.json`), "utf8")).publicationHandoffs).toBeUndefined();
+  });
+
+  it.each(["attempt", "commit"])("does not apply disposable authority from another completed %s", async binding => {
+    const workspace = await prepare();
+    await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
+    await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\ntest-results/\n");
+    await fs.mkdir(path.join(workspace.worktreePath, "test-results/coverage"), { recursive: true });
+    await fs.writeFile(path.join(workspace.worktreePath, "test-results/coverage/index.html"), "Coverage");
+    await runtime.preparePublication(workspace, "original-attempt", { ...ready(headSha, []), disposableGeneratedPaths: ["test-results/coverage"] });
+    await runtime.publishBranch(workspace);
+    const completedHead = binding === "commit" ? "f".repeat(40) : headSha;
+    await expect(runtime.cleanup({ ...workspace, expectedHeadSha: completedHead,
+      retireEvidence: { attemptId: binding === "attempt" ? "other-attempt" : "original-attempt", commitSha: completedHead, paths: [] },
+    })).rejects.toThrow();
+    expect(await fs.readFile(path.join(workspace.worktreePath, "test-results/coverage/index.html"), "utf8")).toBe("Coverage");
+  });
+
   it("retains clean files with both index flags without clearing their local state", async () => {
     const workspace = await prepare();
     const file = "local\tsettings\nwith spaces.txt";

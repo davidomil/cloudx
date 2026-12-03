@@ -133,12 +133,14 @@ export interface ForgeIssueHandoff {
   status: "ready" | "needs_work";
   retainedPaths: string[];
   retainedEvidencePaths?: string[];
+  disposableGeneratedPaths?: string[];
   details: string;
 }
 export interface ForgePublicationHandoff {
   headSha: string;
   retainedPaths: string[];
   retainedEvidencePaths?: string[];
+  disposableGeneratedPaths?: string[];
 }
 export interface ForgeRetainedWorkspace {
   worktreePath: string;

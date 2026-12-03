@@ -8,6 +8,7 @@ import type {
   ForgeExecutionFailure,
   ForgeIssueBatch,
   ForgeIssueCompletionReport,
+  ForgePublicationHandoff,
   ForgePublicationObservation,
   ForgeReviewComment,
   ForgeReviewDraft,
@@ -62,6 +63,26 @@ function retainedEvidencePaths(value: unknown): string[] {
     throw new Error("Retained evidence must not name Git metadata.");
   return paths;
 }
+function disposableGeneratedPaths(value: unknown): string[] {
+  const paths = retainedEvidencePaths(value);
+  if (paths.some(path => /[\u0000-\u001f\u007f-\u009f]/u.test(path)))
+    throw new Error("Disposable generated paths must not contain control characters.");
+  if (paths.some(root => paths.some(path => path.startsWith(`${root}/`))))
+    throw new Error("Disposable generated paths must not overlap each other.");
+  return paths;
+}
+function parseHandoffPaths(input: Record<string, unknown>): Omit<ForgePublicationHandoff, "headSha"> {
+  const paths = {
+    retainedPaths: retainedPaths(input.retainedPaths),
+    ...(input.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: retainedEvidencePaths(input.retainedEvidencePaths) }),
+    ...(input.disposableGeneratedPaths === undefined ? {} : { disposableGeneratedPaths: disposableGeneratedPaths(input.disposableGeneratedPaths) }),
+  };
+  const retained = [...paths.retainedPaths, ...paths.retainedEvidencePaths ?? []];
+  if (paths.disposableGeneratedPaths?.some(disposable => retained.some(path =>
+    disposable === path || disposable.startsWith(`${path}/`) || path.startsWith(`${disposable}/`))))
+    throw new Error("Disposable generated paths must not overlap retained paths or evidence.");
+  return paths;
+}
 function parseIssueHandoff(value: unknown): NonNullable<ForgeIssueCompletionReport["handoff"]> {
   const input = object(value);
   if (input.status !== "ready" && input.status !== "needs_work")
@@ -69,8 +90,7 @@ function parseIssueHandoff(value: unknown): NonNullable<ForgeIssueCompletionRepo
   return {
     headSha: commitSha(input.headSha, "issue handoff commit"),
     status: input.status,
-    retainedPaths: retainedPaths(input.retainedPaths),
-    ...(input.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: retainedEvidencePaths(input.retainedEvidencePaths) }),
+    ...parseHandoffPaths(input),
     details: nonblankText(input.details, "issue handoff details", 100_000),
   };
 }
@@ -626,19 +646,21 @@ function parsePendingPublication(
   let handoff: NonNullable<ForgeWorker["pendingPublication"]>["handoff"];
   if (input.handoff !== undefined) {
     const saved = object(input.handoff);
-    handoff = { headSha: commitSha(saved.headSha, "publication handoff commit"), retainedPaths: retainedPaths(saved.retainedPaths),
-      ...(saved.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: retainedEvidencePaths(saved.retainedEvidencePaths) }) };
+    handoff = { headSha: commitSha(saved.headSha, "publication handoff commit"), ...parseHandoffPaths(saved) };
     if (input.baseUpdate !== undefined || headSha !== undefined && headSha.toLowerCase() !== handoff.headSha.toLowerCase())
       throw new Error("Publication must preserve the handoff commit.");
   }
   const capturedPaths = new Set(handoff?.retainedPaths);
   const capturedEvidence = new Set(handoff?.retainedEvidencePaths);
+  const capturedDisposable = new Set(handoff?.disposableGeneratedPaths);
   if (report.handoff && (report.handoff.status !== "ready" || !handoff ||
     report.handoff.headSha.toLowerCase() !== handoff.headSha.toLowerCase() ||
     report.handoff.retainedPaths.length !== handoff.retainedPaths.length ||
     report.handoff.retainedPaths.some(path => !capturedPaths.has(path)) ||
     (report.handoff.retainedEvidencePaths ?? []).length !== capturedEvidence.size ||
-    report.handoff.retainedEvidencePaths?.some(path => !capturedEvidence.has(path))))
+    report.handoff.retainedEvidencePaths?.some(path => !capturedEvidence.has(path)) ||
+    (report.handoff.disposableGeneratedPaths ?? []).length !== capturedDisposable.size ||
+    report.handoff.disposableGeneratedPaths?.some(path => !capturedDisposable.has(path))))
     throw new Error("Publication handoff must match the ready issue report.");
   let baseUpdate: NonNullable<ForgeWorker["pendingPublication"]>["baseUpdate"];
   if (input.baseUpdate !== undefined) {
