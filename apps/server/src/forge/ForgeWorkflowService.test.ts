@@ -18,6 +18,7 @@ import { HumanRequestService } from "../requests/HumanRequestService.js";
 import { parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
 import { validateProducedWorkerReport } from "./ForgeWorkerReportProducer.js";
 import { registerForgeWorkerReportRoutes } from "./ForgeWorkerReportRoutes.js";
+import { registerForgeDisposableResourceRoutes } from "./ForgeDisposableResourceRoutes.js";
 import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 import { ForgeDisposableResources, ForgeEvidenceCompletenessError, type ContainerIdentity, type DisposableContainerHost } from "./ForgeDisposableResources.js";
 import { ForgeWorkerHistoryStore } from "./ForgeWorkerHistoryStore.js";
@@ -13395,5 +13396,313 @@ describe("Completed continuation rewrite recovery", () => {
       expect(f.runtime.launch).toHaveBeenCalledTimes(3);
       expect(parseWorkers(f.stored()).find(worker => worker.id === f.worker.id)).toMatchObject({ status: "completed", completedRewrite: { phase: "retired" }, retainedWorkspace: retained });
     }
+  });
+});
+
+describe("Native observation and registered child resource admission", () => {
+  const origin = "http://localhost:3000";
+  const report = { kind: "issue", title: "Fix", body: "Validation passed.", discussionReplies: [], resolvedDiscussionIds: [] };
+
+  async function admissionFixture(automaticReview = false) {
+    const f = fixture();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-observation-admission-"));
+    const containers = new Map<string, ContainerIdentity>();
+    const host = {
+      engineId: async () => "fixture-engine",
+      create: vi.fn(async (_input: unknown, labels: Record<string, string>) => {
+        const id = "c".repeat(64);
+        containers.set(id, { id, labels, created: new Date().toISOString(), running: false, writableBytes: 1024 });
+        return id;
+      }),
+      find: async (resourceId: string) => [...containers.values()].filter(container => container.labels["cloudx.forge.resource"] === resourceId).map(container => container.id),
+      inspect: async (id: string) => structuredClone(containers.get(id)),
+      stop: vi.fn(async () => {}),
+      remove: vi.fn(async () => {}),
+      readEvidence: vi.fn(async () => { throw new ForgeEvidenceCompletenessError(["/evidence/test.log"]); }),
+    };
+    const resources = new ForgeDisposableResources(directory, async () => f.stored(), host);
+    f.deps.validateEvidenceHandoff = worker => resources.validateEvidenceHandoff(worker);
+    f.deps.cleanupDisposableResources = worker => resources.retire(worker);
+    f.runtime.launch.mockImplementation(async input => `tab-${input.attemptId}`);
+    const parent = await f.service.startIssue(f.deps.settings().repository, 1, placement, automaticReview);
+    if (automaticReview) {
+      f.reports.read.mockImplementation(async attempt => attempt === parent.attemptId ? report : undefined);
+      await f.service.poll();
+    }
+    const worker = automaticReview ? f.stored().find(worker => worker.kind === "review")! : parent;
+    const turn: ForgeTurnCompletion = { workerId: worker.id, attemptId: worker.attemptId!, executionId: `execution-${worker.attemptId}`,
+      threadId: `thread-${worker.id}`, turnId: `turn-${worker.attemptId}`, status: "running" };
+    f.runtime.readTurnCompletion.mockResolvedValue(turn);
+    await f.service.poll();
+    f.reports.read.mockClear();
+    const app = Fastify();
+    registerForgeDisposableResourceRoutes(app, resources, f.service, [origin]);
+    const create = (body = {}, requestOrigin = origin) => app.inject({ method: "POST", url: `/api/forge/workers/${worker.id}/resources`,
+      headers: { origin: requestOrigin }, payload: { attemptId: worker.attemptId, image: "fixture", name: "native-observation-validation", command: ["true"], ...body } });
+    const pending: Array<Promise<unknown>> = [];
+    const receipts: Array<ReturnType<typeof deferred<ForgeTurnCompletion | undefined>>> = [];
+    async function holdReceipt() {
+      const entered = deferred<void>();
+      const receipt = deferred<ForgeTurnCompletion | undefined>();
+      receipts.push(receipt);
+      f.runtime.readTurnCompletion.mockImplementationOnce(async () => { entered.resolve(); return receipt.promise; });
+      const polling = f.service.poll();
+      pending.push(polling);
+      await entered.promise;
+      return { receipt, polling };
+    }
+    onTestFinished(async () => {
+      for (const receipt of receipts) receipt.resolve(turn);
+      await Promise.allSettled(pending);
+      await app.close();
+      await f.service.dispose();
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+    return { ...f, worker, parent, turn, host, containers, resources, create, holdReceipt, app };
+  }
+
+  it.each(["running", "completed", "failed", "interrupted", "stale"] as const)("registers once through HTTP before a held %s receipt returns", async outcome => {
+    const f = await admissionFixture();
+    const { receipt, polling } = await f.holdReceipt();
+    const response = await f.create();
+    expect(response.statusCode).toBe(201);
+    expect(f.host.create).toHaveBeenCalledOnce();
+    const resource = response.json();
+    expect(resource).toMatchObject({ state: "owned", owner: { workerId: f.worker.id, attemptId: f.worker.attemptId },
+      consumers: [{ workerId: f.worker.id, attemptId: f.worker.attemptId }] });
+    receipt.resolve({ ...f.turn, status: outcome === "stale" ? "completed" : outcome, ...(outcome === "stale" ? { executionId: "stale-execution" } : {}) });
+    await polling;
+    expect(f.stored().find(worker => worker.id === f.worker.id)).toMatchObject({ status: ["failed", "interrupted"].includes(outcome) ? "failed" : "running",
+      completion: { turn: { ...f.turn, status: outcome === "stale" ? "running" : outcome } } });
+    expect((await f.resources.records())[0]).toMatchObject({ owner: resource.owner, consumers: resource.consumers, containerId: resource.containerId });
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    if (outcome !== "running" && outcome !== "stale") expect((await f.create()).statusCode).toBe(409);
+    expect(f.host.create).toHaveBeenCalledOnce();
+  });
+
+  it("corrects evidence selection through HTTP while the receipt read is pending", async () => {
+    const f = await admissionFixture();
+    const resource = (await f.create({ evidencePaths: ["/evidence/missing.log"] })).json();
+    const { receipt, polling } = await f.holdReceipt();
+    const response = await f.app.inject({ method: "POST", url: `/api/forge/workers/${f.worker.id}/resources/${resource.id}/evidence-selection`,
+      headers: { origin }, payload: { attemptId: f.worker.attemptId, evidencePaths: ["/evidence/test.log"], commitSha: "a".repeat(40) } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ owner: resource.owner, evidence: { state: "pending", paths: ["/evidence/test.log"], commitSha: "a".repeat(40) } });
+    receipt.resolve({ ...f.turn, status: "completed" });
+    await polling;
+    const closed = await f.app.inject({ method: "POST", url: `/api/forge/workers/${f.worker.id}/resources/${resource.id}/evidence-selection`,
+      headers: { origin }, payload: { attemptId: f.worker.attemptId, evidencePaths: ["/evidence/too-late.log"] } });
+    expect(closed.statusCode).toBe(409);
+    expect((await f.resources.records())[0]!.evidence?.paths).toEqual(["/evidence/test.log"]);
+    expect(f.host.create).toHaveBeenCalledOnce();
+  });
+
+  it("lets an unrelated worker progress while another native receipt is pending", async () => {
+    const f = await admissionFixture();
+    const { receipt, polling } = await f.holdReceipt();
+    const sibling = await f.service.startIssue(f.deps.settings().repository, 2, placement);
+    expect(sibling.status).toBe("running");
+    expect((await f.create()).statusCode).toBe(201);
+    receipt.resolve(f.turn);
+    await polling;
+    expect(f.stored().find(worker => worker.id === sibling.id)).toMatchObject({ status: "running", attemptId: sibling.attemptId });
+  });
+
+  it.each(["pause", "stop", "shutdown"] as const)("closes admission when %s cancels a pending native observation", async action => {
+    const f = await admissionFixture();
+    const { receipt, polling } = await f.holdReceipt();
+    const controlling = action === "shutdown" ? f.service.dispose() : f.service[action](f.worker.id);
+    expect((await f.create()).statusCode).toBe(409);
+    await controlling;
+    await polling;
+    receipt.resolve({ ...f.turn, status: "completed" });
+    expect(f.stored()[0]).toMatchObject({ status: action === "stop" ? "stopped" : "paused", completion: { turn: f.turn } });
+    expect(f.host.create).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
+
+  it.each(["receipt", "read failure"] as const)("ignores a late %s after Pause and attempt replacement", async outcome => {
+    const f = await admissionFixture();
+    const { receipt, polling } = await f.holdReceipt();
+    await f.service.pause(f.worker.id);
+    await polling;
+    const successor = await f.service.resume(f.worker.id, placement);
+    expect(successor.attemptId).not.toBe(f.worker.attemptId);
+    if (outcome === "receipt") receipt.resolve({ ...f.turn, status: "completed" });
+    else receipt.reject(new Error("Late obsolete read failure"));
+    await f.service.dashboard();
+    expect(f.stored()[0]).toMatchObject({ status: "running", attemptId: successor.attemptId, tabId: successor.tabId });
+    expect(f.stored()[0].completion?.turn).not.toEqual({ ...f.turn, status: "completed" });
+    expect((await f.create()).statusCode).toBe(409);
+    const admitted = await f.create({ attemptId: successor.attemptId });
+    expect(admitted.statusCode).toBe(201);
+    expect(admitted.json().owner.attemptId).toBe(successor.attemptId);
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["pause", false], ["stop", false], ["shutdown", false],
+    ["pause", true], ["stop", true], ["shutdown", true],
+  ] as const)("keeps admission closed across human-wait recovery during %s (restarted: %s)", async (action, restarted) => {
+    const f = await admissionFixture();
+    let pending = [{ createdAt: new Date().toISOString() }] as HumanRequest[];
+    const refreshNative = vi.fn(async () => {});
+    f.deps.humanRequests = { refreshNative, pendingForOwner: () => pending, cancelOwner: async () => {}, list: () => pending,
+      supersede: async () => {}, create: async () => { throw new Error("No question is created by this test."); } };
+    await f.service.poll();
+    expect(f.stored()[0].status).toBe("waiting_for_answer");
+    let service = f.service;
+    let app = f.app;
+    if (restarted) {
+      await service.dispose();
+      const saved = f.stored();
+      f.deps.store.read = async () => structuredClone(saved);
+      service = new ForgeWorkflowService(f.deps);
+      await service.dashboard();
+      app = Fastify();
+      registerForgeDisposableResourceRoutes(app, f.resources, service, [origin]);
+      onTestFinished(async () => { await app.close(); await service.dispose(); });
+    }
+    pending = [];
+    const entered = deferred<void>(); const release = deferred<void>();
+    refreshNative.mockImplementationOnce(async () => { entered.resolve(); await release.promise; });
+    onTestFinished(() => release.resolve());
+    const creating = app.inject({ method: "POST", url: `/api/forge/workers/${f.worker.id}/resources`, headers: { origin },
+      payload: { attemptId: f.worker.attemptId, image: "fixture", name: "human-wait-validation", command: ["true"] } });
+    await entered.promise;
+    const controlling = action === "shutdown" ? service.dispose() : service[action](f.worker.id);
+    release.resolve();
+    expect((await creating).statusCode).toBe(409);
+    await controlling;
+    expect(f.host.create).not.toHaveBeenCalled();
+    expect(f.stored()[0].status).toBe(action === "stop" ? "stopped" : "paused");
+  });
+
+  it("closes reviewer admission when its issue parent is paused during observation", async () => {
+    const f = await admissionFixture(true);
+    const { receipt, polling } = await f.holdReceipt();
+    await f.service.pause(f.parent.id);
+    expect((await f.create()).statusCode).toBe(409);
+    receipt.resolve({ ...f.turn, status: "completed" });
+    await polling;
+    expect(f.stored().find(worker => worker.id === f.worker.id)).toMatchObject({ status: "paused", completion: { turn: f.turn } });
+    expect(f.host.create).not.toHaveBeenCalled();
+    expect(f.provider.postReview).not.toHaveBeenCalled();
+  });
+
+  it.each(["pause", "stop", "shutdown"] as const)("settles an admitted creation before %s can quiesce the worker", async action => {
+    const f = await admissionFixture();
+    const { receipt, polling } = await f.holdReceipt();
+    const entered = deferred<void>(); const release = deferred<void>();
+    const create = f.host.create.getMockImplementation()!;
+    f.host.create.mockImplementationOnce(async (input, labels) => { entered.resolve(); await release.promise; return create(input, labels); });
+    onTestFinished(() => release.resolve());
+    const creating = f.create();
+    await entered.promise;
+    const controlling = action === "shutdown" ? f.service.dispose() : f.service[action](f.worker.id);
+    expect(f.runtime.pause).not.toHaveBeenCalled();
+    expect(f.runtime.close).not.toHaveBeenCalled();
+    release.resolve();
+    const response = await creating;
+    await controlling;
+    receipt.resolve({ ...f.turn, status: "completed" });
+    await polling;
+    expect(response.statusCode).toBe(201);
+    expect((await f.resources.records())[0]).toMatchObject({ state: "owned", owner: response.json().owner, containerId: response.json().containerId });
+    expect(f.host.create).toHaveBeenCalledOnce();
+    expect(f.host.remove).not.toHaveBeenCalled();
+    expect((await f.create()).statusCode).toBe(409);
+  });
+
+  it("keeps mutation exclusion for a related reviewer during admitted creation", async () => {
+    const f = await admissionFixture(true);
+    const { receipt, polling } = await f.holdReceipt();
+    const entered = deferred<void>(); const release = deferred<void>();
+    const create = f.host.create.getMockImplementation()!;
+    f.host.create.mockImplementationOnce(async (input, labels) => { entered.resolve(); await release.promise; return create(input, labels); });
+    onTestFinished(() => release.resolve());
+    const creating = f.create();
+    await entered.promise;
+    await expect(f.service.resume(f.parent.id, placement)).rejects.toThrow(/already in progress|already pending/);
+    receipt.resolve({ ...f.turn, status: "completed" });
+    release.resolve();
+    expect((await creating).statusCode).toBe(201);
+    await polling;
+    expect(f.host.create).toHaveBeenCalledOnce();
+  });
+
+  it("discards a receipt when a related lifecycle mutation owns the reviewer", async () => {
+    const f = await admissionFixture(true);
+    const { receipt, polling } = await f.holdReceipt();
+    const entered = deferred<void>(); const release = deferred<void>();
+    f.runtime.recover.mockImplementationOnce(async () => { entered.resolve(); await release.promise; return { tabIds: [], workspace: undefined }; });
+    onTestFinished(() => release.resolve());
+    const resuming = f.service.resume(f.parent.id, placement);
+    await entered.promise;
+    expect((await f.create()).statusCode).toBe(409);
+    receipt.resolve({ ...f.turn, status: "completed" });
+    await polling;
+    expect(f.stored().find(worker => worker.id === f.worker.id)?.completion?.turn).toEqual(f.turn);
+    expect(f.runtime.finish).not.toHaveBeenCalledWith(f.worker.tabId, expect.anything());
+    release.resolve();
+    await resuming;
+    expect(f.host.create).not.toHaveBeenCalled();
+  });
+
+  it("finishes an admitted creation before applying completion and publishing the handoff", async () => {
+    const f = await admissionFixture();
+    const { receipt, polling } = await f.holdReceipt();
+    const entered = deferred<void>(); const release = deferred<void>();
+    const create = f.host.create.getMockImplementation()!;
+    f.host.create.mockImplementationOnce(async (input, labels) => { entered.resolve(); await release.promise; return create(input, labels); });
+    onTestFinished(() => release.resolve());
+    const creating = f.create();
+    await entered.promise;
+    f.reports.read.mockResolvedValue(report);
+    receipt.resolve({ ...f.turn, status: "completed" });
+    expect(f.runtime.finish).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    release.resolve();
+    const response = await creating;
+    await polling;
+    expect(response.statusCode).toBe(201);
+    expect(f.stored()[0]).toMatchObject({ status: "awaiting_review", completion: { turn: { ...f.turn, status: "completed" }, report } });
+    expect((await f.resources.records())[0]).toMatchObject({ state: "owned", owner: response.json().owner });
+    expect(f.host.create).toHaveBeenCalledOnce();
+    expect(f.runtime.finish).toHaveBeenCalledOnce();
+    expect(f.runtime.publishBranch).toHaveBeenCalledOnce();
+  });
+
+  it("retains an uncertain creation and incomplete evidence through native completion", async () => {
+    const f = await admissionFixture();
+    const { receipt, polling } = await f.holdReceipt();
+    const create = f.host.create.getMockImplementation()!;
+    f.host.create.mockImplementationOnce(async (input, labels) => { await create(input, labels); throw new Error("Create response lost after dispatch"); });
+    expect((await f.create({ evidencePaths: ["/evidence/test.log"] })).statusCode).toBe(409);
+    const intent = (await f.resources.records())[0]!;
+    expect(intent).toMatchObject({ state: "creating", owner: { workerId: f.worker.id, attemptId: f.worker.attemptId }, evidence: { state: "pending" } });
+    f.reports.read.mockResolvedValue(report);
+    receipt.resolve({ ...f.turn, status: "completed" });
+    await polling;
+    expect(f.stored()[0]).toMatchObject({ status: "failed", completion: { report, continuationRequired: expect.stringContaining("Required container evidence is missing") } });
+    expect((await f.resources.records())[0]).toMatchObject({ owner: intent.owner, containerId: "c".repeat(64), evidence: { state: "incomplete" } });
+    expect(f.host.create).toHaveBeenCalledOnce();
+    expect(f.host.remove).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
+
+  it("keeps origin, body, attempt and active-tab checks while observation is pending", async () => {
+    const f = await admissionFixture();
+    const { receipt, polling } = await f.holdReceipt();
+    expect((await f.create({}, "http://untrusted.example")).statusCode).toBe(403);
+    expect((await f.create({ command: "invalid" })).statusCode).toBe(400);
+    expect((await f.create({ attemptId: randomUUID() })).statusCode).toBe(409);
+    f.runtime.isActive.mockReturnValue(false);
+    expect((await f.create()).statusCode).toBe(409);
+    f.runtime.isActive.mockReturnValue(true);
+    expect((await f.create()).statusCode).toBe(201);
+    receipt.resolve(f.turn);
+    await polling;
+    expect(f.host.create).toHaveBeenCalledOnce();
   });
 });

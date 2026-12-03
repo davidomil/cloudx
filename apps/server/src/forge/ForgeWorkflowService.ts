@@ -314,6 +314,7 @@ interface WorkerContext {
 
 interface WorkerReservation {
   owner: object;
+  kind: "mutation" | "resource-admission";
   phase: string;
   since: number;
   queuedAt: number;
@@ -322,6 +323,8 @@ interface WorkerReservation {
   settled: Promise<void>;
   release(): void;
 }
+
+type NativeCompletionObservation = { turn: ForgeTurnCompletion | undefined } | { error: unknown };
 
 export class ForgeWorkflowService {
   private workers: ForgeWorker[] = [];
@@ -336,6 +339,8 @@ export class ForgeWorkflowService {
   private disposal?: Promise<void>;
   private nextCompletionCheckAt = 0;
   private readonly pollJobs = new Map<string, Promise<void>>();
+  private readonly nativeObservations = new Set<ForgeWorker>();
+  private readonly pendingControls = new Set<ForgeWorker[]>();
   private readonly requestedActions = new Map<string, { phase: string; queuedAt: number; startedAt?: number }>();
   private readonly completionChecks = new AbortController();
   private readonly operations = new Map<string, AbortController>();
@@ -468,12 +473,21 @@ export class ForgeWorkflowService {
   withRunningWorkerResources<T>(id: string, attemptId: string, operation: (worker: ForgeWorker) => Promise<T>): Promise<T> {
     return this.workerAction(id, "Managing disposable environments", async () => {
       const worker = this.requireWorker(id);
+      this.requireOpenResourceAdmission(worker);
       if (worker.status === "waiting_for_answer") await this.waitForHumanAnswer(worker);
+      this.requireOpenResourceAdmission(worker);
       if (!["starting", "running"].includes(worker.status) || worker.attemptId !== attemptId ||
-          !worker.tabId || !this.deps.runtime.isActive(worker.tabId))
+          !worker.tabId || !this.deps.runtime.isActive(worker.tabId) ||
+          worker.completion?.turn && worker.completion.turn.status !== "running")
         throw new Error("Only the current active worker attempt can create or share disposable environments.");
       return operation(structuredClone(worker));
-    });
+    }, "resource-admission");
+  }
+
+  private requireOpenResourceAdmission(worker: ForgeWorker): void {
+    if (this.disposed || this.operations.get(worker.id)?.signal.aborted ||
+        [...this.pendingControls].some(group => group.includes(worker)))
+      throw new Error("This worker's resource admission is closed by a lifecycle control.");
   }
 
   createDiagnosticSnapshot(id: string, attemptId: string, input: ForgeDiagnosticSnapshotInput): Promise<ForgeDiagnosticSnapshotResult> {
@@ -1007,42 +1021,47 @@ export class ForgeWorkflowService {
     id: string,
     status: "paused" | "stopped",
   ): Promise<ForgeWorker> {
-    for (const current of this.controlGroup(id)) {
-      this.operations.get(current.id)?.abort(new Error(`Worker ${status} by user.`));
-      if (!this.reservationFor(current)?.waiting && current.tabId && ["running", "starting"].includes(current.status))
-        await this.deps.runtime.pause(current.tabId);
-    }
-    return this.exclusive(async () => {
-      await this.waitForWorkerAction(id);
-      const requested = this.requireWorker(id);
-      for (const worker of this.controlGroup(id)) {
-        if (worker.status === "completed") continue;
-        if (
-          !["starting", "running", "waiting_for_answer", "awaiting_publication", "awaiting_review", "awaiting_merge", "paused", "failed", "stopped"].includes(
-            worker.status,
-          )
-        )
-          throw new Error(
-            "This worker cannot be paused or stopped in its current state.",
-          );
-        const preserveSavedWork = this.unsettledCiAdmission(worker);
-        if (!preserveSavedWork) {
-          await this.deps.humanRequests?.cancelOwner("forge", worker.id);
-          if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
-            worker.pendingContinuation = undefined;
-            worker.humanContinuation = undefined;
-          }
-        }
-        worker.humanWait = undefined;
-        await this.quiesce(worker, { closeTab: false, retainReport: true });
-        this.cancelProviderRecovery(worker);
-        if (!preserveSavedWork) worker.modelCapacityRecovery = undefined;
-        worker.status = status;
-        await this.persist();
-        this.operations.delete(worker.id);
+    const group = this.controlGroup(id);
+    this.pendingControls.add(group);
+    for (const current of group) this.operations.get(current.id)?.abort(new Error(`Worker ${status} by user.`));
+    try {
+      for (const current of group) {
+        const reservation = this.reservationFor(current);
+        if (!reservation?.waiting && reservation?.kind !== "resource-admission" && current.tabId && ["running", "starting"].includes(current.status))
+          await this.deps.runtime.pause(current.tabId);
       }
-      return structuredClone(requested);
-    });
+      return await this.exclusive(async () => {
+        await this.waitForWorkerAction(id);
+        const requested = this.requireWorker(id);
+        for (const worker of this.controlGroup(id)) {
+          if (worker.status === "completed") continue;
+          if (
+            !["starting", "running", "waiting_for_answer", "awaiting_publication", "awaiting_review", "awaiting_merge", "paused", "failed", "stopped"].includes(
+              worker.status,
+            )
+          )
+            throw new Error(
+              "This worker cannot be paused or stopped in its current state.",
+            );
+          const preserveSavedWork = this.unsettledCiAdmission(worker);
+          if (!preserveSavedWork) {
+            await this.deps.humanRequests?.cancelOwner("forge", worker.id);
+            if (worker.pendingContinuation?.humanRequests && worker.humanContinuation?.state === "preparing") {
+              worker.pendingContinuation = undefined;
+              worker.humanContinuation = undefined;
+            }
+          }
+          worker.humanWait = undefined;
+          await this.quiesce(worker, { closeTab: false, retainReport: true });
+          this.cancelProviderRecovery(worker);
+          if (!preserveSavedWork) worker.modelCapacityRecovery = undefined;
+          worker.status = status;
+          await this.persist();
+          this.operations.delete(worker.id);
+        }
+        return structuredClone(requested);
+      });
+    } finally { this.pendingControls.delete(group); }
   }
   reconcileCompletedMerges(): Promise<void> {
     return this.exclusive(async () => {
@@ -1905,29 +1924,37 @@ export class ForgeWorkflowService {
     return job;
   }
   private async pollWorker(worker: ForgeWorker, completionChecks: Set<string> | undefined, recovering: Set<string>): Promise<void> {
-    if (this.disposed || !this.workers.includes(worker) || this.isReserved(worker)) return;
-    await this.forWorker(worker, async () => {
-      await this.observeRetainedNativeCompletion(worker);
-      if (await this.waitForHumanAnswer(worker)) return;
+    if (this.disposed || !this.workers.includes(worker) || this.isReserved(worker) ||
+        this.relatedWorkers(worker).some(member => this.nativeObservations.has(member))) return;
+    const retainedObservation = worker.status !== "running" ? await this.pollNativeCompletion(worker) : undefined;
+    if (retainedObservation === "stale") return;
+    const prepared = await this.forWorker(worker, async () => {
+      await this.observeRetainedNativeCompletion(worker, retainedObservation);
+      if (await this.waitForHumanAnswer(worker)) return false;
       if (worker.status === "awaiting_review" && worker.rebaseRecovery?.launch?.state === "prepared") {
         try {
           if (!worker.placement) throw new Error("Conflict recovery has no saved placement. Resume to select one.");
           await this.startRebaseRecovery(worker, worker.placement);
         } catch (error) { await this.fail(worker, error, { retryProvider: false }); }
-        return;
+        return false;
       }
       await this.resumeModelCapacityWorkers(worker);
       await this.resumeScheduledWorkers(worker);
-      if (this.disposed || !this.workers.includes(worker)) return;
+      if (this.disposed || !this.workers.includes(worker)) return false;
       if (completionChecks) await this.reconcileCompletedWorkers(worker, completionChecks, recovering);
-      if (this.disposed || !this.workers.includes(worker)) return;
+      return !this.disposed && this.workers.includes(worker);
+    });
+    if (!prepared) return;
+    const observation = worker.status === "running" ? await this.pollNativeCompletion(worker) : undefined;
+    if (observation === "stale") return;
+    await this.forWorker(worker, async () => {
       if (worker.status === "awaiting_publication") {
         if (Date.now() < Date.parse(worker.pendingPublication?.nextConfirmationAt ?? "")) return;
         try { await this.confirmPublication(worker); }
         catch (error) { if (!this.disposed) await this.fail(worker, error); }
       } else if (worker.status === "running" && worker.attemptId) {
         try {
-          await this.observeCompletion(worker);
+          await this.observeCompletion(worker, observation);
           if (await this.waitForModelCapacity(worker)) return;
           if (!await this.completeAttempt(worker)) this.requireWaitingAttempt(worker);
         } catch (error) { await this.fail(worker, error, { retainReport: true }); }
@@ -2215,22 +2242,65 @@ export class ForgeWorkflowService {
     worker.ciRepair.phase = "repairing";
     if (worker.ciRepair.manual) worker.error = undefined;
   }
-  private async readMatchingNativeCompletion(worker: ForgeWorker): Promise<ForgeTurnCompletion | undefined> {
+  private async pollNativeCompletion(worker: ForgeWorker): Promise<NativeCompletionObservation | "stale" | undefined> {
     const completion = worker.completion;
     if (!completion || completion.attemptId !== worker.attemptId) return undefined;
-    const observed = await this.waitForWorkerIO(worker, "Reading native completion receipt", () => this.deps.runtime.readTurnCompletion(worker.id, completion.attemptId));
+    const retained = !["running", "starting"].includes(worker.status) &&
+      (["failed", "cleanup_failed"].includes(worker.status) || completion.reportError) &&
+      (!completion.turn || completion.turn.status === "running");
+    if (worker.status !== "running" && !retained) return undefined;
+    const attemptId = completion.attemptId;
+    const owners = this.relatedWorkers(worker).map(member => ({
+      worker: member, attemptId: member.attemptId, tabId: member.tabId, status: member.status,
+      completion: member.completion, turn: member.completion?.turn,
+      threadId: member.completion?.turn?.threadId, turnId: member.completion?.turn?.turnId, executionId: member.completion?.turn?.executionId,
+      controller: this.operations.get(member.id),
+    }));
+    const signal = AbortSignal.any([this.completionChecks.signal, ...owners.flatMap(owner => owner.controller ? [owner.controller.signal] : [])]);
+    if (signal.aborted) return "stale";
+    // A receipt read owns no mutation lease. Child requests use their own queue operation.
+    // Related background polls must not overtake this worker's completion check.
+    this.nativeObservations.add(worker);
+    let observation: NativeCompletionObservation | "stale";
+    try {
+      observation = await this.queue.yieldFor(async () => {
+        let cancel!: () => void;
+        const cancelled = new Promise<"stale">(resolve => { cancel = () => resolve("stale"); });
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          return await Promise.race([
+            Promise.resolve().then(() => this.deps.runtime.readTurnCompletion(worker.id, attemptId))
+              .then(turn => ({ turn }), error => ({ error })),
+            cancelled,
+          ]);
+        } finally { signal.removeEventListener("abort", cancel); }
+      });
+    } finally { this.nativeObservations.delete(worker); }
+    const members = this.relatedWorkers(worker);
+    if (this.disposed || signal.aborted || this.isReserved(worker) || members.length !== owners.length || owners.some(owner =>
+      !members.includes(owner.worker) || owner.worker.attemptId !== owner.attemptId || owner.worker.tabId !== owner.tabId ||
+      owner.worker.status !== owner.status || owner.worker.completion !== owner.completion || owner.worker.completion?.turn !== owner.turn ||
+      owner.turn?.threadId !== owner.threadId || owner.turn?.turnId !== owner.turnId || owner.turn?.executionId !== owner.executionId ||
+      this.operations.get(owner.worker.id) !== owner.controller)) return "stale";
+    return observation;
+  }
+  private async readMatchingNativeCompletion(worker: ForgeWorker, observation?: NativeCompletionObservation): Promise<ForgeTurnCompletion | undefined> {
+    const completion = worker.completion;
+    if (!completion || completion.attemptId !== worker.attemptId) return undefined;
+    if (observation && "error" in observation) throw observation.error;
+    const observed = observation ? observation.turn : await this.waitForWorkerIO(worker, "Reading native completion receipt", () => this.deps.runtime.readTurnCompletion(worker.id, completion.attemptId));
     if (!isForgeTurnCompletion(observed) || observed.workerId !== worker.id || observed.attemptId !== completion.attemptId ||
         completion.turn && (completion.turn.threadId !== observed.threadId || completion.turn.turnId !== observed.turnId || completion.turn.executionId !== observed.executionId))
       return undefined;
     return observed;
   }
-  private async observeRetainedNativeCompletion(worker: ForgeWorker): Promise<void> {
+  private async observeRetainedNativeCompletion(worker: ForgeWorker, observation?: NativeCompletionObservation): Promise<void> {
     const completion = worker.completion;
     if (!completion || ["running", "starting"].includes(worker.status)) return;
     if (!["failed", "cleanup_failed"].includes(worker.status) && !completion.reportError) return;
     if (completion.turn && completion.turn.status !== "running") return;
     let turn: ForgeTurnCompletion | undefined;
-    try { turn = await this.readMatchingNativeCompletion(worker); }
+    try { turn = await this.readMatchingNativeCompletion(worker, observation); }
     catch (error) {
       this.log(worker, "warn", "native_completion_observation_failed", forgeErrorFields(error));
       return;
@@ -2239,11 +2309,11 @@ export class ForgeWorkflowService {
     completion.turn = turn;
     await this.persist();
   }
-  private async observeCompletion(worker: ForgeWorker): Promise<void> {
+  private async observeCompletion(worker: ForgeWorker, observation?: NativeCompletionObservation): Promise<void> {
     const completion = worker.completion;
     if (!completion || completion.attemptId !== worker.attemptId)
       throw new Error("The worker has no matching native turn completion checkpoint. Its work and report were preserved.");
-    const observed = await this.readMatchingNativeCompletion(worker);
+    const observed = await this.readMatchingNativeCompletion(worker, observation);
     if (observed) {
       if (!completion.turn || completion.turn.status === "running") completion.turn = observed;
       this.acknowledgeCiRepairLaunch(worker, completion.attemptId);
@@ -4758,7 +4828,7 @@ export class ForgeWorkflowService {
       await this.queue.yieldFor(() => reservation.settled);
     }
   }
-  private workerAction<T>(id: string, phase: string, operation: () => Promise<T>): Promise<T> {
+  private workerAction<T>(id: string, phase: string, operation: () => Promise<T>, kind: WorkerReservation["kind"] = "mutation"): Promise<T> {
     if (this.disposed) return Promise.reject(new Error("Forge Workers is shutting down."));
     const worker = this.workers.find(candidate => candidate.id === id);
     const related = worker ? this.relatedWorkers(worker).map(member => member.id) : [id];
@@ -4771,7 +4841,7 @@ export class ForgeWorkflowService {
     this.requestedActions.set(id, requested);
     return this.exclusive(async () => {
       if (this.disposed) throw new Error("Forge Workers is shutting down.");
-      this.reserveWorker(this.requireWorker(id));
+      this.reserveWorker(this.requireWorker(id), kind);
       requested.startedAt = Date.now();
       return operation();
     }).finally(() => { this.requestedActions.delete(id); this.emitStateChange(); });
@@ -4796,7 +4866,7 @@ export class ForgeWorkflowService {
     const reservation = this.reservationFor(worker)!;
     throw new Error(`${reservation.phase} (${Math.floor((Date.now() - reservation.since) / 1000)}s). This worker's action is already in progress; refresh before trying again.`);
   }
-  private reserveWorker(worker: ForgeWorker): void {
+  private reserveWorker(worker: ForgeWorker, kind: WorkerReservation["kind"] = "mutation"): void {
     this.assertAvailable(worker);
     const owner = this.queue.current();
     if (!owner) throw new Error("Worker mutation requires the workflow queue.");
@@ -4806,7 +4876,7 @@ export class ForgeWorkflowService {
       let release!: () => void;
       const settled = new Promise<void>(resolve => { release = resolve; });
       this.reservations.set(member.id, {
-        owner, phase: "Processing worker action", since: Date.now(), ...times, waiting: false, settled, release,
+        owner, kind, phase: "Processing worker action", since: Date.now(), ...times, waiting: false, settled, release,
       });
     }
   }
