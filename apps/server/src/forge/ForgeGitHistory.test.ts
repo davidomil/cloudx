@@ -67,9 +67,9 @@ function beforeBundleVerification(action: (handle: FileHandle) => Promise<void>)
 }
 
 describe("Durable generated Git history", () => {
-  it.each(["sha1", "sha256"].flatMap(objectFormat => ["before-rebase", "review head", "review base"].map(history => ({ objectFormat, history }))))("restores exact $history refs and their full $objectFormat history after the source checkout is deleted", async ({ objectFormat, history }) => {
+  it.each(["sha1", "sha256"].flatMap(objectFormat => ["before-rebase", "before-sync", "before-continuation-rewrite", "completed-continuation-rewrite", "review head", "review base"].map(history => ({ objectFormat, history }))))("restores exact $history refs and their full $objectFormat history after the source checkout is deleted", async ({ objectFormat, history }) => {
     const fixtureState = await fixture(objectFormat);
-    const firstRef = history === "before-rebase" ? fixtureState.ref : history === "review head"
+    const firstRef = !history.startsWith("review ") ? `refs/cloudx/${history}/${fixtureState.originalSha}` : history === "review head"
       ? `refs/cloudx/reviews/${fixtureState.originalSha}/${fixtureState.input.commitSha}/head`
       : `refs/cloudx/reviews/${fixtureState.input.commitSha}/${fixtureState.originalSha}/base`;
     await fixtureState.git(["update-ref", firstRef, fixtureState.originalSha]);

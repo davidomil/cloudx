@@ -40,6 +40,7 @@ async function fixture() {
     cancelContinuation: vi.fn(async () => ({ id: "worker" })),
     recoverCiAdmission: vi.fn(async () => ({ id: "worker" })),
     recoverPublication: vi.fn(async () => ({ id: "worker" })),
+    recoverCompletedRewrite: vi.fn(async () => ({ id: "worker" })),
     omitDiscussionReply: vi.fn(async () => ({ id: "worker" })),
     dashboard: vi.fn(async () => ({ workers: [] })),
     workerHistory: vi.fn(async () => undefined as import("@cloudx/shared").ForgeWorkerHistory | undefined),
@@ -146,6 +147,31 @@ describe("Forge plugin boundary", () => {
       await expect(hooks.call("forge.worker.recoverCiAdmission", invalid, { caller: { kind } })).rejects.toThrow(/invalid input/);
     await expect(hooks.call("forge.worker.recoverCiAdmission", input, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
     expect(workflow.recoverCiAdmission).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["ui", "http"] as const)("selects the exact completed rewrite through %s", async kind => {
+    const { hooks, workflow } = await fixture();
+    const placement = { windowId: "window", paneId: "pane" };
+    const selection = { attemptId: "attempt", previousHeadSha: "a".repeat(40), headSha: "b".repeat(40) };
+    await expect(hooks.call("forge.worker.recoverCompletedRewrite", { workerId: "worker", ...selection, ...placement }, { caller: { kind } }))
+      .resolves.toEqual({ worker: { id: "worker" } });
+    expect(workflow.recoverCompletedRewrite).toHaveBeenCalledExactlyOnceWith("worker", selection, placement);
+    expect(workflow.recoverPublication).not.toHaveBeenCalled();
+  });
+
+  it("rejects incomplete rewrite selections, force options and automation callers", async () => {
+    const { hooks, workflow } = await fixture();
+    const input = { workerId: "worker", attemptId: "attempt", previousHeadSha: "a".repeat(40), headSha: "b".repeat(40), windowId: "window", paneId: "pane" };
+    for (const invalid of [
+      { ...input, workerId: "" }, { ...input, attemptId: undefined }, { ...input, attemptId: "" },
+      { ...input, previousHeadSha: undefined }, { ...input, previousHeadSha: "main" },
+      { ...input, previousHeadSha: "a".repeat(41) }, { ...input, headSha: "b".repeat(63) },
+      { ...input, headSha: undefined }, { ...input, headSha: "HEAD" },
+      { ...input, windowId: undefined }, { ...input, paneId: undefined }, { ...input, force: true },
+      { ...input, purpose: "ci_repair" },
+    ]) await expect(hooks.call("forge.worker.recoverCompletedRewrite", invalid, { caller: { kind: "ui" } })).rejects.toThrow(/invalid input/);
+    await expect(hooks.call("forge.worker.recoverCompletedRewrite", input, { caller: { kind: "automation" } })).rejects.toThrow(/exposed/);
+    expect(workflow.recoverCompletedRewrite).not.toHaveBeenCalled();
   });
 
   it("saves bounded batch membership and starts the saved worker once per request", async () => {

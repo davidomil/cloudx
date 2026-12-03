@@ -1,5 +1,6 @@
 import { parseCiAdmission, parseCiAdmissionRecovery } from "./ForgeCiAdmissionValidation.js";
 import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, FORGE_EXECUTION_PRECONDITION_REASONS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH, isForgeTurnCompletion } from "@cloudx/shared";
+import { createHash } from "node:crypto";
 import type {
   ForgeAutoReview,
   ForgeBatchIssueResult,
@@ -1066,7 +1067,7 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     }
     if (worker.status === "draft" && (!parsed.batch || [
       "repositoryPath", "worktreePath", "branch", "tabId", "attemptId", "completion", "retainedWorkspace",
-      "publicationState", "publicationFailure", "publicationRecovery", "pendingPublication", "changeNumber", "changeUrl", "headSha", "mergeAttempted",
+      "publicationState", "publicationFailure", "publicationRecovery", "completedRewrite", "pendingPublication", "changeNumber", "changeUrl", "headSha", "mergeAttempted",
       "mergeConflict", "ciRepair", "ciRecovery", "ciAdmission", "ciAdmissionRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "humanWait", "humanContinuation",
     ].some(key => worker[key] !== undefined) || parsed.batch.results !== undefined || parsed.batch.recovery !== undefined))
       throw new Error("A draft batch cannot own execution or publication state.");
@@ -1206,6 +1207,8 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
       parsed.ciRecovery = parseCiRecovery(worker.ciRecovery, parsed);
     if (worker.ciAdmission !== undefined) parsed.ciAdmission = parseCiAdmission(worker.ciAdmission);
     if (worker.ciAdmissionRecovery !== undefined) parsed.ciAdmissionRecovery = parseCiAdmissionRecovery(worker.ciAdmissionRecovery, parsed);
+    if (worker.completedRewrite !== undefined)
+      parsed.completedRewrite = parseCompletedRewrite(worker.completedRewrite, parsed);
     if (parsed.providerRetryAt && (
       parsed.kind !== "issue" || parsed.status !== "paused" || !parsed.autoReview?.enabled ||
       parsed.mergeAttempted || ["creating", "uncertain"].includes(parsed.publicationState ?? "") ||
@@ -1234,6 +1237,53 @@ function requirePublicationRepository(value: unknown, worker: ForgeWorker): void
   const repository = object(value);
   if (repository.provider !== worker.repository.provider || repository.apiUrl !== worker.repository.apiUrl || repository.projectPath !== worker.repository.projectPath)
     throw new Error("Publication recovery evidence must belong to the worker repository.");
+}
+
+export function completedRewriteHandoffDigest(worker: ForgeWorker): string {
+  const handoff = worker.pendingPublication?.handoff;
+  return createHash("sha256").update(JSON.stringify({
+    attemptId: worker.completion?.attemptId,
+    report: worker.completion?.report && parseWorkerReport(worker.completion.report),
+    handoff: handoff && { headSha: handoff.headSha, retainedPaths: handoff.retainedPaths,
+      ...(handoff.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: handoff.retainedEvidencePaths }) },
+  })).digest("hex");
+}
+
+function parseCompletedRewrite(value: unknown, worker: ForgeWorker): NonNullable<ForgeWorker["completedRewrite"]> {
+  const input = object(value);
+  requirePublicationRepository(input.repository, worker);
+  const phase = input.phase;
+  const branch = nonblankText(input.branch, "completed rewrite branch", 1024);
+  const attemptId = nonblankText(input.attemptId, "completed rewrite attempt", 36);
+  const previousHeadSha = commitSha(input.previousHeadSha, "completed rewrite original head");
+  const headSha = commitSha(input.headSha, "completed rewrite handoff head");
+  const handoffDigest = nonblankText(input.handoffDigest, "completed rewrite handoff digest", 64);
+  if (worker.kind !== "issue" || !Number.isSafeInteger(input.changeNumber) || Number(input.changeNumber) < 1 ||
+      input.changeNumber !== worker.changeNumber || !["blocked", "publishing", "reviewing", "retired"].includes(String(phase)) ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(attemptId) || !/^[a-f0-9]{64}$/.test(handoffDigest) || headSha === previousHeadSha)
+    throw new Error("Invalid completed rewrite recovery identity.");
+  if (phase === "retired") {
+    const attached = worker.worktreePath !== undefined || worker.branch !== undefined;
+    if (!["completed", "cleanup_failed"].includes(worker.status) || worker.pendingPublication ||
+        attached && (!worker.repositoryPath || worker.branch !== branch ||
+          !worker.worktreePath || worker.worktreePath !== worker.retainedWorkspace?.worktreePath))
+      throw new Error("A retired completed rewrite can only retain historical evidence or its matching workspace for terminal cleanup.");
+  } else if (phase !== "reviewing") {
+    const publication = worker.pendingPublication;
+    const completion = worker.completion;
+    const digest = completedRewriteHandoffDigest(worker);
+    if (!worker.repositoryPath || !worker.worktreePath || worker.branch !== branch ||
+        !completion?.readyAt || completion.turn?.status !== "completed" || completion.report?.kind !== "issue" ||
+        completion.reportError || completion.continuationRequired || completion.attemptId !== attemptId ||
+        publication?.handoff?.headSha !== headSha || publication.previousHeadSha !== previousHeadSha ||
+        !publication.headSha && JSON.stringify(parseWorkerReport(publication.report)) !== JSON.stringify(parseWorkerReport(completion.report)) ||
+        publication.headSha && publication.headSha !== headSha || publication.baseUpdate || digest !== handoffDigest ||
+        worker.rebaseRecovery && worker.rebaseRecovery.phase !== "reviewing" ||
+        worker.ciRepair && ["launching", "repairing", "publishing"].includes(worker.ciRepair.phase))
+      throw new Error("Completed rewrite recovery must match the owned checkout and exact saved completion handoff.");
+  }
+  return { repository: { ...worker.repository }, branch, changeNumber: Number(input.changeNumber), attemptId,
+    previousHeadSha, headSha, handoffDigest, phase: phase as NonNullable<ForgeWorker["completedRewrite"]>["phase"] };
 }
 
 function parsePublicationFailure(value: unknown, worker: ForgeWorker): NonNullable<ForgeWorker["publicationFailure"]> {
