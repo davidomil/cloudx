@@ -532,6 +532,53 @@ describe("Issue working-file handoffs", () => {
     expect(() => parseWorkerReport({ ...report, handoff: { ...handoff, retainedEvidencePaths } })).toThrow();
   });
 
+  it("persists explicit disposable generated paths and requires the same publication selection", () => {
+    const disposableGeneratedPaths = ["test-results/coverage-html", "test-results/repeated-coverage"];
+    const completed = { ...report, handoff: { ...handoff, retainedEvidencePaths: ["test-results/validation.log"], disposableGeneratedPaths } };
+    const captured = { headSha, retainedPaths: handoff.retainedPaths, retainedEvidencePaths: completed.handoff.retainedEvidencePaths,
+      disposableGeneratedPaths: [...disposableGeneratedPaths].reverse() };
+    const pendingPublication = { report: completed, handoff: captured, repliedDiscussionIds: [] };
+    expect(parseWorkerReport(completed)).toEqual(completed);
+    expect(parseWorkers([{ ...worker, pendingPublication }])[0].pendingPublication).toEqual(pendingPublication);
+    for (const disposableGeneratedPaths of [undefined, [], ["test-results/coverage-html"], ["test-results/other"]])
+      expect(() => parseWorkers([{ ...worker, pendingPublication: { ...pendingPublication, handoff: { ...captured, disposableGeneratedPaths } } }])).toThrow(/handoff/);
+    expect(() => parseWorkers([{ ...worker, pendingPublication: { ...pendingPublication,
+      report: { ...report, handoff: { ...completed.handoff, disposableGeneratedPaths: undefined } } } }])).toThrow(/handoff/);
+  });
+
+  it.each([null, {}, ["same", "same"], [1], [""], ["/absolute"], ["../parent"], ["a/../b"], ["a/./b"], ["a//b"], ["a/"], ["a\\b"],
+    ["a\0b"], ["a\nb"], ["a\rb"], ["a\tb"], ["a\u001fb"], ["a\u007fb"], ["a\u0085b"], ["C:/outside"], [".git"], ["a/.git/config"],
+    ["p".repeat(4097)], Array.from({ length: 10_001 }, (_, i) => `file-${i}`)])("rejects malformed disposable generated paths %#", disposableGeneratedPaths => {
+    expect(() => parseWorkerReport({ ...report, handoff: { ...handoff, disposableGeneratedPaths } })).toThrow();
+    const pendingPublication = { report, handoff: { headSha, retainedPaths: [], disposableGeneratedPaths }, repliedDiscussionIds: [] };
+    expect(() => parseWorkers([{ ...worker, pendingPublication }])).toThrow();
+  });
+
+  it.each(["retainedPaths", "retainedEvidencePaths"])("protects %s from exact, parent, and child disposal selections", retainedField => {
+    for (const disposable of ["test-results/coverage", "test-results", "test-results/coverage/index.html"]) {
+      const paths = { retainedPaths: [], [retainedField]: ["test-results/coverage"], disposableGeneratedPaths: [disposable] };
+      expect(() => parseWorkerReport({ ...report, handoff: { ...handoff, ...paths } })).toThrow(/overlap/);
+      const pendingPublication = { report, handoff: { headSha, ...paths }, repliedDiscussionIds: [] };
+      expect(() => parseWorkers([{ ...worker, pendingPublication }])).toThrow(/overlap/);
+    }
+  });
+
+  it.each([
+    ["test-results/coverage", "test-results/coverage/nested"],
+    ["test-results/coverage/nested", "test-results/coverage"],
+  ])("rejects overlapping disposable generated roots %j and %j", (...disposableGeneratedPaths) => {
+    expect(() => parseWorkerReport({ ...report, handoff: { ...handoff, disposableGeneratedPaths } })).toThrow(/overlap/);
+    const pendingPublication = { report, handoff: { headSha, retainedPaths: [], disposableGeneratedPaths }, repliedDiscussionIds: [] };
+    expect(() => parseWorkers([{ ...worker, pendingPublication }])).toThrow(/overlap/);
+  });
+
+  it("accepts sibling generated paths and an empty disposable selection", () => {
+    for (const disposableGeneratedPaths of [[], ["test-results/coverage-generated"]]) {
+      const completed = { ...report, handoff: { ...handoff, retainedEvidencePaths: ["test-results/coverage"], disposableGeneratedPaths } };
+      expect(parseWorkerReport(completed)).toEqual(completed);
+    }
+  });
+
   it.each([
     null, {}, [],
     { ...handoff, status: "done" }, { ...handoff, status: ["ready"] },

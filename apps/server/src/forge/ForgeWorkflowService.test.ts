@@ -126,6 +126,7 @@ function fixture(issueNumber = 1) {
       headSha: handoff?.headSha ?? change.headSha,
       retainedPaths: handoff?.retainedPaths ?? [],
       ...(handoff?.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: handoff.retainedEvidencePaths }),
+      ...(handoff?.disposableGeneratedPaths === undefined ? {} : { disposableGeneratedPaths: handoff.disposableGeneratedPaths }),
     })),
     verifyPublishedWorkspace: vi.fn(async () => {}),
     verifyPublicationBranch: vi.fn(async () => {}),
@@ -1304,6 +1305,15 @@ describe("Explicit directory ownership reconciliation", () => {
 });
 
 describe("Issue publication handoff", () => {
+  it("explains the scoped authority of disposable generated coverage selections", async () => {
+    const f = fixture();
+    await f.service.startIssue(f.deps.settings().repository, 1, placement);
+    const prompt = f.runtime.launch.mock.calls[0]![0].prompt;
+    expect(prompt).toContain("existing ignored generated coverage output paths in disposableGeneratedPaths");
+    expect(prompt).toContain("only the exact selected content after worker ownership, attempt and committed-source validation");
+    expect(prompt).toContain("must not overlap each other, retainedPaths or retainedEvidencePaths, including parent or child paths");
+  });
+
   async function heldHandoffCapture() {
     const f = fixture();
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-held-handoff-"));
@@ -1412,7 +1422,7 @@ describe("Issue publication handoff", () => {
   it("pins the intended commit before publication and reuses it after restart", async () => {
     const f = fixture();
     const worker = await f.service.startIssue(f.deps.settings().repository, 1, placement);
-    const handoff = { headSha: f.change.headSha, status: "ready", retainedPaths: ["diagnostics.bin", "local.ts"], retainedEvidencePaths: [".cache/evidence.log"], details: "Diagnostics and a separate experiment; committed tests passed." };
+    const handoff = { headSha: f.change.headSha, status: "ready", retainedPaths: ["diagnostics.bin", "local.ts"], retainedEvidencePaths: [".cache/evidence.log"], disposableGeneratedPaths: ["test-results/generated-coverage"], details: "Diagnostics and a separate experiment; committed tests passed." };
     f.reports.read.mockResolvedValue({ kind: "issue", title: "Fix", body: "Committed tests passed", handoff });
     f.runtime.publishBranch.mockRejectedValueOnce(new Error("Publication interrupted"));
 
@@ -1421,7 +1431,7 @@ describe("Issue publication handoff", () => {
     expect(f.runtime.preparePublication).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: worker.id }), worker.attemptId, handoff, expect.any(AbortSignal));
     expect(f.runtime.finish).toHaveBeenCalledOnce();
     expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
-    expect(parseWorkers(f.stored())[0].pendingPublication?.handoff).toEqual({ headSha: handoff.headSha, retainedPaths: handoff.retainedPaths, retainedEvidencePaths: handoff.retainedEvidencePaths });
+    expect(parseWorkers(f.stored())[0].pendingPublication?.handoff).toEqual({ headSha: handoff.headSha, retainedPaths: handoff.retainedPaths, retainedEvidencePaths: handoff.retainedEvidencePaths, disposableGeneratedPaths: handoff.disposableGeneratedPaths });
 
     const resumed = await new ForgeWorkflowService(f.deps).resume(worker.id, placement);
     expect(resumed).toMatchObject({ status: "awaiting_review", headSha: handoff.headSha });
