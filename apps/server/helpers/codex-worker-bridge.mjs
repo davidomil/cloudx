@@ -17,8 +17,8 @@ import { CodexResumeTimings } from "./codex-resume-timings.mjs";
 import { CooperationNativeControl } from "./cooperation-native-control.mjs";
 import { CodexCooperationFeedback } from "./cooperation-codex-feedback.mjs";
 import { CodexHumanRequests } from "./codex-human-requests.mjs";
+import { CodexBridgeInput, attachmentSizeError, MAX_TRANSPORT_INPUT_BYTES } from "./codex-bridge-input.mjs";
 
-const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 const MAX_AUXILIARY_THREADS = 32;
 const TOKEN_ENV = "CLOUDX_CODEX_WORKER_TOKEN";
 
@@ -213,7 +213,7 @@ export async function runWorkerBridge(launch) {
   let retiredBackend = Promise.resolve();
   let handoffTimer;
   const server = new WebSocketServer({
-    host: "127.0.0.1", port: 0, maxPayload: MAX_INPUT_BYTES,
+    host: "127.0.0.1", port: 0, maxPayload: MAX_TRANSPORT_INPUT_BYTES,
     verifyClient: ({ req }) => !frontend && phase !== "finishing" && !req.headers.origin && req.headers.authorization === `Bearer ${token}`
   });
   await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
@@ -311,12 +311,10 @@ export async function runWorkerBridge(launch) {
     if (phase === "handoff") phase = "conversation";
     let native;
     let retiring = false;
-    let queuedBytes = 0;
-    const queued = [];
+    const input = new CodexBridgeInput(socket);
     const forward = line => {
       if (finishing || retiring) return;
-      if (native.stdin.writableLength + Buffer.byteLength(line) > MAX_INPUT_BYTES) throw new Error("Native worker input exceeds the size limit.");
-      native.stdin.write(line);
+      input.write(line);
     };
     controlForward = line => {
       if (!native || retiring || finishing) throw new Error("The original Codex broker is not at an input boundary.");
@@ -330,6 +328,12 @@ export async function runWorkerBridge(launch) {
       if (finishing || retiring) return;
       try {
         const message = JSON.parse(data.toString());
+        const attachmentError = attachmentSizeError(message, Buffer.byteLength(data));
+        if (attachmentError) {
+          workHealth?.rejectAttachment(attachmentError.data);
+          socket.send(JSON.stringify({ id: message.id, error: attachmentError }));
+          return;
+        }
         if (humanRequests?.fromClient(message) === false) return;
         cooperation?.fromClient(message);
         const fork = forks?.fromClient(message);
@@ -343,15 +347,11 @@ export async function runWorkerBridge(launch) {
         activity?.fromClient(message);
         commands?.fromClient(message);
         const line = `${JSON.stringify(message)}\n`;
-        if (native) forward(line);
-        else {
-          queuedBytes += Buffer.byteLength(line);
-          if (queuedBytes > MAX_INPUT_BYTES) throw new Error("Native picker handoff input exceeds the size limit.");
-          queued.push(line);
-        }
+        forward(line);
       } catch (error) { fail(error); }
     });
     socket.on("close", () => {
+      input.close();
       controlForward = undefined;
       cooperation?.close();
       humanRequests?.close();
@@ -453,8 +453,7 @@ export async function runWorkerBridge(launch) {
         humanRequests?.fromServer(message);
         return cooperation?.fromServer(message);
       }).catch(fail);
-      for (const line of queued) forward(line);
-      queued.length = 0;
+      input.attach(native.stdin);
     }).catch(fail);
   });
   const startTui = args => {

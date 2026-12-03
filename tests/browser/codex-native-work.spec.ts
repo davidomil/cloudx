@@ -699,3 +699,56 @@ test("healthy fresh and restored tabs have no native header; button and keyboard
 
   expect(requests).toHaveLength(0);
 });
+
+test("attachment size errors keep the same terminal available for native draft recall", async ({
+  page,
+}, testInfo) => {
+  const restarts: unknown[] = [];
+  await page.route("**/api/tabs/*/recover", (route) => {
+    restarts.push(route.request().postDataJSON());
+    return route.abort();
+  });
+  const { input } = await openFixture(page, true);
+  await observe(page, {
+    turnId: undefined,
+    turnStatus: undefined,
+    goalStatus: undefined,
+    attachmentRejection: {
+      id: "attachment-1",
+      encodedBytes: 33_554_433,
+      maxEncodedBytes: 33_554_432,
+    },
+  });
+  const panel = page.getByRole("region", {
+    name: "Native work for Affected Codex",
+  });
+  await expect(
+    panel
+      .getByRole("alert")
+      .filter({ hasText: "Attachment upload is too large" }),
+  ).toBeVisible();
+  await expect(panel).toContainText(
+    "Press Up in the terminal to recall the editable goal draft",
+  );
+  await expect(panel).toContainText("resize or remove the image");
+  await expect(panel).toContainText("Terminal process: Running");
+  await expect(
+    panel.getByRole("button", { name: "Restart this Codex client" }),
+  ).toHaveCount(0);
+  await page.screenshot({
+    path: testInfo.outputPath("attachment-size-error.png"),
+  });
+  await panel
+    .getByRole("button", { name: "Close native work details" })
+    .click();
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(() => input.affected.join("")).toContain("\u001b[A");
+  await observe(page, {
+    attachmentRejection: undefined,
+    turnStatus: "running",
+    turnId: "accepted-goal",
+    goalStatus: "active",
+  });
+  await expect(panel).toHaveCount(0);
+  expect(restarts).toEqual([]);
+});

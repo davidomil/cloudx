@@ -493,3 +493,23 @@ async function toggleDetails() {
     else openNativeWorkDetails(currentTab);
   });
 }
+
+it("shows actionable attachment rejection while keeping new conversation recovery separate", async () => {
+  const current = withWork({ turnId: undefined, turnStatus: undefined, goalStatus: undefined, lastError: undefined,
+    attachmentRejection: { id: "attachment-1", encodedBytes: 33_554_433, maxEncodedBytes: 33_554_432 } });
+  await show(current);
+  expect(host.textContent).toContain("Attachment upload is too large");
+  expect(host.textContent).toContain("Press Up in the terminal to recall the editable goal draft");
+  expect(host.textContent).toContain("resize or remove the image");
+  expect(host.textContent).toContain("Terminal process: Running");
+  expect(host.textContent).toContain("Native turn: Not observed");
+  expect(host.textContent).not.toContain("Restart this Codex client");
+  expect(host.textContent).not.toContain("transcript");
+  expect(recover).not.toHaveBeenCalled();
+  await toggleDetails();
+  expect(panel()).toBeNull();
+  await show({ ...current, nativeWork: { ...current.nativeWork!, attachmentRejection: { ...current.nativeWork!.attachmentRejection!, id: "attachment-2" } } });
+  expect(host.textContent).toContain("Attachment upload is too large");
+  await show({ ...current, nativeWork: { ...current.nativeWork!, attachmentRejection: undefined, turnStatus: "running", turnId: "accepted" } });
+  expect(panel()).toBeNull();
+});

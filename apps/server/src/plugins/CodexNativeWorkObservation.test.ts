@@ -479,3 +479,30 @@ it("does not attribute a rejected policy start to a previously completed turn", 
   tab.complete("completed", undefined, "previous-turn");
   expect(tab.last().incidentResolvedByTurnId).toBeUndefined();
 });
+
+it("records an attachment rejection without a failed turn, clears it on actual turn start, and isolates selection", () => {
+  const tab = conversation();
+  const rejection = { encodedBytes: 33_554_433, maxEncodedBytes: 33_554_432 };
+  tab.health.rejectAttachment(rejection);
+  expect(tab.last()).toMatchObject({ attachmentRejection: rejection });
+  const rejectionId = tab.last().attachmentRejection.id;
+  tab.health.rejectAttachment(rejection);
+  expect(tab.last().attachmentRejection.id).not.toBe(rejectionId);
+  expect(tab.last().turnStatus).toBeUndefined();
+  expect(tab.last().lastError).toBeUndefined();
+  expect(tab.last().recoveryStatus).toBeUndefined();
+  tab.start();
+  expect(tab.last().attachmentRejection).toBeUndefined();
+  tab.health.rejectAttachment(rejection);
+  tab.fromClient({ id: 20, method: "thread/start", params: {} });
+  tab.fromServer({ id: 20, result: { thread: { id: otherThreadId, cwd: "/workspace", path: "/native/other.jsonl" } } });
+  expect(tab.last().attachmentRejection).toBeUndefined();
+  expect(tab.last().threadId).toBe(otherThreadId);
+});
+
+it("does not invent an attachment receipt before native selection", () => {
+  const saved: object[] = [];
+  const health = new CodexNativeWorkObservation({ tabId: "new", executionId, receiptPath: "/unused" }, (value: object) => saved.push(value));
+  health.rejectAttachment({ encodedBytes: 33_554_433, maxEncodedBytes: 33_554_432 });
+  expect(saved).toEqual([]);
+});

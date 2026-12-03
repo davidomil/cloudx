@@ -890,7 +890,7 @@ if (backend) {
       const selected = await connect({ Authorization: authorization });
       await reject({ Authorization: authorization });
       if (${JSON.stringify(outcome)} === 'oversize') {
-        selected.send('x'.repeat(8 * 1024 * 1024 + 1));
+        selected.send('x'.repeat(128 * 1024 * 1024 + 1));
         selected.on('error', () => {});
         setInterval(() => {}, 1000);
       } else {

@@ -181,6 +181,12 @@ export class CodexNativeWorkObservation {
     }
   }
 
+  rejectAttachment({ encodedBytes, maxEncodedBytes }) {
+    if (!this.selected()) return;
+    this.state.attachmentRejection = { id: randomUUID(), encodedBytes, maxEncodedBytes };
+    this.persist();
+  }
+
   observeGoal(goal) {
     if (goal !== null && (goal?.threadId !== this.state.threadId || !GOAL_STATUSES.has(goal?.status))) return;
     this.goalObserved = true;
@@ -201,6 +207,7 @@ export class CodexNativeWorkObservation {
   startTurn(turnId) {
     if (typeof turnId !== "string" || !TURN_ID.test(turnId)) return;
     if (this.state.turnId === turnId) return;
+    delete this.state.attachmentRejection;
     this.state.turnId = turnId;
     this.startedTurnId = turnId;
     this.state.turnStatus = "running";
