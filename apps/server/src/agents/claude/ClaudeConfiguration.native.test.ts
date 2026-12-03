@@ -25,7 +25,7 @@ it.skipIf(!command)("native reviewed version merges typed persistent user contro
     const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: providerHome, CLOUDX_CLAUDE_BIN: command!,
       ANTHROPIC_API_KEY: "synthetic-no-model-key", ANTHROPIC_BASE_URL: "http://127.0.0.1:1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" };
     const service = new ClaudeSettingsService(path.join(root, "data"), () => providerHome, env);
-    const inspect = () => inspectClaudeNativeSettings({ command: command!, cwd: project, env, settingsPath: generated });
+    const inspect = () => inspectClaudeNativeSettings({ command: command!, cwd: project, env, diagnosticsDirectory: process.env.CLOUDX_CLAUDE_SETTINGS_DIAGNOSTICS_DIR, settingsPath: generated });
     for (const value of [true, false]) {
       const current = await service.read();
       const nativeOptions = Object.fromEntries(CLAUDE_BOOLEAN_SETTINGS.map(key => [key, value]));
@@ -64,7 +64,7 @@ it.skipIf(!command)("native reviewed version identifies launch overrides separat
     await fs.writeFile(settingsPath, JSON.stringify({ language: "Spanish" }));
     const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: providerHome, ANTHROPIC_API_KEY: "synthetic-no-model-key",
       ANTHROPIC_BASE_URL: "http://127.0.0.1:1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" };
-    const observed = await inspectClaudeNativeSettings({ command: command!, cwd: project, env, settingsPath });
+    const observed = await inspectClaudeNativeSettings({ command: command!, cwd: project, env, diagnosticsDirectory: process.env.CLOUDX_CLAUDE_SETTINGS_DIAGNOSTICS_DIR, settingsPath });
     expect(observed.version).toBe(expectedNativeVersion);
     expect(observed.effective).toMatchObject({ language: "Spanish", outputStyle: "concise" });
     const languages = observed.sources.map(source => source.settings.language).filter(Boolean);
