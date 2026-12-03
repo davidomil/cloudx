@@ -3120,27 +3120,41 @@ describe("ForgeRuntime owned branch updates", () => {
     expect((await ownership(workspace.id)).value.completedRewrite).toMatchObject({ headSha: completedHead, confirmed: true });
   });
 
-  it("uses the confirmed synchronized head as the source of the next ordinary continuation", async () => {
-    const { workspace, publishedHead } = await publishedIssue();
-    const synchronizedHead = await advanceTarget();
-    await git(repositoryPath, "push", "--force", "origin", `${synchronizedHead}:refs/heads/${workspace.branch}`);
+  it.each([false, true])("uses the confirmed synchronized head as the next continuation source (checkout already published: %s)", async alreadyPublished => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead: synchronizedHead } = alreadyPublished
+      ? await alreadyPublishedIssue()
+      : { ...await publishedIssue(), nextHead: await advanceTarget() };
+    if (!alreadyPublished)
+      await git(repositoryPath, "push", "--force", "origin", `${synchronizedHead}:refs/heads/${workspace.branch}`);
     await runtime.syncPublishedBranch(workspace, publishedHead, synchronizedHead);
+    runtime = new ForgeRuntime(deps);
     await fs.writeFile(path.join(workspace.worktreePath, "review-fix.txt"), "Review feedback after sync\n");
     await git(workspace.worktreePath, "add", "review-fix.txt");
     await git(workspace.worktreePath, "commit", "-m", "TEST: continue synchronized issue");
     const completedHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
     const continuation = { repository: expectedRepository, branch: workspace.branch, attemptId: "after-sync", previousHeadSha: synchronizedHead };
     await runtime.preparePublication(workspace, continuation.attemptId, { headSha: completedHead, status: "ready", retainedPaths: [], details: "Forward review fixes validated." });
+    vi.mocked(deps.git).mockClear();
 
     expect(await runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation)).toBe(completedHead);
 
+    const pushes = vi.mocked(deps.git).mock.calls.map(([, args]) => args).filter(args => args[0] === "push");
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]!.some(arg => arg.startsWith("--force"))).toBe(false);
     expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
     expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-continuation-rewrite/${synchronizedHead}`)).toBe(synchronizedHead);
     expect(await runtime.cleanup({ ...workspace, expectedHeadSha: completedHead,
       retireEvidence: { attemptId: continuation.attemptId, commitSha: completedHead, paths: [] } })).toBeUndefined();
-    const archived = (await ownership(workspace.id)).value.gitHistory;
-    expect(archived).toMatchObject({ publication: "complete", commitSha: completedHead });
-    expect(archived.refs).toContainEqual({ name: `refs/cloudx/before-sync/${publishedHead}`, commitSha: publishedHead });
+    if (alreadyPublished) {
+      expect(await git(origin, "merge-base", "--is-ancestor", publishedHead, completedHead)).toBe("");
+    } else {
+      const archived = (await ownership(workspace.id)).value.gitHistory;
+      expect(archived).toMatchObject({ publication: "complete", commitSha: completedHead });
+      expect(archived.refs).toContainEqual({ name: `refs/cloudx/before-sync/${publishedHead}`, commitSha: publishedHead });
+    }
     await expect(fs.lstat(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -3408,7 +3422,6 @@ describe("ForgeRuntime owned branch updates", () => {
     deps.git = vi.fn(deps.git);
     runtime = new ForgeRuntime(deps);
     const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
-    const previousPublication = (await ownership(workspace.id)).value.branchPublication;
     expect((await ownership(workspace.id)).value.publishedSync).toBeUndefined();
     vi.mocked(deps.git).mockClear();
 
@@ -3417,9 +3430,10 @@ describe("ForgeRuntime owned branch updates", () => {
       await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
       expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
       expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-sync/${publishedHead}`)).toBe(publishedHead);
+      expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-continuation-rewrite/${nextHead}`)).toBe(nextHead);
       expect((await ownership(workspace.id)).value).toMatchObject({
         publishedSync: { expectedLocalHeadSha: publishedHead, expectedRemoteHeadSha: nextHead, confirmed: true },
-        branchPublication: previousPublication,
+        branchPublication: { headSha: nextHead, confirmed: true },
       });
     }
     expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["reset", "push"].includes(args[0]!))).toBe(false);
