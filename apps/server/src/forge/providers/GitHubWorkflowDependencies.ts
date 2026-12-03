@@ -6,12 +6,14 @@ const ambiguous = (): never => { throw new ForgeProviderError("The pinned workfl
 
 type MatrixRow = Record<string, string | number | boolean>;
 const scalar = (value: unknown): value is string | number | boolean =>
-  typeof value === "string" || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value);
+  typeof value === "string" && !value.includes("${{") || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value);
 
 function jobNames(id: string, job: Record<string, unknown>): string[] {
   const name = job.name === undefined ? id : string(job.name);
-  if (!name.includes("${{")) return [name];
-  const matrix = record(record(job.strategy).matrix);
+  const generated = !name.includes("${{");
+  const strategy = job.strategy === undefined ? {} : record(job.strategy);
+  if (generated && strategy.matrix === undefined) return [name];
+  const matrix = record(strategy.matrix);
   const axes = Object.keys(matrix).filter(key => !["include", "exclude"].includes(key));
   let rows: MatrixRow[] = axes.length ? [{}] : [];
   for (const [key, values] of Object.entries(matrix)) {
@@ -25,12 +27,14 @@ function jobNames(id: string, job: Record<string, unknown>): string[] {
     if (!Array.isArray(values) || values.length > 64) return ambiguous();
     return values.map(value => {
       const row = record(value);
-      if (!Object.values(row).every(scalar)) return ambiguous();
+      if (!Object.keys(row).length || !Object.values(row).every(scalar)) return ambiguous();
       return row as MatrixRow;
     });
   };
-  rows = rows.filter(row => !extraRows("exclude").some(excluded => Object.entries(excluded).every(([key, value]) => row[key] === value)));
+  const exclusions = extraRows("exclude");
+  rows = rows.filter(row => !exclusions.some(excluded => Object.entries(excluded).every(([key, value]) => row[key] === value)));
   const original = rows.map(row => ({ ...row }));
+  const displayRows = [...original];
   for (const included of extraRows("include")) {
     let merged = false;
     original.forEach((row, index) => {
@@ -38,10 +42,25 @@ function jobNames(id: string, job: Record<string, unknown>): string[] {
         Object.assign(rows[index], included); merged = true;
       }
     });
-    if (!merged) rows.push(included);
+    if (!merged) {
+      const entries = Object.entries(included);
+      const row = Object.fromEntries([...entries.filter(([key]) => axes.includes(key)), ...entries.filter(([key]) => !axes.includes(key))]);
+      rows.push(row);
+      displayRows.push(row);
+    }
   }
   if (!rows.length || rows.length > 64) return ambiguous();
-  const names = rows.map(row => {
+  const names = rows.map((row, index) => {
+    if (generated) {
+      const segments = Object.values(displayRows[index]).map(value => {
+        // Actions uses G15 numeric formatting. Keep unproved precision and exponent forms blocked.
+        if (typeof value === "number" && (Object.is(value, -0) || Number(value.toPrecision(15)) !== value ||
+          value !== 0 && (Math.abs(value) < 0.0001 || Math.abs(value) >= 1e15))) return ambiguous();
+        return String(value);
+      }).filter(Boolean);
+      const expanded = segments.length ? `${name} (${segments.join(", ")})` : name;
+      return expanded.length > 100 ? `${expanded.slice(0, 97)}...` : expanded;
+    }
     const expanded = name.replace(/\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}/g, (_expression, key: string) => {
       if (row[key] === undefined) return ambiguous();
       return String(row[key]);
@@ -80,7 +99,6 @@ export class GitHubWorkflowDependencies {
       const cached = resolved.get(id);
       if (cached) return cached;
       const ids = this.needs(record(this.jobs[id]));
-      if (!ids.length) return ambiguous();
       const failures = ids.flatMap(dependencyId => {
         const definition = record(this.jobs[dependencyId]);
         return jobNames(dependencyId, definition).flatMap(name => {
@@ -108,6 +126,12 @@ export class GitHubWorkflowDependencies {
       return unique;
     };
     return resolve(gateId);
+  }
+
+  isLeaf(job: Record<string, unknown>): boolean {
+    const [id, definition] = this.definition(job);
+    this.validateGraph(id, new Set(), new Set());
+    return this.needs(definition).length === 0;
   }
 
   pinnedArtifactStep(job: Record<string, unknown>, failedStep: { name: string; number: number }, runJobs: Record<string, unknown>[], observe?: (job: Record<string, unknown>) => void): boolean {

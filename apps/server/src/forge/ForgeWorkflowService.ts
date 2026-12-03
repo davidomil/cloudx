@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { isSettledCiAdmissionRecovery, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, isForgeTurnCompletion, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerIssueNumbers, validateForgeDiagnosticSnapshotInput } from "@cloudx/shared";
+import { isSettledCiAdmissionRecovery, hasManualCiRepairEvidence, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, forgeWorkerContinuationBlocker, forgeWorkerContinuationCancellationBlocker, hasUnconfirmedPublication, isForgeTurnCompletion, MAX_FORGE_CONTINUATION_MESSAGE_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_MODEL_CAPACITY_RETRIES, forgeWorkerIssueNumbers, validateForgeDiagnosticSnapshotInput } from "@cloudx/shared";
 import type {
   ClaudeLaunchMode,
   CodexReasoningEffort,
@@ -3229,11 +3229,11 @@ export class ForgeWorkflowService {
     repair.diagnosticStatus = "stale";
     repair.diagnosticReason = "Confirming the current request after collecting CI evidence.";
     await this.persist();
-    if (diagnostic.state !== "actionable") {
+    if (diagnostic.state !== "actionable" && !hasManualCiRepairEvidence(diagnostic)) {
       repair.diagnosticStatus = diagnostic.state === "obsolete" ? "stale" : "current";
       repair.diagnosticReason = diagnostic.reason;
       await this.persist();
-      throw new Error(diagnostic.reason ?? "Current pinned actionable CI evidence is required before manual continuation.");
+      throw new Error(diagnostic.reason ?? "Current pinned code failures or inspected unknown failure evidence are required before manual continuation.");
     }
     const latest = await provider.getChangeRequest(worker.changeNumber!);
     signal?.throwIfAborted();

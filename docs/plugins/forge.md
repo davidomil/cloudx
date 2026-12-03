@@ -100,6 +100,14 @@ review or uncertain native launch outcomes must be reconciled first.
 A manual repair still requires publication, review and fresh passing CI
 before merge.
 
+If Forge preserves an unknown producer failure, inspect its failed step and
+original logs first. **Continue CI repair** can start a deliberate repair when
+the collector proves the current checkout, dependencies and run attempt,
+even when the error text has no code classification. Forge retains the
+completed exact-head reviewer draft and gives its findings to the repair
+turn. Missing or ambiguous evidence, infrastructure, credential and policy
+failures remain blocked. Unknown failures never start an automatic repair.
+
 ## Recover missing PR CI
 
 For GitHub, **PR CI admission** shows the required contexts, expected publishers,

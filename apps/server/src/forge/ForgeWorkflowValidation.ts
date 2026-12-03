@@ -1,5 +1,5 @@
 import { parseCiAdmission, parseCiAdmissionRecovery } from "./ForgeCiAdmissionValidation.js";
-import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, FORGE_EXECUTION_PRECONDITION_REASONS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH, isForgeTurnCompletion } from "@cloudx/shared";
+import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, FORGE_EXECUTION_PRECONDITION_REASONS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH, hasManualCiRepairEvidence, isForgeTurnCompletion } from "@cloudx/shared";
 import { createHash } from "node:crypto";
 import type {
   ForgeAutoReview,
@@ -561,12 +561,16 @@ function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnost
     !["failure", "failed", "timed_out"].includes(job.conclusion) ||
     testedSha !== undefined && job.testedSha.toLowerCase() !== testedSha.toLowerCase())))
     throw new Error("Actionable CI diagnostics require code failures, bounded logs and matching tested commits.");
-  return {
+  const diagnostic: ForgeCiDiagnostic = {
     repository: { ...worker.repository }, changeNumber: worker.changeNumber!,
     sourceHeadSha: commitSha(input.sourceHeadSha, "CI source head"), targetHeadSha: commitSha(input.targetHeadSha, "CI target head"),
     ...(testedSha === undefined ? {} : { testedSha }), failureKey: nonblankText(input.failureKey, "CI failure identity", 4096),
     state, ...(input.reason === undefined ? {} : { reason: nonblankText(input.reason, "CI diagnostic reason", 4096) }), jobs,
+    ...(input.manualRepairEligible === true ? { manualRepairEligible: true } : {}),
   };
+  if (input.manualRepairEligible !== undefined && (input.manualRepairEligible !== true || !hasManualCiRepairEvidence(diagnostic)))
+    throw new Error("Manual CI repair eligibility requires complete pinned unknown failure evidence.");
+  return diagnostic;
 }
 
 function parseCiRecovery(value: unknown, worker: ForgeWorker): NonNullable<ForgeWorker["ciRecovery"]> {
@@ -664,7 +668,7 @@ function parseCiRepair(value: unknown, worker: ForgeWorker): ForgeCiRepair {
   if (attemptId !== undefined && (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(attemptId) || !attempts && !manual))
     throw new Error("Invalid CI repair attempt identity.");
   const repairedHeadSha = input.repairedHeadSha === undefined ? undefined : commitSha(input.repairedHeadSha, "CI repaired head");
-  if (phase !== "diagnosing" && phase !== "blocked" && diagnostic?.state !== "actionable" ||
+  if (phase !== "diagnosing" && phase !== "blocked" && diagnostic?.state !== "actionable" && !(manual && diagnostic && hasManualCiRepairEvidence(diagnostic)) ||
     phase === "diagnosing" && diagnostic?.state === "actionable" && diagnosticStatus !== "stale" ||
     ["launching", "repairing", "publishing", "reviewing"].includes(phase) && !attempts && !manual ||
     ["launching", "repairing", "publishing", "reviewing"].includes(phase) && !manual &&

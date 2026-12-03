@@ -22,6 +22,7 @@ type Job = Record<string, unknown>;
 type Scope = "GitHub aggregate" | "GitHub direct" | "GitLab";
 interface Options {
   log?: (id: number) => string;
+  gateLog?: string;
   jobs?: (jobs: Job[], read: number) => Job[];
   request?: (read: number) => Job;
   run?: (read: number) => Job;
@@ -103,7 +104,7 @@ function failureSet(scope: Scope, count: number, options: Options = {}) {
       const id = Number(log[1]);
       logIds.push(id);
       options.beforeLog?.(id);
-      if (aggregate && gates.some(gate => gate.id === id)) return new Response("Process completed with exit code 1.\n");
+      if (aggregate && gates.some(gate => gate.id === id)) return new Response(options.gateLog ?? "Process completed with exit code 1.\n");
       return new Response((scope === "GitLab" ? "" : checkout) + (options.log?.(id) ?? assertion));
     }
     throw new Error(`Unexpected request ${init.method ?? "GET"} ${url.pathname}`);
@@ -252,6 +253,23 @@ describe("GitHub complete-set final verification", () => {
 });
 
 describe("GitHub shared aggregate boundaries", () => {
+  it.each([1, 32])("keeps manual eligibility only while the complete %i-leaf evidence fits its retained budget", async count => {
+    const output = "Unrecognized tool failure\n" + "tool output\n".repeat(2_000);
+    const fixture = failureSet("GitHub aggregate", count, { gateLog: output, log: () => output,
+      jobs: jobs => jobs.map(job => ({ ...job, steps: [{ number: 1, name: "Run tool", status: "completed", conclusion: "failure" }] })),
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic.state).toBe("blocked");
+    if (count === 1) {
+      expect(diagnostic.manualRepairEligible).toBe(true);
+      expect(diagnostic.jobs).toHaveLength(1);
+    } else {
+      expect(diagnostic.reason).toContain("retained diagnostic budget");
+      expect(diagnostic.jobs).toEqual([]);
+      expect(diagnostic.manualRepairEligible).toBeUndefined();
+    }
+  });
+
   it("retains exactly thirty-two leaves shared by two failed required aggregates", async () => {
     const fixture = failureSet("GitHub aggregate", 32, { aggregateRoots: 2 });
     const diagnostic = await fixture.provider.getCiFailure(change);

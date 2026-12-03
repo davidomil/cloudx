@@ -48,6 +48,8 @@ export interface ForgeCiDiagnostic {
   testedSha?: string;
   failureKey: string;
   state: "actionable" | "blocked" | "pending" | "obsolete";
+  // Set only after the collector revalidates checkout, dependency and run identities.
+  manualRepairEligible?: true;
   reason?: string;
   jobs: Array<{
     runId: string;
@@ -63,6 +65,23 @@ export interface ForgeCiDiagnostic {
     log?: string;
     requiredGate?: { jobId: string; name: string; url: string; log: string };
   }>;
+}
+export function hasManualCiRepairEvidence(diagnostic: ForgeCiDiagnostic): boolean {
+  if (diagnostic.state !== "blocked" || diagnostic.manualRepairEligible !== true ||
+      !diagnostic.jobs.some(job => job.classification === "unknown")) return false;
+  const commonTestedSha = diagnostic.testedSha?.toLowerCase();
+  const testedByRun = new Map<string, string>();
+  return diagnostic.jobs.every(job => {
+    const testedSha = job.testedSha?.toLowerCase();
+    const run = JSON.stringify([job.runId, job.runAttempt]);
+    const previous = testedByRun.get(run);
+    if (!testedSha || commonTestedSha !== undefined && testedSha !== commonTestedSha ||
+        previous !== undefined && testedSha !== previous ||
+        !["code", "unknown"].includes(job.classification) || !["failure", "failed", "timed_out"].includes(job.conclusion) ||
+        !job.failedStep || !job.log?.trim() || job.log.length > MAX_FORGE_CI_JOB_LOG_LENGTH) return false;
+    testedByRun.set(run, testedSha);
+    return true;
+  });
 }
 export interface ForgeCiRecovery {
   actions: Array<{
