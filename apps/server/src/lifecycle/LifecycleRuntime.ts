@@ -1,0 +1,236 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import type { FastifyInstance } from "fastify";
+
+export interface RuntimeBinding {
+  generation: string;
+  manifestDigest: string;
+}
+
+export interface RuntimeSelection {
+  web: RuntimeBinding;
+  lifecycle: RuntimeBinding;
+}
+
+export type SelectionReader = () =>
+  RuntimeSelection | null | Promise<RuntimeSelection | null>;
+export type LifecycleAdmission = "passive" | "active" | "draining" | "fenced";
+export interface RuntimeIdentity extends RuntimeBinding {
+  protocolVersion: 1;
+  component: "web" | "lifecycle";
+  pid: number;
+  processStarted: string | null;
+  bootId: string | null;
+  instanceId: string;
+}
+
+export function runtimeIdentity(
+  component: RuntimeIdentity["component"],
+  binding: RuntimeBinding,
+): RuntimeIdentity {
+  assertRuntimeBinding(binding);
+  return Object.freeze({
+    protocolVersion: 1,
+    component,
+    generation: binding.generation,
+    manifestDigest: binding.manifestDigest,
+    pid: process.pid,
+    instanceId: randomUUID(),
+    processStarted:
+      process.platform === "linux"
+        ? fs
+            .readFileSync(`/proc/${process.pid}/stat`, "utf8")
+            .split(") ")
+            .at(-1)!
+            .split(" ")[19]!
+        : null,
+    bootId:
+      process.platform === "linux"
+        ? fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
+        : null,
+  });
+}
+
+export function sameRuntime(
+  left: RuntimeBinding,
+  right: RuntimeBinding,
+): boolean {
+  return (
+    left.generation === right.generation &&
+    left.manifestDigest === right.manifestDigest
+  );
+}
+
+export function assertRuntimeBinding(
+  value: unknown,
+): asserts value is RuntimeBinding {
+  const binding = value as RuntimeBinding | null;
+  if (
+    !binding ||
+    typeof binding !== "object" ||
+    Array.isArray(binding) ||
+    typeof binding.generation !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u.test(binding.generation) ||
+    typeof binding.manifestDigest !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(binding.manifestDigest)
+  )
+    throw new Error("Invalid runtime generation identity.");
+}
+
+export function assertRuntimeSelection(
+  value: unknown,
+): asserts value is RuntimeSelection {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw unavailable("No active runtime selection is available.");
+  assertRuntimeBinding((value as RuntimeSelection).web);
+  assertRuntimeBinding((value as RuntimeSelection).lifecycle);
+}
+
+export class LifecycleRuntime {
+  private readonly processIdentity: RuntimeIdentity;
+  private admission: LifecycleAdmission = "passive";
+  private fencing?: Promise<void>;
+
+  constructor(
+    private readonly options: RuntimeBinding & {
+      readSelection: SelectionReader;
+      settle: () => Promise<void>;
+    },
+  ) {
+    this.processIdentity = runtimeIdentity("lifecycle", options);
+  }
+
+  identity(): RuntimeIdentity & { admission: LifecycleAdmission } {
+    return { ...this.processIdentity, admission: this.admission };
+  }
+
+  async openAdmission(): Promise<void> {
+    this.assertCanOpen();
+    await this.selected();
+    this.assertCanOpen();
+    this.admission = "active";
+  }
+
+  async admit(web?: RuntimeBinding): Promise<void> {
+    this.assertAdmission();
+    if (web) assertRuntimeBinding(web);
+    const selection = await this.selected();
+    this.assertAdmission();
+    if (web && !sameRuntime(selection.web, web))
+      throw conflict("The web generation is no longer selected.");
+  }
+
+  fence(): Promise<void> {
+    if (this.admission === "fenced") return Promise.resolve();
+    if (this.fencing) return this.fencing;
+    const previous = this.admission;
+    this.admission = "draining";
+    this.fencing = Promise.resolve()
+      .then(this.options.settle)
+      .then(
+        () => {
+          this.admission = "fenced";
+        },
+        (error) => {
+          if (
+            error &&
+            typeof error === "object" &&
+            "statusCode" in error &&
+            error.statusCode === 409
+          )
+            this.admission = previous;
+          throw error;
+        },
+      )
+      .finally(() => {
+        this.fencing = undefined;
+      });
+    return this.fencing;
+  }
+
+  private assertAdmission(): void {
+    if (this.admission !== "active")
+      throw unavailable("Lifecycle admission is closed.");
+  }
+
+  private assertCanOpen(): void {
+    if (this.admission === "fenced" || this.admission === "draining")
+      throw unavailable("This lifecycle owner is fenced or draining.");
+  }
+
+  private async selected(): Promise<RuntimeSelection> {
+    const selection = await this.options.readSelection();
+    assertRuntimeSelection(selection);
+    if (!sameRuntime(selection.lifecycle, this.processIdentity))
+      throw conflict("The lifecycle generation is no longer selected.");
+    return selection;
+  }
+}
+
+/** Register only on the private lifecycle listener, never the browser gateway. */
+export function registerLifecycleControl(
+  app: FastifyInstance,
+  runtime: LifecycleRuntime,
+): void {
+  app.get("/internal/lifecycle", async (_request, reply) => {
+    reply.header("cache-control", "no-store");
+    return runtime.identity();
+  });
+  for (const [action, execute] of [
+    ["admission", () => runtime.openAdmission()],
+    ["fence", () => runtime.fence()],
+  ] as const) {
+    app.post(
+      `/internal/lifecycle/${action}`,
+      { bodyLimit: 1024 },
+      async (request, reply) => {
+        const body = request.body;
+        if (
+          body !== undefined &&
+          (!body ||
+            typeof body !== "object" ||
+            Array.isArray(body) ||
+            Object.keys(body).length)
+        )
+          return reply
+            .code(400)
+            .send({ error: "Lifecycle control requests take no options." });
+        await execute();
+        reply.header("cache-control", "no-store");
+        return runtime.identity();
+      },
+    );
+  }
+}
+
+/** Requests reach this boundary only through the owner's private listener. */
+export function registerLifecycleAdmission(
+  app: FastifyInstance,
+  runtime: LifecycleRuntime,
+): void {
+  app.addHook("onRequest", async (request, reply) => {
+    const pathname = request.url.split("?", 1)[0];
+    if (
+      pathname === "/internal/lifecycle" ||
+      pathname === "/internal/lifecycle/admission" ||
+      pathname === "/internal/lifecycle/fence"
+    ) return;
+    try {
+      const binding = {
+        generation: request.headers["x-cloudx-web-generation"],
+        manifestDigest: request.headers["x-cloudx-web-manifest"],
+      };
+      assertRuntimeBinding(binding);
+      await runtime.admit(binding);
+    } catch {
+      return reply.code(503).send({ error: "Lifecycle admission is closed." });
+    }
+  });
+}
+
+function unavailable(message: string): Error {
+  return Object.assign(new Error(message), { statusCode: 503 });
+}
+function conflict(message: string): Error {
+  return Object.assign(new Error(message), { statusCode: 409 });
+}

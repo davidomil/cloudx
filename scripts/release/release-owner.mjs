@@ -1,0 +1,577 @@
+import { randomUUID } from "node:crypto";
+import {
+  assert,
+  canonicalJson,
+  digestPattern,
+  resolveComponentClosure,
+  validateManifest,
+} from "./manifest.mjs";
+import {
+  dependencyRoots,
+  findPreparedManifest,
+  findOperationByDigest,
+  unfinishedOperation,
+} from "./journal.mjs";
+import {
+  runCandidateChecks,
+  candidateWasNotDispatched,
+} from "./validation.mjs";
+import {
+  verifySettlement,
+  consumeSettlement,
+  validateExecutionIdentity,
+} from "./completion-proof.mjs";
+import { isProcessIdentity, processIdentity } from "./process-identity.mjs";
+
+const validId = (value) =>
+  typeof value === "string" &&
+  /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value) &&
+  !["__proto__", "constructor", "prototype"].includes(value);
+const generation = (state) => state.active?.generation ?? 0;
+const runtimeRoles = ["web", "lifecycle", "broker", "host"];
+const fencedRoles = ["lifecycle", "broker", "host"];
+function operationFor(state, id) {
+  const operation = state.operations[id];
+  assert(operation, "Unknown release operation.");
+  return operation;
+}
+function diagnostic(error) {
+  const message = String(error?.message ?? error);
+  return `${message.slice(0, 4096)}${error?.diagnostic ? `\n${String(error.diagnostic).slice(-12 * 1024)}` : ""}`;
+}
+function sameRoleRuntime(state, manifest, role, previous) {
+  if (!previous) return false;
+  const origin = findOperationByDigest(state, previous.manifestDigest);
+  assert(origin, "Selected runtime provenance is unavailable.");
+  const oldEntry = origin.manifest.entrypoints[role];
+  const entry = manifest.entrypoints[role];
+  const component = manifest.components.find(
+    (item) => item.id === entry.componentId,
+  );
+  return (
+    component.digest === previous.componentDigest &&
+    canonicalJson(oldEntry) === canonicalJson(entry) &&
+    canonicalJson(
+      resolveComponentClosure(origin.manifest, [oldEntry.componentId]),
+    ) === canonicalJson(resolveComponentClosure(manifest, [entry.componentId]))
+  );
+}
+export class InstallationOwner {
+  constructor({
+    journal,
+    store,
+    validateCandidate = runCandidateChecks,
+    observeCandidate,
+    settlementAuthority,
+  }) {
+    this.journal = journal;
+    this.store = store;
+    this.validateCandidate = validateCandidate;
+    this.observeCandidate = observeCandidate;
+    this.settlementAuthority = settlementAuthority;
+  }
+  async prepare({
+    operationId,
+    manifest,
+    approvedDigest,
+    expectedGeneration,
+    requestSelection = null,
+    onAdmitted,
+    preparationExecution,
+  }) {
+    assert(validId(operationId), "Invalid release operation ID.");
+    assert(
+      requestSelection === null ||
+        (typeof requestSelection === "object" &&
+          !Array.isArray(requestSelection) &&
+          Object.keys(requestSelection).length === 1 &&
+          ((Object.hasOwn(requestSelection, "digest") &&
+            digestPattern.test(requestSelection.digest)) ||
+            (Object.hasOwn(requestSelection, "channel") &&
+              typeof requestSelection.channel === "string" &&
+              /^[a-z][a-z0-9-]{0,31}$/.test(requestSelection.channel)))),
+      "Request selection must name exactly one approved channel or digest.",
+    );
+    const approved = validateManifest(manifest, { approvedDigest });
+    const attempt = randomUUID();
+    const preparer = {
+      pid: process.pid,
+      identity: await processIdentity(process.pid),
+    };
+    const admission = await this.journal.withTransaction((state) => {
+      const existing = state.operations[operationId];
+      if (existing) {
+        assert(
+          existing.manifestDigest === approvedDigest &&
+            existing.expectedGeneration === expectedGeneration &&
+            canonicalJson(existing.requestSelection) ===
+              canonicalJson(requestSelection),
+          "Operation ID already names a different request.",
+        );
+        return { operation: structuredClone(existing), run: false };
+      }
+      assert(
+        generation(state) === expectedGeneration,
+        "Active generation changed before preparation.",
+      );
+      assert(
+        !unfinishedOperation(state),
+        "Another release operation is unfinished.",
+      );
+      const operation = {
+        id: operationId,
+        attempt,
+        preparer,
+        preparationExecution: preparationExecution
+          ? validateExecutionIdentity(preparationExecution)
+          : null,
+        settlementRevision: 0,
+        manifestDigest: approvedDigest,
+        manifest: approved,
+        expectedGeneration,
+        requestSelection: structuredClone(requestSelection),
+        previous: structuredClone(state.active),
+        stage: "preparing",
+        diagnostic: null,
+        receipt: null,
+      };
+      state.operations[operationId] = operation;
+      state.leases[`prepared:${operationId}`] = {
+        id: `prepared:${operationId}`,
+        kind: "prepared",
+        components: approved.components.map((component) => component.digest),
+        consumer: { operationId },
+      };
+      return { operation: structuredClone(operation), run: true };
+    });
+    if (!admission.run) {
+      if (onAdmitted) await onAdmitted(admission.operation);
+      return admission.operation;
+    }
+    let validationStarted = false;
+    try {
+      if (onAdmitted) await onAdmitted(admission.operation);
+      const budget = await this.store.admit(
+        approved.components,
+        approved.budgets,
+      );
+      for (const component of budget.missing)
+        await this.store.install(component, { attempt });
+      await this.journal.withTransaction((state) => {
+        const operation = operationFor(state, operationId);
+        assert(
+          operation.attempt === attempt && operation.stage === "preparing",
+          "Release preparation ownership changed.",
+        );
+        operation.stage = "verifying";
+        operation.capacity = budget.filesystems;
+      });
+      validationStarted = true;
+      const receipt = await this.validateCandidate(approved, {
+        store: this.store,
+        operationId,
+        attempt,
+        preparationExecution: admission.operation.preparationExecution,
+      });
+      assert(
+        receipt &&
+          typeof receipt === "object" &&
+          receipt.operationId === operationId &&
+          receipt.attempt === attempt &&
+          receipt.manifestDigest === approvedDigest,
+        "Candidate validation did not return an artifact-bound receipt.",
+      );
+      return await this.journal.withTransaction(async (state) => {
+        const operation = operationFor(state, operationId);
+        assert(
+          operation.attempt === attempt && operation.stage === "verifying",
+          "Release verification ownership changed.",
+        );
+        const scope = {
+          purpose: "preparation",
+          resourceId: operation.id,
+          revision: operation.settlementRevision,
+          execution: operation.preparationExecution,
+          attempt,
+          manifestDigest: approvedDigest,
+        };
+        const proof = await verifySettlement(
+          this.settlementAuthority,
+          scope,
+          receipt.receiptRef,
+        );
+        assert(
+          proof.outcome === "completed",
+          "Candidate checks require completed descendant validation.",
+        );
+        consumeSettlement(state, proof, scope);
+        operation.stage = "ready";
+        operation.receipt = receipt;
+        return structuredClone(operation);
+      });
+    } catch (error) {
+      await this.journal.withTransaction((state) => {
+        const operation = operationFor(state, operationId);
+        if (
+          operation.attempt === attempt &&
+          ["preparing", "verifying"].includes(operation.stage)
+        ) {
+          operation.diagnostic = diagnostic(error);
+          if (!validationStarted || candidateWasNotDispatched(error)) {
+            operation.stage = "failed";
+            delete state.leases[`prepared:${operationId}`];
+          }
+        }
+      });
+      throw error;
+    }
+  }
+  async promote({ operationId, expectedGeneration, handoffs = {} }) {
+    return this.journal.withTransaction(async (state) => {
+      const operation = operationFor(state, operationId);
+      if (["committed", "active"].includes(operation.stage)) {
+        assert(
+          state.active?.operationId === operationId,
+          "Operation is no longer the selected generation.",
+        );
+        return structuredClone(state.active);
+      }
+      assert(
+        operation.stage === "ready",
+        "Release operation is not ready to switch.",
+      );
+      assert(
+        generation(state) === expectedGeneration &&
+          operation.expectedGeneration === expectedGeneration,
+        "Active generation changed before commit.",
+      );
+      validateManifest(operation.manifest, {
+        approvedDigest: operation.manifestDigest,
+      });
+      if (state.active)
+        for (const contract of ["lifecycle", "broker", "state"])
+          assert(
+            state.active.contracts?.[contract] ===
+              operation.manifest.contracts[contract],
+            `Unsupported ${contract} contract transition; a tested maintenance adapter is required before activation.`,
+          );
+      for (const component of operation.manifest.components)
+        assert(
+          await this.store.has(component),
+          "Prepared component is missing before commit.",
+        );
+      const runtimes = {},
+        components = new Set(
+          operation.manifest.components.map((component) => component.digest),
+        );
+      for (const role of runtimeRoles) {
+        const entry = operation.manifest.entrypoints?.[role],
+          previous = state.active?.runtimes?.[role];
+        assert(
+          entry || !previous,
+          `Release cannot omit the selected ${role} role.`,
+        );
+        if (!entry) continue;
+        const component = operation.manifest.components.find(
+          (item) => item.id === entry.componentId,
+        );
+        if (sameRoleRuntime(state, operation.manifest, role, previous)) {
+          runtimes[role] = structuredClone(previous);
+          const origin = findOperationByDigest(state, previous.manifestDigest);
+          assert(origin, "Selected runtime provenance is unavailable.");
+          for (const digest of resolveComponentClosure(origin.manifest, [
+            origin.manifest.entrypoints[role].componentId,
+          ]))
+            components.add(digest);
+        } else {
+          if (previous && fencedRoles.includes(role)) {
+            const receipt = state.handoffs[handoffs[role]];
+            assert(
+              receipt?.role === role &&
+                receipt.operationId === operationId &&
+                receipt.toComponentDigest === component.digest &&
+                canonicalJson(receipt.from) === canonicalJson(previous) &&
+                receipt.consumedBy === null,
+              `${role} replacement requires a confirmed exited-owner handoff.`,
+            );
+            receipt.consumedBy = operationId;
+          }
+          runtimes[role] = {
+            generation: expectedGeneration + 1,
+            manifestDigest: operation.manifestDigest,
+            componentDigest: component.digest,
+          };
+        }
+      }
+      const active = {
+        generation: expectedGeneration + 1,
+        manifestDigest: operation.manifestDigest,
+        components: [...components],
+        runtimes,
+        contracts: operation.manifest.contracts,
+        operationId,
+      };
+      operation.previous = structuredClone(state.active);
+      operation.stage = "committed";
+      operation.committedGeneration = active.generation;
+      if (operation.previous)
+        state.leases[`previous:${operationId}`] = {
+          id: `previous:${operationId}`,
+          kind: "previous",
+          components: operation.previous.components,
+          consumer: { operationId },
+        };
+      state.active = active;
+      return structuredClone(active);
+    });
+  }
+  async observe({ operationId }) {
+    const state = await this.journal.read(),
+      operation = operationFor(state, operationId);
+    assert(
+      ["committed", "active"].includes(operation.stage) &&
+        state.active?.operationId === operationId,
+      "Operation is not the selected generation.",
+    );
+    if (operation.stage === "active") return structuredClone(operation);
+    assert(
+      typeof this.observeCandidate === "function",
+      "Actual runtime and attachment observation is required.",
+    );
+    let observation;
+    try {
+      observation = await this.observeCandidate(structuredClone(state.active));
+      assert(
+        observation?.generation === state.active.generation &&
+          observation.manifestDigest === state.active.manifestDigest &&
+          observation.writerGeneration ===
+            (state.active.runtimes?.web?.generation ??
+              state.active.generation) &&
+          observation.runtimeReady === true &&
+          observation.attachmentsReady === true,
+        "Active runtime observation is incomplete or conflicting.",
+      );
+      for (const [role, selected] of Object.entries(
+        state.active.runtimes ?? {},
+      )) {
+        const actual = observation.runtimes?.[role];
+        assert(
+          actual?.generation === selected.generation &&
+            actual.manifestDigest === selected.manifestDigest &&
+            actual.componentDigest === selected.componentDigest &&
+            Number.isSafeInteger(actual.owner?.pid) &&
+            isProcessIdentity(actual.owner.identity) &&
+            (await processIdentity(actual.owner.pid)) === actual.owner.identity,
+          `Actual ${role} owner observation does not match its selected runtime.`,
+        );
+      }
+    } catch (error) {
+      await this.journal.withTransaction((current) => {
+        const pending = operationFor(current, operationId);
+        if (pending.stage === "committed")
+          pending.diagnostic = diagnostic(error);
+      });
+      throw error;
+    }
+    return this.journal.withTransaction((current) => {
+      const pending = operationFor(current, operationId);
+      assert(
+        current.active?.generation === observation.generation &&
+          current.active.manifestDigest === observation.manifestDigest &&
+          pending.stage === "committed",
+        "Active generation changed during observation.",
+      );
+      pending.stage = "active";
+      pending.observation = observation;
+      pending.diagnostic = null;
+      delete current.leases[`previous:${operationId}`];
+      delete current.leases[`prepared:${operationId}`];
+      return structuredClone(pending);
+    });
+  }
+  async reconcile({ operationId, receiptRef }) {
+    const state = await this.journal.read(),
+      operation = operationFor(state, operationId);
+    if (operation.stage === "committed") return this.observe({ operationId });
+    if (["preparing", "verifying"].includes(operation.stage)) {
+      return this.journal.withTransaction(async (current) => {
+        const pending = operationFor(current, operationId);
+        assert(
+          pending.stage === operation.stage &&
+            pending.attempt === operation.attempt,
+          "Operation changed during reconciliation.",
+        );
+        const scope = {
+          purpose: "preparation",
+          resourceId: pending.id,
+          revision: pending.settlementRevision,
+          execution: pending.preparationExecution,
+          attempt: pending.attempt,
+          manifestDigest: pending.manifestDigest,
+        };
+        const proof = await verifySettlement(
+          this.settlementAuthority,
+          scope,
+          receiptRef,
+        );
+        consumeSettlement(current, proof, scope);
+        pending.stage = "failed";
+        pending.diagnostic = `Preparation was interrupted during ${operation.stage}; the selected generation is unchanged.`;
+        delete current.leases[`prepared:${operationId}`];
+        return structuredClone(pending);
+      });
+    }
+    return structuredClone(operation);
+  }
+  async recordHandoff({ operationId, role, owner, receiptRef }) {
+    assert(
+      fencedRoles.includes(role) &&
+        validId(operationId) &&
+        Number.isSafeInteger(owner?.pid) &&
+        isProcessIdentity(owner.identity) &&
+        typeof receiptRef === "string",
+      "Invalid lifecycle handoff receipt.",
+    );
+    return this.journal.withTransaction(async (state) => {
+      const operation = operationFor(state, operationId),
+        previous = state.active?.runtimes?.[role];
+      const observed =
+        state.operations[state.active?.operationId]?.observation?.runtimes?.[
+          role
+        ];
+      assert(
+        operation.stage === "ready" &&
+          previous &&
+          observed &&
+          canonicalJson(observed.owner) === canonicalJson(owner),
+        "Handoff must refer to the actually observed selected owner.",
+      );
+      assert(
+        (await processIdentity(owner.pid)) !== owner.identity,
+        "Previous lifecycle owner has not exited.",
+      );
+      const entry = operation.manifest.entrypoints?.[role];
+      const component = operation.manifest.components.find(
+        (item) => item.id === entry?.componentId,
+      );
+      assert(
+        component &&
+          !sameRoleRuntime(state, operation.manifest, role, previous),
+        "Handoff does not name a replacement runtime.",
+      );
+      const scope = {
+        purpose: "writer-handoff",
+        resourceId: `${role}:${previous.generation}`,
+        revision: previous.generation,
+        execution: observed.owner.execution,
+      };
+      const proof = await verifySettlement(
+        this.settlementAuthority,
+        scope,
+        receiptRef,
+      );
+      consumeSettlement(state, proof, scope);
+      const receipt = {
+        id: randomUUID(),
+        operationId,
+        role,
+        from: structuredClone(previous),
+        toComponentDigest: component.digest,
+        owner: structuredClone(owner),
+        settlementReceiptId: proof.receiptId,
+        consumedBy: null,
+      };
+      state.handoffs[receipt.id] = receipt;
+      return structuredClone(receipt);
+    });
+  }
+  async acquireLease(lease) {
+    assert(
+      validId(lease.id) &&
+        ["live", "resume", "pending"].includes(lease.kind) &&
+        lease.consumer &&
+        typeof lease.consumer === "object" &&
+        Array.isArray(lease.components) &&
+        lease.components.length > 0 &&
+        lease.components.every((value) => digestPattern.test(value)),
+      "Invalid runtime lease.",
+    );
+    return this.journal.withTransaction(async (state) => {
+      assert(!state.leases[lease.id], "Lease ID is already owned.");
+      if (lease.kind === "live")
+        assert(
+          Number.isSafeInteger(lease.consumer.owner?.pid) &&
+            isProcessIdentity(lease.consumer.owner.identity) &&
+            (await processIdentity(lease.consumer.owner.pid)) ===
+              lease.consumer.owner.identity,
+          "Live lease requires an actual observed process owner.",
+        );
+      if (lease.kind === "live")
+        validateExecutionIdentity(lease.consumer.execution);
+      const operation = findPreparedManifest(
+        state,
+        lease.runtime?.manifestDigest,
+      );
+      assert(
+        operation &&
+          Array.isArray(lease.runtime.entryComponentIds) &&
+          lease.runtime.entryComponentIds.length > 0,
+        "Lease runtime must name an approved prepared manifest and entry components.",
+      );
+      const closure = resolveComponentClosure(
+        operation.manifest,
+        lease.runtime.entryComponentIds,
+      );
+      assert(
+        JSON.stringify([...lease.components].sort()) ===
+          JSON.stringify(closure),
+        "Lease components must equal the complete runtime dependency closure.",
+      );
+      for (const digest of lease.components) {
+        const component = operation.manifest.components.find(
+          (item) => item.digest === digest,
+        );
+        assert(
+          component && (await this.store.has(component)),
+          "Lease dependency is unavailable.",
+        );
+      }
+      const admitted = {
+        ...structuredClone(lease),
+        settlementRevision: state.revision,
+      };
+      state.leases[lease.id] = admitted;
+      return structuredClone(admitted);
+    });
+  }
+  async releaseLease({ leaseId, receiptRef }) {
+    return this.journal.withTransaction(async (state) => {
+      const lease = state.leases[leaseId];
+      assert(lease, "Unknown dependency lease.");
+      assert(
+        lease.kind === "live",
+        "Resume binding leases must change through a binding transaction.",
+      );
+      const scope = {
+        purpose: "execution",
+        resourceId: lease.id,
+        revision: lease.settlementRevision ?? 0,
+        execution: lease.consumer.execution,
+      };
+      const proof = await verifySettlement(
+        this.settlementAuthority,
+        scope,
+        receiptRef,
+      );
+      consumeSettlement(state, proof, scope);
+      delete state.leases[leaseId];
+    });
+  }
+  async collect() {
+    return this.journal.withTransaction((state) =>
+      this.store.collect(dependencyRoots(state), {
+        operations: state.operations,
+      }),
+    );
+  }
+}

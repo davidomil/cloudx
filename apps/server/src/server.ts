@@ -158,6 +158,7 @@ import { hardwareCredentialResolver } from "./hardware/hardwareCredentials.js";
 import { HardwareSshPasswords } from "./hardware/HardwareSshPasswords.js";
 import { hardwareAgentReadiness } from "./hardware/HardwareAgentReadiness.js";
 import { AgentLaunchRecords } from "./agents/AgentLaunchRecords.js";
+import { registerLifecycleAdmission, registerLifecycleControl, type LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
 import { TerminalMemoryService } from "./system/TerminalMemoryService.js";
 import { registerTerminalMemoryRoutes } from "./system/TerminalMemoryRoutes.js";
 
@@ -238,7 +239,7 @@ const LOCAL_WEB_PROXY_HTTP_METHODS: HTTPMethods[] = ["GET", "HEAD", "POST", "PUT
 export type TerminalControlMessage = { type: "input"; data: string } | { type: "resize"; cols: number; rows: number };
 export type VoiceAudioControlMessage = { type?: string; clientContext?: unknown };
 
-export async function buildServer(config: AppConfig, services?: AppServices): Promise<FastifyInstance> {
+export async function buildServer(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime): Promise<FastifyInstance> {
   await fs.promises.mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const logs = services?.logs ?? new CloudxLogService();
   const app = Fastify({
@@ -254,7 +255,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       }
     },
     requestTimeout: 0,
-    https: config.https
+    https: config.https && !lifecycle
       ? {
           key: fs.readFileSync(config.https.keyPath),
           cert: fs.readFileSync(config.https.certPath)
@@ -447,6 +448,10 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       return reply.code(403).send({ error: "Forbidden" });
     }
   });
+  if (lifecycle) {
+    registerLifecycleAdmission(app, lifecycle);
+    registerLifecycleControl(app, lifecycle);
+  }
 
   if (services.cooperation && services.cooperationContexts) {
     await registerCooperationRoutes(app, { boards: services.cooperation, contexts: services.cooperationContexts, sessions: services.sessions, feedback: services.cooperationFeedback });
@@ -1467,15 +1472,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       closeWebSocketSafely(ws, 1011, "Terminal websocket send failed.");
     };
     const sender = new TerminalWebSocketSender(ws, config.terminalReplayBytes, failSend);
-
-    ws.on("message", (raw, isBinary) => {
-      if (disposed) return;
-      const message = parseTerminalControlMessage(raw, isBinary);
-      if (!message) {
-        request.log.warn({ tabId }, "terminal websocket invalid control message");
-        closeWebSocketSafely(ws, 1003, "Invalid terminal message.");
-        return;
-      }
+    const handleControl = (message: TerminalControlMessage) => {
       try {
         if (message.type === "input") {
           // Input during an agent switch could start a turn the switch then ends.
@@ -1489,6 +1486,35 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
         cleanup();
         closeWebSocketSafely(ws, 1011, "Terminal command failed.");
       }
+    };
+    let controls = Promise.resolve();
+    let pendingControls = 0;
+    ws.on("message", (raw, isBinary) => {
+      if (disposed) return;
+      const message = parseTerminalControlMessage(raw, isBinary);
+      if (!message) {
+        request.log.warn({ tabId }, "terminal websocket invalid control message");
+        closeWebSocketSafely(ws, 1003, "Invalid terminal message.");
+        return;
+      }
+      if (!lifecycle) {
+        handleControl(message);
+        return;
+      }
+      ws.pause();
+      pendingControls++;
+      controls = controls.then(async () => {
+        if (disposed) return;
+        try {
+          await lifecycle.admit();
+          if (!disposed) handleControl(message);
+        } catch {
+          cleanup();
+          closeWebSocketSafely(ws, 1013, "Lifecycle admission is closed.");
+        }
+      }).finally(() => {
+        if (--pendingControls === 0) ws.resume();
+      });
     });
     ws.on("close", cleanup);
     ws.on("error", cleanup);
@@ -1523,7 +1549,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     }
   });
 
-  if (fs.existsSync(config.webDistDir)) {
+  if (!lifecycle && fs.existsSync(config.webDistDir)) {
     await app.register(staticPlugin, {
       root: config.webDistDir,
       prefix: "/"
