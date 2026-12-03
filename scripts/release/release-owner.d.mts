@@ -20,6 +20,7 @@ export interface RuntimeObservation {
 }
 export class InstallationOwner {
   constructor(options: {
+    preparationAuthority?: import("./candidate-supervisor.mjs").PreparationAuthority;
     settlementAuthority?: SettlementAuthority;
     journal: ReleaseJournal;
     store: ArtifactStore;
@@ -30,6 +31,7 @@ export class InstallationOwner {
         operationId: string;
         attempt: string;
         preparationExecution: SettlementExecution | null;
+        operation: import("./candidate-supervisor.mjs").PreparationOperation;
       },
     ) => Promise<object>;
     observeCandidate?: (
@@ -44,7 +46,6 @@ export class InstallationOwner {
     approvedDigest: string;
     expectedGeneration: number;
     requestSelection?: { channel: string } | { digest: string } | null;
-    preparationExecution?: SettlementExecution;
     onAdmitted?: (operation: ReleaseOperation) => unknown | Promise<unknown>;
   }): Promise<ReleaseOperation>;
   promote(request: {
@@ -53,10 +54,7 @@ export class InstallationOwner {
     handoffs?: Record<string, string>;
   }): Promise<ActiveGeneration>;
   observe(request: { operationId: string }): Promise<ReleaseOperation>;
-  reconcile(request: {
-    operationId: string;
-    receiptRef?: string;
-  }): Promise<ReleaseOperation>;
+  reconcile(request: { operationId: string }): Promise<ReleaseOperation>;
   recordHandoff(request: {
     operationId: string;
     role: "lifecycle" | "broker" | "host";

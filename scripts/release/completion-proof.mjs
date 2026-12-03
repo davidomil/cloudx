@@ -14,16 +14,27 @@ const record = (value) =>
   Object.getPrototypeOf(value) === Object.prototype;
 
 export function validateExecutionIdentity(execution) {
+  const owner = execution?.owner;
+  const ownerKeys =
+    owner?.kind === "forge"
+      ? ["kind", "workerId", "attemptId", "tabId"]
+      : owner?.kind === "installation"
+        ? ["kind", "hostInstanceId", "operationId", "attemptId"]
+        : [];
   assert(
     record(execution) &&
       uuid(execution.executionId) &&
       uuid(execution.bootId) &&
       typeof execution.pidNamespace === "string" &&
       /^pid:\[\d+\]$/.test(execution.pidNamespace) &&
-      record(execution.owner) &&
-      ["workerId", "attemptId", "tabId"].every((key) =>
-        identifier(execution.owner[key]),
-      ),
+      Object.keys(execution).sort().join() ===
+        ["bootId", "executionId", "owner", "pidNamespace"].sort().join() &&
+      record(owner) &&
+      ownerKeys.length > 0 &&
+      Object.keys(owner).sort().join() === [...ownerKeys].sort().join() &&
+      ownerKeys.every((key) => identifier(owner[key])) &&
+      (owner.kind !== "installation" ||
+        (uuid(owner.hostInstanceId) && uuid(owner.attemptId))),
     "A complete exact execution binding is required for settlement.",
   );
   assert(

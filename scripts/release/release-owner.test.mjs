@@ -37,6 +37,7 @@ function execution() {
     bootId: "11111111-1111-1111-1111-111111111111",
     pidNamespace: "pid:[1234]",
     owner: {
+      kind: "forge",
       workerId: "test-worker",
       attemptId: randomUUID(),
       tabId: "test-tab",
@@ -119,7 +120,8 @@ async function fixture() {
       },
     });
     return {
-      checks: ["bounded fixture"],
+      checks: [],
+      passed: true,
       operationId: context.operationId,
       attempt: context.attempt,
       manifestDigest: manifestDigest(manifest),
@@ -142,9 +144,25 @@ async function fixture() {
       },
     },
   });
-  const prepareRequest = owner.prepare.bind(owner);
-  owner.prepare = (request) =>
-    prepareRequest({ preparationExecution: execution(), ...request });
+  owner.preparationAuthority = {
+    allocate: async (op) => ({
+      execution: {
+        ...execution(),
+        owner: {
+          kind: "installation",
+          hostInstanceId: "11111111-1111-4111-8111-111111111111",
+          operationId: op.id,
+          attemptId: op.attempt,
+        },
+      },
+      allocationDigest: hash("allocation"),
+    }),
+    settlementFor: async () => {
+      throw new Error(
+        "A trusted completion authority has no settled execution receipt.",
+      );
+    },
+  };
   async function release(version, ids = ["cloudx", "codex", "claude"]) {
     const components = [];
     for (const id of ids) {
@@ -571,10 +589,11 @@ it.each(["preparing", "verifying", "ready", "committed"])(
     const journal=new ReleaseJournal(root);
     const store=new ArtifactStore({root:root+'/artifacts',allowLocalSources:true});
     const owner=new InstallationOwner({journal,store,
+      preparationAuthority:{allocate:async(op)=>({execution:{...${JSON.stringify(execution())},owner:{kind:'installation',hostInstanceId:'11111111-1111-4111-8111-111111111111',operationId:op.id,attemptId:op.attempt}},allocationDigest:'sha256:'+'a'.repeat(64)})},
       settlementAuthority:{verifySettlement:async({scope,receiptRef})=>({scope,receiptId:receiptRef,outcome:'completed'})},
-      validateCandidate:async(manifest,context)=>{if(stage==='verifying')await pause();return {checks:['passed'],operationId:context.operationId,attempt:context.attempt,manifestDigest:request.approvedDigest,receiptRef:'validation-complete'};}});
+      validateCandidate:async(manifest,context)=>{if(stage==='verifying')await pause();return {checks:[],passed:true,operationId:context.operationId,attempt:context.attempt,manifestDigest:request.approvedDigest,receiptRef:'validation-complete'};}});
     const request=JSON.parse(await fs.readFile(requestFile,'utf8'));
-    await owner.prepare({...request,preparationExecution:${JSON.stringify(execution())},onAdmitted:stage==='preparing'?pause:undefined});
+    await owner.prepare({...request,onAdmitted:stage==='preparing'?pause:undefined});
     if(stage==='committed')await owner.promote({operationId:request.operationId,expectedGeneration:0});
     await pause();
   `;
@@ -691,7 +710,8 @@ it("rejects inode exhaustion independently of available bytes", async () => {
     availableInodes: 1,
   });
   await expect(f.prepare("inodes", manifest)).rejects.toThrow("inodes");
-  expect((await f.journal.read()).operations.inodes.stage).toBe("failed");
+  expect((await f.journal.read()).operations.inodes.stage).toBe("preparing");
+  expect((await f.journal.read()).leases["prepared:inodes"]).toBeDefined();
 });
 
 it("serializes lease admission after collection under the same journal authority", async () => {

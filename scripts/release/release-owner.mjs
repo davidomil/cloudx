@@ -21,6 +21,7 @@ import {
   consumeSettlement,
   validateExecutionIdentity,
 } from "./completion-proof.mjs";
+import { preparationScope } from "./candidate-supervisor.mjs";
 import { isProcessIdentity, processIdentity } from "./process-identity.mjs";
 
 const validId = (value) =>
@@ -38,6 +39,21 @@ function operationFor(state, id) {
 function diagnostic(error) {
   const message = String(error?.message ?? error);
   return `${message.slice(0, 4096)}${error?.diagnostic ? `\n${String(error.diagnostic).slice(-12 * 1024)}` : ""}`;
+}
+function successfulCandidateReceipt(operation, receipt) {
+  return (
+    receipt?.passed === true &&
+    receipt.operationId === operation.id &&
+    receipt.attempt === operation.attempt &&
+    receipt.manifestDigest === operation.manifestDigest &&
+    Array.isArray(receipt.checks) &&
+    receipt.checks.length === operation.manifest.checks.length &&
+    receipt.checks.every(
+      (check, i) =>
+        check.entrypoint === operation.manifest.checks[i].entrypoint &&
+        check.status === "passed",
+    )
+  );
 }
 function sameRoleRuntime(state, manifest, role, previous) {
   if (!previous) return false;
@@ -63,12 +79,14 @@ export class InstallationOwner {
     validateCandidate = runCandidateChecks,
     observeCandidate,
     settlementAuthority,
+    preparationAuthority,
   }) {
     this.journal = journal;
     this.store = store;
     this.validateCandidate = validateCandidate;
     this.observeCandidate = observeCandidate;
     this.settlementAuthority = settlementAuthority;
+    this.preparationAuthority = preparationAuthority;
   }
   async prepare({
     operationId,
@@ -77,7 +95,6 @@ export class InstallationOwner {
     expectedGeneration,
     requestSelection = null,
     onAdmitted,
-    preparationExecution,
   }) {
     assert(validId(operationId), "Invalid release operation ID.");
     assert(
@@ -122,9 +139,9 @@ export class InstallationOwner {
         id: operationId,
         attempt,
         preparer,
-        preparationExecution: preparationExecution
-          ? validateExecutionIdentity(preparationExecution)
-          : null,
+        preparationProducerClosed: false,
+        preparationExecution: null,
+        preparationAllocationDigest: null,
         settlementRevision: 0,
         manifestDigest: approvedDigest,
         manifest: approved,
@@ -150,6 +167,26 @@ export class InstallationOwner {
     }
     let validationStarted = false;
     try {
+      if (this.preparationAuthority) {
+        const binding = await this.preparationAuthority.allocate(
+          admission.operation,
+        );
+        await this.journal.withTransaction((state) => {
+          const current = operationFor(state, operationId);
+          assert(
+            current.attempt === attempt &&
+              current.stage === "preparing" &&
+              !current.preparationExecution,
+            "Release allocation ownership changed.",
+          );
+          current.preparationExecution = validateExecutionIdentity(
+            binding.execution,
+          );
+          current.preparationAllocationDigest = binding.allocationDigest;
+          preparationScope(current);
+          admission.operation = structuredClone(current);
+        });
+      }
       if (onAdmitted) await onAdmitted(admission.operation);
       const budget = await this.store.admit(
         approved.components,
@@ -172,6 +209,7 @@ export class InstallationOwner {
         operationId,
         attempt,
         preparationExecution: admission.operation.preparationExecution,
+        operation: admission.operation,
       });
       assert(
         receipt &&
@@ -181,28 +219,28 @@ export class InstallationOwner {
           receipt.manifestDigest === approvedDigest,
         "Candidate validation did not return an artifact-bound receipt.",
       );
-      return await this.journal.withTransaction(async (state) => {
+      assert(
+        successfulCandidateReceipt(admission.operation, receipt),
+        "Candidate validation requires successful declared checks.",
+      );
+      const scope = preparationScope(admission.operation);
+      const proof = await verifySettlement(
+        this.settlementAuthority,
+        scope,
+        receipt.receiptRef,
+      );
+      assert(
+        proof.outcome === "completed",
+        "Candidate checks require completed descendant validation.",
+      );
+      return await this.journal.withTransaction((state) => {
         const operation = operationFor(state, operationId);
         assert(
-          operation.attempt === attempt && operation.stage === "verifying",
+          operation.stage === "verifying" &&
+            operation.preparationAllocationDigest ===
+              admission.operation.preparationAllocationDigest &&
+            canonicalJson(preparationScope(operation)) === canonicalJson(scope),
           "Release verification ownership changed.",
-        );
-        const scope = {
-          purpose: "preparation",
-          resourceId: operation.id,
-          revision: operation.settlementRevision,
-          execution: operation.preparationExecution,
-          attempt,
-          manifestDigest: approvedDigest,
-        };
-        const proof = await verifySettlement(
-          this.settlementAuthority,
-          scope,
-          receipt.receiptRef,
-        );
-        assert(
-          proof.outcome === "completed",
-          "Candidate checks require completed descendant validation.",
         );
         consumeSettlement(state, proof, scope);
         operation.stage = "ready";
@@ -217,13 +255,23 @@ export class InstallationOwner {
           ["preparing", "verifying"].includes(operation.stage)
         ) {
           operation.diagnostic = diagnostic(error);
-          if (!validationStarted || candidateWasNotDispatched(error)) {
+          if (
+            !this.preparationAuthority &&
+            !operation.preparationExecution &&
+            (!validationStarted || candidateWasNotDispatched(error))
+          ) {
             operation.stage = "failed";
             delete state.leases[`prepared:${operationId}`];
           }
         }
       });
       throw error;
+    } finally {
+      await this.journal.withTransaction((state) => {
+        const operation = operationFor(state, operationId);
+        if (operation.attempt === attempt)
+          operation.preparationProducerClosed = true;
+      });
     }
   }
   async promote({ operationId, expectedGeneration, handoffs = {} }) {
@@ -389,39 +437,85 @@ export class InstallationOwner {
       return structuredClone(pending);
     });
   }
-  async reconcile({ operationId, receiptRef }) {
+  async reconcile({ operationId }) {
     const state = await this.journal.read(),
       operation = operationFor(state, operationId);
     if (operation.stage === "committed") return this.observe({ operationId });
-    if (["preparing", "verifying"].includes(operation.stage)) {
-      return this.journal.withTransaction(async (current) => {
+    if (!["preparing", "verifying"].includes(operation.stage))
+      return structuredClone(operation);
+    assert(
+      this.preparationAuthority,
+      "A trusted preparation authority is required to reconcile interrupted checks.",
+    );
+    assert(
+      operation.preparationProducerClosed === true ||
+        (isProcessIdentity(operation.preparer?.identity) &&
+          (await processIdentity(operation.preparer.pid)) !==
+            operation.preparer.identity),
+      "Preparation producer is still active or uncertain; reconciliation cannot retire its roots.",
+    );
+    if (!operation.preparationExecution) {
+      assert(
+        operation.preparationAllocationDigest === null &&
+          operation.preparationProducerClosed !== undefined,
+        "Unrecognized preparation allocation requires explicit adoption.",
+      );
+      const binding = await this.preparationAuthority.allocate(operation);
+      await this.journal.withTransaction((current) => {
         const pending = operationFor(current, operationId);
         assert(
-          pending.stage === operation.stage &&
-            pending.attempt === operation.attempt,
-          "Operation changed during reconciliation.",
+          pending.attempt === operation.attempt &&
+            pending.stage === operation.stage &&
+            !pending.preparationExecution,
+          "Release allocation ownership changed during reconciliation.",
         );
-        const scope = {
-          purpose: "preparation",
-          resourceId: pending.id,
-          revision: pending.settlementRevision,
-          execution: pending.preparationExecution,
-          attempt: pending.attempt,
-          manifestDigest: pending.manifestDigest,
-        };
-        const proof = await verifySettlement(
-          this.settlementAuthority,
-          scope,
-          receiptRef,
+        pending.preparationExecution = validateExecutionIdentity(
+          binding.execution,
         );
-        consumeSettlement(current, proof, scope);
-        pending.stage = "failed";
-        pending.diagnostic = `Preparation was interrupted during ${operation.stage}; the selected generation is unchanged.`;
-        delete current.leases[`prepared:${operationId}`];
-        return structuredClone(pending);
+        pending.preparationAllocationDigest = binding.allocationDigest;
       });
+      operation.preparationExecution = binding.execution;
+      operation.preparationAllocationDigest = binding.allocationDigest;
     }
-    return structuredClone(operation);
+    const scope = preparationScope(operation);
+    // All manager and evidence I/O is outside the registry transaction.
+    const settlement = await this.preparationAuthority.settlementFor(operation);
+    const proof = await verifySettlement(
+      this.settlementAuthority,
+      scope,
+      settlement.receiptRef,
+    );
+    if (settlement.receipt?.passed === true)
+      assert(
+        proof.outcome === "completed" &&
+          successfulCandidateReceipt(operation, settlement.receipt),
+        "Preparation settlement does not prove successful declared checks.",
+      );
+    return this.journal.withTransaction((current) => {
+      const pending = operationFor(current, operationId);
+      assert(
+        ["preparing", "verifying"].includes(pending.stage) &&
+          pending.preparationAllocationDigest ===
+            operation.preparationAllocationDigest &&
+          canonicalJson(preparationScope(pending)) === canonicalJson(scope),
+        "Release reconciliation ownership changed.",
+      );
+      consumeSettlement(current, proof, scope);
+      if (
+        proof.outcome === "completed" &&
+        settlement.receipt?.passed === true
+      ) {
+        pending.stage = "ready";
+        pending.receipt = settlement.receipt;
+        pending.diagnostic = null;
+      } else {
+        pending.stage = "failed";
+        pending.diagnostic =
+          "Interrupted preparation was authoritatively settled without successful checks.";
+        delete current.leases[`prepared:${operationId}`];
+      }
+      return structuredClone(pending);
+    });
   }
   async recordHandoff({ operationId, role, owner, receiptRef }) {
     assert(

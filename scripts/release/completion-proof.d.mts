@@ -2,7 +2,14 @@ export interface SettlementExecution {
   executionId: string;
   bootId: string;
   pidNamespace: string;
-  owner: { workerId: string; attemptId: string; tabId: string };
+  owner:
+    | { kind: "forge"; workerId: string; attemptId: string; tabId: string }
+    | {
+        kind: "installation";
+        hostInstanceId: string;
+        operationId: string;
+        attemptId: string;
+      };
 }
 export interface SettlementScope {
   purpose: "execution" | "preparation" | "writer-handoff";

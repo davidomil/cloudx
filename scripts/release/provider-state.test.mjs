@@ -133,6 +133,7 @@ function fixture() {
       bootId: "22222222-2222-4222-8222-222222222222",
       pidNamespace: "pid:[1234]",
       owner: {
+        kind: "forge",
         workerId: "fixture-worker",
         attemptId: "fixture-attempt",
         tabId: "fixture-tab",

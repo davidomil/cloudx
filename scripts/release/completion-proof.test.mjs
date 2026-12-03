@@ -16,7 +16,12 @@ function scope(purpose = "execution") {
       executionId: "11111111-1111-4111-8111-111111111111",
       bootId: "22222222-2222-4222-8222-222222222222",
       pidNamespace: "pid:[42]",
-      owner: { workerId: "worker-1", attemptId: "attempt-1", tabId: "tab-1" },
+      owner: {
+        kind: "forge",
+        workerId: "worker-1",
+        attemptId: "attempt-1",
+        tabId: "tab-1",
+      },
     },
   };
 }

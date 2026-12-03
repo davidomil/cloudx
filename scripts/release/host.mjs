@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -11,6 +11,13 @@ import {
   unfinishedOperation,
 } from "./journal.mjs";
 import { canonicalJson } from "./manifest.mjs";
+import { ReleaseJournal } from "./journal.mjs";
+import { ArtifactStore } from "./artifact-store.mjs";
+import { ApprovedReleaseCatalog } from "./catalog.mjs";
+import { InstallationOwner } from "./release-owner.mjs";
+import { CandidateSupervisor } from "./candidate-supervisor.mjs";
+import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
+import { ContainedCandidateValidator } from "./validation.mjs";
 
 const MAX_CONTROL_BYTES = 4 * 1024 * 1024;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -27,7 +34,8 @@ function input(value, keys, required = keys) {
     });
   if (
     "operationId" in value &&
-    (!ID.test(value.operationId) ||
+    (typeof value.operationId !== "string" ||
+      !ID.test(value.operationId) ||
       ["__proto__", "constructor", "prototype"].includes(value.operationId))
   )
     throw Object.assign(new Error("Invalid operation identity."), {
@@ -45,6 +53,45 @@ function input(value, keys, required = keys) {
 }
 const conflict = (message) =>
   Object.assign(new Error(message), { statusCode: 409 });
+
+/** Composition for an explicitly launched installation host; never starts or adopts live services. */
+export function createReleaseHost({
+  root,
+  socketPath,
+  approvalDirectory,
+  trustedKeys,
+  executionProfile,
+  managerIO,
+  allowLocalSources = false,
+}) {
+  const journal = new ReleaseJournal(root);
+  const store = new ArtifactStore({
+    root: path.join(root, "artifacts"),
+    allowLocalSources,
+  });
+  const catalog = new ApprovedReleaseCatalog({
+    directory: approvalDirectory,
+    trustedKeys,
+  });
+  const supervisor = new CandidateSupervisor({
+    root: path.join(root, "preparations"),
+    hostInstanceId: randomUUID(),
+    manager: new SystemdCandidateManager({ io: managerIO }),
+  });
+  const validator = new ContainedCandidateValidator({
+    supervisor,
+    profile: executionProfile,
+  });
+  const owner = new InstallationOwner({
+    journal,
+    store,
+    preparationAuthority: supervisor,
+    settlementAuthority: supervisor,
+    validateCandidate: (manifest, context) =>
+      validator.validate(manifest, context),
+  });
+  return new ReleaseHost({ root, socketPath, journal, owner, catalog });
+}
 
 /** This operation owner survives web generations; clients submit fixed protocol actions. */
 export class ReleaseHost {
