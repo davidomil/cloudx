@@ -509,7 +509,7 @@ it("recovers the original binding after a crash before its permit was delivered"
 });
 
 it.each(["ENOSPC", "EDQUOT"])(
-  "preserves original evidence after %s and reconciles a completed candidate after its old deadline",
+  "S1-F1 preserves original evidence after %s without temporary growth across explicit recovery failures",
   async (code) => {
     const f = await fixture();
     const rename = fs.rename.bind(fs);
@@ -522,6 +522,26 @@ it.each(["ENOSPC", "EDQUOT"])(
     await f.prepare();
     expect((await f.state()).operations.update.stage).toBe("verifying");
     expect((await f.state()).leases["prepared:update"]).toBeDefined();
+    const operation = (await f.state()).operations.update;
+    const directory = path.join(
+      f.options.root,
+      "preparations",
+      operation.attempt,
+    );
+    const inventories = [await fs.readdir(directory)];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(
+        f.host.owner.reconcile({ operationId: "update" }),
+      ).rejects.toThrow("Receipt storage unavailable");
+      inventories.push(await fs.readdir(directory));
+      expect((await f.state()).operations.update.preparationExecution).toEqual(
+        operation.preparationExecution,
+      );
+      expect((await f.state()).leases["prepared:update"]).toBeDefined();
+    }
+    expect(
+      inventories.map((names) => names.filter((name) => name.endsWith(".tmp"))),
+    ).toEqual([[], [], []]);
     rejectFinal = false;
     f.manager.clock += 100000;
     expect(

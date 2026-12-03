@@ -1,20 +1,99 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { constants } from "node:fs";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   ReleaseJournal,
   dependencyRoots,
   findPreparedManifest,
   unfinishedOperation,
+  writeDurableJson,
 } from "./journal.mjs";
 
 const roots = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const root of roots.splice(0))
     await fs.rm(root, { recursive: true, force: true });
+});
+it.each(["writeFile", "sync", "close", "rename"])(
+  "S1-F1 preserves the old checkpoint and removes its owned temporary after an injected %s error",
+  async (step) => {
+    const journal = await fixture();
+    const file = path.join(journal.root, "checkpoint.json");
+    await writeDurableJson(file, { revision: 1 });
+    const failure = Object.assign(new Error(`Injected ${step} error`), {
+      code: "ENOSPC",
+    });
+    const open = fs.open.bind(fs);
+    if (step === "rename")
+      vi.spyOn(fs, "rename").mockRejectedValueOnce(failure);
+    else
+      vi.spyOn(fs, "open").mockImplementation(async (name, ...args) => {
+        const handle = await open(name, ...args);
+        if (
+          String(name).startsWith(file + ".") &&
+          String(name).endsWith(".tmp")
+        ) {
+          const original = handle[step].bind(handle);
+          handle[step] = async (...values) => {
+            await original(...values);
+            throw failure;
+          };
+        }
+        return handle;
+      });
+    await expect(writeDurableJson(file, { revision: 2 })).rejects.toBe(failure);
+    expect(JSON.parse(await fs.readFile(file, "utf8"))).toEqual({
+      revision: 1,
+    });
+    expect(await fs.readdir(journal.root)).toEqual(["checkpoint.json"]);
+  },
+);
+
+it("S1-F1 keeps a published checkpoint and its primary directory-sync failure when close also fails", async () => {
+  const journal = await fixture();
+  const file = path.join(journal.root, "checkpoint.json");
+  await writeDurableJson(file, { revision: 1 });
+  const syncFailure = Object.assign(
+    new Error("Injected directory sync error"),
+    { code: "ENOSPC" },
+  );
+  const closeFailure = Object.assign(
+    new Error("Injected directory close error"),
+    { code: "EIO" },
+  );
+  const open = fs.open.bind(fs);
+  vi.spyOn(fs, "open").mockImplementation(async (name, flags, ...args) => {
+    const handle = await open(name, flags, ...args);
+    if (flags & constants.O_DIRECTORY) {
+      const sync = handle.sync.bind(handle),
+        close = handle.close.bind(handle);
+      handle.sync = async () => {
+        await sync();
+        throw syncFailure;
+      };
+      handle.close = async () => {
+        await close();
+        throw closeFailure;
+      };
+    }
+    return handle;
+  });
+  const rejected = await writeDurableJson(file, { revision: 2 }).catch(
+    (error) => error,
+  );
+  expect(rejected).toMatchObject({
+    cause: syncFailure,
+    code: "ENOSPC",
+    errors: [syncFailure, closeFailure],
+  });
+  expect(JSON.parse(await fs.readFile(file, "utf8"))).toEqual({ revision: 2 });
+  expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+  expect(await fs.readdir(journal.root)).toEqual(["checkpoint.json"]);
 });
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cx-indexed-release-"));

@@ -51,36 +51,101 @@ export async function trustedDirectory(directory) {
   );
   return resolved;
 }
+function throwWriteErrors(errors) {
+  const [failure] = errors;
+  if (errors.length === 1) throw failure;
+  throw Object.assign(
+    new AggregateError(
+      errors,
+      `${failure?.message ?? failure}; atomic-write close or owned-temporary cleanup also failed.`,
+      { cause: failure },
+    ),
+    { code: failure?.code },
+  );
+}
 export async function syncDirectory(directory) {
   const handle = await fs.open(
     directory,
     constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
   );
+  const errors = [];
   try {
     await handle.sync();
-  } finally {
-    await handle.close();
+  } catch (error) {
+    errors.push(error);
   }
+  try {
+    await handle.close();
+  } catch (error) {
+    errors.push(error);
+  }
+  if (errors.length) throwWriteErrors(errors);
 }
-export async function writeDurableJson(file, value) {
-  const serialized = `${JSON.stringify(value)}\n`;
+async function requireOwnedTemporary(temporary, identity) {
+  const current = await fs.lstat(temporary, { bigint: true });
+  assert(
+    identity?.isFile() &&
+      identity.nlink === 1n &&
+      current.isFile() &&
+      current.nlink === 1n &&
+      current.dev === identity.dev &&
+      current.ino === identity.ino &&
+      current.uid === identity.uid,
+    "Atomic-write temporary ownership changed or is unknown; preserve the path.",
+  );
+}
+
+/** @internal Shared byte writer for private checkpoints and read-only candidate controls. */
+export async function writeDurableFile(file, serialized, mode) {
+  assert(mode === 0o600 || mode === 0o644, "Unsupported durable file mode.");
   const temporary = `${file}.${randomUUID()}.tmp`;
+  // Failed exclusive creation gives this invocation no removal authority.
   const handle = await fs.open(
     temporary,
     constants.O_WRONLY |
       constants.O_CREAT |
       constants.O_EXCL |
       constants.O_NOFOLLOW,
-    0o600,
+    mode,
   );
+  let identity,
+    closeAttempted = false,
+    published = false;
   try {
+    identity = await handle.stat({ bigint: true });
     await handle.writeFile(serialized);
+    await handle.chmod(mode);
     await handle.sync();
-  } finally {
+    closeAttempted = true;
     await handle.close();
+    await requireOwnedTemporary(temporary, identity);
+    await fs.rename(temporary, file);
+    published = true;
+    await syncDirectory(path.dirname(file));
+  } catch (failure) {
+    const errors = [failure];
+    if (!closeAttempted) {
+      try {
+        await handle.close();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (!published) {
+      try {
+        // These writers use private directories and cooperating unique names.
+        // lstat/unlink is not an atomic defense against hostile same-user renames.
+        await requireOwnedTemporary(temporary, identity);
+        await fs.unlink(temporary);
+      } catch (error) {
+        if (error.code !== "ENOENT") errors.push(error);
+      }
+    }
+    throwWriteErrors(errors);
   }
-  await fs.rename(temporary, file);
-  await syncDirectory(path.dirname(file));
+}
+export async function writeDurableJson(file, value) {
+  await writeDurableFile(file, `${JSON.stringify(value)}\n`, 0o600);
 }
 const metadata = (db) => {
   const rows = db.prepare("SELECT id,payload FROM metadata").all();

@@ -1,10 +1,9 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { promisify } from "node:util";
-import { createHash, randomUUID } from "node:crypto";
-import path from "node:path";
+import { createHash } from "node:crypto";
 import { assert, canonicalJson } from "./manifest.mjs";
-import { syncDirectory } from "./journal.mjs";
+import { writeDurableFile } from "./journal.mjs";
 
 const run = promisify(execFile);
 const realIO = {
@@ -18,19 +17,7 @@ const realIO = {
     ).stdout,
   readFile: (file) => fs.readFile(file, "utf8"),
   readlink: (file) => fs.readlink(file),
-  writeFile: async (file, bytes) => {
-    const temporary = `${file}.${randomUUID()}.tmp`;
-    const handle = await fs.open(temporary, "wx", 0o644);
-    try {
-      await handle.writeFile(bytes);
-      await handle.chmod(0o644);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await fs.rename(temporary, file);
-    await syncDirectory(path.dirname(file));
-  },
+  writeFile: (file, bytes) => writeDurableFile(file, bytes, 0o644),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now: () => Date.now(),
   uid: () => process.geteuid(),
