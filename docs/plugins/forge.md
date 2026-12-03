@@ -193,9 +193,32 @@ worker cannot start in another batch.
 
 The batch card lists every issue and its provider state, together with
 the last reported changes, validation and blockers. Every member must
-have a completed result before publication. If a member remains blocked
-or unfinished, use **Continue with message** on the existing worker
-after resolving the blocker.
+have a completed result before publication. Blockers identify a decision,
+remaining implementation, an external capability, or an execution failure.
+Older reports show an unclassified blocker until the worker records its kind.
+
+For an idle mixed-status batch, select completed members and choose
+**Preview defer/split**. The preview lists issue ownership, commit and file
+boundaries, dependencies, retained files and evidence. A split requires an
+explicit commit mapping for every member, a linear completed prefix, separate
+files, and no dependency on deferred issues. A missing mapping or shared
+implementation offers **Continue to separate implementation**. It does not
+approve a pending decision. Use **Requests** for scoped answers and approvals.
+
+Choose **Split completed subset** after checking the preview. Deferred issues
+stay open and owned by the original worker. Its checkout, report, native
+conversation and evidence stay intact. The selected members move once to a
+paused worker with a separate checkout. Resume that worker to validate the
+subset and produce a fresh handoff before normal publication. Preparation
+failures keep the same successor and offer Resume; they do not release issue
+ownership. Deferred publication waits for the selected implementation to reach
+the target branch and for the PR comparison to exclude the completed changes.
+
+A rejected report shows the exact field, such as `issueResults[0].blocker`.
+**Correct report and continue** starts a fresh attempt and preserves the
+original report. The worker submits the candidate through the validated report
+helper before finishing. Report validation never substitutes for native turn
+completion.
 
 **Pause**, **Stop**, **Resume** and **Continue with message** keep the
 existing batch membership, native session history, commits, working

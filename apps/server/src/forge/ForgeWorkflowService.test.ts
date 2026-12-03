@@ -72,7 +72,7 @@ function fixture(issueNumber = 1) {
       changeNumber: change.number, sourceHeadSha: change.headSha, targetHeadSha: change.targetHeadSha!,
       failureKey: "logs-unavailable", state: "blocked", reason: "CI failure logs are unavailable.", jobs: [],
     })),
-    createChangeRequest: vi.fn(async () => change),
+    createChangeRequest: vi.fn(async (_input: { title: string; body: string; headBranch: string; baseBranch: string }) => change),
     updateChangeRequest: vi.fn(async (_number: number, _input: {title: string; body: string}) => {}),
     postReview: vi.fn(async (_number: number, _review: ForgeReviewSubmission): Promise<ForgeReviewPublication> => ({ commentIds: [] })),
     replyToDiscussion: vi.fn(async (_number: number, _discussionId: string, _body: string, _headSha: string) => {}),
@@ -1369,7 +1369,7 @@ describe("Issue publication handoff", () => {
     const f = await heldHandoffCapture();
     await f.persistSiblingReceipt();
     expect(f.runtime.preparePublication).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: f.publisher.id }),
-      f.publisher.attemptId, f.report.handoff, expect.any(AbortSignal));
+      f.publisher.attemptId, f.report.handoff, expect.any(AbortSignal), undefined);
     f.capture.resolve(f.handoff);
     await f.polling;
     expect((await f.store.read()).find(worker => worker.id === f.publisher.id)).toMatchObject({ status: "awaiting_review", headSha: f.handoff.headSha });
@@ -1405,7 +1405,7 @@ describe("Issue publication handoff", () => {
     const f = await heldHandoffCapture();
     await f.persistSiblingReceipt();
     const controlling = action === "shutdown" ? f.service.dispose() : f.service[action](f.publisher.id);
-    expect(f.runtime.preparePublication).toHaveBeenCalledWith(expect.any(Object), f.publisher.attemptId, f.report.handoff, expect.objectContaining({ aborted: true }));
+    expect(f.runtime.preparePublication).toHaveBeenCalledWith(expect.any(Object), f.publisher.attemptId, f.report.handoff, expect.objectContaining({ aborted: true }), undefined);
     // Resolve despite cancellation to check the service before it attaches captured state.
     f.capture.resolve(f.handoff);
     await Promise.all([f.polling, controlling]);
@@ -1428,7 +1428,7 @@ describe("Issue publication handoff", () => {
 
     await f.service.poll();
     expect(f.stored()[0]).toMatchObject({ status: "failed", pendingPublication: { handoff: { headSha: handoff.headSha, retainedPaths: handoff.retainedPaths } } });
-    expect(f.runtime.preparePublication).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: worker.id }), worker.attemptId, handoff, expect.any(AbortSignal));
+    expect(f.runtime.preparePublication).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: worker.id }), worker.attemptId, handoff, expect.any(AbortSignal), undefined);
     expect(f.runtime.finish).toHaveBeenCalledOnce();
     expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
     expect(parseWorkers(f.stored())[0].pendingPublication?.handoff).toEqual({ headSha: handoff.headSha, retainedPaths: handoff.retainedPaths, retainedEvidencePaths: handoff.retainedEvidencePaths, disposableGeneratedPaths: handoff.disposableGeneratedPaths });
@@ -7237,7 +7237,7 @@ describe("Forge issue auto review", () => {
     expect(f.runtime.publishBranch).toHaveBeenLastCalledWith(expect.objectContaining({ id: f.issue.id }), expect.any(AbortSignal), repairedHead, { purpose: "ci_repair", expectedRemoteHeadSha: f.diagnostic.sourceHeadSha });
     expect(f.currentIssue()).toMatchObject({ status: "awaiting_review", headSha: repairedHead, ciRepair: { phase: "reviewing", attempts: 1 } });
     expect(f.runtime.launch.mock.calls.filter(([input]) => input.id === f.issue.id)).toHaveLength(2);
-    expect(f.runtime.preparePublication).toHaveBeenLastCalledWith(expect.objectContaining({ id: f.issue.id }), expect.any(String), expect.objectContaining({ retainedPaths: ["failure-reproduction.txt"] }), expect.any(AbortSignal));
+    expect(f.runtime.preparePublication).toHaveBeenLastCalledWith(expect.objectContaining({ id: f.issue.id }), expect.any(String), expect.objectContaining({ retainedPaths: ["failure-reproduction.txt"] }), expect.any(AbortSignal), undefined);
   });
 
   it("resumes interrupted CI repair publication after restart without another coding attempt", async () => {
@@ -12229,4 +12229,571 @@ describe("Owned PR CI admission recovery", () => {
     expect(f.setState).toHaveBeenCalledTimes(2);
   });
 
+});
+
+describe("Mixed-status batch recovery", () => {
+  const base = "b".repeat(40), selectedHead = "c".repeat(40), sourceHead = "a".repeat(40);
+  async function mixed(numbers = [303, 304]) {
+    const f = batchFixture();
+    f.issues.splice(0, f.issues.length, ...numbers.map(number => ({ ...f.issues[0]!, number, title: `Issue ${number}`, url: `https://github.com/a/b/issues/${number}` })));
+    const write = f.deps.store.write;
+    f.deps.store.write = workers => write(parseWorkers(workers));
+    const report: ForgeIssueCompletionReport = { ...f.report,
+      issueResults: numbers.map((number, index) => ({ number, status: index < numbers.length - 1 ? "completed" : "unfinished",
+        changes: index < numbers.length - 1 ? `Fixed issue ${number}` : "Partial implementation retained",
+        validation: index < numbers.length - 1 ? `issue-${number} regression passes` : "Acceptance still needs implementation",
+        ...(index === numbers.length - 1 ? { blocker: number === 304 ? "Architecture approval and implementation required" : "Preserve editable goal drafts for oversized native images", blockerKind: number === 304 ? "decision" as const : "implementation" as const } : {}),
+        implementation: { commits: index === 0 ? [selectedHead] : index === numbers.length - 1 ? [sourceHead] : [], dependsOn: [] },
+      })), handoff: { ...f.report.handoff, status: "needs_work", retainedPaths: ["investigation.txt"], retainedEvidencePaths: ["test-results/partial"] } };
+    const draft = await f.service.saveBatch(f.deps.settings().repository, numbers.length === 2 ? "Improvements" : "Many fixes", numbers);
+    const worker = await f.service.startBatch(draft.id, placement);
+    f.reports.read.mockResolvedValue(report);
+    await f.service.poll();
+    expect(f.stored()[0]).toMatchObject({ status: "failed", completion: { continuationRequired: expect.stringContaining("Batch remains incomplete") } });
+    f.runtime.isActive.mockReturnValue(false);
+    const inspect = vi.fn(async () => ({ baseSha: base, headSha: sourceHead, commits: [
+      { sha: selectedHead, parents: [base], paths: ["fixed.ts"] }, { sha: sourceHead, parents: [selectedHead], paths: ["unfinished.ts"] },
+    ] }));
+    const prepare = vi.fn(async (_workspace: unknown, input: { id: string }) => ({ repositoryPath: `/subset/${input.id}`, worktreePath: `/subset/${input.id}`, branch: `cloudx/forge/${input.id}` }));
+    f.deps.runtime.inspectBatchRecovery = inspect;
+    f.deps.runtime.prepareBatchSubset = prepare;
+    f.deps.runtime.retainBatchSubsetRevision = vi.fn(async () => {});
+    f.deps.runtime.verifyBatchRecoveryBase = vi.fn(async () => {});
+    onTestFinished(() => f.service.dispose());
+    return { ...f, worker, report, inspect, prepare, selected: numbers.slice(0, -1) };
+  }
+  it.each([[303, 304], [305, 306, 307, 308, 309]])("recovers observed member identities %j without publishing partial work", async (...numbers) => {
+    const f = await mixed(numbers);
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    expect(preview).toMatchObject({ selectedNumbers: f.selected, deferredNumbers: [numbers.at(-1)], blockers: [], retainedPaths: ["investigation.txt"], retainedEvidencePaths: ["test-results/partial"] });
+    const split = await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    expect(split.worker).toMatchObject({ status: "paused", worktreePath: f.worker.worktreePath,
+      batch: { issues: [{ number: numbers.at(-1) }], recovery: { role: "retained", sourceAttemptId: f.worker.attemptId, originalResults: f.report.issueResults } },
+      completion: { report: f.report } });
+    expect(split.subsetWorker).toMatchObject({ status: "paused", batch: { issues: f.selected.map(number => ({ number })), recovery: { role: "subset", peerWorkerId: f.worker.id } },
+      pendingContinuation: { message: expect.stringContaining("Independently validate") } });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    expect(parseWorkers(f.stored())).toHaveLength(2);
+    await expect(f.service.startIssue(f.worker.repository, numbers[0]!, placement)).rejects.toThrow("already belongs");
+    await expect(f.service.startIssue(f.worker.repository, numbers.at(-1)!, placement)).rejects.toThrow("already belongs");
+    await expect(f.service.splitBatch(f.worker.id, preview.token, f.selected)).rejects.toThrow(/idle batch/);
+    await f.service.dispose();
+    const restarted = new ForgeWorkflowService(f.deps);
+    onTestFinished(() => restarted.dispose());
+    const restored = (await restarted.dashboard()).workers;
+    expect(restored.map(worker => worker.batch?.issues.map(issue => issue.number))).toEqual([[numbers.at(-1)], f.selected]);
+    f.reports.read.mockResolvedValue(undefined);
+    await restarted.resume(split.subsetWorker.id, placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.runtime.launch.mock.calls.at(-1)![0].worktreePath).toBe(split.subsetWorker.worktreePath);
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).toMatchObject({ batch: { issues: f.selected.map(number => ({ number })) } });
+    const independentlyFixedHead = "d".repeat(40);
+    const ready: ForgeIssueCompletionReport = { kind: "issue", title: "Independent fixes", body: "Only selected issues",
+      discussionReplies: [], resolvedDiscussionIds: [], issueResults: f.report.issueResults!.filter(result => f.selected.includes(result.number)),
+      handoff: { headSha: independentlyFixedHead, status: "ready", retainedPaths: [], details: "Subset regression passes independently after a scoped fix" } };
+    f.reports.read.mockResolvedValue(ready);
+    f.runtime.publishBranch.mockResolvedValue(independentlyFixedHead);
+    f.change.headSha = independentlyFixedHead;
+    await restarted.poll();
+    expect(f.provider.createChangeRequest).toHaveBeenCalledOnce();
+    expect(f.deps.runtime.retainBatchSubsetRevision).toHaveBeenCalledWith(expect.objectContaining({ id: f.worker.id }), expect.objectContaining({ id: split.subsetWorker.id }), independentlyFixedHead);
+    expect(f.stored().find(worker => worker.id === f.worker.id)!.batch!.recovery!.validatedHeadSha).toBe(independentlyFixedHead);
+    const body = f.provider.createChangeRequest.mock.calls[0]?.[0]?.body;
+    for (const number of f.selected) expect(body).toContain(`Closes #${number}`);
+    expect(body).not.toContain(`Closes #${numbers.at(-1)}`);
+  });
+  it("blocks a fresh subset handoff that declares a deferred dependency after a valid split", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    const split = await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    f.reports.read.mockResolvedValue(undefined);
+    const running = await f.service.resume(split.subsetWorker.id, placement);
+    const report: ForgeIssueCompletionReport = {
+      kind: "issue", title: "Subset validation", body: "The refreshed subset now needs deferred architecture work.", discussionReplies: [], resolvedDiscussionIds: [],
+      issueResults: [{ number: 303, status: "completed", changes: "Validated subset", validation: "Scoped regression passes", implementation: { commits: [selectedHead], dependsOn: [304] } }],
+      handoff: { headSha: selectedHead, status: "ready", retainedPaths: [], details: "Validation now declares an implementation dependency." },
+    };
+    // A completion file can arrive without the validated HTTP submission path.
+    f.reports.read.mockResolvedValue(report);
+    f.runtime.publishBranch.mockResolvedValue(selectedHead);
+    f.change.headSha = selectedHead;
+    await f.service.poll();
+    expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
+    const rejected = f.stored().find(worker => worker.id === running.id)!;
+    expect(rejected.status).toBe("failed");
+    expect(rejected.completion?.reportError ?? rejected.completion?.continuationRequired).toContain("outside this batch recovery scope");
+    expect(f.runtime.preparePublication).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
+    expect(f.stored().find(worker => worker.id === f.worker.id)!.batch!.results![0]!.status).toBe("unfinished");
+  });
+  it("permits fresh subset handoffs to depend on another selected member", async () => {
+    const f = await mixed([305, 306, 309]);
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    const split = await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    f.reports.read.mockResolvedValue(undefined);
+    const running = await f.service.resume(split.subsetWorker.id, placement);
+    const report: ForgeIssueCompletionReport = {
+      kind: "issue", title: "Independent subset", body: "Both selected members validate together.", discussionReplies: [], resolvedDiscussionIds: [],
+      issueResults: f.report.issueResults!.filter(result => f.selected.includes(result.number)).map(result => ({ ...result,
+        implementation: { ...result.implementation!, dependsOn: result.number === 306 ? [305] : [] } })),
+      handoff: { headSha: selectedHead, status: "ready", retainedPaths: [], details: "Selected production paths pass." },
+    };
+    expect(() => validateProducedWorkerReport(report, running)).not.toThrow();
+    f.reports.read.mockResolvedValue(report);
+    f.runtime.publishBranch.mockResolvedValue(selectedHead); f.change.headSha = selectedHead;
+    await f.service.poll();
+    expect(f.provider.createChangeRequest).toHaveBeenCalledOnce();
+    expect(f.provider.createChangeRequest.mock.calls[0]![0].body).toContain("Closes #306");
+    expect(f.provider.createChangeRequest.mock.calls[0]![0].body).not.toContain("Closes #309");
+  });
+  it("permits a retained worker's fresh handoff to depend on the completed transferred member", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    f.reports.read.mockResolvedValue(undefined);
+    const running = await f.service.continueWorker(f.worker.id, "Finish deferred work using the completed subset", placement);
+    const report: ForgeIssueCompletionReport = {
+      kind: "issue", title: "Deferred implementation", body: "Completed subset is required by the deferred work.", discussionReplies: [], resolvedDiscussionIds: [],
+      issueResults: [{ number: 304, status: "completed", changes: "Deferred work finished", validation: "Deferred regression passes", implementation: { commits: [sourceHead], dependsOn: [303] } }],
+      handoff: { headSha: sourceHead, status: "ready", retainedPaths: [], details: "Selected changes are already verified on the target." },
+    };
+    expect(() => validateProducedWorkerReport(report, running)).not.toThrow();
+    f.reports.read.mockResolvedValue(report);
+    await f.service.poll();
+    expect(f.deps.runtime.verifyBatchRecoveryBase).toHaveBeenCalled();
+    expect(f.provider.createChangeRequest).toHaveBeenCalledOnce();
+    expect(f.provider.createChangeRequest.mock.calls[0]![0].body).toContain("Closes #304");
+    expect(f.provider.createChangeRequest.mock.calls[0]![0].body).not.toContain("Closes #303");
+  });
+  async function retiredSourceSubset(retainDiagnostics: boolean, patchPeer?: (source: ForgeWorker, subset: ForgeWorker) => void) {
+    const f = await mixed();
+    await f.service.dispose();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-retired-batch-source-"));
+    const sourceCheckout = path.join(directory, "source");
+    const diagnostics = path.join(sourceCheckout, "diagnostics.log");
+    await fs.mkdir(sourceCheckout);
+    await fs.writeFile(diagnostics, "Retired source diagnostic evidence\n");
+    let store = new ForgeWorkflowStore(new PluginDataStore(directory));
+    await store.write(f.stored().map(worker => ({ ...worker, repositoryPath: sourceCheckout, worktreePath: sourceCheckout })));
+    f.deps.store = store;
+    let service = new ForgeWorkflowService(f.deps);
+    onTestFinished(async () => { await service.dispose(); await store.releaseWriter(); await fs.rm(directory, { recursive: true, force: true }); });
+    const preview = await service.previewBatchRecovery(f.worker.id, f.selected);
+    const split = await service.splitBatch(f.worker.id, preview.token, f.selected);
+    const retained = { worktreePath: sourceCheckout, retainedPaths: ["diagnostics.log"] };
+    f.runtime.cleanup.mockImplementation(async input => {
+      if (input.id !== f.worker.id) throw new Error("Only the deferred source may retire in this fixture.");
+      if (retainDiagnostics) return retained;
+      await fs.rm(sourceCheckout, { recursive: true });
+    });
+    f.issues.find(issue => issue.number === 304)!.state = "closed";
+    f.reports.read.mockResolvedValue(undefined);
+    await service.poll();
+    const retired = (await store.read()).find(worker => worker.id === f.worker.id);
+    if (retainDiagnostics) {
+      expect(retired).toMatchObject({ status: "completed", retainedWorkspace: retained });
+      expect(retired!.worktreePath).toBeUndefined();
+      expect(retired!.branch).toBeUndefined();
+    } else expect(retired).toBeUndefined();
+    expect(f.runtime.cleanup).toHaveBeenCalledOnce();
+    expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
+    await service.dispose();
+    if (patchPeer) {
+      const stored = await store.read();
+      patchPeer(stored.find(worker => worker.id === f.worker.id)!, stored.find(worker => worker.id === split.subsetWorker.id)!);
+      await store.write(stored);
+    }
+    store = new ForgeWorkflowStore(new PluginDataStore(directory));
+    f.deps.store = store;
+    service = new ForgeWorkflowService(f.deps);
+    const ready: ForgeIssueCompletionReport = { kind: "issue", title: "Selected work after source retirement", body: "Only the independently validated selected member remains open.",
+      discussionReplies: [], resolvedDiscussionIds: [], issueResults: f.report.issueResults!.filter(result => f.selected.includes(result.number)),
+      handoff: { headSha: selectedHead, status: "ready", retainedPaths: [], details: "Selected production path passes after deferred issue closure" } };
+    f.change.headSha = selectedHead;
+    f.change.headBranch = split.subsetWorker.branch!;
+    const publish = async () => {
+      const running = await service.resume(split.subsetWorker.id, placement);
+      f.reports.read.mockResolvedValue(ready);
+      await service.poll();
+      return running;
+    };
+    return { ...f, service, store, split, retained, diagnostics, ready, publish };
+  }
+
+  it.each([true, false])("publishes a fresh selected handoff after deferred closure and source retirement across restart (diagnostics retained: %s)", async retainDiagnostics => {
+    const f = await retiredSourceSubset(retainDiagnostics);
+    const completedSource = (await f.store.read()).find(worker => worker.id === f.worker.id);
+    const cleanupCalls = f.runtime.cleanup.mock.calls.length;
+    const recoverCalls = f.runtime.recover.mock.calls.length;
+    const running = await f.publish();
+    const selected = (await f.store.read()).find(worker => worker.id === f.split.subsetWorker.id)!;
+    expect(selected.error).toBeUndefined();
+    expect(selected).toMatchObject({ status: "awaiting_review", completion: { attemptId: running.attemptId, report: f.ready, turn: { status: "completed" } } });
+    expect(f.provider.createChangeRequest).toHaveBeenCalledOnce();
+    const body = f.provider.createChangeRequest.mock.calls[0]![0].body;
+    expect(body).toContain("Closes #303");
+    expect(body).not.toContain("Closes #304");
+    expect(f.deps.runtime.retainBatchSubsetRevision).not.toHaveBeenCalled();
+    expect(f.runtime.preparePublication).toHaveBeenCalledWith(expect.objectContaining({ id: f.split.subsetWorker.id }), running.attemptId, f.ready.handoff, expect.any(AbortSignal),
+      { sourceId: f.worker.id, sourceHeadSha: sourceHead, headSha: selectedHead });
+    expect(selected.batch!.recovery!.validatedHeadSha).toBe(selectedHead);
+    expect(f.runtime.cleanup).toHaveBeenCalledTimes(cleanupCalls);
+    expect(f.runtime.recover.mock.calls.slice(recoverCalls).map(([id]) => id)).not.toContain(f.worker.id);
+    const source = (await f.store.read()).find(worker => worker.id === f.worker.id);
+    expect(source && { ...source, updatedAt: completedSource!.updatedAt }).toEqual(completedSource);
+    if (retainDiagnostics) expect(await fs.readFile(f.diagnostics, "utf8")).toBe("Retired source diagnostic evidence\n");
+  });
+
+  it("accepts settled source history without comparing mutable attempts or revision checkpoints", async () => {
+    const f = await retiredSourceSubset(true, source => {
+      source.attemptId = randomUUID();
+      source.completion = { attemptId: source.attemptId, deadlineAt: source.updatedAt };
+      source.headSha = "d".repeat(40);
+      source.batch!.recovery!.validatedHeadSha = "e".repeat(40);
+      source.publicationState = "created";
+    });
+    const retired = (await f.store.read()).find(worker => worker.id === f.worker.id)!;
+    await f.publish();
+    expect(f.provider.createChangeRequest).toHaveBeenCalledOnce();
+    expect(f.deps.runtime.retainBatchSubsetRevision).not.toHaveBeenCalled();
+    const source = (await f.store.read()).find(worker => worker.id === f.worker.id)!;
+    expect({ ...source, updatedAt: retired.updatedAt }).toEqual(retired);
+    expect(await fs.readFile(f.diagnostics, "utf8")).toBe("Retired source diagnostic evidence\n");
+  });
+
+  const mismatchedRecoveryPeers: Array<[string, (source: ForgeWorker, subset: ForgeWorker) => void]> = [
+    ["recovery identity", source => { source.batch!.recovery!.id = randomUUID(); }],
+    ["reciprocal worker identity", source => { source.batch!.recovery!.peerWorkerId = randomUUID(); }],
+    ["retained role", source => { source.batch!.recovery = undefined; }],
+    ["source attempt snapshot", source => { source.batch!.recovery!.sourceAttemptId = randomUUID(); }],
+    ["source commit snapshot", source => { source.batch!.recovery!.sourceHeadSha = "d".repeat(40); }],
+    ["selected commit snapshot", source => { source.batch!.recovery!.selectedHeadSha = "d".repeat(40); }],
+    ["original issue snapshot", source => { source.batch!.recovery!.originalIssues[0]!.title = "Another source issue"; }],
+    ["original result snapshot", source => { source.batch!.recovery!.originalResults[0]!.changes = "Another source result"; }],
+    ["repository", source => { source.repository.projectPath = "another/repository"; }],
+    ["target branch", source => { source.baseBranch = "another-target"; }],
+    ["deferred member ownership", (source, subset) => { source.number = subset.number; source.batch!.issues = subset.batch!.issues; source.batch!.results = subset.batch!.results; }],
+  ];
+  it.each(mismatchedRecoveryPeers)("rejects a retained retired source with mismatched %s", async (_name, patchPeer) => {
+    const f = await retiredSourceSubset(true, patchPeer);
+    await f.publish();
+    const selected = (await f.store.read()).find(worker => worker.id === f.split.subsetWorker.id)!;
+    expect(selected).toMatchObject({ status: "failed", completion: { continuationRequired: expect.stringContaining("matching paired batch recovery source") } });
+    expect(f.deps.runtime.retainBatchSubsetRevision).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
+    expect(await fs.readFile(f.diagnostics, "utf8")).toBe("Retired source diagnostic evidence\n");
+  });
+
+  const unfinishedSourceOperations: Array<[string, (source: ForgeWorker) => void]> = [
+    ["remaining worktree", source => { source.worktreePath = source.retainedWorkspace!.worktreePath; }],
+    ["remaining branch", source => { source.branch = "cloudx/unfinished-retirement"; }],
+    ["remaining workspace", source => { source.worktreePath = source.retainedWorkspace!.worktreePath; source.branch = "cloudx/unfinished-retirement"; }],
+    ["unknown native tab", source => { source.tabId = "unknown-native-tab"; }],
+    ["uncertain publication", source => { source.publicationState = "uncertain"; }],
+    ["dispatching publication", source => { source.publicationState = "creating"; }],
+    ["unconfirmed merge", source => { source.changeNumber = 8; source.headSha = sourceHead; source.mergeAttempted = true; }],
+    ["continuation delivery", source => { source.pendingContinuation = { message: "Saved source continuation", deliveryAttemptId: randomUUID() }; }],
+    ["human answer delivery", source => { source.humanContinuation = { requestId: "request", submissionId: "answer", originAttemptId: randomUUID(), deliveryAttemptId: randomUUID(),
+      answers: [{ requestId: "request", submissionId: "answer" }], state: "launching" }; }],
+    ["pending handoff", source => { source.pendingPublication = { repliedDiscussionIds: [], report: { kind: "issue", title: "Source handoff", body: "Not yet published", discussionReplies: [], resolvedDiscussionIds: [],
+      issueResults: [{ number: 304, status: "completed", changes: "Deferred work", validation: "Deferred tests" }] } }; }],
+  ];
+  it.each(unfinishedSourceOperations)("requires reconciliation of a completed source's %s", async (_name, patchPeer) => {
+    const f = await retiredSourceSubset(true, patchPeer);
+    await f.publish();
+    const selected = (await f.store.read()).find(worker => worker.id === f.split.subsetWorker.id)!;
+    expect(selected).toMatchObject({ status: "failed", completion: { continuationRequired: expect.stringContaining("pending or unknown operations") } });
+    expect(f.deps.runtime.retainBatchSubsetRevision).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
+    expect(await fs.readFile(f.diagnostics, "utf8")).toBe("Retired source diagnostic evidence\n");
+  });
+
+  it.each(["paused", "cleanup_failed"] as const)("does not infer completed cleanup from a pathless %s source", async status => {
+    const f = await retiredSourceSubset(true, source => { source.status = status; });
+    f.issues.find(issue => issue.number === 304)!.state = "open";
+    await f.publish();
+    const selected = (await f.store.read()).find(worker => worker.id === f.split.subsetWorker.id)!;
+    expect(selected).toMatchObject({ status: "failed", error: expect.stringContaining("Worker workspace is missing") });
+    expect(f.deps.runtime.retainBatchSubsetRevision).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.provider.createChangeRequest).not.toHaveBeenCalled();
+    expect(await fs.readFile(f.diagnostics, "utf8")).toBe("Retired source diagnostic evidence\n");
+  });
+
+  async function mergedSubsetRetainingDiagnostics() {
+    const f = await mixed();
+    await f.service.dispose();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "forge-completed-subset-"));
+    let store = new ForgeWorkflowStore(new PluginDataStore(directory));
+    await store.write(f.stored());
+    f.deps.store = store;
+    let service = new ForgeWorkflowService(f.deps);
+    onTestFinished(async () => { await service.dispose(); await store.releaseWriter(); await fs.rm(directory, { recursive: true, force: true }); });
+    const checkout = path.join(directory, "subset");
+    const diagnostics = path.join(checkout, "diagnostics.log");
+    f.prepare.mockImplementation(async (_workspace, input) => {
+      await fs.mkdir(checkout);
+      await fs.writeFile(diagnostics, "Independent subset diagnostic evidence\n");
+      return { repositoryPath: checkout, worktreePath: checkout, branch: `cloudx/forge/${input.id}` };
+    });
+    const preview = await service.previewBatchRecovery(f.worker.id, f.selected);
+    const split = await service.splitBatch(f.worker.id, preview.token, f.selected);
+    f.reports.read.mockResolvedValue(undefined);
+    await service.resume(split.subsetWorker.id, placement);
+    const ready: ForgeIssueCompletionReport = { kind: "issue", title: "Independent completed subset", body: "Selected implementation validated independently",
+      discussionReplies: [], resolvedDiscussionIds: [], issueResults: f.report.issueResults!.filter(result => f.selected.includes(result.number)),
+      handoff: { headSha: selectedHead, status: "ready", retainedPaths: ["diagnostics.log"], details: "Keep the subset diagnostics after merge" } };
+    f.reports.read.mockResolvedValue(ready);
+    f.change.headSha = selectedHead;
+    f.change.headBranch = split.subsetWorker.branch!;
+    await service.poll();
+    expect(f.provider.createChangeRequest).toHaveBeenCalledOnce();
+    expect(f.provider.createChangeRequest.mock.calls[0]![0].body).toContain("Closes #303");
+    expect(f.provider.createChangeRequest.mock.calls[0]![0].body).not.toContain("Closes #304");
+    const retained = { worktreePath: checkout, retainedPaths: ["diagnostics.log"] };
+    f.runtime.cleanup.mockImplementation(async input => input.id === split.subsetWorker.id ? retained : undefined);
+    f.provider.merge.mockImplementation(async () => {
+      f.change.merged = true;
+      f.change.state = "merged";
+      f.issues.find(issue => issue.number === 303)!.state = "closed";
+      return { merged: true, sha: "d".repeat(40) };
+    });
+    f.change.approved = true;
+    await service.resume(split.subsetWorker.id, placement);
+    await service.poll();
+    const completed = (await store.read()).find(worker => worker.id === split.subsetWorker.id)!;
+    expect(completed).toMatchObject({ status: "completed", retainedWorkspace: retained });
+    expect(completed.worktreePath).toBeUndefined();
+    expect(completed.branch).toBeUndefined();
+    expect(f.provider.merge).toHaveBeenCalledOnce();
+    expect(f.runtime.cleanup).toHaveBeenCalledWith(expect.objectContaining({ id: split.subsetWorker.id, retainedPaths: ["diagnostics.log"] }));
+    await service.dispose();
+    store = new ForgeWorkflowStore(new PluginDataStore(directory));
+    f.deps.store = store;
+    service = new ForgeWorkflowService(f.deps);
+    const restored = (await service.dashboard()).workers.find(worker => worker.id === split.subsetWorker.id)!;
+    expect(restored).toMatchObject({ status: "completed", retainedWorkspace: retained });
+    expect(restored.worktreePath).toBeUndefined();
+    return { ...f, service, store, split, retained, diagnostics };
+  }
+
+  it.each(["Resume", "Continue"] as const)("allows deferred %s after its merged subset retains diagnostics across restart", async action => {
+    const f = await mergedSubsetRetainingDiagnostics();
+    f.reports.read.mockResolvedValue(undefined);
+    const continued = action === "Resume" ? await f.service.resume(f.worker.id, placement)
+      : await f.service.continueWorker(f.worker.id, "Complete the deferred implementation", placement);
+    expect(continued).toMatchObject({ id: f.worker.id, status: "running", batch: { issues: [{ number: 304, state: "open" }] } });
+    expect(continued.attemptId).not.toBe(f.worker.attemptId);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(4);
+    expect(f.prepare).toHaveBeenCalledOnce();
+    const subset = (await f.store.read()).find(worker => worker.id === f.split.subsetWorker.id)!;
+    expect(subset).toMatchObject({ status: "completed", retainedWorkspace: f.retained });
+    expect(subset.worktreePath).toBeUndefined();
+    expect(await fs.readFile(f.diagnostics, "utf8")).toBe("Independent subset diagnostic evidence\n");
+    expect(f.provider.createChangeRequest).toHaveBeenCalledOnce();
+  });
+
+  it("retires closed deferred work while its merged subset retains diagnostics across restart", async () => {
+    const f = await mergedSubsetRetainingDiagnostics();
+    f.issues.find(issue => issue.number === 304)!.state = "closed";
+    await f.service.poll();
+    expect((await f.store.read()).some(worker => worker.id === f.worker.id)).toBe(false);
+    const subset = (await f.store.read()).find(worker => worker.id === f.split.subsetWorker.id)!;
+    expect(subset).toMatchObject({ status: "completed", retainedWorkspace: f.retained });
+    expect(subset.worktreePath).toBeUndefined();
+    expect(f.runtime.cleanup).toHaveBeenCalledWith(expect.objectContaining({ id: f.worker.id, issueClosed: true }));
+    expect(f.prepare).toHaveBeenCalledOnce();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(await fs.readFile(f.diagnostics, "utf8")).toBe("Independent subset diagnostic evidence\n");
+  });
+
+  it("keeps the source checkout when closed deferred work has an unprepared successor", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    f.prepare.mockRejectedValueOnce(new Error("Subset allocation still needs recovery"));
+    const split = await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow("finish its owned checkout preparation");
+    f.issues.find(issue => issue.number === 304)!.state = "closed";
+    await f.service.dispose();
+    const restarted = new ForgeWorkflowService(f.deps); onTestFinished(() => restarted.dispose());
+    await restarted.poll();
+    expect(f.stored().find(worker => worker.id === f.worker.id)).toMatchObject({ status: "cleanup_failed", worktreePath: f.worker.worktreePath,
+      error: expect.stringContaining("selected subset still needs this source checkout") });
+    expect(f.stored().find(worker => worker.id === split.subsetWorker.id)?.status).toBe("paused");
+    expect(f.stored().find(worker => worker.id === split.subsetWorker.id)?.worktreePath).toBeUndefined();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledOnce();
+  });
+
+  it("requires attribution for legacy mixed reports and sends a targeted separation continuation", async () => {
+    const f = await mixed();
+    const stored = f.stored();
+    for (const result of stored[0]!.batch!.results!) delete result.implementation;
+    stored[0]!.completion!.report = { ...f.report, issueResults: stored[0]!.batch!.results };
+    await f.service.dispose(); await f.deps.store.write(stored);
+    const restarted = new ForgeWorkflowService(f.deps); onTestFinished(() => restarted.dispose());
+    const preview = await restarted.previewBatchRecovery(f.worker.id, f.selected);
+    expect(preview.blockers.join(" ")).toContain("implementation.commits");
+    await expect(restarted.splitBatch(f.worker.id, preview.token, f.selected)).rejects.toThrow("implementation.commits");
+    await restarted.continueBatchRecovery(f.worker.id, "separate", placement);
+    const context = f.reports.prepare.mock.calls.at(-1)![1] as { manualContinuation: { message: string } };
+    expect(context.manualContinuation.message).toContain("Attribute every base-to-head commit exactly once");
+    expect(context.manualContinuation.message).toContain("This continuation grants no approval");
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+  it("preserves original ownership when the journal write fails before checkout creation", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    const write = f.deps.store.write;
+    const failure = vi.spyOn(f.deps.store, "write").mockRejectedValueOnce(new Error("State disk full"));
+    await expect(f.service.splitBatch(f.worker.id, preview.token, f.selected)).rejects.toThrow("State disk full");
+    failure.mockImplementation(write);
+    expect(f.prepare).not.toHaveBeenCalled();
+    expect(f.stored()[0]!.batch!.issues.map(issue => issue.number)).toEqual([303, 304]);
+    const next = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    expect(next.token).toBe(preview.token);
+    await f.service.splitBatch(f.worker.id, next.token, f.selected);
+    expect(f.stored()).toHaveLength(2);
+  });
+  it("retries the same owned successor after preparation fails and a restart", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    f.prepare.mockRejectedValueOnce(new Error("Checkout disk full"));
+    const split = await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    expect(split.subsetWorker).toMatchObject({ status: "paused", error: expect.stringContaining("Resume this worker") });
+    expect(split.subsetWorker.worktreePath).toBeUndefined();
+    await expect(f.service.continueWorker(f.worker.id, "Continue deferred", placement)).rejects.toThrow("finish its owned checkout");
+    await f.service.dispose();
+    const restarted = new ForgeWorkflowService(f.deps); onTestFinished(() => restarted.dispose());
+    f.reports.read.mockResolvedValue(undefined);
+    await restarted.resume(split.subsetWorker.id, placement);
+    expect(f.prepare.mock.calls.map(([, input]) => input.id)).toEqual([split.subsetWorker.id, split.subsetWorker.id]);
+    expect(f.stored()).toHaveLength(2);
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
+  it("rejects changed HEAD and stale tokens before ownership transfer", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    f.inspect.mockResolvedValueOnce({ ...await f.inspect(), headSha: "d".repeat(40) });
+    await expect(f.service.splitBatch(f.worker.id, preview.token, f.selected)).rejects.toThrow("stale");
+    expect(f.stored()).toHaveLength(1);
+    expect(f.prepare).not.toHaveBeenCalled();
+  });
+  it("serializes simultaneous split, continue and stop without duplicate ownership or publication", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    const gate = deferred<Awaited<ReturnType<typeof f.prepare>>>();
+    f.prepare.mockImplementationOnce(() => gate.promise);
+    const splitting = f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    await vi.waitFor(() => expect(f.prepare).toHaveBeenCalledOnce());
+    const duplicate = f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    const continuing = f.service.continueWorker(f.worker.id, "Do more work", placement);
+    const stopping = f.service.stop(f.worker.id);
+    gate.resolve({ worktreePath: "/subset", repositoryPath: "/subset", branch: "subset" });
+    const outcomes = await Promise.allSettled([splitting, duplicate, continuing, stopping]);
+    expect(outcomes[0]!.status).toBe("fulfilled");
+    expect(outcomes[1]!.status).toBe("rejected");
+    expect(outcomes[2]!.status).toBe("rejected");
+    expect(outcomes[3]!.status).toBe("fulfilled");
+    expect(f.stored()).toHaveLength(2);
+    expect(f.stored().map(worker => worker.batch!.issues.map(issue => issue.number))).toEqual([[304], [303]]);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
+  it.each(["publication", "native receipt", "active tab", "pending decision"])("protects uncertain %s", async reason => {
+    const f = await mixed();
+    const stored = f.stored();
+    if (reason === "publication") stored[0]!.publicationState = "uncertain";
+    if (reason === "native receipt") { stored[0]!.completion!.turn!.status = "running"; stored[0]!.completion!.continuationRequired = undefined; stored[0]!.completion!.readyAt = undefined; }
+    if (reason === "active tab") stored[0]!.tabId = f.worker.tabId;
+    if (reason === "pending decision") stored[0]!.pendingContinuation = { id: randomUUID(), message: "Pending action" };
+    await f.service.dispose(); await f.deps.store.write(stored);
+    if (reason === "native receipt") f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    if (reason === "active tab") f.runtime.isActive.mockReturnValue(true);
+    const restarted = new ForgeWorkflowService(f.deps); onTestFinished(() => restarted.dispose());
+    await expect(restarted.previewBatchRecovery(f.worker.id, f.selected)).rejects.toThrow(/receipt|Reconcile|active/);
+    expect(f.prepare).not.toHaveBeenCalled();
+    expect(f.stored()).toHaveLength(1);
+  });
+  it("retains the same ownership journal if saving the prepared checkout fails", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    const write = f.deps.store.write;
+    let writes = 0;
+    vi.spyOn(f.deps.store, "write").mockImplementation(workers => ++writes === 2 ? Promise.reject(new Error("Prepared state disk full")) : write(workers));
+    const split = await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    expect(split.subsetWorker.worktreePath).toBeUndefined();
+    expect(split.subsetWorker.error).toContain("Prepared state disk full");
+    expect(f.stored()).toHaveLength(2);
+    expect(f.stored().map(worker => worker.batch!.issues.map(issue => issue.number))).toEqual([[304], [303]]);
+    f.reports.read.mockResolvedValue(undefined);
+    await f.service.resume(split.subsetWorker.id, placement);
+    expect(f.prepare.mock.calls.map(([, input]) => input.id)).toEqual([split.subsetWorker.id, split.subsetWorker.id]);
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
+  it("requires target containment before publishing deferred implementation", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    f.reports.read.mockResolvedValue(undefined);
+    await f.service.continueWorker(f.worker.id, "Complete the deferred implementation", placement);
+    f.reports.read.mockResolvedValue({ ...f.report,
+      issueResults: [{ number: 304, status: "completed", changes: "Deferred implementation finished", validation: "Deferred regression passes" }],
+      handoff: { ...f.report.handoff, status: "ready" },
+    });
+    const verification = vi.mocked(f.deps.runtime.verifyBatchRecoveryBase!).mockRejectedValueOnce(new ForgeHandoffError("Merge the selected subset before publishing deferred work"));
+    const preparationCount = f.runtime.preparePublication.mock.calls.length;
+    await f.service.poll();
+    expect(verification).toHaveBeenCalledWith(expect.objectContaining({ id: f.worker.id }), selectedHead, "main");
+    expect(f.runtime.preparePublication).toHaveBeenCalledTimes(preparationCount);
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+    expect(f.stored().find(worker => worker.id === f.worker.id)).toMatchObject({ status: "failed", completion: { continuationRequired: expect.stringContaining("Merge the selected subset") } });
+  });
+  it("allows a fresh validation turn after its completed subset record retires", async () => {
+    const f = await mixed();
+    const preview = await f.service.previewBatchRecovery(f.worker.id, f.selected);
+    await f.service.splitBatch(f.worker.id, preview.token, f.selected);
+    await f.service.dispose();
+    await f.deps.store.write(f.stored().filter(worker => worker.id === f.worker.id));
+    const restarted = new ForgeWorkflowService(f.deps); onTestFinished(() => restarted.dispose());
+    f.reports.read.mockResolvedValue(undefined);
+    await restarted.continueWorker(f.worker.id, "Finish deferred work after subset merge", placement);
+    expect(f.deps.runtime.verifyBatchRecoveryBase).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.prepare).toHaveBeenCalledOnce();
+  });
+  it("does not treat a waiting approval as split authorization", async () => {
+    const f = await mixed();
+    f.deps.humanRequests = { pendingForOwner: () => [{ status: "waiting" }] } as unknown as NonNullable<ForgeWorkflowDependencies["humanRequests"]>;
+    await expect(f.service.previewBatchRecovery(f.worker.id, f.selected)).rejects.toThrow("Answer and deliver scoped CloudX decisions");
+    expect(f.inspect).not.toHaveBeenCalled();
+    expect(f.prepare).not.toHaveBeenCalled();
+  });
+  it.each([true, false])("corrects a malformed report with batch=%s through a fresh attempt while preserving the stale native receipt", async batched => {
+    const f = await mixed([324, 325]);
+    const stored = f.stored();
+    if (!batched) delete stored[0]!.batch;
+    stored[0]!.completion!.report = undefined;
+    stored[0]!.completion!.readyAt = undefined;
+    stored[0]!.completion!.continuationRequired = undefined;
+    stored[0]!.completion!.reportError = "issueResults[0].blocker: Incomplete batch issues must explain their blocker";
+    stored[0]!.completion!.turn!.status = "running";
+    await f.service.dispose(); await f.deps.store.write(stored);
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    const restarted = new ForgeWorkflowService(f.deps); onTestFinished(() => restarted.dispose());
+    await restarted.continueBatchRecovery(f.worker.id, "correct_report", placement);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    const next = f.stored()[0]!;
+    expect(next.attemptId).not.toBe(f.worker.attemptId);
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).toMatchObject({ manualContinuation: { message: expect.stringContaining("issueResults[0].blocker") } });
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    expect(stored[0]!.completion!.turn!.status).toBe("running");
+    expect(f.runtime.publishBranch).not.toHaveBeenCalled();
+  });
 });
