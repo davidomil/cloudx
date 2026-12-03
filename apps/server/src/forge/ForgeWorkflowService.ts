@@ -1924,8 +1924,7 @@ export class ForgeWorkflowService {
     return job;
   }
   private async pollWorker(worker: ForgeWorker, completionChecks: Set<string> | undefined, recovering: Set<string>): Promise<void> {
-    if (this.disposed || !this.workers.includes(worker) || this.isReserved(worker) ||
-        this.relatedWorkers(worker).some(member => this.nativeObservations.has(member))) return;
+    if (this.disposed || !this.workers.includes(worker) || this.isReserved(worker) || this.hasRelatedNativeObservation(worker)) return;
     const retainedObservation = worker.status !== "running" ? await this.pollNativeCompletion(worker) : undefined;
     if (retainedObservation === "stale") return;
     const prepared = await this.forWorker(worker, async () => {
@@ -2690,7 +2689,8 @@ export class ForgeWorkflowService {
     for (const worker of this.workers.filter(candidate => (!onlyWorker || candidate === onlyWorker) && candidate.autoReview?.enabled &&
       ["awaiting_review", "awaiting_merge"].includes(candidate.status))) {
       if (this.disposed) return;
-      if (this.isReserved(worker) || !this.workers.includes(worker) || Date.now() < (this.nextAutoReviewCheckAt.get(worker.id) ?? 0)) continue;
+      if (this.isReserved(worker) || this.hasRelatedNativeObservation(worker) ||
+          !this.workers.includes(worker) || Date.now() < (this.nextAutoReviewCheckAt.get(worker.id) ?? 0)) continue;
       await this.forWorker(worker, async () => {
         const recovery = this.providerRecoveries.get(worker.id);
         if (recovery && Date.now() >= recovery.firstFailureAt + PROVIDER_RECOVERY_WINDOW) {
@@ -4856,6 +4856,9 @@ export class ForgeWorkflowService {
   }
   private reservationFor(worker: ForgeWorker) {
     return this.relatedWorkers(worker).map(member => this.reservations.get(member.id)).find(Boolean);
+  }
+  private hasRelatedNativeObservation(worker: ForgeWorker): boolean {
+    return this.relatedWorkers(worker).some(member => this.nativeObservations.has(member));
   }
   private isReserved(worker: ForgeWorker): boolean {
     const reservation = this.reservationFor(worker);

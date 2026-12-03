@@ -13508,6 +13508,77 @@ describe("Native observation and registered child resource admission", () => {
     expect(f.stored().find(worker => worker.id === sibling.id)).toMatchObject({ status: "running", attemptId: sibling.attemptId });
   });
 
+  it.each(["running", "completed"] as const)("defers an older poll's review loop during a newer timer-driven %s observation", async outcome => {
+    const f = await admissionFixture(true);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const sibling = await f.service.startIssue(f.deps.settings().repository, 2, placement);
+    const siblingTurn: ForgeTurnCompletion = { workerId: sibling.id, attemptId: sibling.attemptId!, threadId: "unrelated-thread", turnId: "unrelated-turn", status: "running" };
+    const siblingEntered = deferred<void>(); const siblingReceipt = deferred<ForgeTurnCompletion>();
+    const reviewerEntered = deferred<void>(); const reviewerReceipt = deferred<ForgeTurnCompletion>();
+    const providerEntered = deferred<void>(); const providerRelease = deferred<void>();
+    const createEntered = deferred<void>(); const createRelease = deferred<void>();
+    let holdReviewer = false;
+    let olderPoll: Promise<void> | undefined;
+    f.runtime.readTurnCompletion.mockImplementation(async id => {
+      if (id === sibling.id) { siblingEntered.resolve(); return siblingReceipt.promise; }
+      if (id === f.worker.id) {
+        if (holdReviewer) { reviewerEntered.resolve(); return reviewerReceipt.promise; }
+        return f.turn;
+      }
+      return undefined;
+    });
+    const create = f.host.create.getMockImplementation()!;
+    f.host.create.mockImplementationOnce(async (input, labels) => { createEntered.resolve(); await createRelease.promise; return create(input, labels); });
+    try {
+      olderPoll = f.service.poll();
+      await siblingEntered.promise;
+      await vi.waitFor(() => expect(f.reports.read).toHaveBeenCalledWith(f.worker.attemptId));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      holdReviewer = true;
+      f.service.start();
+      await vi.advanceTimersByTimeAsync(2000);
+      await reviewerEntered.promise;
+
+      vi.setSystemTime(Date.now() + 5000);
+      f.provider.getChangeRequest.mockClear();
+      f.provider.getChangeRequest.mockImplementation(async () => {
+        providerEntered.resolve();
+        await providerRelease.promise;
+        return { ...f.change };
+      });
+      siblingReceipt.resolve(siblingTurn);
+      await Promise.race([olderPoll, providerEntered.promise]);
+
+      const creating = f.create();
+      const admission = await Promise.race([creating, createEntered.promise]);
+      if (admission) expect(admission.statusCode).toBe(201);
+      await createEntered.promise;
+      await expect(f.service.resume(f.parent.id, placement)).rejects.toThrow(/already in progress|already pending/);
+      createRelease.resolve();
+      const response = await creating;
+      expect(response.statusCode).toBe(201);
+      expect(f.host.create).toHaveBeenCalledOnce();
+      expect(f.provider.getChangeRequest).not.toHaveBeenCalled();
+      expect(response.json()).toMatchObject({ state: "owned", owner: { workerId: f.worker.id, attemptId: f.worker.attemptId } });
+
+      providerRelease.resolve();
+      reviewerReceipt.resolve({ ...f.turn, status: outcome });
+      await f.service.poll();
+      expect(f.provider.getChangeRequest).toHaveBeenCalledOnce();
+      expect(f.stored().find(worker => worker.id === f.worker.id)?.completion?.turn).toEqual({ ...f.turn, status: outcome });
+      expect((await f.resources.records())[0]).toMatchObject({ owner: response.json().owner, containerId: response.json().containerId });
+      expect(f.host.create).toHaveBeenCalledOnce();
+    } finally {
+      siblingReceipt.resolve(siblingTurn);
+      reviewerReceipt.resolve(f.turn);
+      providerRelease.resolve();
+      createRelease.resolve();
+      await olderPoll;
+      await f.service.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["pause", "stop", "shutdown"] as const)("closes admission when %s cancels a pending native observation", async action => {
     const f = await admissionFixture();
     const { receipt, polling } = await f.holdReceipt();
