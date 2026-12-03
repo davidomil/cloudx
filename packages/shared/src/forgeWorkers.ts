@@ -67,12 +67,21 @@ export interface ForgeCiDiagnostic {
   }>;
 }
 export function hasManualCiRepairEvidence(diagnostic: ForgeCiDiagnostic): boolean {
-  const testedSha = diagnostic.testedSha?.toLowerCase();
-  return diagnostic.state === "blocked" && diagnostic.manualRepairEligible === true && !!testedSha &&
-    diagnostic.jobs.some(job => job.classification === "unknown") && diagnostic.jobs.every(job =>
-      ["code", "unknown"].includes(job.classification) && ["failure", "failed", "timed_out"].includes(job.conclusion) &&
-      job.testedSha?.toLowerCase() === testedSha && !!job.failedStep &&
-      !!job.log?.trim() && job.log.length <= 32_000);
+  if (diagnostic.state !== "blocked" || diagnostic.manualRepairEligible !== true ||
+      !diagnostic.jobs.some(job => job.classification === "unknown")) return false;
+  const commonTestedSha = diagnostic.testedSha?.toLowerCase();
+  const testedByRun = new Map<string, string>();
+  return diagnostic.jobs.every(job => {
+    const testedSha = job.testedSha?.toLowerCase();
+    const run = JSON.stringify([job.runId, job.runAttempt]);
+    const previous = testedByRun.get(run);
+    if (!testedSha || commonTestedSha !== undefined && testedSha !== commonTestedSha ||
+        previous !== undefined && testedSha !== previous ||
+        !["code", "unknown"].includes(job.classification) || !["failure", "failed", "timed_out"].includes(job.conclusion) ||
+        !job.failedStep || !job.log?.trim() || job.log.length > MAX_FORGE_CI_JOB_LOG_LENGTH) return false;
+    testedByRun.set(run, testedSha);
+    return true;
+  });
 }
 export interface ForgeCiRecovery {
   actions: Array<{

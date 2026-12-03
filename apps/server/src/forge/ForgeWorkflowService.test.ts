@@ -5816,6 +5816,25 @@ describe("Forge issue auto review", () => {
     return diagnostic;
   }
 
+  const independentWorkflowFailures = ([
+    ["unknown", "code"], ["code", "unknown"], ["unknown", "unknown"],
+  ] as const).flatMap(([sourceClassification, mergeClassification]) => [false, true].map(reverse => ({
+    sourceClassification, mergeClassification, reverse,
+  })));
+
+  function independentWorkflowDiagnostic(f: Parameters<typeof failedCi>[0], sourceClassification: "code" | "unknown", mergeClassification: "code" | "unknown", reverse: boolean) {
+    const jobs: ForgeCiDiagnostic["jobs"] = [sourceClassification, mergeClassification].map((classification, index) => ({
+      runId: index ? "merge-run" : "source-run", runAttempt: 1, jobId: `job-${index}`, name: index ? "PR tests" : "Source tests",
+      url: `https://ci.test/jobs/${index}`, conclusion: "failure", testedSha: index ? "e".repeat(40) : f.change.headSha,
+      classification, failedStep: { name: "Run tests", number: 5 },
+      log: classification === "unknown" ? "Unrecognized runner exit" : "AssertionError: source fixture did not match",
+    }));
+    const diagnostic = failedCi(f, { state: "blocked", manualRepairEligible: true,
+      reason: "Inspect the unknown producer failure.", jobs: reverse ? jobs.reverse() : jobs });
+    delete diagnostic.testedSha;
+    return diagnostic;
+  }
+
   it.each([14, MAX_FORGE_CI_DIAGNOSTIC_JOBS])("delivers all %s required failures to one repair context without changing attempt accounting", async count => {
     const f = await approvedIssue();
     const diagnostic = failedCiSet(f, count);
@@ -7050,6 +7069,55 @@ describe("Forge issue auto review", () => {
     expect(f.provider.postReview).toHaveBeenCalledTimes(posted);
     expect(f.provider.merge).not.toHaveBeenCalled();
   });
+
+  it.each(independentWorkflowFailures)(
+    "continues inspected $sourceClassification/$mergeClassification workflow revisions after restart (reversed: $reverse)",
+    async ({ sourceClassification, mergeClassification, reverse }) => {
+      const finding = { body: "Correct the source fixture without weakening identity checks.", path: "fixture.test.ts", line: 4, side: "RIGHT" as const };
+      const f = await exhaustedCiBudget({ event: "request_changes", body: "Retain the source identity checks.", comments: [finding] });
+      const original = structuredClone(f.currentIssue());
+      const review = structuredClone(f.currentReview());
+      const diagnostic = independentWorkflowDiagnostic(f, sourceClassification, mergeClassification, reverse);
+      f.change.comments = [];
+      const posted = f.provider.postReview.mock.calls.length;
+      const service = new ForgeWorkflowService(f.deps);
+      const message = "I inspected both workflow failures. Reproduce the unknown failure and address the retained finding.";
+      const continued = await service.continueWorker(f.issue.id, message, placement, { ciRepair: true });
+      expect(f.provider.getCiFailure).toHaveBeenLastCalledWith(expect.objectContaining({ headSha: original.headSha }));
+      expect(continued).toMatchObject({ status: "running", branch: original.branch, worktreePath: original.worktreePath,
+        changeNumber: original.changeNumber, ciRepair: { manual: true, phase: "repairing", attempts: 2,
+          attemptedHeads: original.ciRepair!.attemptedHeads, diagnostic, diagnosticStatus: "current" } });
+      expect(continued.ciRepair!.diagnostic!.testedSha).toBeUndefined();
+      expect(f.reports.prepare).toHaveBeenLastCalledWith(continued.attemptId, expect.objectContaining({
+        manualContinuation: { message, previousError: original.error },
+        localReview: { workerId: review.id, draft: review.draft, revision: review.reviewBaseline!.revision },
+        ciRepair: expect.objectContaining({ manual: true, diagnostic, attempts: 2, attemptedHeads: original.ciRepair!.attemptedHeads }) }));
+      const restored = new ForgeWorkflowService(f.deps);
+      await restored.poll(); await restored.poll();
+      expect(f.currentIssue()).toMatchObject({ attemptId: continued.attemptId, ciRepair: { manual: true, phase: "repairing", attempts: 2,
+        attemptedHeads: original.ciRepair!.attemptedHeads, diagnostic } });
+      expect(f.currentReview()).toMatchObject({ status: "completed", draft: review.draft, reviewBaseline: review.reviewBaseline });
+      expect(f.runtime.launch).toHaveBeenCalledTimes(7);
+      expect(f.provider.postReview).toHaveBeenCalledTimes(posted);
+      expect(f.provider.merge).not.toHaveBeenCalled();
+    });
+
+  it.each(independentWorkflowFailures)(
+    "refuses automatic repair of $sourceClassification/$mergeClassification workflow revisions (reversed: $reverse)",
+    async ({ sourceClassification, mergeClassification, reverse }) => {
+      const f = await approvedIssue();
+      const { rerunFailedCi } = ciRecoveryProvider(f);
+      const diagnostic = independentWorkflowDiagnostic(f, sourceClassification, mergeClassification, reverse);
+      await f.poll();
+      const restarted = new ForgeWorkflowService(f.deps);
+      await restarted.resume(f.issue.id, placement);
+      await restarted.poll();
+      expect(f.currentIssue()).toMatchObject({ status: "paused", ciRepair: { phase: "blocked", attempts: 0, attemptedHeads: [], diagnostic } });
+      expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+      expect(f.currentIssue().ciRecovery).toBeUndefined();
+      expect(rerunFailedCi).not.toHaveBeenCalled();
+      expect(f.provider.merge).not.toHaveBeenCalled();
+    });
 
   it("keeps unknown CI at zero automatic attempts until explicit manual recovery", async () => {
     const f = await automaticIssue();

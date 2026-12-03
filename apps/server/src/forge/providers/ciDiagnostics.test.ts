@@ -545,19 +545,21 @@ describe("GitHub required CI diagnostics", () => {
 });
 
 type RequiredWorkflow = "push" | "pull_request" | "push_gate";
-function independentWorkflowsFixture(required: RequiredWorkflow[]) {
+function independentWorkflowsFixture(required: RequiredWorkflow[], failures: Partial<Record<RequiredWorkflow, "code" | "unknown">> = {}) {
   const workflows = required.map((kind, index) => {
-    const event = kind === "pull_request" ? "pull_request" : "push";
+    const event: "push" | "pull_request" = kind === "pull_request" ? "pull_request" : "push";
     const runId = event === "push" ? 100 : 200;
     const runAttempt = event === "push" ? 2 : 3;
     const testedSha = event === "push" ? source : tested;
     const name = kind === "push_gate" ? "Push gate" : event === "push" ? "Push tests" : "PR tests";
     const job = { ...hubJob, id: 501 + index, run_id: runId, run_attempt: runAttempt, name,
+      steps: [{ number: 4, name: "Run tests", status: "completed", conclusion: "failure" }],
       check_run_url: `https://api.github.com/repos/owner/repo/check-runs/${901 + index}`,
       html_url: `https://github.com/owner/repo/actions/runs/${runId}/job/${501 + index}` };
     return { kind, event, runId, runAttempt, testedSha, job,
       check: { ...check, databaseId: 901 + index, name, checkSuite: { workflowRun: { databaseId: runId, runAttempt } } },
-      log: kind === "push_gate" ? "Dependency failed\n" : checkout.replace(tested, testedSha) + codeFailure };
+      log: kind === "push_gate" ? "Dependency failed\n" : checkout.replace(tested, testedSha) +
+        (failures[kind] === "unknown" ? "Unrecognized command failure\n" : codeFailure) };
   });
   const original = githubFixture({ checks: workflows.map(workflow => workflow.check),
     logs: Object.fromEntries(workflows.map(workflow => [workflow.job.id, workflow.log])) });
@@ -591,6 +593,58 @@ function independentWorkflowsFixture(required: RequiredWorkflow[]) {
 }
 
 describe("GitHub independent required workflow revisions", () => {
+  it.each(["push", "pull_request"] as const)("admits an inspected unknown %s workflow alone", async kind => {
+    const fixture = independentWorkflowsFixture([kind], { [kind]: "unknown" });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", manualRepairEligible: true,
+      testedSha: fixture.producers[0].testedSha, jobs: [{ classification: "unknown", failedStep: { number: 4, name: "Run tests" } }] });
+    expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+  });
+
+  describe.each([
+    { required: ["push", "pull_request"] }, { required: ["pull_request", "push"] },
+    { required: ["push", "pull_request", "push_gate"] },
+  ] satisfies { required: RequiredWorkflow[] }[])("manual recovery across $required", ({ required }) => {
+    it.each([
+      { push: "unknown", pull_request: "code" }, { push: "code", pull_request: "unknown" },
+      { push: "unknown", pull_request: "unknown" },
+    ] as const)("retains individually proved $push / $pull_request failure evidence", async failures => {
+      const fixture = independentWorkflowsFixture(required, failures);
+      const diagnostic = await fixture.provider.getCiFailure(change);
+      expect(diagnostic).toMatchObject({ state: "blocked", manualRepairEligible: true,
+        sourceHeadSha: source, targetHeadSha: target,
+        jobs: fixture.producers.map(workflow => ({ runId: String(workflow.runId), runAttempt: workflow.runAttempt,
+          jobId: String(workflow.job.id), name: workflow.job.name, classification: failures[workflow.event],
+          testedSha: workflow.testedSha, log: workflow.log, failedStep: { number: 4, name: "Run tests" } })) });
+      expect(diagnostic.jobs).toHaveLength(2);
+      expect(diagnostic.testedSha).toBeUndefined();
+      expect(diagnostic.jobs.every(job => !job.retryableFailure)).toBe(true);
+    });
+  });
+
+  it.each(["checkout", "failed step", "run attempt"])("rejects incomplete independent workflow %s evidence", async missing => {
+    const original = independentWorkflowsFixture(["push", "pull_request"], { push: "unknown", pull_request: "unknown" });
+    let runReads = 0;
+    const fixture = harness(github, async (url, init) => {
+      const response = await original.fetcher(url, init);
+      if (missing === "checkout" && url.pathname.endsWith("/jobs/502/logs")) {
+        const log = await response.text();
+        expect(log).toContain(checkout);
+        return new Response(log.replace(checkout, ""));
+      }
+      if (missing === "failed step" && url.pathname.endsWith("/runs/200/attempts/3/jobs")) {
+        const body = await response.json();
+        return Response.json({ ...body, jobs: body.jobs.map((job: typeof hubJob) => ({ ...job, steps: [] })) });
+      }
+      if (missing === "run attempt" && url.pathname.endsWith("/runs/200") && ++runReads >= 2)
+        return Response.json({ ...await response.json(), run_attempt: 4 });
+      return response;
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic.state).toBe(missing === "run attempt" ? "obsolete" : "blocked");
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
   it.each([
     { required: ["push"] }, { required: ["pull_request"] }, { required: ["push", "pull_request"] },
     { required: ["pull_request", "push"] }, { required: ["push", "pull_request", "push_gate"] },
