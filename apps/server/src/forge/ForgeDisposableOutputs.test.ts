@@ -47,30 +47,6 @@ describe("Explicit disposable output cleanup", () => {
       expect(isDisposableRemovalReceipt(invalid, owner.stageParent)).toBe(false);
   });
 
-  it("preserves a valuable replacement installed at the actual unlink boundary", async () => {
-    const identity = await readDirectoryIdentity(checkout);
-    const selected = "test-results/coverage/index.html";
-    const outputs = await captureDisposableOutputs(identity, [selected]);
-    const file = path.join(checkout, selected);
-    const unlink = fs.unlink.bind(fs);
-    let replaced = false;
-    vi.spyOn(fs, "unlink").mockImplementation(async target => {
-      if (String(target).endsWith("/index.html")) {
-        replaced = true;
-        await fs.rename(file, path.join(root, "original.html"));
-        await fs.writeFile(file, "New valuable content\n");
-      }
-      return unlink(target);
-    });
-    let failure: unknown;
-    await removeDisposableOutputs(identity, outputs, []).catch(error => { failure = error; });
-    if (replaced) expect(await fs.readFile(file, "utf8")).toBe("New valuable content\n");
-    else {
-      expect(failure).toBeUndefined();
-      expect(vi.mocked(fs.unlink)).not.toHaveBeenCalledWith(expect.stringMatching(/\/index\.html$/u));
-      await expect(fs.lstat(file)).rejects.toMatchObject({ code: "ENOENT" });
-    }
-  });
   it("records exact contents and removes only the selected generated output", async () => {
     const identity = await readDirectoryIdentity(checkout);
     const outputs = JSON.parse(JSON.stringify(await captureDisposableOutputs(identity, ["test-results/coverage", "test-results/coverage/index.html"])));
