@@ -312,24 +312,31 @@ export function parseWorkerReport(
   };
 }
 
-function batchIssueNumber(value: unknown): number {
+function batchIssueNumber(value: unknown, field?: string): number {
   if (!Number.isSafeInteger(value) || Number(value) < 1)
-    throw new Error("Batch issues need positive issue numbers.");
+    throw new Error(`${field ? `${field}: ` : ""}Batch issues need positive issue numbers.`);
   return Number(value);
 }
 
-function batchEntries(value: unknown): Record<string, unknown>[] {
+function batchEntries(value: unknown, field = "issues"): Record<string, unknown>[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > MAX_FORGE_BATCH_ISSUES)
-    throw new Error(`A batch must contain 1–${MAX_FORGE_BATCH_ISSUES} issues.`);
-  const entries = value.map(object);
-  const numbers = entries.map(entry => batchIssueNumber(entry.number));
-  if (new Set(numbers).size !== numbers.length)
-    throw new Error("Batch issue numbers must be unique.");
+    throw new Error(`${field}: A batch must contain 1–${MAX_FORGE_BATCH_ISSUES} issues.`);
+  const numbers = new Set<number>();
+  const entries = value.map((value, index) => {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error(`${field}[${index}] must be a JSON object.`);
+    const entry = value as Record<string, unknown>;
+    const number = batchIssueNumber(entry.number, `${field}[${index}].number`);
+    if (numbers.has(number)) throw new Error(`${field}[${index}].number: Batch issue numbers must be unique.`);
+    numbers.add(number);
+    return entry;
+  });
   return entries;
 }
 
-function parseBatchIssueResults(value: unknown): ForgeBatchIssueResult[] {
-  return batchEntries(value).map((result, index) => {
+function parseBatchIssueResults(value: unknown, allowedMembers?: Set<number>): ForgeBatchIssueResult[] {
+  const entries = batchEntries(value, "issueResults");
+  return entries.map((result, index) => {
     const field = (name: string) => `issueResults[${index}].${name} (issue #${result.number})`;
     const status = result.status;
     if (status !== "completed" && status !== "blocked" && status !== "unfinished")
@@ -339,17 +346,47 @@ function parseBatchIssueResults(value: unknown): ForgeBatchIssueResult[] {
       throw new Error(`${field("blocker")}: A completed batch issue cannot have a blocker. Omit this field.`);
     if (status !== "completed" && !blocker)
       throw new Error(`${field("blocker")}: Incomplete batch issues must explain their blocker or remaining work. Add the literal blocker field with the concrete reason and required action.`);
+    const blockerKind = result.blockerKind;
+    if (blockerKind !== undefined && (typeof blockerKind !== "string" || !["decision", "implementation", "capability", "execution"].includes(blockerKind)))
+      throw new Error(`${field("blockerKind")} must be decision, implementation, capability or execution.`);
+    if (status === "completed" && blockerKind !== undefined)
+      throw new Error(`${field("blockerKind")}: A completed batch issue cannot have a blocker category. Omit this field.`);
+    const implementation = result.implementation === undefined ? undefined : parseBatchImplementation(result.implementation, `issueResults[${index}].implementation`, Number(result.number), allowedMembers);
     return {
       number: batchIssueNumber(result.number),
       status,
       changes: nonblankText(result.changes, field("changes"), 20_000),
       validation: nonblankText(result.validation, field("validation"), 20_000),
       ...(blocker ? { blocker } : {}),
+      ...(blockerKind ? { blockerKind: blockerKind as NonNullable<ForgeBatchIssueResult["blockerKind"]> } : {}),
+      ...(implementation ? { implementation } : {}),
     };
   });
 }
 
-function parseBatch(value: unknown): ForgeIssueBatch {
+function parseBatchImplementation(value: unknown, path: string, issueNumber: number, members?: Set<number>): NonNullable<ForgeBatchIssueResult["implementation"]> {
+  const field = (suffix = "") => `${path}${suffix} (issue #${issueNumber})`;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error(`${field()} must be an object with commits and dependsOn arrays.`);
+  const input = value as Record<string, unknown>;
+  if (!Array.isArray(input.commits) || input.commits.length > 1000)
+    throw new Error(`${field(".commits")} must contain at most 1000 full commit SHAs.`);
+  const commits = input.commits.map((sha, index) => commitSha(sha, field(`.commits[${index}]`)).toLowerCase());
+  if (new Set(commits).size !== commits.length)
+    throw new Error(`${field(".commits")} must contain unique commit SHAs.`);
+  if (!Array.isArray(input.dependsOn) || input.dependsOn.length > MAX_FORGE_BATCH_ISSUES)
+    throw new Error(`${field(".dependsOn")} must contain at most ${MAX_FORGE_BATCH_ISSUES} batch issue numbers.`);
+  const dependsOn = input.dependsOn.map((number, index) => {
+    if (!Number.isSafeInteger(number) || Number(number) < 1 || number === issueNumber || members && !members.has(Number(number)))
+      throw new Error(`${field(`.dependsOn[${index}]`)} must name another issue${members ? " in this batch" : ""}.`);
+    return Number(number);
+  });
+  if (new Set(dependsOn).size !== dependsOn.length)
+    throw new Error(`${field(".dependsOn")} must contain unique batch issue numbers.`);
+  return { commits, dependsOn };
+}
+
+function parseBatch(value: unknown, ownerId?: string): ForgeIssueBatch {
   const input = object(value);
   const issues = batchEntries(input.issues).map(issue => {
     if (issue.state !== "open" && issue.state !== "closed")
@@ -364,9 +401,37 @@ function parseBatch(value: unknown): ForgeIssueBatch {
       state: issue.state,
     } as ForgeIssueBatch["issues"][number];
   });
-  const results = input.results === undefined ? undefined : parseBatchIssueResults(input.results);
+  const recovery = input.recovery === undefined ? undefined : parseBatchRecovery(input.recovery, issues, ownerId);
+  const dependencyMembers = new Set((recovery?.originalIssues ?? issues).map(issue => issue.number));
+  const results = input.results === undefined ? undefined : parseBatchIssueResults(input.results, dependencyMembers);
   if (results) requireBatchCoverage(issues, results);
-  return { issues, ...(results ? { results } : {}) };
+  return { issues, ...(results ? { results } : {}), ...(recovery ? { recovery } : {}) };
+}
+
+function parseBatchRecovery(value: unknown, issues: ForgeIssueBatch["issues"], ownerId?: string): NonNullable<ForgeIssueBatch["recovery"]> {
+  const input = object(value);
+  const uuid = (value: unknown, field: string) => {
+    const id = nonblankText(value, `batch.recovery.${field}`, 36);
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(id)) throw new Error(`Invalid batch.recovery.${field}.`);
+    return id;
+  };
+  const id = uuid(input.id, "id");
+  const peerWorkerId = uuid(input.peerWorkerId, "peerWorkerId");
+  const sourceAttemptId = uuid(input.sourceAttemptId, "sourceAttemptId");
+  if (ownerId?.toLowerCase() === peerWorkerId.toLowerCase())
+    throw new Error("batch.recovery.peerWorkerId must name another worker.");
+  const role = input.role;
+  if (role !== "retained" && role !== "subset") throw new Error("batch.recovery.role must be retained or subset.");
+  const original = parseBatch({ issues: input.originalIssues, results: input.originalResults });
+  if (!original.results) throw new Error("batch.recovery.originalResults must preserve every original member result.");
+  const members = new Set(original.issues.map(issue => issue.number));
+  if (issues.length >= members.size || issues.some(issue => !members.has(issue.number)))
+    throw new Error("A recovered batch must retain a nonempty proper subset of its original members.");
+  if (role === "subset" && issues.some(issue => original.results!.find(result => result.number === issue.number)!.status !== "completed"))
+    throw new Error("A publication subset must contain only originally completed issues.");
+  const sourceHeadSha = commitSha(input.sourceHeadSha, "batch.recovery.sourceHeadSha");
+  const selectedHeadSha = commitSha(input.selectedHeadSha, "batch.recovery.selectedHeadSha");
+  return { id, role, peerWorkerId, sourceAttemptId, sourceHeadSha, selectedHeadSha, ...(input.validatedHeadSha === undefined ? {} : { validatedHeadSha: commitSha(input.validatedHeadSha, "batch.recovery.validatedHeadSha") }), originalIssues: original.issues, originalResults: original.results };
 }
 
 function requireBatchCoverage(issues: ForgeIssueBatch["issues"], results: ForgeBatchIssueResult[]): void {
@@ -974,7 +1039,7 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     }
     if (worker.batch !== undefined) {
       if (worker.kind !== "issue") throw new Error("Only issue workers can own a batch.");
-      parsed.batch = parseBatch(worker.batch);
+      parsed.batch = parseBatch(worker.batch, parsed.id);
       nonblankText(worker.title, "batch name", 200);
       if (parsed.batch.issues[0].number !== worker.number)
         throw new Error("Batch primary issue must match its first member.");
@@ -983,7 +1048,7 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
       "repositoryPath", "worktreePath", "branch", "tabId", "attemptId", "completion", "retainedWorkspace",
       "publicationState", "publicationFailure", "publicationRecovery", "pendingPublication", "changeNumber", "changeUrl", "headSha", "mergeAttempted",
       "mergeConflict", "ciRepair", "ciRecovery", "ciAdmission", "ciAdmissionRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "humanWait", "humanContinuation",
-    ].some(key => worker[key] !== undefined) || parsed.batch.results !== undefined))
+    ].some(key => worker[key] !== undefined) || parsed.batch.results !== undefined || parsed.batch.recovery !== undefined))
       throw new Error("A draft batch cannot own execution or publication state.");
     if (worker.completion !== undefined) {
       const completion = object(worker.completion);

@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import type {
+  ForgeBatchRecoveryPreview,
   ForgeCiAdmissionRun,
   ForgeWorker,
   ForgeWorkerHistory,
@@ -3341,6 +3342,472 @@ test("stopped CI recovery reconciles before one explicit saved-answer delivery",
   expect(f.cancellations).toEqual([]);
   await page.screenshot({
     path: testInfo.outputPath("ci-recovery-answer-delivered.png"),
+    fullPage: true,
+  });
+});
+
+function partialBatch(title: string, numbers: number[]): Partial<ForgeWorker> {
+  const firstCommit = "a".repeat(40);
+  const sourceCommit = "b".repeat(40);
+  const last = numbers.at(-1)!;
+  const results = numbers.map((number) => ({
+    number,
+    status: number === last ? ("unfinished" as const) : ("completed" as const),
+    changes:
+      number === last
+        ? "The remaining implementation is preserved."
+        : "The independent fix is committed.",
+    validation:
+      number === last
+        ? "Full acceptance remains unfinished."
+        : "The targeted regression passes.",
+    ...(number === last
+      ? {
+          blocker:
+            title === "Improvements"
+              ? "The ADR needs explicit architecture approval and implementation."
+              : "Oversized direct native image rejection still needs editable-goal-draft preservation.",
+          blockerKind:
+            title === "Improvements"
+              ? ("decision" as const)
+              : ("implementation" as const),
+        }
+      : {}),
+    implementation: {
+      commits: [number === last ? sourceCommit : firstCommit],
+      dependsOn: [],
+    },
+  }));
+  return {
+    title,
+    status: "failed",
+    number: numbers[0],
+    attemptId: "partial-attempt",
+    headSha: sourceCommit,
+    worktreePath: "/fixture/repository/partial",
+    branch: "forge/partial",
+    error:
+      "The batch includes unfinished members. Publication remains blocked.",
+    batch: {
+      issues: numbers.map((number) => ({
+        number,
+        title: `Member ${number}`,
+        url: `https://github.com/cloudx/example/issues/${number}`,
+        state: "open",
+      })),
+      results,
+    },
+    completion: {
+      attemptId: "partial-attempt",
+      deadlineAt: "2026-12-03",
+      turn: {
+        workerId: "issue-worker",
+        attemptId: "partial-attempt",
+        threadId: "partial-thread",
+        turnId: "partial-turn",
+        status: "completed",
+      },
+      continuationRequired: "The batch includes unfinished members.",
+      report: {
+        kind: "issue",
+        title,
+        body: "The completed fixes and remaining work are retained.",
+        issueResults: results,
+        discussionReplies: [],
+        resolvedDiscussionIds: [],
+        handoff: {
+          headSha: sourceCommit,
+          status: "needs_work",
+          retainedPaths: ["notes/acceptance.txt"],
+          retainedEvidencePaths: ["test-results/partial/reproduction.log"],
+          details: "Keep the original checkout and reproduction evidence.",
+        },
+      },
+    },
+  };
+}
+
+for (const example of [
+  { title: "Improvements", numbers: [303, 304] },
+  { title: "Many fixes", numbers: [305, 306, 307, 308, 309] },
+]) {
+  test(`mixed-status ${example.title} batch previews an independent subset and retains deferred ownership`, async ({
+    page,
+  }, testInfo) => {
+    const f = await workers(page, {
+      issueWorker: partialBatch(example.title, example.numbers),
+    });
+    const original = structuredClone(f.entries[0]);
+    const selected = example.numbers.slice(0, -1);
+    const deferred = example.numbers.slice(-1);
+    const selectedCommit = "a".repeat(40);
+    const source = "b".repeat(40);
+    const preview: ForgeBatchRecoveryPreview = {
+      token: "pinned-batch-selection",
+      attemptId: "partial-attempt",
+      headSha: source,
+      baseSha: "c".repeat(40),
+      selectedHeadSha: selectedCommit,
+      selectedNumbers: selected,
+      deferredNumbers: deferred,
+      selectedPaths: ["apps/server/src/updater.ts"],
+      deferredPaths: ["docs/remaining-work.md"],
+      commits: [
+        {
+          sha: selectedCommit,
+          parents: ["c".repeat(40)],
+          paths: ["apps/server/src/updater.ts"],
+        },
+        {
+          sha: source,
+          parents: [selectedCommit],
+          paths: ["docs/remaining-work.md"],
+        },
+      ],
+      results: original.batch!.results!,
+      retainedPaths: ["notes/acceptance.txt"],
+      retainedEvidencePaths: ["test-results/partial/reproduction.log"],
+      blockers: [],
+    };
+    const previews: unknown[] = [],
+      splits: unknown[] = [];
+    await page.route(
+      "**/fixture-hooks/forge.batch.previewRecovery",
+      async (route) => {
+        previews.push(route.request().postDataJSON());
+        await route.fulfill({ json: { preview } });
+      },
+    );
+    await page.route("**/fixture-hooks/forge.batch.split", async (route) => {
+      splits.push(route.request().postDataJSON());
+      const ledger = {
+        id: "split-1",
+        role: "retained" as const,
+        peerWorkerId: "subset-worker",
+        sourceAttemptId: "partial-attempt",
+        sourceHeadSha: source,
+        selectedHeadSha: selectedCommit,
+        originalIssues: original.batch!.issues,
+        originalResults: original.batch!.results!,
+      };
+      f.entries[0].batch = {
+        issues: original.batch!.issues.filter((issue) =>
+          deferred.includes(issue.number),
+        ),
+        results: original.batch!.results!.filter((result) =>
+          deferred.includes(result.number),
+        ),
+        recovery: ledger,
+      };
+      const subsetWorker: ForgeWorker = {
+        ...original,
+        id: "subset-worker",
+        title: `${example.title}: completed subset`,
+        status: "paused",
+        attemptId: undefined,
+        completion: undefined,
+        worktreePath: "/fixture/repository/subset",
+        headSha: selectedCommit,
+        error: "Independent validation and a fresh handoff are required.",
+        batch: {
+          issues: original.batch!.issues.filter((issue) =>
+            selected.includes(issue.number),
+          ),
+          results: original.batch!.results!.filter((result) =>
+            selected.includes(result.number),
+          ),
+          recovery: { ...ledger, role: "subset", peerWorkerId: "issue-worker" },
+        },
+      };
+      f.entries.push(subsetWorker);
+      await route.fulfill({ json: { worker: f.entries[0], subsetWorker } });
+    });
+    const card = page.getByRole("article", {
+      name: `Batch worker ${example.title}`,
+      exact: true,
+    });
+    const recovery = card.getByRole("region", {
+      name: "Batch recovery",
+      exact: true,
+    });
+    await expect(recovery).toContainText(
+      original.batch!.results!.at(-1)!.blocker!,
+    );
+    await expect(recovery).toContainText(
+      example.title === "Improvements"
+        ? "Waiting for a decision"
+        : "Remaining implementation",
+    );
+    await expect(recovery).toContainText("notes/acceptance.txt");
+    await expect(recovery).toContainText(
+      "test-results/partial/reproduction.log",
+    );
+    await page.screenshot({
+      path: path.join(
+        repoRoot,
+        "test-results/issue-310/recovery",
+        `${testInfo.project.name}-${example.title.replaceAll(" ", "-")}-members.png`,
+      ),
+      fullPage: true,
+    });
+    const checkboxes = recovery.getByRole("checkbox");
+    await expect(checkboxes).toHaveCount(selected.length);
+    for (const number of selected)
+      await recovery
+        .getByRole("checkbox", {
+          name: `Select issue #${number} for independent validation`,
+          exact: true,
+        })
+        .check();
+    const previewButton = recovery.getByRole("button", {
+      name: "Preview defer/split",
+      exact: true,
+    });
+    expect((await previewButton.boundingBox())!.height).toBeGreaterThanOrEqual(
+      44,
+    );
+    await previewButton.click();
+    const inspection = recovery.getByRole("region", {
+      name: "Batch split preview",
+      exact: true,
+    });
+    await expect(inspection).toContainText(
+      `Independent subset: ${selected.map((number) => `#${number}`).join(", ")}`,
+    );
+    await expect(inspection).toContainText(
+      `Deferred in original batch: #${deferred[0]}`,
+    );
+    await expect(inspection).toContainText("paused subset checkout");
+    await expect(inspection).toContainText("apps/server/src/updater.ts");
+    await expect(inspection).toContainText("docs/remaining-work.md");
+    await inspection
+      .getByText("Commit and dependency evidence", { exact: true })
+      .click();
+    await expect(inspection).toContainText(`Deferred issue #${deferred[0]}`);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true);
+    await page.screenshot({
+      path: path.join(
+        repoRoot,
+        "test-results/issue-310/recovery",
+        `${testInfo.project.name}-${example.title.replaceAll(" ", "-")}-preview.png`,
+      ),
+      fullPage: true,
+    });
+    await inspection
+      .getByRole("button", { name: "Split completed subset", exact: true })
+      .scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: path.join(
+        repoRoot,
+        "test-results/issue-310/recovery",
+        `${testInfo.project.name}-${example.title.replaceAll(" ", "-")}-split-controls.png`,
+      ),
+      fullPage: true,
+    });
+    await inspection
+      .getByRole("button", { name: "Split completed subset", exact: true })
+      .click();
+    await expect(
+      card.getByRole("region", { name: "Batch recovery history", exact: true }),
+    ).toContainText("Retained deferred batch");
+    await expect(card).toContainText("subset-worker");
+    await expect(card).toContainText("Stop preserves issue ownership");
+    expect(f.entries[0].batch!.issues.map((issue) => issue.number)).toEqual(
+      deferred,
+    );
+    expect(f.entries[0].batch!.recovery!.originalResults).toEqual(
+      original.batch!.results,
+    );
+    expect(f.entries[2].status).toBe("paused");
+    expect(
+      f.entries[2].batch!.issues.every((issue) => issue.state === "open"),
+    ).toBe(true);
+    expect(f.continuations).toEqual([]);
+    expect(f.resumes).toEqual([]);
+    expect(previews).toEqual([
+      { input: { id: "issue-worker", numbers: selected }, tabId: "forge-tab" },
+    ]);
+    expect(splits).toEqual([
+      {
+        input: { id: "issue-worker", token: preview.token, numbers: selected },
+        tabId: "forge-tab",
+      },
+    ]);
+    await page.reload();
+    await page
+      .getByRole("button", { name: "Workers (3)", exact: true })
+      .click();
+    await expect(
+      page
+        .getByRole("region", { name: "Batch recovery history", exact: true })
+        .first(),
+    ).toBeVisible();
+    await page.screenshot({
+      path: path.join(
+        repoRoot,
+        "test-results/issue-310/recovery",
+        `${testInfo.project.name}-${example.title.replaceAll(" ", "-")}-retained.png`,
+      ),
+      fullPage: true,
+    });
+  });
+}
+
+test("inseparable batch exposes its concrete dependency and targets one separation continuation", async ({
+  page,
+}, testInfo) => {
+  const f = await workers(page, {
+    issueWorker: partialBatch("Improvements", [303, 304]),
+  });
+  const reason =
+    "Commit aaaaaaaa also implements deferred issue #304; split the shared implementation before partitioning.";
+  const targeted: unknown[] = [];
+  await page.route("**/fixture-hooks/forge.batch.previewRecovery", (route) =>
+    route.fulfill({
+      json: {
+        preview: {
+          token: "blocked-selection",
+          attemptId: "partial-attempt",
+          headSha: "b".repeat(40),
+          baseSha: "c".repeat(40),
+          selectedNumbers: [303],
+          deferredNumbers: [304],
+          selectedPaths: ["shared.ts"],
+          deferredPaths: ["shared.ts"],
+          commits: [{ sha: "a".repeat(40), parents: [], paths: ["shared.ts"] }],
+          results: f.entries[0].batch!.results,
+          retainedPaths: [],
+          retainedEvidencePaths: [],
+          blockers: [reason],
+        },
+      },
+    }),
+  );
+  await page.route(
+    "**/fixture-hooks/forge.batch.continueRecovery",
+    async (route) => {
+      targeted.push(route.request().postDataJSON());
+      f.entries[0].status = "running";
+      await route.fulfill({ json: { worker: f.entries[0] } });
+    },
+  );
+  const recovery = page.getByRole("region", {
+    name: "Batch recovery",
+    exact: true,
+  });
+  await recovery
+    .getByRole("checkbox", {
+      name: "Select issue #303 for independent validation",
+      exact: true,
+    })
+    .check();
+  await recovery
+    .getByRole("button", { name: "Preview defer/split", exact: true })
+    .click();
+  await expect(recovery).toContainText(reason);
+  await expect(
+    recovery.getByRole("button", {
+      name: "Split completed subset",
+      exact: true,
+    }),
+  ).toHaveCount(0);
+  await expect(recovery).toContainText(
+    "A split or continuation does not approve a pending decision",
+  );
+  await page.screenshot({
+    path: path.join(
+      repoRoot,
+      "test-results/issue-310/recovery",
+      `${testInfo.project.name}-shared-dependency.png`,
+    ),
+    fullPage: true,
+  });
+  await recovery
+    .getByRole("button", {
+      name: "Continue to separate implementation",
+      exact: true,
+    })
+    .click();
+  await expect.poll(() => targeted.length).toBe(1);
+  expect(targeted).toEqual([
+    {
+      input: {
+        id: "issue-worker",
+        purpose: "separate",
+        windowId: "window-1",
+        paneId: "pane-2",
+      },
+      tabId: "forge-tab",
+    },
+  ]);
+  expect(f.continuations).toEqual([]);
+});
+
+test("schema correction shows the exact field path and preserves a stale running receipt", async ({
+  page,
+}, testInfo) => {
+  const partial = partialBatch("Schema recovery", [324]);
+  partial.completion = {
+    ...partial.completion!,
+    report: undefined,
+    reportError:
+      "issueResults[0].blocker: Incomplete batch issues must explain their blocker or remaining work",
+    turn: { ...partial.completion!.turn!, status: "running" },
+  };
+  const f = await workers(page, { issueWorker: partial });
+  const targeted: unknown[] = [];
+  await page.route(
+    "**/fixture-hooks/forge.batch.continueRecovery",
+    async (route) => {
+      targeted.push(route.request().postDataJSON());
+      await route.fulfill({
+        status: 409,
+        json: {
+          error:
+            "The owned execution still has an active native turn. Pause and reconcile it before correcting the report.",
+        },
+      });
+    },
+  );
+  const correction = page.getByRole("region", {
+    name: "Report correction",
+    exact: true,
+  });
+  await expect(correction).toContainText("issueResults[0].blocker");
+  await expect(correction).toContainText(
+    "Incomplete batch issues must explain their blocker or remaining work",
+  );
+  await correction
+    .getByRole("button", { name: "Correct report and continue", exact: true })
+    .click();
+  await expect(
+    page.getByRole("alert").filter({
+      hasText: "The owned execution still has an active native turn",
+    }),
+  ).toBeVisible();
+  expect(f.entries[0].completion!.turn!.status).toBe("running");
+  expect(targeted).toEqual([
+    {
+      input: {
+        id: "issue-worker",
+        purpose: "correct_report",
+        windowId: "window-1",
+        paneId: "pane-2",
+      },
+      tabId: "forge-tab",
+    },
+  ]);
+  expect(f.continuations).toEqual([]);
+  await page.screenshot({
+    path: path.join(
+      repoRoot,
+      "test-results/issue-310/recovery",
+      `${testInfo.project.name}-schema-correction.png`,
+    ),
     fullPage: true,
   });
 });

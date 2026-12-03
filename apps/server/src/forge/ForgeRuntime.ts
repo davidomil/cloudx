@@ -20,6 +20,7 @@ import {
   type ForgeDiagnosticSnapshotStatus,
   type CodexReasoningEffort,
   type ForgeRepository,
+  type ForgeBatchRecoveryHistory,
   type ForgeReviewRevision,
   type ForgeReviewScope,
   type ForgeCredentialRole,
@@ -129,6 +130,24 @@ interface OwnedPublishedSync {
   expectedRemoteHeadSha: string;
   confirmed?: true;
 }
+
+interface ForgeWorkspacePreparation {
+  id: string;
+  expectedRepository: ForgeRepository;
+  baseBranch: string;
+  headSha?: string;
+  baseSha?: string;
+  review: boolean;
+}
+
+interface OwnedBatchSubset {
+  sourceId: string;
+  sourceHeadSha: string;
+  headSha: string;
+  baseSha: string;
+  excludedCommits: string[];
+  excludedPaths: string[];
+}
 interface OwnedBaseUpdate {
   expectedHeadSha: string;
   baseBranch: string;
@@ -196,6 +215,7 @@ interface OwnedWorkspace extends ForgeWorkspace {
   cleanupRemovalContents?: ForgeRemovalContents[];
   cleanupDiscardPending?: true;
   baseCommit: string;
+  batchSubset?: OwnedBatchSubset;
   prepared: boolean;
   launchPending: boolean;
   launchPreparation?: { attemptId: string; tabId?: string };
@@ -368,162 +388,372 @@ export class ForgeRuntime {
   }
 
   async prepareWorkspace(
-    input: {
-      id: string;
-      expectedRepository: ForgeRepository;
-      baseBranch: string;
-      headSha?: string;
-      baseSha?: string;
-      review: boolean;
-    },
+    input: ForgeWorkspacePreparation,
     signal?: AbortSignal,
   ): Promise<{ repositoryPath: string; worktreePath: string; branch: string }> {
-    return this.serialize(input.id, "prepareWorkspace", signal, async () => {
-      signal?.throwIfAborted();
-      if (input.review && !input.headSha)
-        throw new Error("A review requires an exact head commit.");
-      if (input.headSha && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(input.headSha))
-        throw new Error("Invalid review head commit.");
-      if (input.review && !input.baseSha)
-        throw new Error("A review requires an exact base commit.");
-      if (input.review && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(input.baseSha!))
-        throw new Error("Invalid review base commit.");
-      const existing = await this.manifest(input.id).read<OwnedWorkspace>();
-      if (existing) {
-        const owned = await this.readOwned(input.id);
-        if (owned.retainedWorkspace)
-          throw new Error("This worker's checkout contains retained files. Recover them from the recorded path; create a new worker for another checkout.");
-        if (!owned.cleaned) throw new Error("This worker already owns a workspace.");
+    return this.serialize(input.id, "prepareWorkspace", signal, () => this.prepareOwnedWorkspace(input, signal));
+  }
+
+  private async prepareOwnedWorkspace(
+    input: ForgeWorkspacePreparation,
+    signal?: AbortSignal,
+    subsetSource?: { owned: OwnedWorkspace; scope: OwnedBatchSubset },
+  ): Promise<{ repositoryPath: string; worktreePath: string; branch: string }> {
+    signal?.throwIfAborted();
+    if (input.review && !input.headSha)
+      throw new Error("A review requires an exact head commit.");
+    if (input.headSha && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(input.headSha))
+      throw new Error("Invalid review head commit.");
+    if (input.review && !input.baseSha)
+      throw new Error("A review requires an exact base commit.");
+    if (input.review && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(input.baseSha!))
+      throw new Error("Invalid review base commit.");
+    const existing = await this.manifest(input.id).read<OwnedWorkspace>();
+    if (existing) {
+      const owned = await this.readOwned(input.id);
+      if (subsetSource) {
+        if (JSON.stringify(owned.batchSubset) !== JSON.stringify(subsetSource.scope))
+          throw new Error("The subset target already belongs to another recovery selection.");
+        return this.resumeBatchSubset(owned, subsetSource.owned, signal);
       }
-      const baseBranch = input.baseBranch.trim();
-      if (
-        !baseBranch ||
-        baseBranch.startsWith("-") ||
-        /[\r\n\0]/u.test(baseBranch)
-      )
-        throw new Error("A valid base branch is required.");
-      const role = input.review ? "reviewer" : "worker";
-      const access = await this.access(input.expectedRepository, role, signal);
-      const worktreePath = this.checkoutPath(input.id);
-      await requireSafeDirectory(
-        this.dependencies.dataDir,
-        path.dirname(worktreePath),
-        {
-          create: true,
-          label: "Forge checkout directory",
-        },
-      );
-      await this.runGit(
-        path.dirname(worktreePath),
-        ["check-ref-format", "--branch", baseBranch],
-        signal,
-      );
-      signal?.throwIfAborted();
-      await fs.mkdir(worktreePath, { mode: 0o700 });
-      const checkout = await this.directory(worktreePath);
-      const owned: OwnedWorkspace = {
-        id: input.id,
-        repositoryPath: worktreePath,
-        worktreePath,
-        branch: input.review ? "" : `cloudx/forge/${input.id}`,
-        repository: checkout,
-        worktree: checkout,
-        origin: access.cloneUrl,
-        expectedRepository: input.expectedRepository,
-        role,
-        branchOwned: false,
-        cleaned: false,
-        baseCommit: "",
-        prepared: false,
-        launchPending: false,
-        gitPending: false,
-      };
+      if (owned.retainedWorkspace)
+        throw new Error("This worker's checkout contains retained files. Recover them from the recorded path; create a new worker for another checkout.");
+      if (!owned.cleaned) throw new Error("This worker already owns a workspace.");
+    }
+    const baseBranch = input.baseBranch.trim();
+    if (
+      !baseBranch ||
+      baseBranch.startsWith("-") ||
+      /[\r\n\0]/u.test(baseBranch)
+    )
+      throw new Error("A valid base branch is required.");
+    const role = input.review ? "reviewer" : "worker";
+    const access = subsetSource
+      ? { cloneUrl: subsetSource.owned.origin, authorization: "" }
+      : await this.access(input.expectedRepository, role, signal);
+    const worktreePath = this.checkoutPath(input.id);
+    await requireSafeDirectory(
+      this.dependencies.dataDir,
+      path.dirname(worktreePath),
+      {
+        create: true,
+        label: "Forge checkout directory",
+      },
+    );
+    await this.runGit(
+      path.dirname(worktreePath),
+      ["check-ref-format", "--branch", baseBranch],
+      signal,
+    );
+    signal?.throwIfAborted();
+    await fs.mkdir(worktreePath, { mode: 0o700 });
+    const checkout = await this.directory(worktreePath);
+    const owned: OwnedWorkspace = {
+      id: input.id,
+      repositoryPath: worktreePath,
+      worktreePath,
+      branch: input.review ? "" : `cloudx/forge/${input.id}`,
+      repository: checkout,
+      worktree: checkout,
+      origin: access.cloneUrl,
+      expectedRepository: input.expectedRepository,
+      role,
+      branchOwned: false,
+      cleaned: false,
+      baseCommit: "",
+      prepared: false,
+      launchPending: false,
+      gitPending: false,
+      ...(subsetSource ? { batchSubset: subsetSource.scope } : {}),
+    };
+    try {
+      return await this.initializeWorkspace(owned, input, access, signal, subsetSource?.owned);
+    } catch (error) {
+      if (subsetSource) throw error;
       try {
-        await this.manifest(input.id).write(owned);
-        await this.runOwnedGit(
-          owned,
-          ["init", "--template=", "--initial-branch=cloudx-preparing"],
-          signal,
+        await this.cleanupOwned(owned);
+      } catch (cleanupError) {
+        throw new AggregateError(
+          [error, cleanupError],
+          "Worker preparation failed and workspace cleanup is incomplete.",
         );
-        owned.gitDirectory = await this.directory(
-          path.join(worktreePath, ".git"),
-        );
-        await this.manifest(input.id).write(owned);
-        await this.runOwnedGit(
-          owned,
-          [
-            "config",
-            "user.name",
-            `CloudX ${input.review ? "reviewer" : "issue worker"}`,
-          ],
-          signal,
-        );
-        await this.runOwnedGit(
-          owned,
-          ["config", "user.email", `forge-${role}@cloudx.local`],
-          signal,
-        );
-        await this.runOwnedGit(
-          owned,
-          ["remote", "add", "origin", access.cloneUrl],
-          signal,
-        );
-        await this.runOwnedGit(
-          owned,
-          [
-            "fetch",
-            "--no-tags",
-            "--no-recurse-submodules",
-            access.cloneUrl,
-            input.headSha ?? `refs/heads/${baseBranch}`,
-          ],
-          signal,
-          access.authorization,
-        );
-        const commit = (
-          await this.runGit(
-            worktreePath,
-            ["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-            signal,
-          )
-        ).trim();
-        if (
-          input.headSha &&
-          commit.toLowerCase() !== input.headSha.toLowerCase()
-        )
-          throw new Error(
-            "Fetched review commit does not match the requested head.",
-          );
-        if (input.review)
-          await this.prepareReviewComparison(owned, commit, input.baseSha!, access, signal);
-        owned.baseCommit = commit;
-        if (input.review) owned.reviewBaseSha = input.baseSha!.toLowerCase();
-        await this.manifest(input.id).write(owned);
-        if (!input.review)
-          await this.runOwnedGit(owned, ["checkout", "--detach", commit], signal);
-        if (owned.branch) {
-          await this.runOwnedGit(owned, ["switch", "-c", owned.branch], signal);
-          owned.branchOwned = true;
-        }
-        owned.gitConfigHash = await this.configHash(owned);
-        owned.prepared = true;
-        await this.manifest(input.id).write(owned);
-        return {
-          repositoryPath: worktreePath,
-          worktreePath,
-          branch: owned.branch,
-        };
-      } catch (error) {
-        try {
-          await this.cleanupOwned(owned);
-        } catch (cleanupError) {
-          throw new AggregateError(
-            [error, cleanupError],
-            "Worker preparation failed and workspace cleanup is incomplete.",
-          );
-        }
-        throw error;
       }
+      throw error;
+    }
+  }
+
+  private async initializeWorkspace(
+    owned: OwnedWorkspace,
+    input: ForgeWorkspacePreparation,
+    access: { cloneUrl: string; authorization: string },
+    signal?: AbortSignal,
+    subsetSource?: OwnedWorkspace,
+  ): Promise<{ repositoryPath: string; worktreePath: string; branch: string }> {
+    const role = owned.role;
+    const baseBranch = input.baseBranch.trim();
+    await this.manifest(input.id).write(owned);
+    await this.runOwnedGit(
+      owned,
+      ["init", "--template=", "--initial-branch=cloudx-preparing"],
+      signal,
+    );
+    owned.gitDirectory = await this.directory(
+      path.join(owned.worktreePath, ".git"),
+    );
+    await this.manifest(input.id).write(owned);
+    await this.runOwnedGit(
+      owned,
+      [
+        "config",
+        "user.name",
+        `CloudX ${input.review ? "reviewer" : "issue worker"}`,
+      ],
+      signal,
+    );
+    await this.runOwnedGit(
+      owned,
+      ["config", "user.email", `forge-${role}@cloudx.local`],
+      signal,
+    );
+    const remotes = subsetSource ? (await this.runGit(owned.worktreePath, ["remote"], signal)).trim().split("\n") : [];
+    if (!remotes.includes("origin"))
+      await this.runOwnedGit(owned, ["remote", "add", "origin", access.cloneUrl], signal);
+    else if ((await this.runGit(owned.worktreePath, ["remote", "get-url", "origin"], signal)).trim() !== access.cloneUrl)
+      throw new Error("The incomplete subset checkout changed origin; its files were preserved.");
+    if (subsetSource) {
+      owned.gitConfigHash = await this.configHash(owned);
+      await this.manifest(owned.id).write(owned);
+    }
+    await this.runOwnedGit(
+      owned,
+      [
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        subsetSource?.worktreePath ?? access.cloneUrl,
+        input.headSha ?? `refs/heads/${baseBranch}`,
+      ],
+      signal,
+      access.authorization,
+    );
+    const commit = (
+      await this.runGit(
+        owned.worktreePath,
+        ["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+        signal,
+      )
+    ).trim();
+    if (
+      input.headSha &&
+      commit.toLowerCase() !== input.headSha.toLowerCase()
+    )
+      throw new Error(
+        "Fetched review commit does not match the requested head.",
+      );
+    if (input.review)
+      await this.prepareReviewComparison(owned, commit, input.baseSha!, access, signal);
+    owned.baseCommit = owned.batchSubset?.baseSha ?? commit;
+    if (input.review) owned.reviewBaseSha = input.baseSha!.toLowerCase();
+    await this.manifest(input.id).write(owned);
+    const branch = subsetSource ? (await this.runGit(owned.worktreePath, ["symbolic-ref", "--short", "--quiet", "HEAD"], signal).catch(error => {
+      if ((error as { code?: unknown }).code === 1) return "HEAD";
+      throw error;
+    })).trim() : undefined;
+    if (!input.review && branch !== owned.branch)
+      await this.runOwnedGit(owned, ["checkout", "--detach", ...(subsetSource ? ["--no-overwrite-ignore"] : []), commit], signal);
+    if (owned.branch) {
+      if (branch !== owned.branch) await this.runOwnedGit(owned, ["switch", "-c", owned.branch], signal);
+      owned.branchOwned = true;
+    }
+    owned.gitConfigHash = await this.configHash(owned);
+    owned.prepared = true;
+    await this.manifest(input.id).write(owned);
+    return {
+      repositoryPath: owned.repositoryPath,
+      worktreePath: owned.worktreePath,
+      branch: owned.branch,
+    };
+  }
+
+  inspectBatchRecovery(workspace: ForgeWorkspace, expectedHeadSha: string): Promise<ForgeBatchRecoveryHistory> {
+    return this.serialize(workspace.id, "inspectBatchRecovery", undefined, async () => {
+      const owned = await this.matchOwned(workspace);
+      return this.batchRecoveryHistory(owned, expectedHeadSha);
+    });
+  }
+
+  private async batchRecoveryHistory(owned: OwnedWorkspace, expectedHeadSha: string): Promise<ForgeBatchRecoveryHistory> {
+    if (!isCommitSha(expectedHeadSha) || !owned.prepared || owned.cleaned || !owned.branchOwned || owned.role !== "worker")
+      throw new Error("Batch recovery requires an exact commit in an owned prepared issue checkout.");
+    if (owned.baseUpdate || owned.publishedSync && !owned.publishedSync.confirmed)
+      throw new Error("Settle the saved branch update or synchronization before batch recovery.");
+    await this.assertCleanupQuiescent(owned);
+    await this.requireSettledWorkspaceOperations(owned);
+    await this.assertCheckout(owned);
+    await this.requireNoGitOperation(owned);
+    await this.verifyHead(owned, expectedHeadSha);
+    const history = (await this.runGit(owned.worktreePath, ["rev-list", "--reverse", "--parents", "--max-count=1001",
+      `${owned.baseCommit}..${expectedHeadSha}`, "--"], undefined, { GIT_NO_REPLACE_OBJECTS: "1" })).trim();
+    const rows = history ? history.split("\n").map(row => row.split(" ")) : [];
+    if (!rows.length || rows.length > 1000)
+      throw new Error("Batch recovery requires between 1 and 1000 commits after the recorded base.");
+    let parent = owned.baseCommit;
+    const commits: ForgeBatchRecoveryHistory["commits"] = [];
+    for (const [sha, ...parents] of rows) {
+      if (!isCommitSha(sha) || parents.length !== 1 || parents[0] !== parent)
+        throw new Error("Batch recovery requires a linear commit history from the recorded base. Separate merge or unrelated history in a continuation.");
+      const paths = (await this.runGit(owned.worktreePath, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+        "--no-renames", parents[0]!, sha, "--"], undefined, { GIT_NO_REPLACE_OBJECTS: "1" })).split("\0").filter(Boolean).sort();
+      if (!isRetainedEvidencePaths(paths)) throw new Error("Batch recovery history contains unsupported repository paths.");
+      commits.push({ sha, parents, paths });
+      parent = sha;
+    }
+    if (parent !== expectedHeadSha) throw new Error("Batch recovery history does not end at the selected source commit.");
+    await this.assertCleanupQuiescent(owned);
+    await this.assertCheckout(owned);
+    await this.requireNoGitOperation(owned);
+    await this.verifyHead(owned, expectedHeadSha);
+    return { headSha: expectedHeadSha, baseSha: owned.baseCommit, commits };
+  }
+
+  prepareBatchSubset(workspace: ForgeWorkspace, input: { id: string; headSha: string; sourceHeadSha: string }): Promise<{ repositoryPath: string; worktreePath: string; branch: string }> {
+    if (input.id === workspace.id) return Promise.reject(new Error("Batch recovery needs a separate subset worker."));
+    safeId(input.id);
+    const [first, second] = [workspace.id, input.id].sort();
+    return this.serialize(first!, "prepareBatchSubset", undefined, () => this.serialize(second!, "prepareBatchSubset", undefined, async () => {
+      const owned = await this.matchOwned(workspace);
+      const history = await this.batchRecoveryHistory(owned, input.sourceHeadSha);
+      const index = history.commits.findIndex(commit => commit.sha === input.headSha);
+      if (index < 0)
+        throw new Error("The completed subset must be a committed prefix of the retained batch.");
+      const selectedPaths = new Set(history.commits.slice(0, index + 1).flatMap(commit => commit.paths));
+      const excluded = history.commits.slice(index + 1);
+      const excludedPaths = [...new Set(excluded.flatMap(commit => commit.paths))].sort();
+      if (!isRetainedEvidencePaths(excludedPaths)) throw new Error("The deferred batch has too many paths for a bounded recovery selection.");
+      const shared = excludedPaths.find(file => [...selectedPaths].some(selected => pathsOverlap(file, selected)));
+      if (shared) throw new Error(`The selected and deferred commits share ${JSON.stringify(shared)}. Separate this dependency in a continuation.`);
+      const scope: OwnedBatchSubset = { sourceId: owned.id, sourceHeadSha: history.headSha, headSha: input.headSha,
+        baseSha: history.baseSha, excludedCommits: excluded.map(commit => commit.sha), excludedPaths };
+      const result = await this.prepareOwnedWorkspace({ id: input.id, expectedRepository: owned.expectedRepository,
+        baseBranch: "cloudx-batch-subset", headSha: input.headSha, review: false }, undefined, { owned, scope });
+      await this.batchRecoveryHistory(owned, input.sourceHeadSha);
+      return result;
+    }));
+  }
+
+  private async resumeBatchSubset(owned: OwnedWorkspace, source: OwnedWorkspace, signal?: AbortSignal): Promise<{ repositoryPath: string; worktreePath: string; branch: string }> {
+    const scope = owned.batchSubset!;
+    if (owned.cleaned || owned.role !== "worker" || owned.baseCommit && owned.baseCommit !== scope.baseSha ||
+        owned.origin !== source.origin || JSON.stringify(owned.expectedRepository) !== JSON.stringify(source.expectedRepository))
+      throw new Error("The subset target ownership changed; its files were preserved.");
+    await this.assertCleanupQuiescent(owned);
+    await this.requireSettledWorkspaceOperations(owned);
+    await this.assertIdentity(owned.worktree);
+    if (owned.gitDirectory) {
+      await this.assertCheckout(owned);
+      await this.requireNoGitOperation(owned);
+      if ((await this.workingFiles(owned, signal)).length)
+        throw new Error("The incomplete subset checkout acquired working files; its files were preserved.");
+      const heads = (await this.runGit(owned.worktreePath, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"], signal)).trim();
+      if (heads && heads !== `refs/heads/${owned.branch} ${scope.headSha}`)
+        throw new Error("The subset checkout changed its prepared branch; its files were preserved.");
+      const head = (await this.runGit(owned.worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], signal).catch(error => {
+        if ((error as { code?: unknown }).code === 1) return "";
+        throw error;
+      })).trim();
+      if (head && head !== scope.headSha)
+        throw new Error("The subset checkout changed its prepared commit; its files were preserved.");
+    } else if ((await fs.readdir(owned.worktreePath)).length) {
+      throw new Error("The incomplete subset directory has unrecorded files or Git ownership; its files were preserved.");
+    }
+    if (!owned.prepared)
+      return this.initializeWorkspace(owned, { id: owned.id, expectedRepository: owned.expectedRepository,
+        baseBranch: "cloudx-batch-subset", headSha: scope.headSha, review: false }, { cloneUrl: source.origin, authorization: "" }, signal, source);
+    await this.verifyHead(owned, scope.headSha, signal);
+    return { repositoryPath: owned.repositoryPath, worktreePath: owned.worktreePath, branch: owned.branch };
+  }
+
+  retainBatchSubsetRevision(sourceWorkspace: ForgeWorkspace, subsetWorkspace: ForgeWorkspace, headSha: string): Promise<void> {
+    if (sourceWorkspace.id === subsetWorkspace.id || !isCommitSha(headSha))
+      return Promise.reject(new Error("Retaining a validated subset requires distinct owned workers and its exact commit."));
+    const [first, second] = [sourceWorkspace.id, subsetWorkspace.id].sort();
+    return this.serialize(first!, "retainBatchSubsetRevision", undefined, () => this.serialize(second!, "retainBatchSubsetRevision", undefined, async () => {
+      const source = await this.matchOwned(sourceWorkspace);
+      const subset = await this.matchOwned(subsetWorkspace);
+      if ([source, subset].some(owned => !owned.prepared || owned.cleaned || !owned.branchOwned || owned.role !== "worker") ||
+          subset.batchSubset?.sourceId !== source.id || source.origin !== subset.origin ||
+          source.expectedRepository.provider !== subset.expectedRepository.provider ||
+          source.expectedRepository.apiUrl !== subset.expectedRepository.apiUrl ||
+          source.expectedRepository.projectPath !== subset.expectedRepository.projectPath)
+        throw new Error("The validated subset does not match its retained batch checkout ownership.");
+      for (const owned of [source, subset]) {
+        await this.assertCleanupQuiescent(owned);
+        await this.requireSettledWorkspaceOperations(owned);
+        await this.assertCheckout(owned);
+        await this.requireNoGitOperation(owned);
+      }
+      if (this.publicationHandoff(subset)?.headSha !== headSha)
+        throw new ForgeHandoffError("Retaining a subset revision requires its exact saved publication handoff.");
+      await this.verifyPublicationHead(subset, headSha);
+      const sourceHeadSha = await this.requireBranchHead(source);
+      const files = await this.workingFiles(source);
+      const fingerprint = await this.workingFingerprint(source, files);
+      const revision = `refs/cloudx/batch-subset-revisions/${safeId(subset.id)}/${headSha}`;
+      const current = `refs/cloudx/batch-subsets/${safeId(subset.id)}`;
+      await this.runOwnedGit(source, ["fetch", "--atomic", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance",
+        subset.worktreePath, `${headSha}:${revision}`, `+${headSha}:${current}`]);
+      for (const ref of ["FETCH_HEAD", revision, current])
+        if ((await this.runGit(source.worktreePath, ["rev-parse", "--verify", `${ref}^{commit}`])).trim() !== headSha)
+          throw new ForgeHandoffError("The retained subset revision does not match its exact validated commit. All checkout files were preserved.");
+      for (const owned of [source, subset]) {
+        await this.assertCleanupQuiescent(owned);
+        await this.assertCheckout(owned);
+        await this.requireNoGitOperation(owned);
+      }
+      await this.verifyHead(source, sourceHeadSha);
+      await this.verifyPublicationHead(subset, headSha);
+      if (!samePaths(files, await this.workingFiles(source)) || fingerprint !== await this.workingFingerprint(source, files))
+        throw new ForgeHandoffError("The retained batch acquired working changes during subset revision capture. All files were preserved.");
+    }));
+  }
+
+  verifyBatchRecoveryBase(workspace: ForgeWorkspace, selectedHeadSha: string, baseBranch: string): Promise<void> {
+    return this.serialize(workspace.id, "verifyBatchRecoveryBase", undefined, async () => {
+      if (!isCommitSha(selectedHeadSha) || !baseBranch || baseBranch !== baseBranch.trim() || baseBranch.startsWith("-") || /[\r\n\0]/u.test(baseBranch))
+        throw new Error("Deferred batch publication requires its exact selected commit and target branch.");
+      const owned = await this.matchOwned(workspace);
+      if (!owned.prepared || owned.cleaned || !owned.branchOwned || owned.role !== "worker")
+        throw new Error("Deferred batch publication requires an owned prepared issue checkout.");
+      await this.assertCleanupQuiescent(owned);
+      await this.requireSettledWorkspaceOperations(owned);
+      await this.assertCheckout(owned);
+      await this.requireNoGitOperation(owned);
+      const headSha = await this.requireBranchHead(owned);
+      await this.runGit(owned.worktreePath, ["check-ref-format", "--branch", baseBranch]);
+      const access = await this.workerAccess(owned);
+      await this.runOwnedGit(owned, ["fetch", "--no-tags", "--no-recurse-submodules", access.cloneUrl, `refs/heads/${baseBranch}`], undefined, access.authorization);
+      const target = (await this.runGit(owned.worktreePath, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"])).trim();
+      const requireSelectedContents = async (commit: string, reason: string) => {
+        const paths = (await this.runGit(owned.worktreePath, ["diff", "--name-only", "--no-renames", "-z", owned.baseCommit, selectedHeadSha, "--"])).split("\0").filter(Boolean);
+        if (!paths.length) throw new ForgeHandoffError(reason);
+        try {
+          await this.runGit(owned.worktreePath, ["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--no-renames", selectedHeadSha, commit, "--", ...paths.map(file => `:(literal)${file}`)]);
+        } catch (error) {
+          if ((error as { code?: unknown }).code !== 1) throw error;
+          throw new ForgeHandoffError(reason);
+        }
+      };
+      if (!await this.isAncestor(owned, selectedHeadSha, target))
+        await requireSelectedContents(target, `Merge the selected subset into ${baseBranch} before publishing deferred work. The target does not contain the exact selected file contents, modes and deletions.`);
+      const updateRequired = `Continue deferred worker to merge or rebase onto ${target}, validate, and submit fresh handoff before publication. The PR comparison base must already contain the selected subset.`;
+      const bases = (await this.runGit(owned.worktreePath, ["merge-base", "--all", headSha, target]).catch(error => {
+        if ((error as { code?: unknown }).code === 1) return "";
+        throw error;
+      })).trim().split("\n").filter(Boolean);
+      if (bases.length !== 1) throw new ForgeHandoffError(updateRequired);
+      if (!await this.isAncestor(owned, selectedHeadSha, bases[0]!))
+        await requireSelectedContents(bases[0]!, updateRequired);
+      await this.verifyHead(owned, headSha);
     });
   }
 
@@ -1445,6 +1675,7 @@ export class ForgeRuntime {
       await this.assertCheckout(owned);
       await this.requireNoGitOperation(owned);
       const headSha = await this.requireBranchHead(owned, signal);
+      await this.verifyBatchSubsetScope(owned, headSha, signal);
       if (handoff?.status === "needs_work")
         throw new ForgeHandoffError(`The worker reports unfinished implementation: ${handoff.details}`);
       const files = await this.workingFiles(owned, signal);
@@ -2204,6 +2435,7 @@ export class ForgeRuntime {
     await this.verifyHead(owned, expectedHeadSha, signal);
     try {
       await this.requireNoGitOperation(owned);
+      await this.verifyBatchSubsetScope(owned, expectedHeadSha, signal);
       const files = await this.workingFiles(owned, signal);
       const handoff = this.publicationHandoff(owned);
       if (handoff?.headSha === expectedHeadSha) {
@@ -2219,6 +2451,23 @@ export class ForgeRuntime {
         ? "Use Continue with message to finish implementation or declare the retained paths in a new completion report."
         : `Use Resume or Resume with message to inspect the preserved files in ${owned.worktreePath} and prepare a fresh handoff.`;
       throw new ForgeHandoffError(`${error.message} Local files were preserved. ${recovery}`, publicationNotStarted);
+    }
+  }
+
+  private async verifyBatchSubsetScope(owned: OwnedWorkspace, headSha: string, signal?: AbortSignal): Promise<void> {
+    const scope = owned.batchSubset;
+    if (!scope) return;
+    const commits = (await this.runGit(owned.worktreePath, ["rev-list", "--max-count=1001", `${scope.baseSha}..${headSha}`, "--"], signal,
+      { GIT_NO_REPLACE_OBJECTS: "1" })).trim().split("\n").filter(Boolean);
+    if (commits.length > 1000) throw new ForgeHandoffError("The selected subset exceeds the bounded 1000 commit recovery history.");
+    if (commits.some(sha => scope.excludedCommits.includes(sha)))
+      throw new ForgeHandoffError("The subset contains deferred batch commits. Keep deferred implementation in its retained worker.");
+    if (!scope.excludedPaths.length) return;
+    for (const sha of commits) {
+      const paths = (await this.runGit(owned.worktreePath, ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-m", "--root", "-z", sha, "--"], signal,
+        { GIT_NO_REPLACE_OBJECTS: "1" })).split("\0").filter(Boolean);
+      const excluded = paths.find(file => scope.excludedPaths.some(deferred => pathsOverlap(file, deferred)));
+      if (excluded) throw new ForgeHandoffError(`The subset changes deferred path ${JSON.stringify(excluded)}. Keep deferred implementation in its retained worker.`);
     }
   }
 
@@ -2670,6 +2919,8 @@ export class ForgeRuntime {
   }
 
   private async recoverPreparation(owned: OwnedWorkspace): Promise<void> {
+    if (owned.batchSubset)
+      throw new Error("The saved subset checkout preparation is incomplete. Resume its recorded batch recovery to finish preparation; local files were preserved.");
     if (owned.gitPending)
       throw new Error(
         "A worker Git operation was interrupted before process exit was recorded. Its checkout was preserved.",
@@ -2804,6 +3055,8 @@ export class ForgeRuntime {
         (value.launchPreparation.tabId !== undefined && (typeof value.launchPreparation.tabId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(value.launchPreparation.tabId))))) ||
       (value.launchBootId !== undefined && !isUuid(value.launchBootId)) ||
       typeof value.baseCommit !== "string" ||
+      (value.batchSubset !== undefined && (!isOwnedBatchSubset(value.batchSubset) || value.role !== "worker" ||
+        value.batchSubset.sourceId === id || value.baseCommit !== "" && value.baseCommit !== value.batchSubset.baseSha)) ||
       (value.role === "reviewer") !== (value.branch === "") ||
       (value.role === "reviewer" && value.branchOwned) ||
       (value.prepared &&
@@ -3249,6 +3502,19 @@ function safeId(id: string): string {
 
 function isCommitSha(value: unknown): value is string {
   return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(value);
+}
+
+function isOwnedBatchSubset(value: unknown): value is OwnedBatchSubset {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const subset = value as Partial<OwnedBatchSubset>;
+  return typeof subset.sourceId === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(subset.sourceId) &&
+    isCommitSha(subset.sourceHeadSha) && isCommitSha(subset.headSha) && isCommitSha(subset.baseSha) &&
+    subset.headSha !== subset.baseSha &&
+    Array.isArray(subset.excludedCommits) && subset.excludedCommits.length <= 1000 &&
+    subset.excludedCommits.every(isCommitSha) && new Set(subset.excludedCommits).size === subset.excludedCommits.length &&
+    (subset.excludedCommits.length ? subset.excludedCommits.at(-1) === subset.sourceHeadSha : subset.headSha === subset.sourceHeadSha) &&
+    !subset.excludedCommits.includes(subset.headSha) &&
+    isRetainedEvidencePaths(subset.excludedPaths);
 }
 
 function isRetainedPaths(value: unknown): value is string[] {

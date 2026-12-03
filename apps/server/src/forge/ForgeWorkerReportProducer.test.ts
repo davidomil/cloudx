@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import Fastify from "fastify";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ForgeWorker } from "@cloudx/shared";
+import type { ForgeBatchIssueResult, ForgeWorker } from "@cloudx/shared";
 import type { ForgeWorkflowService } from "./ForgeWorkflowService.js";
 import { ForgeWorkerReports } from "./ForgeWorkflowStore.js";
 import { registerForgeWorkerReportRoutes } from "./ForgeWorkerReportRoutes.js";
@@ -20,8 +20,8 @@ const worker: ForgeWorker = {
   startedAt: "2026-11-27T00:00:00.000Z", updatedAt: "2026-11-27T00:00:00.000Z",
   batch: { issues: [{ number: 303, title: "Updater", url: "https://example.test/issues/303", state: "open" }, { number: 304, title: "Architecture", url: "https://example.test/issues/304", state: "open" }] },
 };
-const completed = { number: 303, status: "completed", changes: "Updater fixed.", validation: "Updater regression passes." };
-const approval = { number: 304, status: "unfinished", changes: "ADR committed; implementation needs approval.", validation: "Proposal reviewed; cutover not implemented." };
+const completed = { number: 303, status: "completed" as const, changes: "Updater fixed.", validation: "Updater regression passes." };
+const approval = { number: 304, status: "unfinished" as const, changes: "ADR committed; implementation needs approval.", validation: "Proposal reviewed; cutover not implemented." };
 const candidate = {
   kind: "issue", title: "Updater and architecture proposal", body: "Updater fix validated. Approval is required for the architecture proposal.",
   issueResults: [completed, approval], discussionReplies: [], resolvedDiscussionIds: [],
@@ -37,6 +37,57 @@ describe("Forge report producer boundary", () => {
       expect(() => validateProducedWorkerReport(invalid, worker)).toThrow(/issueResults\[1\]\.blocker.*#304/);
       expect(() => parseWorkerReport(invalid)).toThrow(/issueResults\[1\]\.blocker/);
     }
+  });
+
+  it("identifies issue324's missing blocker without substituting its handoff prose", () => {
+    const owner = { ...worker, number: 324, batch: { issues: [{ ...worker.batch!.issues[0]!, number: 324 }] } };
+    const invalid = { ...candidate, issueResults: [{ ...approval, number: 324, status: "blocked" }] };
+    expect(() => validateProducedWorkerReport(invalid, owner)).toThrow(/issueResults\[0\]\.blocker.*#324/);
+    expect(invalid.issueResults[0]).not.toHaveProperty("blocker");
+    expect(invalid.handoff.status).toBe("needs_work");
+  });
+
+  it.each([
+    [null, "issueResults[0]"],
+    [{ ...completed, number: "303" }, "issueResults[0].number"],
+    [{ ...completed, implementation: null }, "issueResults[0].implementation"],
+    [{ ...completed, implementation: { commits: ["abc"], dependsOn: [] } }, "issueResults[0].implementation.commits[0]"],
+    [{ ...completed, implementation: { commits: [headSha, headSha.toUpperCase()], dependsOn: [] } }, "issueResults[0].implementation.commits"],
+    [{ ...completed, implementation: { commits: [], dependsOn: [303] } }, "issueResults[0].implementation.dependsOn[0]"],
+    [{ ...completed, implementation: { commits: [], dependsOn: [304, 304] } }, "issueResults[0].implementation.dependsOn"],
+    [{ ...completed, implementation: { commits: [], dependsOn: [999] } }, "issueResults[0].implementation.dependsOn[0]"],
+    [{ ...completed, blockerKind: "implementation" }, "issueResults[0].blockerKind"],
+  ] as const)("names the field for malformed recovery metadata %#", (result, field) => {
+    expect(() => validateProducedWorkerReport({ ...candidate, issueResults: [result, { ...approval, blocker: "Approve ADR 304." }] }, worker)).toThrow(field);
+  });
+
+  it("preserves explicit recovery categories, commit ownership and dependencies", () => {
+    const issueResults = [
+      { ...completed, implementation: { commits: [headSha], dependsOn: [] } },
+      { ...approval, blocker: "Approve ADR 304.", blockerKind: "decision", implementation: { commits: ["b".repeat(64)], dependsOn: [303] } },
+    ];
+    expect(validateProducedWorkerReport({ ...candidate, issueResults }, worker)).toMatchObject({ issueResults });
+    for (const blockerKind of ["other", ["decision"], null]) {
+      expect(() => validateProducedWorkerReport({ ...candidate, issueResults: [issueResults[0], { ...issueResults[1], blockerKind }] }, worker)).toThrow("issueResults[1].blockerKind");
+    }
+  });
+
+  it("bounds the retained commit and dependency inventories", () => {
+    const result: ForgeBatchIssueResult = { ...completed, implementation: { commits: Array(1001).fill(headSha), dependsOn: [] } };
+    expect(() => parseWorkerReport({ ...candidate, issueResults: [result] })).toThrow("at most 1000 full commit SHAs");
+    result.implementation = { commits: [], dependsOn: Array(51).fill(304) };
+    expect(() => parseWorkerReport({ ...candidate, issueResults: [result] })).toThrow("at most 50 batch issue numbers");
+  });
+
+  it("allows a retained issue to depend on a completed member preserved by its recovery record", () => {
+    const owner = { ...worker, number: 304, batch: { issues: [worker.batch!.issues[1]!], recovery: {
+      id: randomUUID(), role: "retained" as const, peerWorkerId: randomUUID(), sourceAttemptId: worker.attemptId!,
+      sourceHeadSha: "b".repeat(40), selectedHeadSha: headSha, originalIssues: worker.batch!.issues,
+      originalResults: [completed, { ...approval, status: "unfinished" as const, blocker: "Approve ADR 304." }],
+    } } };
+    const issueResults = [{ ...approval, blocker: "Approve ADR 304.", implementation: { commits: [], dependsOn: [303] } }];
+    expect(validateProducedWorkerReport({ ...candidate, issueResults }, owner)).toMatchObject({ issueResults });
+    expect(() => validateProducedWorkerReport({ ...candidate, issueResults }, { ...owner, batch: { issues: owner.batch.issues } })).toThrow("dependsOn[0]");
   });
 
   it("regresses the original issue334 report without inferring its blocker from prose", async () => {
@@ -85,6 +136,9 @@ describe("Forge report producer boundary", () => {
     expect(instructions).toContain("literal blocker field is required");
     expect(instructions).toContain('"required":["blocker"]');
     expect(instructions).toContain("Do not write the completion path directly");
+    expect(instructions).toContain("implementation:{commits:[full commit SHAs],dependsOn:[other batch issue numbers]}");
+    expect(instructions).toContain("preserve the original report and submit a fresh report for this attempt");
+    expect(instructions).toContain("do not overwrite the prior attempt or invent a completed native receipt");
   });
 
   it("keeps the published batch schema aligned with the consumer's member rules", () => {
@@ -92,6 +146,11 @@ describe("Forge report producer boundary", () => {
     const cases = [completed, { ...approval, blocker: "Run validation." },
       ...["blocked", "unfinished"].flatMap(status => [undefined, "", " \t\n", "x".repeat(20_001)].map(blocker => ({ ...approval, status, blocker }))),
       { ...completed, blocker: "Unexpected" }, { ...completed, number: Number.MAX_SAFE_INTEGER + 1 },
+      { ...completed, blockerKind: "implementation" }, { ...approval, blocker: "Waiting.", blockerKind: "decision" },
+      ...[null, [], {}, { commits: [], dependsOn: [] }, { commits: [headSha], dependsOn: [] },
+        { commits: [headSha, headSha], dependsOn: [] }, { commits: ["abc"], dependsOn: [] },
+        { commits: [], dependsOn: [304] }, { commits: [], dependsOn: [304, 304] },
+      ].map(implementation => ({ ...completed, implementation })),
       ...["changes", "validation"].flatMap(field => [" ", "x".repeat(20_001)].map(value => ({ ...completed, [field]: value }))),
     ];
     for (const result of cases) {
@@ -143,12 +202,16 @@ describe("Forge report producer boundary", () => {
     const submit = (report: unknown, attemptId = worker.attemptId!, origin = "http://localhost") => app.inject({ method: "POST", url: `/api/forge/workers/${worker.id}/report`, headers: { origin }, payload: { attemptId, report } });
     try {
       const malformed = await submit(candidate);
-      expect(malformed.statusCode).toBe(400); expect(malformed.json().error).toContain("Incomplete batch issues");
+      expect(malformed.statusCode).toBe(400); expect(malformed.json().error).toContain("issueResults[1].blocker");
       expect(await reports.read(worker.attemptId!)).toBeUndefined();
+      expect(worker).toMatchObject({ status: "running", attemptId: worker.attemptId });
+      expect(worker.completion).toBeUndefined();
       const corrected = { ...candidate, issueResults: [completed, { ...approval, blocker: "Approve or revise ADR 304." }] };
       expect((await submit(corrected)).statusCode).toBe(200);
       expect((await submit(corrected)).statusCode).toBe(200);
       expect(await reports.read(worker.attemptId!)).toEqual(corrected);
+      expect(worker.status).toBe("running");
+      expect(worker.completion).toBeUndefined();
       expect((await submit({ ...corrected, body: "Changed report." })).statusCode).toBe(400);
       expect(await reports.read(worker.attemptId!)).toEqual(corrected);
       expect((await submit(corrected, randomUUID())).statusCode).toBe(409);

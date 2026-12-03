@@ -1394,6 +1394,44 @@ describe("Persisted issue batches", () => {
     expect(parseWorkers([{ ...worker, batch: { issues, results: issueResults } }])[0].batch?.results).toEqual(issueResults);
   });
 
+  const recovery = {
+    id: "44444444-4444-4444-8444-444444444444", role: "retained" as const, peerWorkerId: reviewWorkerId,
+    sourceAttemptId: "33333333-3333-4333-8333-333333333333", sourceHeadSha: headSha, selectedHeadSha: "b".repeat(40),
+    originalIssues: issues,
+    originalResults: [results[0]!, { ...results[1]!, status: "unfinished" as const, blocker: "Approve ADR 304.", blockerKind: "decision" as const,
+      implementation: { commits: [headSha], dependsOn: [7] } }],
+  };
+
+  it("restores both ownership records and keeps a retained issue's dependency on a transferred completed member", () => {
+    const retained = { ...worker, number: 8, batch: { issues: [issues[1]!], results: [recovery.originalResults[1]!], recovery } };
+    const subset = { ...worker, id: reviewWorkerId, batch: { issues: [issues[0]!], results: [results[0]!],
+      recovery: { ...recovery, role: "subset", peerWorkerId: worker.id } } };
+    expect(parseWorkers([retained, subset])).toEqual([retained, subset]);
+    expect(() => parseWorkers([{ ...retained, batch: { ...retained.batch, recovery: undefined } }])).toThrow("issueResults[0].implementation.dependsOn[0]");
+  });
+
+  it.each([
+    { id: "bad" }, { sourceAttemptId: "bad" }, { peerWorkerId: worker.id }, { peerWorkerId: "bad" }, { role: "other" },
+    { sourceHeadSha: "abc" }, { selectedHeadSha: "abc" },
+    { originalResults: undefined }, { originalResults: [results[0]] },
+    { originalResults: [results[0], { ...recovery.originalResults[1], implementation: { commits: [], dependsOn: [999] } }] },
+    { originalIssues: [issues[0]], originalResults: [results[0]] },
+  ])("rejects malformed or unbound batch recovery ledger fields %#", fields => {
+    const batch = { issues: [issues[0]!], results: [results[0]!], recovery: { ...recovery, ...fields } };
+    expect(() => parseWorkers([{ ...worker, batch }])).toThrow();
+  });
+
+  it("rejects full membership and originally incomplete members in a publication subset", () => {
+    expect(() => parseWorkers([{ ...worker, batch: { issues, results, recovery } }])).toThrow("proper subset");
+    expect(() => parseWorkers([{ ...worker, number: 8, batch: { issues: [issues[1]!], recovery: { ...recovery, role: "subset" } } }])).toThrow("originally completed");
+    expect(() => parseWorkers([{ ...draft, batch: { issues: [issues[0]!], recovery } }])).toThrow("draft batch");
+  });
+
+  it("retains a blocked member without commits when the completed subset owns the full source head", () => {
+    const batch = { issues: [issues[1]!], recovery: { ...recovery, selectedHeadSha: headSha } };
+    expect(parseWorkers([{ ...worker, number: 8, batch }])[0]!.batch).toEqual(batch);
+  });
+
   it.each([
     [], null, [results[0], results[0]], [{ ...results[0], number: "7" }],
     [{ ...results[0], status: "done" }], [{ ...results[0], status: "blocked" }],

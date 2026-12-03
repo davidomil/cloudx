@@ -8,6 +8,8 @@ import type {
   DirectoryOwnershipAvailability,
   DirectoryOwnershipPreview,
   DirectoryOwnershipReconciliation,
+  ForgeBatchRecoveryHistory,
+  ForgeBatchRecoveryPreview,
   ForgeChangeRequest,
   ForgeCiDiagnostic,
   ForgeChangeRequestStatus,
@@ -38,6 +40,7 @@ import type {
   HumanRequestDelivery,
 } from "@cloudx/shared";
 import { ForgeDiscussionReplyNotStartedError, ForgeHeadChangedError, ForgeMergeNotStartedError, ForgeMergeRejectedError, ForgeProviderError, ForgeProviderUnavailableError, type ForgeProvider } from "./providers/ForgeProvider.js";
+import { previewBatchRecovery } from "./ForgeBatchRecovery.js";
 import { forgeWorkerReportInstructions } from "./ForgeWorkerReportProducer.js";
 import { MAX_FORGE_WORKFLOW_TEXT_LENGTH, parseReview, parseScopedReview, parseWorkerReport } from "./ForgeWorkflowValidation.js";
 import { ForgeBranchConflictError, ForgeHandoffError, type ForgePublicationLease } from "./ForgeRuntime.js";
@@ -68,6 +71,10 @@ export interface ForgeSettings {
   maxRunMinutes: number;
 }
 interface Runtime {
+  retainBatchSubsetRevision?(source: ReturnType<typeof workerWorkspace>, subset: ReturnType<typeof workerWorkspace>, headSha: string): Promise<void>;
+  inspectBatchRecovery?(workspace: ReturnType<typeof workerWorkspace>, expectedHeadSha: string): Promise<ForgeBatchRecoveryHistory>;
+  prepareBatchSubset?(workspace: ReturnType<typeof workerWorkspace>, input: { id: string; headSha: string; sourceHeadSha: string }): Promise<{ repositoryPath: string; worktreePath: string; branch: string }>;
+  verifyBatchRecoveryBase?(workspace: ReturnType<typeof workerWorkspace>, selectedHeadSha: string, baseBranch: string): Promise<void>;
   withCiAdmissionLease?<T>(workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string }, expectedHeadSha: string, operation: () => Promise<T>): Promise<T>;
   humanRequestHead?(workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string }): Promise<string>;
   humanRequestArtifact?(workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string }, headSha: string, path: string): Promise<string>;
@@ -565,6 +572,127 @@ export class ForgeWorkflowService {
       }
     });
   }
+  previewBatchRecovery(id: string, numbers: number[]): Promise<ForgeBatchRecoveryPreview> {
+    return this.workerAction(id, "Previewing batch recovery", async () => {
+      const worker = this.requireBatchRecoveryOwner(id);
+      return this.inspectBatchPartition(worker, numbers);
+    });
+  }
+  splitBatch(id: string, token: string, numbers: number[]): Promise<{ worker: ForgeWorker; subsetWorker: ForgeWorker }> {
+    return this.workerAction(id, "Splitting blocked batch work", async () => {
+      const worker = this.requireBatchRecoveryOwner(id);
+      const preview = await this.inspectBatchPartition(worker, numbers);
+      if (typeof token !== "string" || token !== preview.token)
+        throw new Error("The batch recovery selection is stale. Preview the current attempt, ownership and HEAD again.");
+      if (preview.blockers.length) throw new Error(preview.blockers.join("\n"));
+      if (!this.deps.runtime.prepareBatchSubset) throw new Error("Owned subset checkout preparation is unavailable.");
+      const previous = structuredClone(worker);
+      const selected = new Set(preview.selectedNumbers);
+      const subsetId = randomUUID();
+      const recovery = {
+        id: randomUUID(), sourceAttemptId: worker.attemptId!, sourceHeadSha: preview.headSha,
+        selectedHeadSha: preview.selectedHeadSha!, originalIssues: structuredClone(worker.batch!.issues),
+        originalResults: structuredClone(worker.batch!.results!),
+      };
+      const now = new Date().toISOString();
+      const subset: ForgeWorker = {
+        id: subsetId, kind: "issue", number: preview.selectedNumbers[0]!,
+        title: `${worker.title.slice(0, 165)} · completed subset`,
+        repository: worker.repository, baseBranch: worker.baseBranch, templateId: worker.templateId,
+        status: "paused", autoPost: false, startedAt: now, updatedAt: now,
+        batch: { issues: worker.batch!.issues.filter(issue => selected.has(issue.number)),
+          results: worker.batch!.results!.filter(result => selected.has(result.number)),
+          recovery: { ...recovery, role: "subset", peerWorkerId: worker.id } },
+        pendingContinuation: { id: randomUUID(), message: `Independently validate the selected completed subset ${preview.selectedNumbers.map(number => `#${number}`).join(", ")} at ${preview.selectedHeadSha}. This checkout excludes deferred issues ${preview.deferredNumbers.map(number => `#${number}`).join(", ")}. Run the relevant production-path tests on this exact subset. Commit any required scoped fixes, then submit a fresh ready handoff only if all selected members pass. Do not include or close deferred issues. The original report and evidence remain with worker ${worker.id}. No decision or breaking change is approved by this split.` },
+        error: "The selected subset needs its own checkout and independent validation. Resume to prepare and validate it.",
+      };
+      worker.batch = { issues: worker.batch!.issues.filter(issue => !selected.has(issue.number)),
+        results: worker.batch!.results!.filter(result => !selected.has(result.number)),
+        recovery: { ...recovery, role: "retained", peerWorkerId: subset.id } };
+      worker.number = worker.batch.issues[0]!.number;
+      worker.status = "paused";
+      worker.error = `Deferred work remains owned here. Selected completed issues belong to ${subset.title}. The original checkout, report, conversation and evidence are retained. Stop does not release issue ownership.`;
+      if (worker.autoReview) worker.autoReview.enabled = false;
+      this.workers.push(subset);
+      try { await this.persist(); }
+      catch (error) {
+        this.workers.splice(this.workers.indexOf(subset), 1);
+        this.workers[this.workers.indexOf(worker)] = previous;
+        throw error;
+      }
+      // Ownership is committed once. Any preparation failure leaves a resumable
+      // successor with the same id, rather than rolling back after external I/O.
+      try { await this.prepareRecoveredSubset(subset); }
+      catch (error) {
+        subset.error = `Subset checkout preparation needs attention: ${message(error)} Resume this worker to retry its saved preparation. Original files and ownership are preserved.`;
+        await this.persist();
+      }
+      return { worker: structuredClone(worker), subsetWorker: structuredClone(subset) };
+    });
+  }
+  continueBatchRecovery(id: string, purpose: "separate" | "correct_report", placement: ForgePlacement): Promise<ForgeWorker> {
+    return this.workerAction(id, "Continuing batch recovery", async () => {
+      const worker = this.requireWorker(id);
+      if (!["separate", "correct_report"].includes(purpose) || purpose === "separate" && !worker.batch) throw new Error("Select a valid recovery action. Implementation separation requires an issue batch.");
+      if (purpose === "correct_report" && !worker.completion?.reportError) throw new Error("This batch has no report schema failure to correct.");
+      const message = purpose === "correct_report"
+        ? `Correct the completion report schema in a fresh attempt. Exact diagnostic: ${worker.completion!.reportError}. Preserve the original invalid report and all source, evidence and conversation history. Do not infer missing blocker fields from prose. Supply each literal required field and use the validated report-submission helper before ending. Do not invent a completed native receipt or claim unperformed validation.`
+        : "Prepare a safe independent batch partition. Preserve all existing work, reports and evidence. For each member record implementation.commits as full SHAs and implementation.dependsOn as issue numbers. Attribute every base-to-head commit exactly once. Put independently completed work in a contiguous first-parent prefix with no shared files or dependency on deferred issues. If separation requires changes, commit and validate them. For incomplete members include their exact blocker, required action and blockerKind (decision, implementation, capability or execution). Submit a truthful needs_work handoff; a mixed batch is still incomplete.";
+      return this.continueWorkerTurn(worker, `${message} This continuation grants no approval. Use scoped CloudX requests for required decisions; dismissal and generic resume do not approve a breaking change.`, placement);
+    });
+  }
+  private requireBatchRecoveryOwner(id: string): ForgeWorker {
+    const worker = this.requireWorker(id);
+    this.requireSettledCiAdmission(worker);
+    if (!worker.batch || worker.batch.recovery || !["paused", "stopped", "failed"].includes(worker.status) ||
+        !worker.attemptId || worker.completion?.attemptId !== worker.attemptId ||
+        worker.completion.turn?.status !== "completed" || worker.completion.report?.kind !== "issue")
+      throw new Error("Split requires an idle batch with a matching successful native receipt and valid retained report. Correct or continue the batch first.");
+    if (worker.pendingPublication || worker.changeNumber || worker.mergeAttempted || worker.publicationState || worker.publicationRecovery ||
+        worker.pendingContinuation || worker.humanWait || worker.humanContinuation || worker.rebaseRecovery || this.providerRecoveries.has(id))
+      throw new Error("Reconcile publication, continuation and human decisions before splitting this batch.");
+    if (worker.tabId && this.deps.runtime.isActive(worker.tabId)) throw new Error("The native worker is still active. Stop it before splitting.");
+    if (this.deps.humanRequests?.pendingForOwner("forge", id).some(request => request.status === "waiting" || request.status === "answered" && request.delivery?.state !== "delivered"))
+      throw new Error("Answer and deliver scoped CloudX decisions before splitting. A split does not approve a pending action.");
+    if (!sameRepository(worker.repository, this.deps.settings().repository) || worker.baseBranch !== this.deps.settings().baseBranch)
+      throw new Error("Restore the batch repository and target branch before splitting.");
+    for (const number of forgeWorkerIssueNumbers(worker)) {
+      const owners = this.workers.filter(candidate => candidate.kind === "issue" && !["completed", "draft"].includes(candidate.status) &&
+        sameRepository(candidate.repository, worker.repository) && forgeWorkerIssueNumbers(candidate).includes(number));
+      if (owners.length !== 1 || owners[0]!.id !== id) throw new Error(`Issue #${number} no longer has the selected unique owner. Refresh Forge.`);
+    }
+    return worker;
+  }
+  private async inspectBatchPartition(worker: ForgeWorker, numbers: number[]): Promise<ForgeBatchRecoveryPreview> {
+    const handoff = worker.completion!.report;
+    if (handoff?.kind !== "issue" || !handoff.handoff || !this.deps.runtime.inspectBatchRecovery)
+      throw new Error("This retained report needs an exact committed handoff before recovery can be previewed.");
+    const history = await this.waitForWorkerIO(worker, "Inspecting owned batch implementation", () => this.deps.runtime.inspectBatchRecovery!(workerWorkspace(worker), handoff.handoff!.headSha));
+    this.requireBatchRecoveryOwner(worker.id);
+    return previewBatchRecovery(worker, history, numbers);
+  }
+  private async prepareRecoveredSubset(worker: ForgeWorker): Promise<void> {
+    const recovery = worker.batch?.recovery;
+    if (!recovery) return;
+    if (recovery.role === "retained") {
+      const peer = this.workers.find(candidate => candidate.id === recovery.peerWorkerId);
+      if (peer && !peer.worktreePath)
+        throw new Error("Resume the selected subset worker to finish its owned checkout preparation before continuing deferred work.");
+      return;
+    }
+    if (worker.worktreePath) return;
+    const source = this.requireWorker(recovery.peerWorkerId);
+    if (!this.deps.runtime.prepareBatchSubset || source.batch?.recovery?.id !== recovery.id)
+      throw new Error("Restore the recorded batch recovery source before preparing its selected subset.");
+    const workspace = await this.waitForWorkerIO(worker, "Preparing selected subset checkout", () => this.deps.runtime.prepareBatchSubset!(workerWorkspace(source), {
+      id: worker.id, headSha: recovery.selectedHeadSha, sourceHeadSha: recovery.sourceHeadSha,
+    }));
+    const previous = { repositoryPath: worker.repositoryPath, worktreePath: worker.worktreePath, branch: worker.branch, error: worker.error };
+    Object.assign(worker, workspace);
+    worker.error = "Selected subset prepared. Resume to run independent validation before publication.";
+    try { await this.persist(); }
+    catch (error) { Object.assign(worker, previous); throw error; }
+  }
   startBatch(id: string, placement: ForgePlacement, autoReview = false): Promise<ForgeWorker> {
     return this.exclusive(async () => {
       if (this.disposed) throw new Error("Forge Workers is shutting down.");
@@ -919,6 +1047,7 @@ export class ForgeWorkflowService {
     return this.workerAction(id, "Resuming worker", async () => {
       const worker = this.requireWorker(id);
       this.requireSettledCiAdmission(worker);
+      await this.prepareRecoveredSubset(worker);
       for (const member of this.controlGroup(id)) await this.retireStoppedHumanContinuation(member);
       const savedHumanContinuation = this.controlGroup(id).find(member => member.pendingContinuation?.humanRequests);
       if (savedHumanContinuation) {
@@ -1162,6 +1291,7 @@ export class ForgeWorkflowService {
     if (blocker) throw new Error(blocker);
     if (!sameRepository(worker.repository, this.deps.settings().repository))
       throw new Error("The configured repository changed. Restore it before continuing this worker.");
+    await this.prepareRecoveredSubset(worker);
     if (manualCiRepair) {
       if (worker.kind !== "issue" || !worker.changeNumber || worker.ciRepair?.phase !== "blocked")
         throw new Error("Continue CI repair requires a blocked CI diagnosis for the original published issue worker.");
@@ -1255,7 +1385,7 @@ export class ForgeWorkflowService {
         this.cooperationContinuations.set(worker.id, worker.tabId);
       for (const member of members) {
         await this.recoverResources(member);
-        await this.quiesce(member, { retainReport: Boolean(member.completion && !member.completion.readyAt) });
+        await this.quiesce(member, { retainReport: Boolean(member.completion && (!member.completion.readyAt || member.completion.reportError || member.completion.continuationRequired || member.batch?.recovery)) });
         member.attemptId = undefined;
         if (member.kind === "review" && member.completion?.continuationRequired) member.completion = undefined;
       }
@@ -2216,6 +2346,10 @@ export class ForgeWorkflowService {
     if (publication.baseUpdate || publication.handoff || publication.headSha) return;
     const completion = worker.completion!;
     try {
+      if (worker.batch?.recovery?.role === "retained") {
+        if (!this.deps.runtime.verifyBatchRecoveryBase) throw new ForgeHandoffError("Target-branch verification for deferred work is unavailable.");
+        await this.waitForWorkerIO(worker, "Verifying completed subset reached the target", () => this.deps.runtime.verifyBatchRecoveryBase!(workerWorkspace(worker), worker.batch!.recovery!.validatedHeadSha ?? worker.batch!.recovery!.selectedHeadSha, worker.baseBranch));
+      }
       const declared = publication.report.handoff;
       if (declared?.status === "needs_work")
         throw new ForgeHandoffError(`Implementation needs work: ${declared.details}`);
@@ -2223,6 +2357,15 @@ export class ForgeWorkflowService {
         workerWorkspace(worker), completion.attemptId, declared, this.operations.get(worker.id)?.signal,
       ));
       this.operations.get(worker.id)?.signal.throwIfAborted();
+      const recovery = worker.batch?.recovery;
+      const source = recovery?.role === "subset" ? this.workers.find(candidate => candidate.id === recovery.peerWorkerId) : undefined;
+      if (source) {
+        if (!this.deps.runtime.retainBatchSubsetRevision || source.batch?.recovery?.id !== recovery!.id)
+          throw new ForgeHandoffError("Restore the owned batch recovery source before retaining the independently validated subset revision.");
+        await this.waitForWorkerIO(worker, "Retaining independently validated subset revision", () => this.deps.runtime.retainBatchSubsetRevision!(workerWorkspace(source), workerWorkspace(worker), handoff.headSha));
+        source.batch.recovery.validatedHeadSha = handoff.headSha;
+        recovery!.validatedHeadSha = handoff.headSha;
+      }
       publication.handoff = handoff;
       worker.pendingPublication = publication;
       await this.persist();
@@ -4090,6 +4233,13 @@ export class ForgeWorkflowService {
   }
   private async retireCompletedWorker(worker: ForgeWorker, change?: ForgeChangeRequestStatus): Promise<void> {
     const previousRetention = JSON.stringify(worker.retainedWorkspace);
+    if (worker.batch?.recovery?.role === "retained") {
+      const peer = this.workers.find(candidate => candidate.id === worker.batch!.recovery!.peerWorkerId);
+      if (peer && !peer.worktreePath) {
+        await this.cleanupFailed(worker, new Error("The selected subset still needs this source checkout. Resume its saved preparation before retiring deferred work."));
+        return;
+      }
+    }
     worker.modelCapacityRecovery = undefined;
     try {
       for (const review of this.workers.filter(candidate => candidate.issueWorkerId === worker.id && candidate.modelCapacityRecovery)) {
@@ -4372,6 +4522,7 @@ export class ForgeWorkflowService {
   private relatedWorkers(worker: ForgeWorker): ForgeWorker[] {
     const number = changeNumber(worker);
     return this.workers.filter(candidate => candidate.id === worker.id ||
+      candidate.id === worker.batch?.recovery?.peerWorkerId || candidate.batch?.recovery?.peerWorkerId === worker.id ||
       sameRepository(candidate.repository, worker.repository) && (
         number !== undefined && changeNumber(candidate) === number ||
         candidate.id === worker.issueWorkerId || candidate.issueWorkerId === worker.id));
@@ -4665,6 +4816,9 @@ function batchResults(worker: ForgeWorker, report: ForgeIssueCompletionReport) {
   if (!results || results.length !== numbers.length || new Set(results.map(result => result.number)).size !== numbers.length ||
       results.some(result => !numbers.includes(result.number)))
     throw new Error("A batch completion report must include exactly one issueResults entry for every member issue.");
+  const dependencies = new Set([...numbers, ...(worker.batch?.recovery?.originalIssues.map(issue => issue.number) ?? [])]);
+  for (const result of results) for (const dependency of result.implementation?.dependsOn ?? [])
+    if (!dependencies.has(dependency)) throw new Error(`Issue #${result.number} depends on issue #${dependency} outside this batch recovery scope.`);
   return results;
 }
 function issueRequestBody(worker: ForgeWorker, report: ForgeIssueCompletionReport): string {
