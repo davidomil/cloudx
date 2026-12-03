@@ -150,26 +150,26 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
       }));
       return stops.some(stop => stop?.payload?.prompt_id === promptId);
     };
-    // Provider admission can precede Claude's asynchronous transcript flush.
-    await expect.poll(async () => (await readTranscript()).some(record => record.type === "user" && record.promptId &&
-      JSON.stringify(record.message?.content).includes("CLOUDX_COOPERATION_EVENTS:event-native")),
-    { timeout: 10000 }).toBe(true);
     const beforeQueue = await readTurn();
+    expect(beforeQueue.status).toBe("running");
+    expect(beforeQueue.turnId).not.toBe(probe.original?.turnId);
+    const activePromptId = beforeQueue.turnId;
     const beforeRecords = await readTranscript();
-    const activePrompt = beforeRecords.find(record => record.type === "user" && record.promptId &&
-      JSON.stringify(record.message?.content).includes("CLOUDX_COOPERATION_EVENTS:event-native"));
-    expect(activePrompt?.promptId).toBeTypeOf("string");
     const summariesBeforeQueue = beforeRecords.filter(record => record.type === "system" && record.subtype === "stop_hook_summary").length;
 
     // Enter queues the draft while the preceding response cannot reach Stop.
     terminal.write?.("\r");
     await expect.poll(async () => {
       const receipt = await readTurn();
-      return { running: receipt.status === "running", precedingNativeId: receipt.turnId === activePrompt.promptId,
+      return { running: receipt.status === "running", precedingNativeId: receipt.turnId === activePromptId,
         submitted: receipt.promptGeneration !== beforeQueue.promptGeneration };
     }, { timeout: 10000 }).toEqual({ running: true, precedingNativeId: true, submitted: true });
+    // Check native identity after Enter. Transcript flush is not a submission precondition.
+    await expect.poll(async () => (await readTranscript()).some(record => record.type === "user" &&
+      record.promptId === activePromptId && JSON.stringify(record.message?.content).includes("CLOUDX_COOPERATION_EVENTS:event-native")),
+    { timeout: 10000 }).toBe(true);
     expect(activeFeedback.held).toBe(true);
-    expect(await activeStopExists(activePrompt.promptId)).toBe(false);
+    expect(await activeStopExists(activePromptId)).toBe(false);
     expect((await readTranscript()).filter(record => record.type === "system" && record.subtype === "stop_hook_summary")).toHaveLength(summariesBeforeQueue);
 
     activeFeedback.release();
@@ -177,11 +177,11 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
     await expect.poll(async () => {
       const records = await readTranscript();
       return { summaryWritten: records.filter(record => record.type === "system" && record.subtype === "stop_hook_summary").length > summariesBeforeQueue,
-        precedingStopCleaned: !await activeStopExists(activePrompt.promptId) };
+        precedingStopCleaned: !await activeStopExists(activePromptId) };
     }, { timeout: 10000 }).toEqual({ summaryWritten: true, precedingStopCleaned: true });
     const submittedDraft = (await readTranscript()).find(record => record.type === "user" && record.message?.content === draft);
     expect(submittedDraft?.promptId).toBeTypeOf("string");
-    expect(submittedDraft.promptId).not.toBe(activePrompt.promptId);
+    expect(submittedDraft.promptId).not.toBe(activePromptId);
     await expect.poll(async () => {
       const currentTurn = JSON.parse(await fs.readFile(nativePath, "utf8")).currentTurn;
       return { status: currentTurn?.status, exactDraft: currentTurn?.providerTurnId === submittedDraft.promptId };
