@@ -735,6 +735,7 @@ export class InstallationOwner {
     return this.journal.withTransaction(async (state) => {
       signal?.throwIfAborted();
       await this.requireServiceAdmission(scope.execution);
+      signal?.throwIfAborted();
       recordServiceQueryDispatch(state, { scope });
     });
   }

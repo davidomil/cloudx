@@ -10,6 +10,7 @@ import { ArtifactStore } from "./artifact-store.mjs";
 import { ReleaseJournal, dependencyRoots } from "./journal.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
 import { manifestDigest } from "./manifest.mjs";
+import * as providerState from "./provider-state.mjs";
 import {
   registerStateDomain,
   registerCoexistenceApproval,
@@ -369,6 +370,78 @@ it("records dispatch before accepting only the original launch proof, then relea
   ])
     await expect(restarted.reconcileServiceQuery(wrong)).rejects.toThrow();
 });
+
+it.each(["before admission", "during the second admission"])(
+  "preserves accepted ownership when dispatch is cancelled %s",
+  async (timing) => {
+    const f = await fixture();
+    const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input);
+    const before = await f.journal.read();
+    const accepted = structuredClone(before.leases[scope.resourceId]);
+    const counts = structuredClone(
+      before.domains[f.input.domainId].runtimeExecutionCounts,
+    );
+    const caller = new AbortController();
+    const reason = new Error(
+      "Original cancellation during lifecycle selection.",
+    );
+    let resume, entered;
+    const waiting = new Promise((resolve) => {
+      entered = resolve;
+    });
+    const deferred = new Promise((resolve) => {
+      resume = resolve;
+    });
+    const admit = f.lifecycle.admit.bind(f.lifecycle);
+    let calls = 0;
+    const admission = vi
+      .spyOn(f.lifecycle, "admit")
+      .mockImplementation(async () => {
+        if (++calls === 2) {
+          entered();
+          await deferred;
+        }
+        await admit();
+      });
+    const dispatch = vi.spyOn(providerState, "recordServiceQueryDispatch");
+    try {
+      if (timing === "before admission") caller.abort(reason);
+      const pending = f.owner.dispatchServiceQuery({
+        scope,
+        signal: caller.signal,
+      });
+      if (timing === "during the second admission") {
+        await waiting;
+        caller.abort(reason);
+        resume();
+      }
+      await expect(pending).rejects.toBe(reason);
+      expect(admission).toHaveBeenCalledTimes(
+        timing === "before admission" ? 0 : 2,
+      );
+      expect(dispatch).not.toHaveBeenCalled();
+      const state = await new ReleaseJournal(f.journal.root).read();
+      expect(state.revision).toBe(before.revision);
+      expect(state.leases[scope.resourceId]).toEqual(accepted);
+      expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual(
+        counts,
+      );
+      expect([...dependencyRoots(state)]).toEqual(
+        expect.arrayContaining(f.runtime.components),
+      );
+      expect(f.settlementAuthority.verifySettlement).not.toHaveBeenCalled();
+      const receiptRef = f.settlement(scope, undefined, "not-dispatched");
+      await f.owner.completeServiceQuery({ scope, receiptRef });
+      expect((await f.journal.read()).leases[scope.resourceId]).toBeUndefined();
+      expect(
+        await f.restart().reconcileServiceQuery({ scope, receiptRef }),
+      ).toEqual({ status: "released", receiptRef });
+    } finally {
+      admission.mockRestore();
+      dispatch.mockRestore();
+    }
+  },
+);
 
 it("holds an interrupted original execution through caller cancellation, shutdown and delayed settlement", async () => {
   const f = await fixture();
