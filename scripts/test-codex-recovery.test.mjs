@@ -139,6 +139,7 @@ it.each(["0.156.1", "0.157.1", "0.166.0", "0.172.0"])("runs every required suite
   expect(suites(suiteCommands.at(-1))).toEqual([
     "apps/server/src/plugins/CodexConversationRecovery.native.test.ts",
     "apps/server/src/plugins/CodexWorkerBridge.native.test.ts",
+    "apps/server/src/plugins/CodexGoalUploads.native.test.ts",
     "apps/server/src/cooperationAgent/CodexCooperation.native.test.ts",
     "apps/server/src/plugins/CodexCommandDetails.native.test.ts",
     "apps/server/src/plugins/CodexModelDefaults.native.test.ts",
@@ -149,7 +150,7 @@ it.each(["0.156.1", "0.157.1", "0.166.0", "0.172.0"])("runs every required suite
     "apps/server/src/plugins/CodexHistoryMaintenance.native.test.ts",
     "scripts/codex-updater.native.test.mjs"
   ]);
-  expect(new Set(suiteCommands.flatMap(suites)).size).toBe(hasConfiguration ? 13 : 11);
+  expect(new Set(suiteCommands.flatMap(suites)).size).toBe(hasConfiguration ? 14 : 12);
   for (const command of suiteCommands) {
     expect(command.args).toContain("--maxWorkers=1");
     expect(command.timeout).toBe(300_000);

@@ -889,7 +889,7 @@ if (backend) {
       const selected = await connect({ Authorization: authorization });
       await reject({ Authorization: authorization });
       if (${JSON.stringify(outcome)} === 'oversize') {
-        selected.send('x'.repeat(8 * 1024 * 1024 + 1));
+        selected.send(JSON.stringify({ id: 2, method: 'initialize', params: { payload: 'x'.repeat(32 * 1024 * 1024) } }));
         selected.on('error', () => {});
         setInterval(() => {}, 1000);
       } else {
@@ -918,7 +918,7 @@ if (backend) {
     await expect.poll(() => exited, { timeout: 10_000 }).toMatchObject({ exitCode: outcome === "selected" ? 0 : 1 });
     if (outcome === "selected") expect(JSON.parse(await fs.readFile(reportPath, "utf8"))).toEqual({ authenticated: true, serialized: true, receiptBeforeRender: true });
     else {
-      expect(output).toContain(outcome === "oversize" ? "Max payload size exceeded" : outcome === "abandoned" ? "did not hand off" : "exited before its visible worker (9)");
+      expect(output).toContain(outcome === "oversize" ? "32 MiB encoded input limit" : outcome === "abandoned" ? "did not hand off" : "exited before its visible worker (9)");
       await expect(fs.access(receiptPath)).rejects.toMatchObject({ code: "ENOENT" });
     }
     for (const entry of (await fs.readFile(processesPath, "utf8")).trim().split("\n").map(line => JSON.parse(line)))
