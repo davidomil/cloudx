@@ -105,3 +105,21 @@ it("C1d original key runner retains failed key input until its original close", 
   expect(f.settled()).toBe(false); expect(f.kill).toHaveBeenCalledOnce();
   f.child.emit("close", 0); expect(await f.outcome).toBe(failure);
 });
+
+it.each(["exit-code", "signal-code", "exit-event"].flatMap(terminal => ["cancel", "timeout", "output"].map(cause => [terminal, cause])))
+("C1D-F1 refuses numeric group signaling after original %s during %s", async (terminal, cause) => {
+  vi.useFakeTimers();
+  const f = fixture(), reason = new Error("Original caller cancelled after leader exit");
+  if (terminal === "exit-code") Object.assign(f.child, { exitCode: 0 });
+  else if (terminal === "signal-code") Object.assign(f.child, { signalCode: "SIGTERM" });
+  else f.child.emit("exit", 0, null);
+  if (cause === "cancel") f.controller.abort(reason);
+  else if (cause === "timeout") await vi.advanceTimersByTimeAsync(10000);
+  else f.child.stdout.emit("data", Buffer.alloc(65537));
+  await Promise.resolve();
+  expect(f.settled()).toBe(false); expect(f.kill).not.toHaveBeenCalled(); expect(f.child.kill).not.toHaveBeenCalled();
+  f.child.emit("close", 0);
+  const failure = await f.outcome;
+  if (cause === "cancel") expect(failure).toBe(reason);
+  else expect(failure.message).toMatch(cause === "timeout" ? /did not finish/ : /more than/);
+});

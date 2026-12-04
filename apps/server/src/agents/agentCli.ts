@@ -148,12 +148,13 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
     let stderrBytes = 0;
     let settled = false;
     let closed = false;
+    let leaderExited = false;
     let terminationRequested = false;
     let failure: { error: unknown } | undefined;
     let cleanupFailure: { error: unknown } | undefined;
     const kill = () => {
       if (options.joinClose) {
-        if (terminationRequested) return;
+        if (terminationRequested || leaderExited || closed || child.exitCode != null || child.signalCode != null) return;
         terminationRequested = true;
         try {
           if (!child.pid) throw new PluginSessionOwnershipError("The original provider child identity is unavailable for termination.");
@@ -200,11 +201,12 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
       finish(options.joinClose ? error : (error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(`${command} is not installed or not on PATH.`) : error);
     });
     child.on("close", (code) => { closed = true; finish(undefined, code); });
+    if (options.joinClose) child.on("exit", () => { leaderExited = true; });
     child.stdin.on("error", (error) => {
       if (options.joinClose) { kill(); finish(error); }
     });
     if (options.joinClose && options.signal?.aborted) onAbort();
-    child.stdin.end(options.joinClose && terminationRequested ? "" : options.stdin ?? "");
+    child.stdin.end(options.joinClose && (terminationRequested || failure) ? "" : options.stdin ?? "");
   });
 }
 

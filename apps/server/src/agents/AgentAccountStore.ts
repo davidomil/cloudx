@@ -158,6 +158,7 @@ export class AgentAccountStore {
   #accountOperations = new AsyncLocalStorage<{ active: boolean }>();
   #accountWrite = new AsyncLocalStorage<boolean>();
   #acceptedAccountOperations = new Set<Promise<unknown>>();
+  #pendingAccountCreates = 0;
   #accountPersistenceClosed = false;
   #accountPersistenceFailure?: { error: unknown };
   #accountCheckpointPromise?: Promise<AccountDocumentCheckpoint>;
@@ -905,42 +906,57 @@ export class AgentAccountStore {
         providerId: input.providerId, label, kind: input.kind,
         isDefault: false, createdAt: new Date().toISOString(),
       };
-      const prepare = async () => {
-        if (apiKey && created.providerId === "claude") {
-          const launch = claudeAccountLaunch(this.env, this.providerHome("claude"), { ANTHROPIC_API_KEY: apiKey });
-          await assertClaudeAccountCompatibility(launch.policy);
-          signal?.throwIfAborted();
-        }
-        if (apiKey) {
-          await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
-          signal?.throwIfAborted();
-        }
-        const stored = await this.mutate(async (stored) => {
-          signal?.throwIfAborted();
-          if (stored.accounts.length >= MAX_ACCOUNTS)
-            throw new AgentAccountError(
-              `At most ${MAX_ACCOUNTS} agent accounts can be configured.`,
-            );
-          created.isDefault = !stored.accounts.some(
-            (entry) => entry.providerId === created.providerId,
-          );
-          if (!apiKey) await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
-          return { ...stored, accounts: [...stored.accounts, created] };
-        });
-        signal?.throwIfAborted();
-        return publicAccount(stored.accounts.find(account => account.id === created.id)!);
-      };
-      if (!apiKey) return prepare();
-      return this.withCredentialMutation(created.id, "api-key", signal, async () => {
-        const account = await prepare();
-        await this.storeApiKey(account, apiKey, signal);
-        signal?.throwIfAborted();
-        const status = await this.readLoginStatus(account, signal, true);
-        signal?.throwIfAborted();
-        const verified = await this.update(account.id, current => ({ ...current, ...status, lastVerifiedAt: new Date().toISOString() }));
-        signal?.throwIfAborted();
-        return verified;
+      await this.serialized(async () => {
+        const { stored } = await this.readWithImports();
+        if (stored.accounts.length + this.#pendingAccountCreates >= MAX_ACCOUNTS)
+          throw new AgentAccountError(`At most ${MAX_ACCOUNTS} agent accounts can be configured.`);
+        this.#pendingAccountCreates++;
       });
+      let capacityReserved = true;
+      const releaseCapacity = () => {
+        if (!capacityReserved) return;
+        this.#pendingAccountCreates--;
+        capacityReserved = false;
+      };
+      try {
+        const prepare = async () => {
+          if (apiKey && created.providerId === "claude") {
+            const launch = claudeAccountLaunch(this.env, this.providerHome("claude"), { ANTHROPIC_API_KEY: apiKey });
+            await assertClaudeAccountCompatibility(launch.policy);
+            signal?.throwIfAborted();
+          }
+          if (apiKey) {
+            await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
+            signal?.throwIfAborted();
+          }
+          const stored = await this.mutate(async (stored) => {
+            signal?.throwIfAborted();
+            if (stored.accounts.length >= MAX_ACCOUNTS)
+              throw new AgentAccountError(
+                `At most ${MAX_ACCOUNTS} agent accounts can be configured.`,
+              );
+            created.isDefault = !stored.accounts.some(
+              (entry) => entry.providerId === created.providerId,
+            );
+            if (!apiKey) await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
+            releaseCapacity();
+            return { ...stored, accounts: [...stored.accounts, created] };
+          });
+          signal?.throwIfAborted();
+          return publicAccount(stored.accounts.find(account => account.id === created.id)!);
+        };
+        if (!apiKey) return await prepare();
+        return await this.withCredentialMutation(created.id, "api-key", signal, async () => {
+          const account = await prepare();
+          await this.storeApiKey(account, apiKey, signal);
+          signal?.throwIfAborted();
+          const status = await this.readLoginStatus(account, signal, true);
+          signal?.throwIfAborted();
+          const verified = await this.update(account.id, current => ({ ...current, ...status, lastVerifiedAt: new Date().toISOString() }));
+          signal?.throwIfAborted();
+          return verified;
+        });
+      } finally { releaseCapacity(); }
     });
   }
 
@@ -964,11 +980,22 @@ export class AgentAccountStore {
         record.child.assertExternalConversationContextControl();
       const reason = new PluginSessionOwnershipError("The original account credential mutation remains unresolved.");
       const children = this.closeContextGate(accountId, reason);
-      Object.assign(this.contextGates.get(accountId)!, { invalidated: true, credentialMutation: kind });
+      const gate = this.contextGates.get(accountId)!;
+      Object.assign(gate, { invalidated: true, credentialMutation: kind });
+      let refusedAbsent = false;
       try {
         let failure: { error: unknown } | undefined;
         try {
-          if (kind === "deletion") await this.serialized(() => this.contextAccount(accountId));
+          if (kind === "deletion") {
+            try { await this.serialized(() => this.contextAccount(accountId)); }
+            catch (error) {
+              if (error instanceof AgentAccountError && error.statusCode === 404 && !prior && !children.length && this.contextGates.get(accountId) === gate) {
+                this.contextGates.delete(accountId);
+                refusedAbsent = true;
+              }
+              throw error;
+            }
+          }
           if (!this.#installationOwner) throw new PluginSessionOwnershipError("The original installation owner is required before credential mutation.");
           await this.#installationOwner.fenceAccountCredentialMutation(accountId, kind);
         } catch (error) { failure = { error }; }
@@ -986,7 +1013,7 @@ export class AgentAccountStore {
       } catch (error) {
         const failure = signal?.aborted && error !== signal.reason && !(error instanceof PluginSessionLaunchCleanupError && error.launchError === signal.reason)
           ? new PluginSessionLaunchCleanupError(signal.reason, error, "Original account cancellation and accepted mutation failed.") : error;
-        this.contextGates.get(accountId)!.failed = { error: failure };
+        if (!refusedAbsent) this.contextGates.get(accountId)!.failed = { error: failure };
         throw failure;
       }
     });

@@ -201,6 +201,108 @@ it("C1d rejects a missing deletion account before creating a durable mutation re
   expect(await f.journal.read()).toEqual(before); expect(remove).not.toHaveBeenCalled();
 });
 
+function gates(accounts: AgentAccountStore) {
+  return (accounts as unknown as { contextGates: Map<string, { reason?: unknown; failed?: { error: unknown } }> }).contextGates;
+}
+
+it("C1D-F2 retires absent-ID provisional gates without changing original global failure retention", async () => {
+  const f = await fixture(), before = await f.journal.read();
+  let first: unknown;
+  for (let index = 0; index < 8; index++) {
+    const error = await f.accounts.delete(`missing-${index}`).catch(error => error);
+    first ??= error;
+    expect(error).toMatchObject({ statusCode: 404 });
+  }
+  expect(gates(f.accounts).size).toBe(0); expect(await f.journal.read()).toEqual(before);
+  await expect(f.accounts.closeAccountPersistence()).rejects.toBe(first);
+});
+
+it.each(["replacement", "prior", "unknown-read"])("C1D-F2 preserves the %s gate instead of retiring an unresolved allocation", async kind => {
+  const f = await fixture(), reason = new Error("Original account state is unresolved");
+  if (kind === "prior") f.accounts.invalidateConversationContext("missing", reason);
+  const read = JsonStateFile.prototype.read;
+  vi.spyOn(JsonStateFile.prototype, "read").mockImplementationOnce(async function(this: JsonStateFile) {
+    if (kind === "replacement") f.accounts.invalidateConversationContext("missing", reason);
+    if (kind === "unknown-read") throw reason;
+    return read.call(this);
+  });
+  const failure = await f.accounts.delete("missing").catch(error => error);
+  expect(gates(f.accounts).has("missing")).toBe(true);
+  expect(gates(f.accounts).get("missing")?.failed?.error).toBe(failure);
+  if (kind === "replacement") expect(gates(f.accounts).get("missing")?.reason).toBe(reason);
+  if (kind === "unknown-read") expect(failure).toBe(reason);
+});
+
+async function fillAccounts(f: Awaited<ReturnType<typeof fixture>>, count: number) {
+  const accounts = Array.from({ length: count }, (_, index) => ({ id: `codex-existing-${index}`, providerId: "codex", label: "Existing", kind: "subscription", isDefault: index === 0, createdAt: "synthetic" }));
+  await fs.writeFile(f.file, JSON.stringify({ version: 1, accounts, importedProviders: ["codex", "claude"] }));
+}
+
+it("C1D-F3 refuses full-account creation before credential gates, journal, homes or provider preparation", async () => {
+  const f = await fixture(); await fillAccounts(f, 64);
+  const before = await fs.readFile(f.file, "utf8");
+  for (const providerId of ["codex", "claude"] as const)
+    await expect(f.accounts.create({ ...keyInput, providerId })).rejects.toThrow(/At most 64/);
+  expect(Object.keys((await f.journal.read()).handoffs)).toEqual([]); expect(gates(f.accounts).size).toBe(0);
+  await expect(fs.stat(path.join(f.root, "agent-accounts"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await fs.readFile(f.file, "utf8")).toBe(before);
+  expect(assertClaudeAccountCompatibility).not.toHaveBeenCalled(); expect(runAgentCli).not.toHaveBeenCalled();
+});
+
+it.each([["api-key", "api-key"], ["api-key", "subscription"], ["subscription", "api-key"]] as const)
+("C1D-F3 admits one original slot for concurrent %s and %s creates", async (firstKind, secondKind) => {
+  const f = await fixture(); await fillAccounts(f, 63);
+  const entered = deferred(), finish = deferred();
+  if (firstKind === "api-key") {
+    const fence = f.installation.fenceAccountCredentialMutation.bind(f.installation);
+    vi.spyOn(f.installation, "fenceAccountCredentialMutation").mockImplementationOnce(async (...args) => {
+      entered.resolve(); await finish.promise; await fence(...args);
+    });
+  } else {
+    const mkdir = fs.mkdir;
+    vi.spyOn(fs, "mkdir").mockImplementationOnce(async (...args) => { entered.resolve(); await finish.promise; return mkdir(...args); });
+  }
+  const first = f.accounts.create({ ...keyInput, kind: firstKind });
+  await entered.promise;
+  const second = f.accounts.create({ ...keyInput, label: "Second", kind: secondKind }).catch(error => error);
+  finish.resolve(); const accepted = await first, refused = await second;
+  expect(refused).toMatchObject({ message: expect.stringMatching(/At most 64/) });
+  expect((await f.accounts.list())).toHaveLength(64);
+  expect((await fs.readdir(path.join(f.root, "agent-accounts/codex")))).toEqual([accepted.id]);
+  expect(Object.keys((await f.journal.read()).handoffs)).toEqual(firstKind === "api-key" ? [`account-authority:${accepted.id}`] : []);
+  expect([...gates(f.accounts).keys()]).toEqual(firstKind === "api-key" ? [accepted.id] : []);
+});
+
+it("C1D-F3 converts pending capacity to the published account before initial key verification joins", async () => {
+  const f = await fixture(); await fillAccounts(f, 62);
+  const entered = deferred(), finish = deferred();
+  vi.mocked(runAgentCli).mockImplementationOnce(async () => ({ code: 0, stdout: "", stderr: "" })).mockImplementationOnce(async () => {
+    entered.resolve(); await finish.promise; return { code: 0, stdout: "Logged in", stderr: "" };
+  });
+  const first = f.accounts.create(keyInput); await entered.promise;
+  try {
+    await f.accounts.create({ ...keyInput, kind: "subscription", label: "Last available slot" });
+    expect(await f.accounts.list()).toHaveLength(64);
+  } finally { finish.resolve(); await first; }
+});
+
+it.each(["failure", "cancel"])("C1D-F3 releases unpublished capacity after original %s without erasing credential evidence", async kind => {
+  const f = await fixture(); await fillAccounts(f, 63);
+  const controller = new AbortController(), reason = new Error("Original preparation ended");
+  const fence = f.installation.fenceAccountCredentialMutation.bind(f.installation);
+  let originalId!: string;
+  vi.spyOn(f.installation, "fenceAccountCredentialMutation").mockImplementationOnce(async (id, mutation) => {
+    originalId = id;
+    if (kind === "failure") throw reason;
+    await fence(id, mutation); controller.abort(reason);
+  });
+  await expect(f.accounts.create(keyInput, controller.signal)).rejects.toBe(reason);
+  await f.accounts.create({ ...keyInput, kind: "subscription", label: "Available after original scope" });
+  expect(await f.accounts.list()).toHaveLength(64); expect(gates(f.accounts).has(originalId)).toBe(true);
+  if (kind === "cancel") expect(await f.record(originalId)).toMatchObject({ credentialWriter: "unresolved-api-key" });
+  expect(runAgentCli).not.toHaveBeenCalled();
+});
+
 it("C1d canceled deletion joins accepted home work, retains the account and never repeats removal", async () => {
   const f = await fixture(), controller = new AbortController(), reason = { cancelled: "during owned removal" };
   const account = await f.accounts.create({ providerId: "codex", kind: "subscription", label: "Owned" });
