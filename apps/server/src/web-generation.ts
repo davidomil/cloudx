@@ -7,39 +7,58 @@ import {
   readRuntimeSelection,
 } from "./lifecycle/WebGenerationConfig.js";
 import { ProcessShutdownController } from "./lifecycle/ProcessShutdownController.js";
+import type { RuntimeIdentity } from "./lifecycle/LifecycleRuntime.js";
+import type { RoleAllocation } from "../../../scripts/release/role-launches.mjs";
 
-const config = loadWebGenerationConfig();
-for (const directory of [config.root, path.dirname(config.socketPath)]) {
-  const info = await fs.lstat(directory);
+/** The approved bootstrap calls this after the original parent accepted this exact allocation. */
+export async function startReleaseRole(allocation: RoleAllocation) {
+  const config = loadWebGenerationConfig();
   if (
-    !info.isDirectory() ||
-    info.uid !== process.getuid!() ||
-    (info.mode & 0o777) !== 0o700 ||
-    (await fs.realpath(directory)) !== directory
+    allocation.role !== "web" ||
+    config.socketPath !== allocation.endpoint ||
+    config.generation !== String(allocation.generation) ||
+    config.manifestDigest !== allocation.manifestDigest.replace(/^sha256:/u, "")
   )
     throw new Error(
-      "Web generation listeners require existing private owned installation directories.",
+      "Web configuration differs from the original host allocation.",
     );
-}
-const journal = new ReleaseJournal(config.root);
-const app = await buildWebGeneration({
-  ...config,
-  readSelection: () => readRuntimeSelection(journal),
-});
-const shutdown = new ProcessShutdownController(
-  () => app.close(),
-  process,
-  (error) => {
-    console.error("Web generation shutdown failed.", error);
-    process.exitCode = 1;
-  },
-);
-shutdown.start();
-try {
-  await app.listen({ path: config.socketPath });
-  await fs.chmod(config.socketPath, 0o600);
-} catch (error) {
-  shutdown.dispose();
-  await app.close();
-  throw error;
+  for (const directory of [config.root, path.dirname(config.socketPath)]) {
+    const info = await fs.lstat(directory);
+    if (
+      !info.isDirectory() ||
+      info.uid !== process.getuid!() ||
+      (info.mode & 0o777) !== 0o700 ||
+      (await fs.realpath(directory)) !== directory
+    )
+      throw new Error(
+        "Web generation listeners require existing private owned installation directories.",
+      );
+  }
+  const journal = new ReleaseJournal(config.root);
+  const app = await buildWebGeneration({
+    ...config,
+    readSelection: () => readRuntimeSelection(journal),
+  });
+  const shutdown = new ProcessShutdownController(
+    () => app.close(),
+    process,
+    (error) => {
+      console.error("Web generation shutdown failed.", error);
+      process.exitCode = 1;
+    },
+  );
+  shutdown.start();
+  try {
+    await app.listen({ path: config.socketPath });
+    await fs.chmod(config.socketPath, 0o600);
+  } catch (error) {
+    shutdown.dispose();
+    await app.close();
+    throw error;
+  }
+  return {
+    identity: () =>
+      (app as typeof app & { releaseIdentity: RuntimeIdentity })
+        .releaseIdentity,
+  };
 }

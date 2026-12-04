@@ -18,10 +18,32 @@ export function createReleaseHost(options: {
         | import("./provider-state.mjs").ServiceQueryInput
         | import("./provider-state.mjs").ServiceQueryScope,
     ): void;
+    assertPlannerExecutionGrant(
+      grant: unknown,
+      scope: import("./provider-state.mjs").ServiceExecutionScope,
+    ): void;
+    assertPlannerRequest(
+      grant: unknown,
+      execution: import("./completion-proof.mjs").SettlementExecution,
+    ): void;
   };
   serviceRuntime?: InstallationOptions["serviceRuntime"];
   accountAuthorityCheckpointSource?: InstallationOptions["accountAuthorityCheckpointSource"];
   approvedTargetSource?: InstallationOptions["approvedTargetSource"];
+  roleConfigurations?: Record<
+    string,
+    {
+      endpoint: string;
+      env: Record<string, string>;
+      assets: { componentId: string; path: string };
+    }
+  >;
+  ingress?: {
+    host: string;
+    port: number;
+    trustedOrigins: string[];
+    tls?: { key: Buffer; cert: Buffer };
+  };
 }): ReleaseHost;
 export class ReleaseHost {
   owner: InstallationOwner;
@@ -31,10 +53,17 @@ export class ReleaseHost {
     journal: ReleaseJournal;
     owner: InstallationOwner;
     catalog: ApprovedReleaseCatalog;
+    hostInstanceId?: string;
+    launches?: import("./role-launches.mjs").OriginalRoleLaunches;
+    ingress?: import("./stable-ingress.mjs").StableIngress;
   });
   listen(): Promise<this>;
   close(): Promise<void>;
   status(): Promise<object>;
+  activate(operationId: string): Promise<void>;
+  observeRuntimeSelection(
+    active: import("./journal.mjs").ActiveGeneration,
+  ): Promise<import("./release-owner.mjs").RuntimeObservation>;
 }
 export function requestReleaseHost(
   socketPath: string,

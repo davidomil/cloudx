@@ -32,6 +32,11 @@ function deferred() {
   return { promise, resolve };
 }
 async function contextFixture() {
+  const readlink = nodeFs.readlinkSync;
+  vi.spyOn(nodeFs, "readlinkSync").mockImplementation(((target: nodeFs.PathLike, ...args: unknown[]) => {
+    if (target === "/proc/self/ns/pid") return "pid:[1234]";
+    return Reflect.apply(readlink, nodeFs, [target, ...args]);
+  }) as typeof readlink);
   const read = nodeFs.readFileSync;
   vi.spyOn(nodeFs, "readFileSync").mockImplementation(((target: nodeFs.PathOrFileDescriptor, ...args: unknown[]) => {
     if (target === `/proc/${process.pid}/stat`) return `1 (controlled) ${Array(30).fill("0").join(" ")}`;

@@ -247,6 +247,69 @@ export function reconcileServiceQuery(
   state: ProviderJournalState,
   input: { scope: ServiceQueryScope; receiptRef: string },
 ): { status: "released"; receiptRef: string };
+export interface ServiceOperation {
+  kind: "voice-plan";
+  model: string;
+  promptDigest: string;
+  schemaDigest: string;
+}
+export interface ServiceExecutionInput {
+  leaseId: string;
+  execution: SettlementExecution & { owner: Extract<ServiceExecutionOwner, { serviceId: "voice-planner" }> };
+  provider: ProviderRuntime["provider"];
+  domainId: string;
+  runtimeId: string;
+  accountId: string;
+  principalId: string;
+  sourceId: string;
+  sourceRevision: string;
+  credentialRevision: string;
+  nativePolicyRevision: string;
+  policyDigest: string;
+  configurationDigest: string;
+  operation: ServiceOperation;
+}
+export interface ServiceExecutionTarget {
+  runtime: ProviderRuntime;
+  roots: StateDomainInput["roots"];
+  domainOwnershipReceiptDigest: string;
+  writerSet: { approvalId: string; evidenceDigest: string; runtimes: ProviderRuntime[] };
+}
+export interface ServiceExecutionScope extends Omit<ServiceExecutionInput, "leaseId" | "runtimeId">, ServiceExecutionTarget {
+  kind: "service-execution";
+  resourceId: string;
+  revision: number;
+}
+export interface ServiceExecutionAdmission {
+  leaseId: string;
+  launchScope: ServiceExecutionScope;
+}
+export interface ServiceExecutionLaunchReceipt {
+  receiptId: string;
+  outcome: "started";
+  scope: ServiceExecutionScope;
+  processReceiptDigest: string;
+  identityReceiptDigest: string;
+}
+export interface VerifiedServiceExecutionLaunch extends Omit<ServiceExecutionLaunchReceipt, "outcome"> {
+  readonly __verifiedServiceExecutionLaunch: unique symbol;
+}
+export function resolveServiceExecutionTarget(state: ProviderJournalState, input: Pick<ServiceExecutionInput,
+  "provider" | "domainId" | "runtimeId" | "policyDigest" | "configurationDigest">): ServiceExecutionTarget;
+export function admitServiceExecution(state: ProviderJournalState, input: ServiceExecutionInput): ServiceExecutionAdmission;
+export function recordServiceExecutionDispatch(state: ProviderJournalState, input: { scope: ServiceExecutionScope }): void;
+export function serviceExecutionDependencies(state: ProviderJournalState, scope: ServiceExecutionScope): string[];
+export function verifyServiceExecutionLaunch(authority: {
+  readLaunchReceipt(receiptRef: string, expected: ServiceExecutionScope): Promise<ServiceExecutionLaunchReceipt | undefined>;
+} | undefined, expected: ServiceExecutionScope, receiptRef: string): Promise<VerifiedServiceExecutionLaunch>;
+export function recordServiceExecutionLaunch(state: ProviderJournalState,
+  input: { scope: ServiceExecutionScope; proof: VerifiedServiceExecutionLaunch }): void;
+export function quarantineServiceExecution(state: ProviderJournalState,
+  input: { scope: ServiceExecutionScope; reason: string }): void;
+export function completeServiceExecution(state: ProviderJournalState,
+  input: { scope: ServiceExecutionScope; proof: SettlementReceipt }): void;
+export function reconcileServiceExecution(state: ProviderJournalState,
+  input: { scope: ServiceExecutionScope; receiptRef: string }): { status: "released"; receiptRef: string };
 export interface VerifiedProviderLaunch extends Omit<
   ProviderLaunchReceipt,
   "outcome"

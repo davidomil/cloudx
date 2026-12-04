@@ -6,7 +6,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { create } from "tar";
 import { afterEach, expect, it, vi } from "vitest";
-import { manifestDigest, validateManifest } from "./manifest.mjs";
+import {
+  manifestDigest,
+  validateManifest,
+  resolveComponentClosure,
+} from "./manifest.mjs";
 import { ReleaseJournal } from "./journal.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
@@ -99,11 +103,45 @@ async function fixture() {
       await Promise.all(
         Object.entries(active.runtimes ?? {}).map(async ([role, selected]) => [
           role,
-          { ...selected, owner: await identity() },
+          await sourceRoleObservation(active, role, selected, await identity()),
         ]),
       ),
     ),
   }));
+  // These injected source observations exercise policy only. They do not certify real launch ancestry.
+  async function sourceRoleObservation(active, role, selected, processOwner) {
+    const state = await journal.read();
+    const origin = Object.values(state.operations).find(
+      (operation) => operation.manifestDigest === selected.manifestDigest,
+    );
+    return {
+      ...selected,
+      hostInstanceId: "source-host",
+      allocationDigest: hash(
+        `source-allocation:${selected.launchRef?.allocationId}`,
+      ),
+      components: resolveComponentClosure(origin.manifest, [
+        origin.manifest.entrypoints[role].componentId,
+      ]),
+      instanceId: `source-instance:${role}:${selected.generation}`,
+      executionId: `source-execution:${role}:${selected.generation}`,
+      endpoint: `/source-only/${role}-${selected.generation}.sock`,
+      owner: processOwner,
+    };
+  }
+  async function observe(input) {
+    await journal.withTransaction((state) => {
+      for (const [role, selected] of Object.entries(
+        state.active?.runtimes ?? {},
+      ))
+        selected.launchRef ??= {
+          operationId: state.active.operationId,
+          role,
+          allocationId: `source-allocation:${role}:${selected.generation}`,
+        };
+    });
+    return owner.observe(input);
+  }
   const validationReceipts = new Map();
   const validateCandidate = vi.fn(async (manifest, context) => {
     const receiptRef = `validation-${context.attempt}`;
@@ -230,6 +268,8 @@ async function fixture() {
     prepare,
     validateCandidate,
     observeCandidate,
+    observe,
+    sourceRoleObservation,
   };
 }
 
@@ -257,7 +297,7 @@ it("prepares only missing components and keeps the active release until an obser
   expect((await f.journal.read()).active).toBeNull();
   await f.owner.promote({ operationId: "first", expectedGeneration: 0 });
   expect((await f.journal.read()).operations.first.stage).toBe("committed");
-  await f.owner.observe({ operationId: "first" });
+  await f.observe({ operationId: "first" });
   const second = await f.release("2", ["cloudx"]);
   second.components.push(...first.components.slice(1));
   const install = vi.spyOn(f.store, "install");
@@ -276,12 +316,12 @@ it("prepares only missing components and keeps the active release until an obser
     attachmentsReady: false,
     writerGeneration: 2,
   });
-  await expect(f.owner.observe({ operationId: "second" })).rejects.toThrow(
+  await expect(f.observe({ operationId: "second" })).rejects.toThrow(
     "observation",
   );
   await f.owner.collect();
   expect(await f.store.has(first.components[0])).toBe(true);
-  await f.owner.observe({ operationId: "second" });
+  await f.observe({ operationId: "second" });
   await f.owner.collect();
   expect(await f.store.has(first.components[0])).toBe(false);
   expect((await f.journal.read()).active.generation).toBe(2);
@@ -362,7 +402,7 @@ it.each([
       first = await f.release("1");
     await f.prepare("first", first);
     await f.owner.promote({ operationId: "first", expectedGeneration: 0 });
-    await f.owner.observe({ operationId: "first" });
+    await f.observe({ operationId: "first" });
     const previous = (await f.journal.read()).active;
     const candidate = await f.release("2");
     candidate.contracts[contract] = value;
@@ -420,7 +460,7 @@ it("serializes collection with live and resume leases and never releases on a ti
     first = await f.release("1");
   await f.prepare("first", first);
   await f.owner.promote({ operationId: "first", expectedGeneration: 0 });
-  await f.owner.observe({ operationId: "first" });
+  await f.observe({ operationId: "first" });
   const component = first.components[0];
   const runtime = {
     manifestDigest: manifestDigest(first),
@@ -448,7 +488,7 @@ it("serializes collection with live and resume leases and never releases on a ti
   const second = await f.release("2");
   await f.prepare("second", second, 1);
   await f.owner.promote({ operationId: "second", expectedGeneration: 1 });
-  await f.owner.observe({ operationId: "second" });
+  await f.observe({ operationId: "second" });
   await expect(
     f.owner.releaseLease({
       leaseId: "process",
@@ -719,7 +759,7 @@ it("serializes lease admission after collection under the same journal authority
     manifest = await f.release("1");
   await f.prepare("first", manifest);
   await f.owner.promote({ operationId: "first", expectedGeneration: 0 });
-  await f.owner.observe({ operationId: "first" });
+  await f.observe({ operationId: "first" });
   let finish;
   const original = f.store.collect.bind(f.store);
   vi.spyOn(f.store, "collect").mockImplementation(async (roots) => {
@@ -768,20 +808,25 @@ it("retains lifecycle selection and its exact helpers when only the web role cha
   };
   await f.prepare("first", first);
   await f.owner.promote({ operationId: "first", expectedGeneration: 0 });
-  await f.owner.observe({ operationId: "first" });
+  await f.observe({ operationId: "first" });
   const second = await f.release("2");
   second.components[1] = first.components[1];
   second.components[2] = first.components[2];
   second.entrypoints = first.entrypoints;
   await f.prepare("second", second, 1);
   await f.owner.promote({ operationId: "second", expectedGeneration: 1 });
-  await f.owner.observe({ operationId: "second" });
+  await f.observe({ operationId: "second" });
   const active = (await f.journal.read()).active;
   expect(active.runtimes.web.generation).toBe(2);
   expect(active.runtimes.lifecycle).toEqual({
     generation: 1,
     manifestDigest: manifestDigest(first),
     componentDigest: first.components[1].digest,
+    launchRef: {
+      operationId: "first",
+      role: "lifecycle",
+      allocationId: "source-allocation:lifecycle:1",
+    },
   });
   await f.owner.collect();
   expect(await f.store.has(first.components[2])).toBe(true);
@@ -809,11 +854,18 @@ it("requires the actual observed lifecycle owner to exit before consuming a hand
       writerGeneration: active.generation,
       runtimeReady: true,
       attachmentsReady: true,
-      runtimes: { lifecycle: { ...active.runtimes.lifecycle, owner } },
+      runtimes: {
+        lifecycle: await f.sourceRoleObservation(
+          active,
+          "lifecycle",
+          active.runtimes.lifecycle,
+          owner,
+        ),
+      },
     }));
     await f.prepare("first", first);
     await f.owner.promote({ operationId: "first", expectedGeneration: 0 });
-    await f.owner.observe({ operationId: "first" });
+    await f.observe({ operationId: "first" });
     const second = await f.release("2", ["cloudx"]);
     second.entrypoints = first.entrypoints;
     await f.prepare("second", second, 1);
@@ -859,7 +911,7 @@ it("requires the actual observed lifecycle owner to exit before consuming a hand
       expectedGeneration: 1,
       handoffs: { lifecycle: receipt.id },
     });
-    await f.owner.observe({ operationId: "second" });
+    await f.observe({ operationId: "second" });
     expect((await f.journal.read()).handoffs[receipt.id].consumedBy).toBe(
       "second",
     );
@@ -898,7 +950,7 @@ it("collects abandoned scratch only for known retired attempts and leaves eviden
     manifest = await f.release("1");
   await f.prepare("retired", manifest);
   await f.owner.promote({ operationId: "retired", expectedGeneration: 0 });
-  await f.owner.observe({ operationId: "retired" });
+  await f.observe({ operationId: "retired" });
   const operation = (await f.journal.read()).operations.retired;
   const abandoned = path.join(
     f.store.staging,
@@ -957,7 +1009,7 @@ it("requires a handoff when an unchanged lifecycle executable gets different arg
   first.entrypoints = { lifecycle: { componentId: "codex", path: "runtime" } };
   await f.prepare("original", first);
   await f.owner.promote({ operationId: "original", expectedGeneration: 0 });
-  await f.owner.observe({ operationId: "original" });
+  await f.observe({ operationId: "original" });
   const second = await f.release("2");
   second.components[1] = first.components[1];
   second.entrypoints = {

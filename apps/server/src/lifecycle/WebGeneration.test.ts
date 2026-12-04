@@ -38,6 +38,7 @@ describe("passive web generations", () => {
         "pid",
         "instanceId",
         "processStarted",
+        "pidNamespace",
         "bootId",
       ].sort(),
     );

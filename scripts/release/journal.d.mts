@@ -3,6 +3,7 @@ export interface RuntimeReference {
   generation: number;
   manifestDigest: string;
   componentDigest: string;
+  launchRef?: import("./role-launches.mjs").RoleLaunchReference;
 }
 export interface ActiveGeneration {
   generation: number;

@@ -52,6 +52,7 @@ export async function buildWebGeneration(
     requestTimeout: 0,
     ...(options.https ? { https: options.https } : {}),
   });
+  Object.defineProperty(app, "releaseIdentity", { value: identity });
   const tunnels = new Set<Duplex>();
   const requests = new Set<http.ClientRequest>();
   let closing = false;

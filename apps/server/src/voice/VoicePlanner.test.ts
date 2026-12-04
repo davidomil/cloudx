@@ -1,7 +1,8 @@
+import type { PlannerRequest } from "../agents/PlannerExecution.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   buildCodexExecArgs,
@@ -189,40 +190,19 @@ describe("summarizeCodexError", () => {
 });
 
 describe("CodexExecVoicePlanner", () => {
-  it("resolves the configured model provider for each plan request", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-fake-codex-model-"));
-    const fakeCodexPath = path.join(tempDir, "fake-codex.mjs");
-    const previousAssistantBin = process.env.CLOUDX_ASSISTANT_BIN;
+  it("resolves the configured model for each original explicitly selected request", async () => {
     let currentModel = "gpt-5.4";
-
-    await fs.writeFile(
-      fakeCodexPath,
-      [
-        "#!/usr/bin/env node",
-        "import fs from 'node:fs';",
-        "const args = process.argv.slice(2);",
-        "const model = args[args.indexOf('--model') + 1];",
-        "const outputPath = args[args.indexOf('--output-last-message') + 1];",
-        "fs.writeFileSync(outputPath, JSON.stringify({ transcript: model, summary: model, actions: [] }));"
-      ].join("\n"),
-      "utf8"
-    );
-    await fs.chmod(fakeCodexPath, 0o755);
-    process.env.CLOUDX_ASSISTANT_BIN = fakeCodexPath;
-
-    try {
-      const planner = new CodexExecVoicePlanner(() => currentModel);
-      await expect(planner.plan({ transcript: "noop", context: {} })).resolves.toMatchObject({ summary: "gpt-5.4" });
-      currentModel = "gpt-5.4-mini";
-      await expect(planner.plan({ transcript: "noop", context: {} })).resolves.toMatchObject({ summary: "gpt-5.4-mini" });
-    } finally {
-      if (previousAssistantBin === undefined) {
-        delete process.env.CLOUDX_ASSISTANT_BIN;
-      } else {
-        process.env.CLOUDX_ASSISTANT_BIN = previousAssistantBin;
-      }
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    const run = vi.fn(async (model: string) => JSON.stringify({ transcript: model, summary: model, actions: [] }));
+    const planner = new CodexExecVoicePlanner(() => currentModel, undefined, {}, run);
+    // This unit stub checks forwarding only. AccountStore tests own original request authority.
+    const input = () => ({ transcript: "noop", context: {}, plannerRequest: { model: currentModel } as PlannerRequest });
+    await expect(planner.plan(input())).resolves.toMatchObject({ summary: "gpt-5.4" });
+    const original = input();
+    currentModel = "gpt-5.4-mini";
+    await expect(planner.plan(original)).rejects.toThrow("planner model changed");
+    await expect(planner.plan(input())).resolves.toMatchObject({ summary: "gpt-5.4-mini" });
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[1][0]).toBe(currentModel);
   });
 
   it("rejects when the planner subprocess exceeds the output limit", async () => {
@@ -239,8 +219,7 @@ describe("CodexExecVoicePlanner", () => {
     process.env.CLOUDX_ASSISTANT_BIN = fakeCodexPath;
 
     try {
-      const planner = new CodexExecVoicePlanner("gpt-test");
-      await expect(planner.plan({ transcript: "noop", context: {} })).rejects.toThrow("output limit");
+      await expect(runCodexExec("gpt-test", "noop")).rejects.toThrow("output limit");
     } finally {
       if (previousAssistantBin === undefined) {
         delete process.env.CLOUDX_ASSISTANT_BIN;

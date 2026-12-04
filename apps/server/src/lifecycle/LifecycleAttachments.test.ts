@@ -14,6 +14,11 @@ async function fixture() {
     if (file === "/proc/sys/kernel/random/boot_id") return "11111111-1111-4111-8111-111111111111";
     return Reflect.apply(read, fs, [file, ...args]);
   }) as typeof read);
+  const readlink = fs.readlinkSync;
+  vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (file === "/proc/self/ns/pid") return "pid:[304]";
+    return Reflect.apply(readlink, fs, [file, ...args]);
+  }) as typeof readlink);
   const binding = { generation: "original-lifecycle", manifestDigest: "a".repeat(64) };
   let selection = { lifecycle: binding, web: { generation: "web-1", manifestDigest: "b".repeat(64) } };
   const settle = vi.fn(async () => {});

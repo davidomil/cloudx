@@ -1,4 +1,7 @@
 import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
+import type { PlannerRequest, PreparedPlannerExecution } from "../agents/PlannerExecution.js";
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
+import { AgentAccountStore } from "../agents/AgentAccountStore.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -37,6 +40,7 @@ export interface VoicePlannerInput extends VoiceTrace {
   transcript: string;
   context: Record<string, unknown>;
   signal?: AbortSignal;
+  plannerRequest?: PlannerRequest;
 }
 
 export interface VoicePlanner {
@@ -51,6 +55,9 @@ export interface CodexExecRunOptions {
   taskLabel?: string;
   imagePaths?: string[];
   signal?: AbortSignal;
+  plannerRequest?: PlannerRequest;
+  preparedPlanner?: PreparedPlannerExecution;
+  schemaContent?: string;
 }
 
 type ModelProvider = string | (() => string);
@@ -64,8 +71,12 @@ export class CodexExecVoicePlanner implements VoicePlanner {
   ) {}
 
   async plan(input: VoicePlannerInput): Promise<VoiceActionPlan> {
+    if (!input.plannerRequest)
+      throw new Error("Voice planning requires its original explicitly selected request allocation.");
     const prompt = buildVoicePrompt(input.transcript, input.context);
     const model = typeof this.modelProvider === "function" ? this.modelProvider() : this.modelProvider;
+    if (model !== input.plannerRequest.model)
+      throw new Error("The planner model changed. Confirm a current account choice again.");
     const startedAt = Date.now();
     this.logger?.info(
       {
@@ -85,7 +96,8 @@ export class CodexExecVoicePlanner implements VoicePlanner {
         schemaPath: resolveVoiceSchemaPath(),
         outputPrefix: "cloudx-voice-plan-",
         taskLabel: "voice planner",
-        signal: input.signal
+        signal: input.signal,
+        plannerRequest: input.plannerRequest
       });
       const plan = parseVoiceActionPlan(JSON.parse(output));
       this.logger?.info(
@@ -225,29 +237,51 @@ export function compactVoicePromptContext(context: Record<string, unknown>): Rec
 }
 
 export function runCodexExec(model: string, prompt: string, options: CodexExecRunOptions = {}, admission?: LifecycleDomainAdmission): Promise<string> {
-  return admission ? admission.run(() => runAdmittedCodexExec(model, prompt, options)) : runAdmittedCodexExec(model, prompt, options);
+  const run = async () => {
+    if (options.plannerRequest && !options.preparedPlanner)
+      throw new Error("Voice native execution requires its original reserved account and complete service lease.");
+    if (options.preparedPlanner) {
+      if (options.imagePaths?.length) throw new Error("The reserved voice-plan operation does not authorize image inputs.");
+      if (typeof options.schemaContent !== "string") throw new Error("The original reserved planner schema is required.");
+      AgentAccountStore.assertPreparedPlannerExecution(options.preparedPlanner, { model, prompt, schema: options.schemaContent });
+      options = { ...options, signal: options.preparedPlanner.signal };
+    }
+    if (options.preparedPlanner) await options.preparedPlanner.dispatch();
+    return runAdmittedCodexExec(model, prompt, options);
+  };
+  return admission ? admission.run(run) : run();
 }
 
 function runAdmittedCodexExec(model: string, prompt: string, options: CodexExecRunOptions): Promise<string> {
   if (options.signal?.aborted) {
     return Promise.reject(codexAbortReason(options.signal));
   }
+  options.preparedPlanner?.assertCurrent();
   return new Promise((resolve, reject) => {
     const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), options.outputPrefix ?? "cloudx-codex-structured-"));
     const outputPath = path.join(outputDir, "last-message.json");
-    const launch = buildCodexExecLaunch(model, options.schemaPath ?? resolveVoiceSchemaPath(), outputPath, process.env, options.imagePaths);
     const taskLabel = options.taskLabel ?? "structured runner";
     const timeoutMs = options.timeoutMs ?? CODEX_EXEC_TIMEOUT_MS;
     const maxOutputBytes = options.maxOutputBytes ?? CODEX_EXEC_MAX_OUTPUT_BYTES;
     let child: ReturnType<typeof spawn>;
     try {
+      let schemaPath = options.schemaPath ?? resolveVoiceSchemaPath();
+      if (options.preparedPlanner) {
+        schemaPath = path.join(outputDir, "schema.json");
+        fs.writeFileSync(schemaPath, options.schemaContent!, { mode: 0o600, flag: "wx" });
+      }
+      const env = options.preparedPlanner?.environment ?? process.env;
+      const launch = buildCodexExecLaunch(model, schemaPath, outputPath, env, options.imagePaths);
+      if (options.preparedPlanner) launch.command = options.preparedPlanner.command;
+      options.preparedPlanner?.assertCurrent();
       child = spawn(launch.command, launch.args, {
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
-        env: buildToolEnv(process.env)
+        env: buildToolEnv(env)
       });
     } catch (error) {
-      fs.rmSync(outputDir, { recursive: true, force: true });
+      try { fs.rmSync(outputDir, { recursive: true, force: true }); }
+      catch (cleanup) { reject(new PluginSessionLaunchCleanupError(error, cleanup, "Original Codex launch and cleanup remain unresolved.")); return; }
       reject(error);
       return;
     }
@@ -282,7 +316,7 @@ function runAdmittedCodexExec(model: string, prompt: string, options: CodexExecR
         return;
       }
       settled = true;
-      cleanup();
+      try { cleanup(); } catch (error) { reject(error); return; }
       resolve(value);
     };
     const settleReject = (error: unknown) => {
@@ -290,7 +324,8 @@ function runAdmittedCodexExec(model: string, prompt: string, options: CodexExecR
         return;
       }
       settled = true;
-      cleanup();
+      try { cleanup(); }
+      catch (cleanupError) { reject(new PluginSessionLaunchCleanupError(error, cleanupError, "Original Codex execution and cleanup remain unresolved.")); return; }
       reject(error);
     };
     const terminate = (signal: NodeJS.Signals) => {

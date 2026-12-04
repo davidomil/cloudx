@@ -18,6 +18,7 @@ export * from "./cloudxUpdate.js";
 export * from "./cloudxUpdateBackups.js";
 export * from "./directoryOwnership.js";
 export * from "./agents.js";
+export * from "./voicePlannerAccount.js";
 import type { AGENT_ACCOUNTS_OPTION_SOURCE, AgentProviderId } from "./agents.js";
 export * from "./claudeSettings.js";
 export * from "./claudeLaunchPolicy.js";

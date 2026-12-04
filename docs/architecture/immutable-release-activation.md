@@ -128,15 +128,15 @@ The [lifecycle composition](../../apps/server/src/lifecycle/LifecycleServer.ts) 
 
 The [standalone web entrypoint](../../apps/server/src/web-generation.ts) imports no domain composition. The [gateway](../../apps/server/src/lifecycle/WebGeneration.ts) serves immutable assets and identity while passive. It proxies requests only with a selected generation and matching private lifecycle identity.
 
-The private `/internal/lifecycle/attachments` route reads original SessionStore allocations and broker attachments. Both terminal screen attachments and output listeners retain opaque original identities. Pending setup, unknown cleanup, replaced sessions and changes during the broker read refuse a complete observation. The broker's closed `observe` action reads bounded metadata without spawning, attaching, replaying input or settling work. These facts do not prove role artifact provenance, stable ingress selection, browser reconnection or writer release. The release-host observation factory and those proofs remain unfinished; this route cannot activate a release or retire its protected roots.
+The private `/internal/lifecycle/attachments` route reads original SessionStore allocations and broker attachments. Both terminal screen attachments and output listeners retain opaque original identities. Pending setup, unknown cleanup, replaced sessions and changes during the broker read refuse a complete observation. The broker's closed `observe` action reads bounded metadata without spawning, attaching, replaying input or settling work. These facts do not prove role artifact provenance, stable ingress selection, browser reconnection or writer release. The release-host factory now composes original role, ingress and attachment observations. It refuses nonempty session/broker snapshots until their genuine cross-owner join exists. Attachment facts alone cannot activate a release or retire protected roots.
 
-The execution contract distinguishes the historical private `voice-context` owner from a `voice-planner` owner with an explicit attempt. Private query and prepared service launch admission remain restricted to `voice-context`. Planner identity alone grants no native launch, account access or private RPC permission. Atomic generic operation intent, original explicit credential/source binding and its production caller remain unfinished.
+The execution contract distinguishes the historical private `voice-context` owner from a `voice-planner` owner with an explicit attempt. Private query and prepared service launch admission remain restricted to `voice-context`. Planner identity alone grants no native launch, account access or private RPC permission. Ordinary voice now has a separate closed operation intent in the same FULL journal. Its original caller reserves the complete approved writer closure and domain count before preparation. Genuine managed credential/source/policy and launch/settlement producers remain unfinished.
 
 The real-composition fixture retains SessionStore, Forge and synthetic Hardware stores while replacing two gateways. It checks original records, accepted action counts, WebSocket continuity and disposer counts. A separate process fixture preserves and reattaches a real broker-owned shell across child-gateway replacement, using a synthetic backend. Neither fixture is a supported-host production adoption receipt.
 
 The partial [S2 producer inventory and admission contract](lifecycle-producer-admission.md) now extends the existing owner to Forge queued/direct actions and polling, Hardware request/scheduler/lane calls, and SessionStore producer/input paths. Accepted same-domain calls retain their context; delayed contexts are revoked. Global closure refuses while registered calls are active so an accepted cross-domain continuation is not cut off. An idle global close is synchronous. A void settlement callback no longer grants positive `fenced` status or reopens admission after failure.
 
-Producer coverage remains incomplete. Direct runtime/auxiliary writers, raw plugin sessions and provider callbacks, Hardware monitor/context/secret writers, documentation jobs, automation and updater/GC producers need further integration. The S2 inventory records missing original effect/tree/writer-release authorities; local idleness cannot replace them. There is no cross-domain exclusive-writer adoption receipt, stable public generation router, browser asset lease registry or complete reconnect contract yet. Do not perform a lifecycle cutover through this factory until those boundaries are implemented and tested.
+Producer coverage remains incomplete. Direct runtime/auxiliary writers, raw plugin sessions and provider callbacks, Hardware monitor/context/secret writers, documentation jobs, automation and updater/GC producers need further integration. The S2 inventory records missing original effect/tree/writer-release authorities; local idleness cannot replace them. There is no cross-domain exclusive-writer adoption receipt, browser asset lease registry or complete reconnect contract yet. The host-owned router retains original HTTP targets and protects unresolved WebSocket dependency leases; this is not browser continuity acceptance. Do not perform a lifecycle cutover through this factory until those boundaries are implemented and tested.
 
 ### Artifacts and clients
 
@@ -199,3 +199,57 @@ activation, target, credential or service-execution producer. No native service
 is enabled by this source change. B1 production receipts and real consent, B2
 launch/effect/writer/remote composition, S1 and remaining S2-S8 acceptance, and
 production lifecycle adoption/cutover/deployment remain open.
+
+## Original host and explicit ordinary planning (C0/C1/D1 source)
+
+The existing `createReleaseHost` composes a host-owned public ingress and original
+role launcher with `InstallationOwner`; it uses the existing journal. A web launch
+reserves its full manifest closure before artifact checks and the exact approved
+interpreter/bootstrap invocation. Parent-owned child, boot/start, IPC allocation
+and private kernel socket identities must agree. Matching a discovered process
+or pathname cannot reconstruct that original invocation. Reused roles keep their
+original launch reference. The original bootstrap restricts later Node imports
+and requires within-load file identity stability in those canonical read-only
+component directories. It does not prove continued manifest contents, Worker
+inheritance, native shared-library isolation or OS containment.
+Initial lifecycle/broker/host ownership and host-self
+transfer still require genuine bootstrap/handoff producers and refuse here.
+
+Ingress selects only the proven private gateway. Each accepted HTTP or WebSocket
+request reserves its original dependencies and a bounded allocation before
+forwarding. HTTP completion needs the original complete request and upstream
+response plus finished downstream response. Unknown transport and WebSocket
+reconnect lifetimes retain their exact leases. Private routes and untrusted
+forwarding headers are excluded. Gateway assets must belong to its approved
+component closure. Browser reconnect/lazy-asset continuity remains unverified.
+
+Manual, upload, microphone and hook requests require `plannerAccountId` and
+`plannerAccountRevision`. The existing voice flow starts without a selected
+account, shows configured provider/account/source summaries, and confirms before
+capture or transport. The configured-account view does not probe, import or
+persist native accounts. Its digest detects a stale view; it is not permission.
+The original request keeps its choice and cancellation through every wait.
+`contextAccountId` and private conversation-purpose permission remain separate.
+
+The original VoiceController owns each planner request/task/execution/attempt.
+AccountStore accepts only that original allocation and an independently current
+managed credential/source/policy snapshot plus approved target. It reserves a
+`service-execution` intent and complete writer-set lease in the original journal.
+The prompt, model and captured schema are bound before preparation. Prepared
+execution handles are valid only during their original allocation; structural
+lookalikes, changed input and consumed identities refuse. Codex native state home
+and credential source home stay distinct. Claude consumes the selected original
+credential environment and source roots. Neither path consults an account default
+for ordinary planning. Documentation enrichment retains its separately unadopted
+structured-runner contract.
+
+The production account composition still lacks genuine managed credential,
+OAuth/rotation/native-policy and approved-target producers. Enabled private
+context still lacks its original activation/service producers. Native service
+launch, independent effects/writer/remote settlement and safe retirement are not
+complete. Runner output or process close cannot release an ordinary lease; unknown
+results quarantine it. Same-account credential mutation refuses while a pending,
+live or quarantined ordinary lease remains, including after reconstruction.
+The original AccountStore retains unresolved per-account joins and their errors.
+This source implementation does not enable those missing
+producers, claim successful native planning, or authorize live adoption/deployment.

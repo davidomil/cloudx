@@ -18,6 +18,9 @@ import { InstallationOwner } from "./release-owner.mjs";
 import { CandidateSupervisor } from "./candidate-supervisor.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
 import { ContainedCandidateValidator } from "./validation.mjs";
+import { OriginalRoleLaunches, readRoleJson } from "./role-launches.mjs";
+import { StableIngress } from "./stable-ingress.mjs";
+import { assert } from "./manifest.mjs";
 
 const MAX_CONTROL_BYTES = 4 * 1024 * 1024;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -54,7 +57,7 @@ function input(value, keys, required = keys) {
 const conflict = (message) =>
   Object.assign(new Error(message), { statusCode: 409 });
 
-/** Composition for an explicitly launched installation host; never starts or adopts live services. */
+/** Explicit installation startup. Role launch and observation retain their original host authority. */
 export function createReleaseHost({
   root,
   socketPath,
@@ -67,7 +70,10 @@ export function createReleaseHost({
   serviceRuntime,
   accountAuthorityCheckpointSource,
   approvedTargetSource,
+  roleConfigurations,
+  ingress: ingressOptions,
 }) {
+  const hostInstanceId = randomUUID();
   const journal = new ReleaseJournal(root);
   const store = new ArtifactStore({
     root: path.join(root, "artifacts"),
@@ -79,13 +85,14 @@ export function createReleaseHost({
   });
   const supervisor = new CandidateSupervisor({
     root: path.join(root, "preparations"),
-    hostInstanceId: randomUUID(),
+    hostInstanceId,
     manager: new SystemdCandidateManager({ io: managerIO }),
   });
   const validator = new ContainedCandidateValidator({
     supervisor,
     profile: executionProfile,
   });
+  let host;
   const owner = new InstallationOwner({
     journal,
     store,
@@ -96,20 +103,57 @@ export function createReleaseHost({
       ? {
           assertCurrent: (grant, scope) =>
             accountStore.assertConversationContextServiceGrant(grant, scope),
+          assertExecutionCurrent: (grant, scope) =>
+            accountStore.assertPlannerExecutionGrant(grant, scope),
+        }
+      : undefined,
+    serviceExecutionAuthority: accountStore
+      ? {
+          assertCurrent: (grant, execution) =>
+            accountStore.assertPlannerRequest(grant, execution),
         }
       : undefined,
     preparationAuthority: supervisor,
     settlementAuthority: supervisor,
     validateCandidate: (manifest, context) =>
       validator.validate(manifest, context),
+    observeCandidate: (active) => host.observeRuntimeSelection(active),
   });
   accountStore?.bindInstallationOwner(owner);
-  return new ReleaseHost({ root, socketPath, journal, owner, catalog });
+  const launches = new OriginalRoleLaunches({
+    journal,
+    store,
+    hostInstanceId,
+    configurations: roleConfigurations,
+  });
+  const ingress = ingressOptions
+    ? new StableIngress({ ...ingressOptions, journal, hostInstanceId })
+    : undefined;
+  host = new ReleaseHost({
+    root,
+    socketPath,
+    journal,
+    owner,
+    catalog,
+    hostInstanceId,
+    launches,
+    ingress,
+  });
+  return host;
 }
 
 /** This operation owner survives web generations; clients submit fixed protocol actions. */
 export class ReleaseHost {
-  constructor({ root, socketPath, journal, owner, catalog }) {
+  constructor({
+    root,
+    socketPath,
+    journal,
+    owner,
+    catalog,
+    hostInstanceId = randomUUID(),
+    launches,
+    ingress,
+  }) {
     if (
       !path.isAbsolute(root) ||
       !path.isAbsolute(socketPath) ||
@@ -123,6 +167,9 @@ export class ReleaseHost {
     this.journal = journal;
     this.owner = owner;
     this.catalog = catalog;
+    this.hostInstanceId = hostInstanceId;
+    this.launches = launches;
+    this.ingress = ingress;
   }
 
   async listen() {
@@ -161,6 +208,7 @@ export class ReleaseHost {
         inode: info.ino,
         uid: info.uid,
       });
+      if (this.ingress) await this.ingress.listen();
       return this;
     } catch (error) {
       await this.close();
@@ -254,11 +302,12 @@ export class ReleaseHost {
           );
           body = await pending;
           code = 202;
-        } else if (request.url === "/v1/promote")
+        } else if (request.url === "/v1/promote") {
           body = await this.owner.promote(
             input(value, ["operationId", "expectedGeneration"]),
           );
-        else if (request.url === "/v1/observe")
+          if (this.launches) await this.activate(value.operationId);
+        } else if (request.url === "/v1/observe")
           body = await this.owner.observe(input(value, ["operationId"]));
         else if (request.url === "/v1/reconcile")
           body = await this.owner.reconcile(input(value, ["operationId"]));
@@ -365,7 +414,96 @@ export class ReleaseHost {
     };
   }
 
+  async activate(operationId) {
+    assert(
+      this.launches && this.ingress,
+      "Original role launcher and public ingress configuration are required.",
+    );
+    const active = (await this.journal.read()).active;
+    assert(
+      active?.operationId === operationId && active.runtimes?.web,
+      "The committed web generation is not selected.",
+    );
+    for (const [role, runtime] of Object.entries(active.runtimes))
+      if (role !== "web") {
+        assert(
+          runtime.launchRef,
+          "Original writer/bootstrap ownership transfer is required before web launch.",
+        );
+        await this.launches.observe(runtime.launchRef);
+      }
+    const web = await this.launches.launch(operationId, "web");
+    const current = (await this.journal.read()).active;
+    assert(
+      current?.operationId === operationId &&
+        current.generation === active.generation,
+      "Selection changed during role activation.",
+    );
+    await this.ingress.select(current, web);
+  }
+
+  async observeRuntimeSelection(active) {
+    assert(
+      this.launches && this.ingress,
+      "The original host role/ingress observers are unavailable.",
+    );
+    const selected = canonicalJson(active);
+    const runtimes = {};
+    for (const role of ["web", "lifecycle", "broker", "host"]) {
+      assert(
+        active.runtimes?.[role]?.launchRef,
+        `The original ${role} launch reference is required.`,
+      );
+      runtimes[role] = await this.launches.observe(
+        active.runtimes[role].launchRef,
+      );
+      assert(
+        runtimes[role].hostInstanceId === this.hostInstanceId,
+        "A foreign host launch cannot prove this selection.",
+      );
+    }
+    const ingress = await this.ingress.observe(active);
+    const attachments = await readRoleJson(
+      runtimes.lifecycle.endpoint,
+      "/internal/lifecycle/attachments",
+    );
+    assertAttachmentOwners(attachments, runtimes);
+    const after = await readRoleJson(
+      runtimes.lifecycle.endpoint,
+      "/internal/lifecycle/attachments",
+    );
+    assert(
+      canonicalJson(after) === canonicalJson(attachments),
+      "Original broker/session/client attachments changed during observation.",
+    );
+    for (const [role, runtime] of Object.entries(runtimes))
+      assert(
+        canonicalJson(
+          await this.launches.observe(active.runtimes[role].launchRef),
+        ) === canonicalJson(runtime),
+        "Original role invocation or endpoint changed during attachment observation.",
+      );
+    assert(
+      canonicalJson(await this.ingress.observe(active)) ===
+        canonicalJson(ingress) &&
+        canonicalJson((await this.journal.read()).active) === selected,
+      "Original ingress/selection changed during attachment observation.",
+    );
+    return {
+      generation: active.generation,
+      manifestDigest: active.manifestDigest,
+      writerGeneration: active.runtimes.web.generation,
+      runtimeReady: true,
+      attachmentsReady: true,
+      hostInstanceId: this.hostInstanceId,
+      runtimes,
+      ingress,
+      attachments,
+    };
+  }
+
   async close() {
+    if (this.ingress?.server.listening) await this.ingress.close();
     if (this.server?.listening)
       await new Promise((resolve, reject) =>
         this.server.close((error) => (error ? reject(error) : resolve())),
@@ -376,6 +514,35 @@ export class ReleaseHost {
         this.authority.close((error) => (error ? reject(error) : resolve())),
       );
   }
+}
+
+function assertAttachmentOwners(value, runtimes) {
+  assert(
+    value?.runtime?.instanceId === runtimes.lifecycle.instanceId &&
+      value.runtime.pid === runtimes.lifecycle.owner.pid &&
+      `${value.runtime.bootId}:${value.runtime.processStarted}` ===
+        runtimes.lifecycle.owner.identity &&
+      value.sessions?.lifecycle?.ownerInstanceId ===
+        runtimes.lifecycle.instanceId &&
+      value.sessions.lifecycle.generation ===
+        String(runtimes.lifecycle.generation) &&
+      value.broker?.brokerInstanceId === runtimes.broker.instanceId &&
+      value.broker.stopping === false,
+    "Attachment facts do not belong to the original lifecycle/broker owners.",
+  );
+  assert(
+    Array.isArray(value.sessions.sessions) &&
+      Array.isArray(value.sessions.attachments) &&
+      Array.isArray(value.broker.allocations),
+    "Original attachment collections are unavailable.",
+  );
+  // Existing snapshots do not yet expose the original cross-owner session/client join. Never infer it from matching labels.
+  assert(
+    value.sessions.sessions.length === 0 &&
+      value.sessions.attachments.length === 0 &&
+      value.broker.allocations.length === 0,
+    "Original session-to-broker attachment joins are required while work is retained.",
+  );
 }
 
 async function privateSocketDirectory(socketPath) {

@@ -24,6 +24,7 @@ export interface RuntimeIdentity extends RuntimeBinding {
   pid: number;
   processStarted: string | null;
   bootId: string | null;
+  pidNamespace: string | null;
   instanceId: string;
 }
 
@@ -39,6 +40,7 @@ export function runtimeIdentity(
     manifestDigest: binding.manifestDigest,
     pid: process.pid,
     instanceId: randomUUID(),
+    pidNamespace: process.platform === "linux" ? fs.readlinkSync("/proc/self/ns/pid") : null,
     processStarted:
       process.platform === "linux"
         ? fs

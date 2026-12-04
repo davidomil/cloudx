@@ -16,6 +16,11 @@ import type {
   ServiceQueryScope,
   ServiceQueryLaunchReceipt,
   ProviderRuntime,
+  ServiceExecutionInput,
+  ServiceExecutionScope,
+  ServiceExecutionAdmission,
+  ServiceExecutionTarget,
+  ServiceExecutionLaunchReceipt,
 } from "./provider-state.mjs";
 export interface ConversationContextAccountBinding {
   purpose: "conversation-context";
@@ -69,6 +74,7 @@ export interface RuntimeObservation {
   runtimeReady: boolean;
   attachmentsReady: boolean;
   writerGeneration: number;
+  runtimes: Record<string, import("./role-launches.mjs").RoleObservation>;
   [key: string]: unknown;
 }
 export interface AccountPurposePermission {
@@ -95,6 +101,13 @@ export class InstallationOwner {
         receiptRef: string,
         expected: ServiceQueryScope,
       ): Promise<ServiceQueryLaunchReceipt | undefined>;
+    };
+    serviceExecutionAuthority?: {
+      /** Synchronous validation of the original VoiceController allocation and lifetime. */
+      assertCurrent(requestGrant: unknown, execution: ServiceExecutionInput["execution"]): void;
+    };
+    ordinaryServiceLaunchAuthority?: {
+      readLaunchReceipt(receiptRef: string, expected: ServiceExecutionScope): Promise<ServiceExecutionLaunchReceipt | undefined>;
     };
     /** Original owners verify adoption/account checkpoints and writer settlement. No production producer is supplied by this contract. */
     accountAuthorityCheckpointSource?: {
@@ -140,6 +153,8 @@ export class InstallationOwner {
         grant: unknown,
         inputOrScope: ServiceQueryInput | ServiceQueryScope,
       ): void;
+      /** Independent of private-purpose permission. The original account admission gate is held. */
+      assertExecutionCurrent?(grant: unknown, inputOrScope: ServiceExecutionInput | ServiceExecutionScope): void;
     };
     journal: ReleaseJournal;
     store: ArtifactStore;
@@ -236,5 +251,21 @@ export class InstallationOwner {
     scope: ServiceQueryScope;
     receiptRef: string;
   }): Promise<{ status: "released"; receiptRef: string }>;
+  resolveServiceExecutionTarget(input: ServiceExecutionInput, options?: {
+    signal?: AbortSignal; accountGrant?: unknown; requestGrant?: unknown;
+  }): Promise<ServiceExecutionTarget>;
+  acceptServiceExecution(input: ServiceExecutionInput, options?: {
+    signal?: AbortSignal; accountGrant?: unknown; requestGrant?: unknown;
+  }): Promise<ServiceExecutionAdmission>;
+  dispatchServiceExecution(input: {
+    scope: ServiceExecutionScope; signal?: AbortSignal; accountGrant?: unknown; requestGrant?: unknown;
+  }): Promise<void>;
+  verifyServiceExecutionDependencies(input: {
+    scope: ServiceExecutionScope; signal?: AbortSignal; accountGrant?: unknown; requestGrant?: unknown;
+  }): Promise<void>;
+  recordServiceExecutionLaunch(input: { scope: ServiceExecutionScope; receiptRef: string }): Promise<void>;
+  quarantineServiceExecution(input: { scope: ServiceExecutionScope; reason: string }): Promise<void>;
+  completeServiceExecution(input: { scope: ServiceExecutionScope; receiptRef: string }): Promise<void>;
+  reconcileServiceExecution(input: { scope: ServiceExecutionScope; receiptRef: string }): Promise<{ status: "released"; receiptRef: string }>;
   collect(): Promise<string[]>;
 }

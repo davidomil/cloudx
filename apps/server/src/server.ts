@@ -9,7 +9,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import type { RawData, WebSocket } from "ws";
 
-import { AGENT_ACCOUNT_ID_PATTERN, HUMAN_REQUEST_ID_MAX_LENGTH, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot } from "@cloudx/shared";
+import { AGENT_ACCOUNT_ID_PATTERN, HUMAN_REQUEST_ID_MAX_LENGTH, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot, parsePlannerAccountSelection, type PlannerAccountSelection } from "@cloudx/shared";
 import type { HookCallContext } from "@cloudx/plugin-api";
 import type {
   ApplyWorkspaceLayoutTemplateRequest,
@@ -1118,77 +1118,116 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     });
   });
 
-  app.post<{ Body: { transcript: string; activeTabId?: string; contextAccountId?: string; clientContext?: Record<string, unknown> } }>("/api/voice/transcript", async (request) => {
+  app.get("/api/voice/planner-accounts", async (_request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!services.agentAccounts) return reply.code(503).send({ error: "The original account owner is unavailable." });
+    return services.agentAccounts.configuredPlannerAccounts(services.config!.getVoiceModel());
+  });
+
+  const admitPlannerAccount = async (value: unknown, signal?: AbortSignal) => {
+    const selection = plannerAccountSelection(value);
+    signal?.throwIfAborted();
+    if (!services.agentAccounts) throw Object.assign(new Error("The original account owner is unavailable."), { statusCode: 503 });
+    await services.agentAccounts.resolvePlannerSelection(selection, services.config!.getVoiceModel(), signal);
+    signal?.throwIfAborted();
+    return selection;
+  };
+
+  app.post<{ Body: PlannerAccountSelection & { transcript: string; activeTabId?: string; contextAccountId?: string; clientContext?: Record<string, unknown> } }>("/api/voice/transcript", async (request, reply) => {
     assertAiControlEnabled(services.config!);
     assertVoiceCommandsEnabled(services.config!);
     const body = voiceTranscriptBody(request.body);
-    const voiceRequestId = randomUUID();
-    request.log.info(
-      {
-        event: "voice_manual_transcript_received",
+    const abortScope = hookRequestAbortScope(request, reply);
+    try {
+      const selection = await admitPlannerAccount(body, abortScope.signal);
+      const voiceRequestId = randomUUID();
+      request.log.info(
+        {
+          event: "voice_manual_transcript_received",
+          voiceRequestId,
+          activeTabId: body.activeTabId,
+          clientContext: summarizeClientContext(body.clientContext),
+          ...transcriptLogFields(body.transcript, config.voiceDebugTranscripts ?? false)
+        },
+        "manual voice transcript received"
+      );
+      const result = await services.voice.handleTranscript(body.transcript, body.activeTabId, body.clientContext, {
         voiceRequestId,
-        activeTabId: body.activeTabId,
-        clientContext: summarizeClientContext(body.clientContext),
-        ...transcriptLogFields(body.transcript, config.voiceDebugTranscripts ?? false)
-      },
-      "manual voice transcript received"
-    );
-    const result = await services.voice.handleTranscript(body.transcript, body.activeTabId, body.clientContext, {
-      voiceRequestId,
-      source: "manual",
-      contextAccountId: body.contextAccountId,
-    });
-    request.log.info(
-      {
-        event: "voice_manual_transcript_completed",
-        voiceRequestId,
-        accepted: result.accepted,
-        actionCount: result.plan.actions.length,
-        failedCount: result.results.filter((actionResult) => actionResult.status === "failed").length,
-        skippedCount: result.results.filter((actionResult) => actionResult.status === "skipped").length
-      },
-      "manual voice transcript completed"
-    );
-    return result;
+        source: "manual",
+        signal: abortScope.signal,
+        ...selection,
+        contextAccountId: body.contextAccountId,
+      });
+      request.log.info(
+        {
+          event: "voice_manual_transcript_completed",
+          voiceRequestId,
+          accepted: result.accepted,
+          actionCount: result.plan.actions.length,
+          failedCount: result.results.filter((actionResult) => actionResult.status === "failed").length,
+          skippedCount: result.results.filter((actionResult) => actionResult.status === "skipped").length
+        },
+        "manual voice transcript completed"
+      );
+      return result;
+    } finally { abortScope.dispose(); }
   });
 
-  app.post<{ Querystring: { activeTabId?: string; filename?: string; contextAccountId?: string }; Body: Buffer }>("/api/voice/audio", async (request) => {
+  app.post<{ Querystring: PlannerAccountSelection & { activeTabId?: string; filename?: string; contextAccountId?: string }; Body: Buffer }>("/api/voice/audio", async (request, reply) => {
     assertAiControlEnabled(services.config!);
     assertVoiceCommandsEnabled(services.config!);
     assertMicrophoneEnabled(services.config!);
     const contextAccountId = conversationContextAccountId(request.query.contextAccountId);
-    const voiceRequestId = randomUUID();
-    request.log.info(
-      {
-        event: "voice_audio_upload_received",
-        voiceRequestId,
-        activeTabId: request.query.activeTabId,
-        filename: request.query.filename ?? "voice.webm",
-        audioBytes: request.body.byteLength
-      },
-      "voice audio upload received"
-    );
-    const transcript = await services.asr.transcribe(request.body, request.query.filename ?? "voice.webm");
-    request.log.info(
-      {
-        event: "voice_audio_upload_transcribed",
-        voiceRequestId,
-        activeTabId: request.query.activeTabId,
-        filename: request.query.filename ?? "voice.webm",
-        language: transcript.language,
-        languageProbability: transcript.language_probability,
-        ...transcriptLogFields(transcript.text, config.voiceDebugTranscripts ?? false)
-      },
-      "voice audio upload transcribed"
-    );
-    assertSpeechDetected(transcript.text);
-    return services.voice.handleTranscript(transcript.text, request.query.activeTabId, undefined, { voiceRequestId, source: "audio-upload", contextAccountId });
+    const abortScope = hookRequestAbortScope(request, reply);
+    try {
+      const selection = await admitPlannerAccount(request.query, abortScope.signal);
+      const voiceRequestId = randomUUID();
+      request.log.info(
+        {
+          event: "voice_audio_upload_received",
+          voiceRequestId,
+          activeTabId: request.query.activeTabId,
+          filename: request.query.filename ?? "voice.webm",
+          audioBytes: request.body.byteLength
+        },
+        "voice audio upload received"
+      );
+      const transcript = await services.asr.transcribe(request.body, request.query.filename ?? "voice.webm");
+      request.log.info(
+        {
+          event: "voice_audio_upload_transcribed",
+          voiceRequestId,
+          activeTabId: request.query.activeTabId,
+          filename: request.query.filename ?? "voice.webm",
+          language: transcript.language,
+          languageProbability: transcript.language_probability,
+          ...transcriptLogFields(transcript.text, config.voiceDebugTranscripts ?? false)
+        },
+        "voice audio upload transcribed"
+      );
+      abortScope.signal.throwIfAborted();
+      assertSpeechDetected(transcript.text);
+      return await services.voice.handleTranscript(transcript.text, request.query.activeTabId, undefined, { voiceRequestId, source: "audio-upload", contextAccountId, ...selection, signal: abortScope.signal });
+    } finally { abortScope.dispose(); }
   });
 
-  app.get<{ Querystring: { activeTabId?: string; filename?: string; contextAccountId?: string } }>("/ws/voice/audio", { websocket: true }, (socket, request) => {
+  app.get<{ Querystring: PlannerAccountSelection & { activeTabId?: string; filename?: string; contextAccountId?: string } }>("/ws/voice/audio", {
+    websocket: true,
+    preValidation: async (request, reply) => {
+      assertAiControlEnabled(services.config!);
+      assertVoiceCommandsEnabled(services.config!);
+      assertMicrophoneEnabled(services.config!);
+      conversationContextAccountId(request.query.contextAccountId);
+      const abortScope = hookRequestAbortScope(request, reply);
+      try { await admitPlannerAccount(request.query, abortScope.signal); }
+      finally { abortScope.dispose(); }
+    },
+  }, (socket, request) => {
     const ws = socket as WebSocket;
+    const controller = new AbortController();
     const chunks = new AudioChunkQueue();
     const filename = request.query.filename ?? "voice.webm";
+    const selection = plannerAccountSelection(request.query);
     const contextAccountId = conversationContextAccountId(request.query.contextAccountId);
     const voiceRequestId = randomUUID();
     let finished = false;
@@ -1300,6 +1339,8 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
         const result = await services.voice.handleTranscript(transcript.text, request.query.activeTabId, clientContext, {
           voiceRequestId,
           source: "audio-websocket",
+          signal: controller.signal,
+          ...selection,
           contextAccountId,
         });
         finished = true;
@@ -1422,6 +1463,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     ws.on("close", () => {
       clientClosed = true;
       if (!finished) {
+        controller.abort();
         request.log.info(
           {
             event: "voice_audio_ws_closed_before_finish",
@@ -1894,7 +1936,8 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
     new CodexExecVoicePlanner(() => configService.getVoiceModel(), logger, { includeText: config.voiceDebugTranscripts ?? false }, agentExec),
     new AppServerContextProvider(sessions, config.appServerEnabled ? owner => new AppServerClient(owner) : undefined, lifecycle ? { runtime: lifecycle, domains: [lifecycle.domain("workspace"), lifecycle.domain("sessions")] } : undefined, { accounts: agentAccounts }),
     logger,
-    { includeText: config.voiceDebugTranscripts ?? false }
+    { includeText: config.voiceDebugTranscripts ?? false },
+    { accounts: agentAccounts, model: () => configService.getVoiceModel(), runtime: lifecycle }
   );
   const fileTransfer = new FileTransferService(pathPolicy);
   const hooks = buildHookRegistry({ plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, fileTransfer });
@@ -1918,6 +1961,7 @@ function hookRequestAbortScope(request: FastifyRequest, reply: FastifyReply): { 
   const abort = () => controller.abort();
   request.raw.on("aborted", abort);
   reply.raw.on("close", abort);
+  if (request.raw.aborted || reply.raw.destroyed) abort();
   return {
     signal: controller.signal,
     dispose: () => {
@@ -2301,12 +2345,18 @@ function conversationContextAccountId(value: unknown): string | undefined {
   return value;
 }
 
-function voiceTranscriptBody(body: unknown): { transcript: string; activeTabId?: string; contextAccountId?: string; clientContext?: Record<string, unknown> } {
+function plannerAccountSelection(value: unknown): PlannerAccountSelection {
+  try { return parsePlannerAccountSelection(value); }
+  catch { throwBadRequest("Choose and confirm a current planner account for this request."); }
+}
+
+function voiceTranscriptBody(body: unknown): PlannerAccountSelection & { transcript: string; activeTabId?: string; contextAccountId?: string; clientContext?: Record<string, unknown> } {
   const payload = optionalRequestBody(body);
   return {
     transcript: requiredNonEmptyBodyString(payload.transcript, "transcript"),
     activeTabId: optionalBodyString(payload.activeTabId, "activeTabId"),
     contextAccountId: conversationContextAccountId(payload.contextAccountId),
+    ...plannerAccountSelection(payload),
     clientContext: optionalBodyRecord(payload.clientContext, "clientContext")
   };
 }

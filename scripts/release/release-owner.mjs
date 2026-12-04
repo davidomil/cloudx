@@ -32,6 +32,15 @@ import {
   quarantineServiceQuery,
   completeServiceQuery,
   reconcileServiceQuery,
+  admitServiceExecution,
+  resolveServiceExecutionTarget,
+  recordServiceExecutionDispatch,
+  verifyServiceExecutionLaunch,
+  recordServiceExecutionLaunch,
+  quarantineServiceExecution,
+  completeServiceExecution,
+  reconcileServiceExecution,
+  serviceExecutionDependencies,
 } from "./provider-state.mjs";
 
 const validId = (value) =>
@@ -190,6 +199,8 @@ export class InstallationOwner {
     accountAuthorityCheckpointSource,
     approvedTargetSource,
     serviceAccountAuthority,
+    serviceExecutionAuthority,
+    ordinaryServiceLaunchAuthority,
   }) {
     this.journal = journal;
     this.store = store;
@@ -202,6 +213,8 @@ export class InstallationOwner {
     this.accountAuthorityCheckpointSource = accountAuthorityCheckpointSource;
     this.approvedTargetSource = approvedTargetSource;
     this.serviceAccountAuthority = serviceAccountAuthority;
+    this.serviceExecutionAuthority = serviceExecutionAuthority;
+    this.ordinaryServiceLaunchAuthority = ordinaryServiceLaunchAuthority;
   }
   async prepare({
     operationId,
@@ -518,10 +531,22 @@ export class InstallationOwner {
         state.active.runtimes ?? {},
       )) {
         const actual = observation.runtimes?.[role];
+        const origin = findOperationByDigest(state, selected.manifestDigest);
+        const entry = origin?.manifest.entrypoints?.[role];
         assert(
           actual?.generation === selected.generation &&
             actual.manifestDigest === selected.manifestDigest &&
             actual.componentDigest === selected.componentDigest &&
+            selected.launchRef &&
+            same(actual.launchRef, selected.launchRef) &&
+            authorityId(actual.hostInstanceId) &&
+            digestPattern.test(actual.allocationDigest) &&
+            Array.isArray(actual.components) &&
+            entry &&
+            same(actual.components, resolveComponentClosure(origin.manifest, [entry.componentId])) &&
+            authorityId(actual.instanceId) &&
+            authorityId(actual.executionId) &&
+            authorityId(actual.endpoint) &&
             Number.isSafeInteger(actual.owner?.pid) &&
             isProcessIdentity(actual.owner.identity) &&
             (await processIdentity(actual.owner.pid)) === actual.owner.identity,
@@ -541,6 +566,7 @@ export class InstallationOwner {
       assert(
         current.active?.generation === observation.generation &&
           current.active.manifestDigest === observation.manifestDigest &&
+          same(current.active, state.active) &&
           pending.stage === "committed",
         "Active generation changed during observation.",
       );
@@ -697,10 +723,10 @@ export class InstallationOwner {
   async acquireLease(lease) {
     lease = structuredClone(lease);
     assert(
-      lease.consumer?.type !== "service-query" &&
+      !["service-query", "service-execution"].includes(lease.consumer?.type) &&
         lease.execution?.owner?.kind !== "service" &&
         lease.consumer?.execution?.owner?.kind !== "service",
-      "Use service query admission for a service-owned dependency lease.",
+      "Use exact service admission for a service-owned dependency lease.",
     );
     assert(
       validId(lease.id) &&
@@ -765,10 +791,10 @@ export class InstallationOwner {
       const lease = state.leases[leaseId];
       assert(lease, "Unknown dependency lease.");
       assert(
-        lease.consumer?.type !== "service-query" &&
+        !["service-query", "service-execution"].includes(lease.consumer?.type) &&
           lease.execution?.owner?.kind !== "service" &&
           lease.consumer?.execution?.owner?.kind !== "service",
-        "Use exact service query settlement for a service-owned dependency lease.",
+        "Use exact service settlement for a service-owned dependency lease.",
       );
       assert(
         lease.kind === "live",
@@ -1044,6 +1070,9 @@ export class InstallationOwner {
     const reference = this.#accountAuthorities.get(accountId);
     if (reference) this.#mutatedAuthorities.add(reference);
     await this.journal.withTransaction((state) => {
+      assert(!Object.values(state.leases).some((lease) =>
+        lease.consumer?.type === "service-execution" && lease.consumer.accountId === accountId),
+      "Original ordinary service work must settle before its account credentials can change.");
       const key = accountAuthorityKey(accountId);
       const prior = state.handoffs[key];
       assert(!prior?.credentialWriter, `The original ${kind} credential writer remains unresolved; another allocation is refused.`);
@@ -1356,6 +1385,105 @@ export class InstallationOwner {
   async reconcileServiceQuery(input) {
     input = structuredClone(input);
     return reconcileServiceQuery(await this.journal.read(), input);
+  }
+  requireOrdinaryServiceAuthority(accountGrant, requestGrant, input) {
+    const { owner } = validateExecutionIdentity(input.execution);
+    assert(owner.kind === "service" && owner.serviceId === "voice-planner",
+      "An original ordinary voice-planner request is required.");
+    const identity = this.serviceRuntime?.identity();
+    assert(identity && owner.lifecycleInstanceId === identity.instanceId && owner.lifecycleGeneration === identity.generation,
+      "The ordinary request must belong to this original lifecycle and generation.");
+    for (const [authority, check, grant, binding, message] of [
+      [this.serviceExecutionAuthority, "assertCurrent", requestGrant, input.execution, "The original ordinary request allocation is unavailable."],
+      [this.serviceAccountAuthority, "assertExecutionCurrent", accountGrant, input, "The original ordinary account/source/policy grant is unavailable."],
+    ]) {
+      assert(typeof authority?.[check] === "function", message);
+      const result = authority[check](grant, binding);
+      if (result !== undefined) void Promise.resolve(result).catch(() => undefined);
+      assert(result === undefined, "Original ordinary authority checks must be synchronous and cannot return authorization flags.");
+    }
+  }
+  async admitOrdinaryServiceRuntime(input, options) {
+    this.requireOrdinaryServiceAuthority(options.accountGrant, options.requestGrant, input);
+    options.signal?.throwIfAborted();
+    assert(typeof this.serviceRuntime?.admit === "function", "The existing lifecycle admission owner is unavailable.");
+    await this.serviceRuntime.admit();
+    options.signal?.throwIfAborted();
+    this.requireOrdinaryServiceAuthority(options.accountGrant, options.requestGrant, input);
+  }
+  async resolveServiceExecutionTarget(input, options = {}) {
+    input = structuredClone(input);
+    await this.admitOrdinaryServiceRuntime(input, options);
+    const state = await this.journal.read();
+    options.signal?.throwIfAborted();
+    this.requireOrdinaryServiceAuthority(options.accountGrant, options.requestGrant, input);
+    return resolveServiceExecutionTarget(state, input);
+  }
+  async acceptServiceExecution(input, options = {}) {
+    input = structuredClone(input);
+    const target = await this.resolveServiceExecutionTarget(input, options);
+    await this.admitOrdinaryServiceRuntime(input, options);
+    return this.journal.withTransaction((current) => {
+      options.signal?.throwIfAborted();
+      this.requireOrdinaryServiceAuthority(options.accountGrant, options.requestGrant, input);
+      assert(same(resolveServiceExecutionTarget(current, input), target),
+        "The original approved ordinary target changed before reservation.");
+      return admitServiceExecution(current, input);
+    });
+  }
+  async verifyServiceExecutionDependencies({ scope, signal, accountGrant, requestGrant }) {
+    scope = structuredClone(scope);
+    const options = { signal, accountGrant, requestGrant };
+    await this.admitOrdinaryServiceRuntime(scope, options);
+    const state = await this.journal.read();
+    const components = serviceExecutionDependencies(state, scope);
+    const approvedComponents = new Map(scope.writerSet.runtimes.flatMap((runtime) =>
+      findPreparedManifest(state, runtime.manifestDigest)?.manifest.components ?? []
+    ).map((component) => [component.digest, component]));
+    for (const digest of components) {
+      const component = approvedComponents.get(digest);
+      assert(component && await this.store.has(component), "An ordinary execution dependency is unavailable.");
+      signal?.throwIfAborted();
+      this.requireOrdinaryServiceAuthority(accountGrant, requestGrant, scope);
+    }
+    await this.admitOrdinaryServiceRuntime(scope, options);
+    const current = await this.journal.read();
+    serviceExecutionDependencies(current, scope);
+    signal?.throwIfAborted();
+    this.requireOrdinaryServiceAuthority(accountGrant, requestGrant, scope);
+    assert(same(resolveServiceExecutionTarget(current, { ...scope, runtimeId: scope.runtime.id }), {
+      runtime: scope.runtime, roots: scope.roots, writerSet: scope.writerSet,
+      domainOwnershipReceiptDigest: scope.domainOwnershipReceiptDigest,
+    }), "The original approved ordinary target changed during dependency verification.");
+  }
+  async dispatchServiceExecution({ scope, signal, accountGrant, requestGrant }) {
+    scope = structuredClone(scope);
+    await this.verifyServiceExecutionDependencies({ scope, signal, accountGrant, requestGrant });
+    return this.journal.withTransaction((state) => {
+      signal?.throwIfAborted();
+      this.requireOrdinaryServiceAuthority(accountGrant, requestGrant, scope);
+      recordServiceExecutionDispatch(state, { scope });
+    });
+  }
+  async recordServiceExecutionLaunch({ scope, receiptRef }) {
+    scope = structuredClone(scope);
+    const proof = await verifyServiceExecutionLaunch(this.ordinaryServiceLaunchAuthority, scope, receiptRef);
+    return this.journal.withTransaction((state) => recordServiceExecutionLaunch(state, { scope, proof }));
+  }
+  async quarantineServiceExecution(input) {
+    input = structuredClone(input);
+    return this.journal.withTransaction((state) => quarantineServiceExecution(state, input));
+  }
+  async completeServiceExecution({ scope, receiptRef }) {
+    scope = structuredClone(scope);
+    const proof = await verifySettlement(this.settlementAuthority, {
+      purpose: "execution", resourceId: scope.resourceId, revision: scope.revision, execution: scope.execution,
+    }, receiptRef);
+    return this.journal.withTransaction((state) => completeServiceExecution(state, { scope, proof }));
+  }
+  async reconcileServiceExecution(input) {
+    input = structuredClone(input);
+    return reconcileServiceExecution(await this.journal.read(), input);
   }
   async collect() {
     return this.journal.withTransaction((state) =>

@@ -7258,6 +7258,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript(
           transcript: string,
@@ -7280,6 +7281,7 @@ describe("buildServer", () => {
       method: "POST",
       url: "/api/voice/transcript",
       payload: {
+        ...voicePlannerSelection,
         transcript: "open files",
         activeTabId: "tab-1",
         clientContext: { activePaneId: "pane-2" },
@@ -7311,6 +7313,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           voiceCalled = true;
@@ -7358,7 +7361,7 @@ describe("buildServer", () => {
       const malformedClientContext = await app.inject({
         method: "POST",
         url: "/api/voice/transcript",
-        payload: { transcript: "open files", clientContext: [] },
+        payload: { ...voicePlannerSelection, transcript: "open files", clientContext: [] },
       });
       expect(malformedClientContext.statusCode).toBe(400);
       expect(malformedClientContext.json().message).toBe(
@@ -7409,6 +7412,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           throw new Error("voice should not run without speech");
@@ -7425,7 +7429,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: Buffer.from("audio"),
     });
@@ -7467,6 +7471,7 @@ describe("buildServer", () => {
         buildVoiceContext: async () => ({ tabs: [] }),
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript(transcript: string) {
           handledTranscript = transcript;
@@ -7487,7 +7492,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: Buffer.from("audio"),
     });
@@ -7513,6 +7518,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           return {
@@ -7533,7 +7539,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: audio,
     });
@@ -7557,6 +7563,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           throw new Error("voice should not run for oversized audio uploads");
@@ -7573,7 +7580,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: Buffer.alloc(513, 1),
     });
@@ -7602,6 +7609,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           voiceCalled = true;
@@ -7636,7 +7644,7 @@ describe("buildServer", () => {
       await app.listen({ host: "127.0.0.1", port: 0 });
       const address = app.server.address() as { port: number };
       client = new WebSocket(
-        `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm`,
+        `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
         { headers: { host: "localhost" } },
       );
       await new Promise<void>((resolve, reject) => {
@@ -7708,6 +7716,7 @@ describe("buildServer", () => {
           getActiveTabId: () => undefined,
         },
         pathPolicy: new PathPolicy([root]),
+        agentAccounts: voicePlannerAccountsFixture(),
         voice: {
           async handleTranscript() {
             throw new Error(
@@ -7732,7 +7741,7 @@ describe("buildServer", () => {
         await app.listen({ host: "127.0.0.1", port: 0 });
         const address = app.server.address() as { port: number };
         client = new WebSocket(
-          `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm`,
+          `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
           { headers: { host: "localhost" } },
         );
         await new Promise<void>((resolve, reject) => {
@@ -7800,6 +7809,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           voiceCalled = true;
@@ -7835,7 +7845,7 @@ describe("buildServer", () => {
       await app.listen({ host: "127.0.0.1", port: 0 });
       const address = app.server.address() as { port: number };
       client = new WebSocket(
-        `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm`,
+        `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
         { headers: { host: "localhost" } },
       );
       await new Promise<void>((resolve, reject) => {
@@ -7906,6 +7916,7 @@ describe("buildServer", () => {
         },
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           return {
@@ -7926,7 +7937,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: Buffer.from("audio"),
     });
@@ -7938,6 +7949,15 @@ describe("buildServer", () => {
     expect(asrCalls[0]).toHaveLength(2);
   });
 });
+
+const voicePlannerSelection = { plannerAccountId: "route-account", plannerAccountRevision: "a".repeat(64) };
+const voicePlannerQuery = new URLSearchParams(voicePlannerSelection).toString();
+function voicePlannerAccountsFixture() {
+  return { resolvePlannerSelection: async (selection: typeof voicePlannerSelection) => {
+    expect(selection).toEqual(voicePlannerSelection);
+    return { selection };
+  } };
+}
 
 function testConfig(root: string): AppConfig {
   return {

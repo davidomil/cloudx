@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   AGENT_ACCOUNT_ID_PATTERN,
   AGENT_PROVIDER_IDS,
+  MODEL_ID_PATTERN,
   agentProviderLabel,
   isAgentProviderId,
   isRecord,
@@ -18,12 +19,17 @@ import {
   type AgentAccountCreateInput,
   type AgentAccountsState,
   type AgentProviderId,
+  parsePlannerAccountSelection,
+  type PlannerAccountSelection,
+  type PlannerAccountsView,
   type ConversationContextPermission,
   type ConversationContextPermissionInput,
   type ConversationContextPermissionMeaning,
   type ConversationContextPermissionView
 } from "@cloudx/shared";
 import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError, type PluginSession } from "@cloudx/plugin-api";
+import type { PlannerExecutionAuthority, PlannerExecutionSnapshot, PlannerRequest, PreparedPlannerExecution, PlannerOperation } from "./PlannerExecution.js";
+import type { ServiceExecutionInput, ServiceExecutionScope } from "../../../../scripts/release/provider-state.mjs";
 import type { TerminalProcess } from "../terminal/TerminalProcess.js";
 
 import { InstallationOwner, type ConversationContextAccountBinding, type ConversationContextAuthorityReference } from "../../../../scripts/release/release-owner.mjs";
@@ -37,6 +43,7 @@ import { agentCommand, claudeAccountLaunch, readAgentProviderStatus, runAgentCli
 import { pinClaudeExecutable } from "./claude/ClaudeManagedExecutable.js";
 import { assertClaudeAccountCompatibility } from "./claude/ClaudeAccountPreflight.js";
 import { parseClaudeNativeAccountStatus, verifyClaudeAccountPolicyVersion } from "./claude/ClaudeNativeSettings.js";
+import { isClaudeModel } from "./claude/ClaudeLaunch.js";
 
 const ACCOUNTS_FILE = "agent-accounts.json";
 const ACCOUNTS_DIRECTORY = "agent-accounts";
@@ -84,6 +91,7 @@ export interface ConversationContextGrant {
 export interface AgentAccountStoreOptions {
   conversationContextAuthority?: ConversationContextAuthority;
   purposeFs?: Pick<typeof fs, "open">;
+  plannerExecutionAuthority?: PlannerExecutionAuthority;
 }
 
 interface ConversationContextGrantRecord {
@@ -152,6 +160,19 @@ class AgentAccountError extends Error {
 // account's credentials live only in the account's own directory, written by
 // the provider CLI's login or by this store for API keys.
 export class AgentAccountStore {
+  static readonly #preparedPlannerExecutions = new WeakSet<object>();
+
+  static assertPreparedPlannerExecution(prepared: PreparedPlannerExecution, meaning?: { model: string; prompt: string; schema: string }): void {
+    if (!prepared || !this.#preparedPlannerExecutions.has(prepared))
+      throw new PluginSessionOwnershipError("The original reserved planner execution is unavailable.");
+    prepared.assertCurrent();
+    if (meaning) {
+      const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+      const operation = prepared.scope.operation;
+      if (operation.model !== meaning.model || operation.promptDigest !== digest(meaning.prompt) || operation.schemaDigest !== digest(meaning.schema))
+        throw new PluginSessionOwnershipError("Native planner input differs from the original reserved operation.");
+    }
+  }
   private readonly file: JsonStateFile;
   private readonly root: string;
   private queue: Promise<unknown> = Promise.resolve();
@@ -168,6 +189,9 @@ export class AgentAccountStore {
   private readonly contextGrants = new WeakMap<object, ConversationContextGrantRecord>();
   private readonly activeContextGrants = new Map<string, Set<ConversationContextGrantRecord>>();
   #installationOwner?: InstallationOwner;
+  #plannerRequests?: { assertPlannerRequest(request: unknown, execution: ServiceExecutionInput["execution"]): void };
+  #plannerGrants = new WeakMap<object, { request: PlannerRequest; snapshot: PlannerExecutionSnapshot; input: ServiceExecutionInput; signal: AbortSignal }>();
+  #plannerWork = new Map<string, Set<{ controller: AbortController; completion: Promise<unknown>; retain: boolean; failure?: { error: unknown } }>>();
 
   constructor(
     readonly dataDir: string,
@@ -185,6 +209,128 @@ export class AgentAccountStore {
         409,
       );
     this.#installationOwner = owner;
+  }
+
+  bindPlannerRequests(owner: { assertPlannerRequest(request: unknown, execution: ServiceExecutionInput["execution"]): void }): void {
+    if (this.#plannerRequests) throw new Error("The original planner request owner is already bound.");
+    this.#plannerRequests = owner;
+  }
+
+  assertPlannerRequest(request: unknown, execution: ServiceExecutionInput["execution"]): void {
+    if (!this.#plannerRequests) throw new PluginSessionOwnershipError("The original VoiceController request owner is unavailable.");
+    this.#plannerRequests.assertPlannerRequest(request, execution);
+  }
+
+  assertPlannerExecutionGrant(grant: unknown, input: ServiceExecutionInput | ServiceExecutionScope): void {
+    const record = grant && typeof grant === "object" ? this.#plannerGrants.get(grant) : undefined;
+    if (!record) throw new PluginSessionOwnershipError("The original planner account/source/policy grant is unavailable.");
+    record.signal.throwIfAborted();
+    record.snapshot.assertCurrent();
+    this.assertPlannerRequest(record.request, input.execution);
+    const expected = record.input;
+    for (const key of ["provider", "accountId", "principalId", "sourceId", "sourceRevision", "credentialRevision", "nativePolicyRevision", "policyDigest", "configurationDigest", "domainId"] as const)
+      if (expected[key] !== input[key]) throw new PluginSessionOwnershipError("The original planner account or target changed.");
+    if (("runtimeId" in input ? input.runtimeId : input.runtime.id) !== expected.runtimeId ||
+      !isDeepStrictEqual(input.operation, expected.operation))
+      throw new PluginSessionOwnershipError("The original planner operation or runtime changed.");
+    const gate = this.contextGates.get(input.accountId);
+    if (gate?.login || gate?.credentialMutation) throw contextGateFailure(gate);
+  }
+
+  async runPlannerExecution<T>(request: PlannerRequest, operation: PlannerOperation, run: (prepared: PreparedPlannerExecution) => Promise<T>): Promise<T> {
+    operation = Object.freeze(structuredClone(operation));
+    this.assertPlannerRequest(request, request.execution);
+    for (const work of this.#plannerWork.get(request.selection.plannerAccountId) ?? [])
+      if (work.failure) throw work.failure.error;
+    const selected = await this.resolvePlannerSelection(request.selection, request.model, request.signal);
+    const owner = this.#installationOwner;
+    if (!owner || !this.options.plannerExecutionAuthority)
+      throw new PluginSessionOwnershipError("Ordinary planning requires original managed credential/source/policy and approved-target producers.");
+    const authority = this.options.plannerExecutionAuthority;
+    const controller = new AbortController();
+    const record: { controller: AbortController; completion: Promise<unknown>; retain: boolean; failure?: { error: unknown } } = { controller, completion: Promise.resolve(), retain: false };
+    const work = this.withAccountPersistence(async () => {
+      this.assertPlannerRequest(request, request.execution);
+      // Read original authority outside the serializer. It must not prepare or probe native code.
+      const original = await authority.inspect(selected.account, request);
+      const assertOriginalCurrent = original.assertCurrent.bind(original);
+      const snapshot = Object.freeze({
+        binding: Object.freeze(structuredClone(original.binding)),
+        command: original.command,
+        environment: Object.freeze({ ...original.environment }),
+        accountEnvironment: Object.freeze({ ...original.accountEnvironment }),
+        accountHome: original.accountHome, nativeHome: original.nativeHome, providerHome: original.providerHome, userStatePath: original.userStatePath,
+        signal: original.signal,
+        assertCurrent: () => {
+          const result = assertOriginalCurrent();
+          if (result !== undefined) {
+            void Promise.resolve(result).catch(() => undefined);
+            throw new PluginSessionOwnershipError("The original planner authority check must be synchronous and cannot return a grant flag.");
+          }
+        },
+      });
+      const signal = AbortSignal.any([request.signal, snapshot.signal, controller.signal]);
+      signal.throwIfAborted(); snapshot.assertCurrent();
+      const input: ServiceExecutionInput = { ...structuredClone(snapshot.binding), leaseId: `voice-plan-${randomUUID()}`,
+        execution: structuredClone(request.execution), operation: structuredClone(operation) };
+      if (input.accountId !== selected.account.id || input.provider !== selected.account.providerId || operation.model !== request.model)
+        throw new PluginSessionOwnershipError("The original planner authority differs from the explicit account and model.");
+      if (!path.isAbsolute(snapshot.command)) throw new PluginSessionOwnershipError("The planner requires its approved absolute native executable.");
+      if (snapshot.accountHome !== this.home(selected.account) || snapshot.providerHome !== this.providerHome(selected.account.providerId))
+        throw new PluginSessionOwnershipError("The original planner credential or policy source roots changed.");
+      if (input.provider === "codex" && (!snapshot.nativeHome || !path.isAbsolute(snapshot.nativeHome) || path.resolve(snapshot.nativeHome) !== snapshot.nativeHome || snapshot.environment.CODEX_HOME !== snapshot.nativeHome))
+        throw new PluginSessionOwnershipError("Codex planning requires its exact approved native state home, separate from its credential source.");
+      const grant = Object.freeze({});
+      this.#plannerGrants.set(grant, { request, snapshot, input, signal });
+      let scope: ServiceExecutionScope | undefined;
+      try {
+        const admission = await this.serialized(async () => {
+          const current = await this.readContextAccounts();
+          const account = current.accounts.find(a => a.id === selected.account.id);
+          if (!account || !isDeepStrictEqual({ ...publicAccount(account), isDefault: selected.account.isDefault }, selected.account))
+            throw new PluginSessionOwnershipError("The explicit planner account changed before reservation.");
+          this.assertPlannerExecutionGrant(grant, input);
+          record.retain = true;
+          return owner.acceptServiceExecution(input, { signal, accountGrant: grant, requestGrant: request });
+        });
+        scope = freezePlannerScope(structuredClone(admission.launchScope));
+        if (input.provider === "codex" && !scope.roots.some(root => root.path === snapshot.nativeHome))
+          throw new PluginSessionOwnershipError("The original Codex native home is outside the approved state domain.");
+        await owner.verifyServiceExecutionDependencies({ scope, signal, accountGrant: grant, requestGrant: request });
+        this.assertPlannerExecutionGrant(grant, scope);
+        const prepared: PreparedPlannerExecution = Object.freeze({
+          scope, account: selected.account, command: snapshot.command,
+          environment: Object.freeze({ ...snapshot.environment }), signal,
+          accountEnvironment: Object.freeze({ ...snapshot.accountEnvironment }),
+          accountHome: snapshot.accountHome, nativeHome: snapshot.nativeHome, providerHome: snapshot.providerHome, userStatePath: snapshot.userStatePath,
+          assertCurrent: () => this.assertPlannerExecutionGrant(grant, scope!),
+          dispatch: async () => {
+            this.assertPlannerExecutionGrant(grant, scope!);
+            await owner.dispatchServiceExecution({ scope: scope!, signal, accountGrant: grant, requestGrant: request });
+            this.assertPlannerExecutionGrant(grant, scope!);
+          },
+        });
+        AgentAccountStore.#preparedPlannerExecutions.add(prepared);
+        try { await run(prepared); }
+        finally { AgentAccountStore.#preparedPlannerExecutions.delete(prepared); }
+        // A runner result is not original launch/effect/writer settlement.
+        throw new PluginSessionOwnershipError("Original ordinary planner launch/effect/writer settlement is not available; the result and lease remain uncommitted.");
+      } catch (error) {
+        if (scope) {
+          try { await owner.quarantineServiceExecution({ scope, reason: "Original planner dispatch or settlement remains unresolved." }); }
+          catch (cleanup) { throw new PluginSessionLaunchCleanupError(error, cleanup, "Planner execution and journal quarantine remain unresolved."); }
+        }
+        throw error;
+      } finally { this.#plannerGrants.delete(grant); }
+    });
+    record.completion = work;
+    const active = this.#plannerWork.get(request.selection.plannerAccountId) ?? new Set();
+    active.add(record); this.#plannerWork.set(request.selection.plannerAccountId, active);
+    void work.then(() => active.delete(record), error => {
+      if (record.retain) record.failure = { error };
+      else active.delete(record);
+    });
+    return work;
   }
 
   conversationContextView(
@@ -850,6 +996,51 @@ export class AgentAccountStore {
     return { providers, accounts };
   }
 
+  configuredPlannerAccounts(model: string): Promise<PlannerAccountsView> {
+    return this.readPlannerAccounts(model).then(({ view }) => view);
+  }
+
+  async resolvePlannerSelection(selection: PlannerAccountSelection, model: string, signal?: AbortSignal) {
+    selection = parsePlannerAccountSelection(selection);
+    signal?.throwIfAborted();
+    const { view, accounts } = await this.readPlannerAccounts(model);
+    signal?.throwIfAborted();
+    if (selection.plannerAccountRevision !== view.revision)
+      throw new AgentAccountError("Planner accounts or model changed. Confirm the current account view again.", 409);
+    const account = accounts.find(account => account.id === selection.plannerAccountId);
+    if (!account || account.providerId !== view.provider)
+      throw new AgentAccountError("Choose a configured account for the current planner provider.", 409);
+    const gate = this.contextGates.get(account.id);
+    if (gate?.login || gate?.credentialMutation)
+      throw contextGateFailure(gate);
+    // This is a request choice. Native credential, target and policy authority
+    // must still be obtained before any execution preparation.
+    return Object.freeze({ account: Object.freeze(publicAccount(account)), model, selection: Object.freeze({ ...selection }) });
+  }
+
+  private readPlannerAccounts(model: string) {
+    const read = this.queue.then(async () => {
+      if (!MODEL_ID_PATTERN.test(model)) throw new AgentAccountError("The configured planner model is invalid.", 409);
+      if (this.#accountPersistenceClosed)
+        throw new AgentAccountError("Account persistence admission is closed.", 409);
+      const provider = isClaudeModel(model) ? "claude" as const : "codex" as const;
+      const accounts = (await this.readContextAccounts()).accounts.filter(account => account.providerId === provider);
+      const rows = accounts.map(account => ({
+        id: account.id, provider, label: account.label,
+        sourceSummary: account.imported ? "Existing provider home" : "CloudX account home",
+        policySummary: `${account.kind === "subscription" ? "Subscription login" : "API key"}; native policy requires execution admission`,
+      }));
+      const revision = createHash("sha256").update(JSON.stringify({ model, provider, rows,
+        sources: accounts.map(account => this.home(account)),
+      })).digest("hex");
+      return { accounts, view: { revision, provider, model, accounts: rows } satisfies PlannerAccountsView };
+    });
+    // Reads share ordering with mutations but neither import native accounts
+    // nor turn an invalid browser selection into a persistence failure.
+    this.queue = read.then(() => undefined, () => undefined);
+    return read;
+  }
+
   async list(): Promise<AgentAccount[]> {
     return (await this.mutate(async stored => stored)).accounts.map(publicAccount);
   }
@@ -980,6 +1171,7 @@ export class AgentAccountStore {
       for (const record of this.activeContextGrants.get(accountId) ?? [])
         record.child.assertExternalConversationContextControl();
       const reason = new PluginSessionOwnershipError("The original account credential mutation remains unresolved.");
+      for (const work of this.#plannerWork.get(accountId) ?? []) work.controller.abort(reason);
       const children = this.closeContextGate(accountId, reason);
       const gate = this.contextGates.get(accountId)!;
       Object.assign(gate, { invalidated: true, credentialMutation: kind });
@@ -1000,7 +1192,7 @@ export class AgentAccountStore {
           if (!this.#installationOwner) throw new PluginSessionOwnershipError("The original installation owner is required before credential mutation.");
           await this.#installationOwner.fenceAccountCredentialMutation(accountId, kind);
         } catch (error) { failure = { error }; }
-        const joined = await Promise.allSettled(children.map(child => child.joinConversationContext()));
+        const joined = await Promise.allSettled([...children.map(child => child.joinConversationContext()), ...[...(this.#plannerWork.get(accountId) ?? [])].map(work => work.completion)]);
         const errors = joined.filter((result): result is PromiseRejectedResult => result.status === "rejected").map(result => result.reason);
         if (errors.length)
           throw new PluginSessionLaunchCleanupError(
@@ -1133,10 +1325,11 @@ export class AgentAccountStore {
         if (this.contextGates.get(accountId)?.credentialMutation)
           throw new PluginSessionOwnershipError("The original account credential mutation remains unresolved.");
         const children = [...new Set([...(this.activeContextGrants.get(accountId) ?? [])].map(record => record.child))];
+        for (const work of this.#plannerWork.get(accountId) ?? []) work.controller.abort(new Error("The original account login may change credential authority."));
         this.invalidateConversationContext(accountId, new Error("The original account login may change credential authority."));
         this.contextGates.get(accountId)!.login = allocation;
         signal?.addEventListener("abort", onAbort, { once: true });
-        const joined = await Promise.allSettled(children.map(child => child.joinConversationContext()));
+        const joined = await Promise.allSettled([...children.map(child => child.joinConversationContext()), ...[...(this.#plannerWork.get(accountId) ?? [])].map(work => work.completion)]);
         const failures = joined.filter((result): result is PromiseRejectedResult => result.status === "rejected").map(result => result.reason);
         if (failures.length) throw new AggregateError(failures, "Original account context cleanup failed before login preparation.");
         signal?.throwIfAborted();
@@ -1614,4 +1807,12 @@ function validateContextQuery(value: unknown): asserts value is ServiceQuery {
 function publicAccount(account: StoredAgentAccount): AgentAccount {
   const { conversationContextPermission: _permission, ...record } = account;
   return record;
+}
+
+function freezePlannerScope<T>(value: T): T {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) freezePlannerScope(child);
+    Object.freeze(value);
+  }
+  return value;
 }

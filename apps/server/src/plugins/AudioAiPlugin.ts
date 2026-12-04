@@ -1,5 +1,5 @@
 import type { CreatePluginSessionInput, HookDefinition, PluginSession, WorkspacePlugin } from "@cloudx/plugin-api";
-import type { UiContributionDescriptor } from "@cloudx/shared";
+import { AGENT_ACCOUNT_ID_PATTERN, parsePlannerAccountSelection, type UiContributionDescriptor } from "@cloudx/shared";
 import type { VoiceController } from "../voice/VoiceController.js";
 
 export const AUDIO_AI_PLUGIN_ID = "audio-ai";
@@ -49,10 +49,13 @@ export class AudioAiPlugin implements WorkspacePlugin {
           type: "object",
           properties: {
             transcript: { type: "string", description: "Text command to submit to Cloudx AI control." },
+            plannerAccountId: { type: "string", description: "Explicit configured account confirmed for this request." },
+            plannerAccountRevision: { type: "string", description: "Current planner account-view revision from /api/voice/planner-accounts." },
+            contextAccountId: { type: "string", description: "Separate private conversation-context account; ordinary planner choice grants no private access." },
             activeTabId: { type: "string", description: "Tab used as the active AI context.", "x-cloudx-option-source": "workspace.tabs" },
             clientContext: { type: "object", description: "Optional UI context object passed to the voice controller." }
           },
-          required: ["transcript"],
+          required: ["transcript", "plannerAccountId", "plannerAccountRevision"],
           additionalProperties: false
         },
         outputSchema: {
@@ -74,10 +77,16 @@ export class AudioAiPlugin implements WorkspacePlugin {
           if (!this.voiceCommandsEnabled()) {
             throw new Error("Voice commands are disabled in Cloudx settings.");
           }
+          const selection = parsePlannerAccountSelection(input);
+          const contextAccountId = optionalString(input.contextAccountId, "contextAccountId");
+          if (contextAccountId !== undefined && !AGENT_ACCOUNT_ID_PATTERN.test(contextAccountId))
+            throw new Error("Choose an explicit conversation context account.");
           const clientContext = typeof input.clientContext === "object" && input.clientContext !== null && !Array.isArray(input.clientContext) ? (input.clientContext as Record<string, unknown>) : undefined;
           const result = await this.voiceProvider().handleTranscript(requireString(input.transcript, "transcript"), optionalString(input.activeTabId, "activeTabId"), clientContext, {
             source: "audio-ai-hook",
-            signal: context.signal
+            signal: context.signal,
+            ...selection,
+            contextAccountId
           });
           return result as unknown as Record<string, unknown>;
         }

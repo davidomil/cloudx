@@ -32,6 +32,7 @@ const conversationKey = (providerId, conversationId) => {
 };
 const verifiedLaunches = new WeakSet();
 const verifiedServiceLaunches = new WeakSet();
+const verifiedServiceExecutions = new WeakSet();
 const record = (value) =>
   value !== null &&
   typeof value === "object" &&
@@ -1001,7 +1002,7 @@ function requireOpenServiceDomain(state, domainId) {
   assert(
     !Object.values(state.leases).some(
       (lease) =>
-        lease.consumer?.type === "service-query" &&
+        ["service-query", "service-execution"].includes(lease.consumer?.type) &&
         lease.consumer.domainId === domainId &&
         lease.stage === "quarantined",
     ),
@@ -1088,6 +1089,10 @@ export function admitServiceQuery(state, input) {
     );
   }
   for (const entry of Object.values(state.consumedSettlements)) {
+    const ordinary = retainedExecutionScope(entry);
+    if (ordinary)
+      assert(ordinary.execution.executionId !== execution.executionId && ordinary.resourceId !== input.leaseId,
+        "Service query allocation was already consumed by ordinary execution; replay is forbidden.");
     const retained = retainedServiceScope(entry);
     if (retained)
       assert(
@@ -1266,6 +1271,254 @@ export function reconcileServiceQuery(state, { scope, receiptRef }) {
       same(entry.serviceQueryScope, scope),
     "The exact original consumed service settlement is unavailable; outcome remains unknown.",
   );
+  return { status: "released", receiptRef };
+}
+
+function requireServiceOperation(operation) {
+  assert(
+    exactKeys(operation, ["kind", "model", "promptDigest", "schemaDigest"]) &&
+      operation.kind === "voice-plan" && identifier(operation.model) &&
+      typeof operation.promptDigest === "string" && digestPattern.test(operation.promptDigest) &&
+      typeof operation.schemaDigest === "string" && digestPattern.test(operation.schemaDigest),
+    "An exact ordinary voice-plan model, prompt and schema meaning are required.",
+  );
+}
+
+function requireServiceExecutionInput(input) {
+  assert(
+    exactKeys(input, ["leaseId", "execution", "provider", "domainId", "runtimeId", "accountId", "principalId", "sourceId",
+      "sourceRevision", "credentialRevision", "nativePolicyRevision", "policyDigest", "configurationDigest", "operation"]) &&
+      [input.leaseId, input.domainId, input.runtimeId, input.accountId, input.principalId, input.sourceId,
+        input.sourceRevision, input.credentialRevision, input.nativePolicyRevision].every(identifier) &&
+      provider(input.provider) && typeof input.policyDigest === "string" && digestPattern.test(input.policyDigest) &&
+      typeof input.configurationDigest === "string" && digestPattern.test(input.configurationDigest),
+    "Explicit original ordinary account, source, credential, policy and approved target references are required.",
+  );
+  const execution = validateExecutionIdentity(input.execution);
+  assert(execution.owner.kind === "service" && execution.owner.serviceId === "voice-planner",
+    "An original ordinary voice-planner execution and attempt are required.");
+  requireServiceOperation(input.operation);
+  return execution;
+}
+
+/** Resolves only the explicit approved target; neither defaults nor private permission select it. */
+export function resolveServiceExecutionTarget(state, input) {
+  const domain = domainFor(state, input.domainId);
+  const approval = approvalFor(state, domain);
+  const runtime = approvedRuntime(state, domain, input.runtimeId);
+  assert(domain.provider === input.provider && input.policyDigest === domain.accountPolicyDigest &&
+    input.configurationDigest === domain.configurationDigest,
+  "Ordinary account policy and configuration must match the explicitly approved domain.");
+  const runtimes = approval.runtimes.map((writer) => runtimeDefinition(state, writer));
+  assert(runtimes.length > 0 && runtimes.length <= 32,
+    "The complete ordinary writer set exceeds its metadata budget.");
+  return {
+    runtime, roots: copy(domain.roots), domainOwnershipReceiptDigest: domain.ownership.receiptDigest,
+    writerSet: { approvalId: approval.id, evidenceDigest: approval.evidenceDigest, runtimes },
+  };
+}
+
+function executionScope(lease) {
+  const { consumer } = lease;
+  return {
+    kind: "service-execution", resourceId: lease.id, revision: lease.admissionRevision,
+    execution: copy(lease.execution), provider: consumer.provider, domainId: consumer.domainId,
+    accountId: consumer.accountId, principalId: consumer.principalId, sourceId: consumer.sourceId, sourceRevision: consumer.sourceRevision,
+    credentialRevision: consumer.credentialRevision, nativePolicyRevision: consumer.nativePolicyRevision,
+    policyDigest: consumer.policyDigest, configurationDigest: consumer.configurationDigest,
+    operation: copy(consumer.operation), runtime: copy(lease.runtime), roots: copy(lease.roots),
+    domainOwnershipReceiptDigest: lease.domainOwnershipReceiptDigest, writerSet: copy(lease.writerSet),
+  };
+}
+
+function executionInput(scope) {
+  return {
+    leaseId: scope.resourceId, execution: scope.execution, provider: scope.provider,
+    domainId: scope.domainId, runtimeId: scope.runtime?.id, accountId: scope.accountId, principalId: scope.principalId,
+    sourceId: scope.sourceId, sourceRevision: scope.sourceRevision,
+    credentialRevision: scope.credentialRevision, nativePolicyRevision: scope.nativePolicyRevision,
+    policyDigest: scope.policyDigest, configurationDigest: scope.configurationDigest, operation: scope.operation,
+  };
+}
+
+function requireServiceExecutionScope(scope) {
+  assert(exactKeys(scope, ["kind", "resourceId", "revision", "execution", "provider", "domainId", "accountId", "principalId", "sourceId",
+    "sourceRevision", "credentialRevision", "nativePolicyRevision", "policyDigest", "configurationDigest", "operation",
+    "runtime", "roots", "domainOwnershipReceiptDigest", "writerSet"]) && scope.kind === "service-execution" &&
+    Number.isSafeInteger(scope.revision) && scope.revision >= 0,
+  "A complete exact ordinary execution scope is required.");
+  requireServiceExecutionInput(executionInput(scope));
+  const validRuntime = (runtime) => exactKeys(runtime, ["id", "provider", "manifestDigest", "entryComponentIds", "components"]) &&
+    identifier(runtime.id) && runtime.provider === scope.provider && typeof runtime.manifestDigest === "string" &&
+    digestPattern.test(runtime.manifestDigest) && Array.isArray(runtime.entryComponentIds) &&
+    runtime.entryComponentIds.length > 0 && runtime.entryComponentIds.length <= 256 && runtime.entryComponentIds.every(identifier) &&
+    Array.isArray(runtime.components) && runtime.components.length > 0 && runtime.components.length <= 1024 &&
+    runtime.components.every((value) => typeof value === "string" && digestPattern.test(value));
+  assert(validRuntime(scope.runtime) && exactKeys(scope.writerSet, ["approvalId", "evidenceDigest", "runtimes"]) &&
+    identifier(scope.writerSet.approvalId) && typeof scope.writerSet.evidenceDigest === "string" &&
+    digestPattern.test(scope.writerSet.evidenceDigest) && Array.isArray(scope.writerSet.runtimes) &&
+    scope.writerSet.runtimes.length > 0 && scope.writerSet.runtimes.length <= 32 && scope.writerSet.runtimes.every(validRuntime) &&
+    scope.writerSet.runtimes.some((runtime) => same(runtime, scope.runtime)) &&
+    typeof scope.domainOwnershipReceiptDigest === "string" && digestPattern.test(scope.domainOwnershipReceiptDigest) &&
+    Array.isArray(scope.roots) && scope.roots.length > 0 && scope.roots.length <= 32 && scope.roots.every((root) =>
+      exactKeys(root, ["purpose", "path"]) && identifier(root.purpose) && typeof root.path === "string" &&
+      root.path.length <= 4096 && !root.path.includes("\0") && path.isAbsolute(root.path) && path.resolve(root.path) === root.path),
+  "Ordinary execution requires its complete runtime, writer set, domain ownership and canonical roots.");
+  assert(Buffer.byteLength(canonicalJson(scope)) <= 131072, "Ordinary execution scope exceeds its metadata budget.");
+}
+
+function executionLeaseFor(state, scope) {
+  requireServiceExecutionScope(scope);
+  const lease = own(state.leases, scope.resourceId);
+  const stage = lease?.stage === "quarantined" ? lease.quarantinedFrom : lease?.stage;
+  assert(lease && lease.consumer?.type === "service-execution" && same(executionScope(lease), scope) &&
+    ["accepted", "dispatched", "live"].includes(stage) && lease.kind === (stage === "live" ? "live" : "pending") &&
+    same(lease.components, unique(scope.writerSet.runtimes.flatMap((runtime) => runtimeDefinition(state, runtime).components))),
+  "The original ordinary execution, intent, complete dependency lease and admission revision are required.");
+  return lease;
+}
+
+export function serviceExecutionDependencies(state, scope) {
+  return [...executionLeaseFor(state, scope).components];
+}
+
+function ordinaryExecutionReused(scope, input) {
+  return scope.resourceId === input.leaseId || scope.execution.executionId === input.execution.executionId ||
+    ["taskId", "voiceRequestId", "attemptId"].some((key) => scope.execution.owner[key] === input.execution.owner[key]);
+}
+
+function retainedExecutionScope(entry) {
+  if (entry?.kind === "service-execution-settlement") {
+    requireServiceExecutionScope(entry.serviceExecutionScope);
+    assert(exactKeys(entry, ["kind", "scope", "serviceExecutionScope"]) &&
+      same(entry.scope, serviceSettlementScope(entry.serviceExecutionScope)), "The original ordinary settlement record is inconsistent.");
+    return entry.serviceExecutionScope;
+  }
+  if (entry?.purpose === "service-execution-launch") {
+    assert(exactKeys(entry, ["purpose", "scope"]), "The original ordinary launch record is inconsistent.");
+    requireServiceExecutionScope(entry.scope);
+    return entry.scope;
+  }
+}
+
+function requireOpenExecutionDomain(state, domainId) {
+  assert(!Object.values(state.leases).some((lease) =>
+    ["service-query", "service-execution"].includes(lease.consumer?.type) &&
+    lease.consumer.domainId === domainId && lease.stage === "quarantined"),
+  "The ordinary execution domain has quarantined original work.");
+}
+
+export function admitServiceExecution(state, input) {
+  const execution = requireServiceExecutionInput(input);
+  const target = resolveServiceExecutionTarget(state, input);
+  const domain = domainFor(state, input.domainId);
+  assert(Number.isSafeInteger(state.revision) && state.revision >= 0 && !own(state.leases, input.leaseId),
+    "An unused ordinary dependency lease and exact admission revision are required.");
+  requireOpenExecutionDomain(state, domain.id);
+  for (const lease of Object.values(state.leases)) {
+    assert(lease.execution?.executionId !== execution.executionId, "The ordinary execution is already owned.");
+    if (lease.consumer?.type === "service-execution")
+      assert(!ordinaryExecutionReused(executionScope(lease), input), "The ordinary request, task or attempt is already owned.");
+  }
+  for (const entry of Object.values(state.consumedSettlements)) {
+    const retained = retainedExecutionScope(entry);
+    assert(entry?.scope?.execution?.executionId !== execution.executionId &&
+      entry?.execution?.executionId !== execution.executionId && entry?.scope?.resourceId !== input.leaseId &&
+      entry?.resourceId !== input.leaseId && (!retained || !ordinaryExecutionReused(retained, input)),
+    "The ordinary request, execution, task, attempt or lease was already consumed; replay is forbidden.");
+  }
+  const counts = copy(domain.runtimeExecutionCounts);
+  changeCount(counts, target.runtime.id, 1);
+  const lease = {
+    id: input.leaseId, kind: "pending", stage: "accepted",
+    components: unique(target.writerSet.runtimes.flatMap((runtime) => runtime.components)),
+    consumer: { type: "service-execution", provider: input.provider, domainId: domain.id, runtimeId: target.runtime.id,
+      accountId: input.accountId, principalId: input.principalId, sourceId: input.sourceId, sourceRevision: input.sourceRevision,
+      credentialRevision: input.credentialRevision, nativePolicyRevision: input.nativePolicyRevision,
+      policyDigest: input.policyDigest, configurationDigest: input.configurationDigest, operation: copy(input.operation) },
+    ...copy(target), execution, admissionRevision: state.revision,
+  };
+  const scope = executionScope(lease);
+  requireServiceExecutionScope(scope);
+  state.leases[lease.id] = lease;
+  domain.runtimeExecutionCounts = counts;
+  return { leaseId: lease.id, launchScope: scope };
+}
+
+export function recordServiceExecutionDispatch(state, { scope }) {
+  const lease = executionLeaseFor(state, scope);
+  assert(lease.stage === "accepted" && Number.isSafeInteger(state.revision) && state.revision >= scope.revision,
+    "Ordinary dispatch requires the original accepted intent.");
+  requireOpenExecutionDomain(state, scope.domainId);
+  const current = resolveServiceExecutionTarget(state, executionInput(scope));
+  assert(same(current, { runtime: scope.runtime, roots: scope.roots, writerSet: scope.writerSet,
+    domainOwnershipReceiptDigest: scope.domainOwnershipReceiptDigest }), "The exact ordinary target, domain owner and writer set changed before dispatch.");
+  lease.stage = "dispatched";
+  lease.dispatchRevision = state.revision;
+}
+
+export async function verifyServiceExecutionLaunch(authority, expected, receiptRef) {
+  assert(typeof authority?.readLaunchReceipt === "function", "The original ordinary service launch authority is required.");
+  requireServiceExecutionScope(expected);
+  assert(identifier(receiptRef), "A bounded original ordinary launch reference is required.");
+  const scope = copy(expected);
+  const receipt = await authority.readLaunchReceipt(receiptRef, freeze(copy(scope)));
+  assert(exactKeys(receipt, ["receiptId", "outcome", "scope", "processReceiptDigest", "identityReceiptDigest"]) &&
+    receipt.receiptId === receiptRef && receipt.outcome === "started" && same(receipt.scope, scope) &&
+    typeof receipt.processReceiptDigest === "string" && digestPattern.test(receipt.processReceiptDigest) &&
+    typeof receipt.identityReceiptDigest === "string" && digestPattern.test(receipt.identityReceiptDigest),
+  "Original launch authority did not confirm the exact ordinary operation, account, target and full writer set.");
+  const proof = freeze({ receiptId: receipt.receiptId, scope, processReceiptDigest: receipt.processReceiptDigest,
+    identityReceiptDigest: receipt.identityReceiptDigest });
+  verifiedServiceExecutions.add(proof);
+  return proof;
+}
+
+export function recordServiceExecutionLaunch(state, { scope, proof }) {
+  const lease = executionLeaseFor(state, scope);
+  const stage = lease.stage === "quarantined" ? lease.quarantinedFrom : lease.stage;
+  assert(stage === "dispatched" && verifiedServiceExecutions.has(proof) && same(proof.scope, scope) &&
+    !own(state.consumedSettlements, proof.receiptId), "An unused original ordinary launch proof for the exact dispatched intent is required.");
+  lease.kind = "live";
+  if (lease.stage === "quarantined") lease.quarantinedFrom = "live";
+  else lease.stage = "live";
+  lease.processReceiptDigest = proof.processReceiptDigest;
+  lease.identityReceiptDigest = proof.identityReceiptDigest;
+  state.consumedSettlements[proof.receiptId] = { purpose: "service-execution-launch", scope: copy(scope) };
+}
+
+export function quarantineServiceExecution(state, { scope, reason }) {
+  const lease = executionLeaseFor(state, scope);
+  assert(typeof reason === "string" && reason.trim() && reason.length <= 1024, "A bounded original ordinary quarantine reason is required.");
+  if (lease.stage === "quarantined") return;
+  lease.quarantinedFrom = lease.stage;
+  lease.stage = "quarantined";
+  lease.quarantineReason = reason;
+}
+
+export function completeServiceExecution(state, { scope, proof }) {
+  const lease = executionLeaseFor(state, scope);
+  const stage = lease.stage === "quarantined" ? lease.quarantinedFrom : lease.stage;
+  const expected = serviceSettlementScope(scope);
+  requireVerifiedSettlement(proof, expected);
+  assert(stage !== "accepted" || proof.outcome === "not-dispatched", "An accepted ordinary intent requires original not-dispatched proof.");
+  assert(stage !== "live" || proof.outcome !== "not-dispatched", "A started ordinary execution cannot settle as not-dispatched.");
+  const domain = domainFor(state, scope.domainId);
+  const counts = copy(domain.runtimeExecutionCounts);
+  changeCount(counts, scope.runtime.id, -1);
+  consumeSettlement(state, proof, expected);
+  state.consumedSettlements[proof.receiptId] = { kind: "service-execution-settlement", scope: expected, serviceExecutionScope: copy(scope) };
+  domain.runtimeExecutionCounts = counts;
+  delete state.leases[lease.id];
+}
+
+export function reconcileServiceExecution(state, { scope, receiptRef }) {
+  requireServiceExecutionScope(scope);
+  assert(!own(state.leases, scope.resourceId), "The original ordinary dependency lease is still held.");
+  const entry = own(state.consumedSettlements, receiptRef);
+  assert(identifier(receiptRef) && entry?.kind === "service-execution-settlement" &&
+    same(entry.scope, serviceSettlementScope(scope)) && same(entry.serviceExecutionScope, scope),
+  "The exact original consumed ordinary settlement is unavailable; outcome remains unknown.");
   return { status: "released", receiptRef };
 }
 

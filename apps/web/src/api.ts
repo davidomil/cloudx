@@ -47,7 +47,7 @@ import type {
   WorkspaceStateResponse,
   WorkspaceTab
 } from "@cloudx/shared";
-import { parseTerminalCapabilities, type TerminalCapabilities, parseTerminalMemoryStatus, parseCodexCommandDetailsSnapshot, parseCreateTabResponse, parseVoiceExecutionResult } from "@cloudx/shared";
+import { parseTerminalCapabilities, type TerminalCapabilities, parseTerminalMemoryStatus, parseCodexCommandDetailsSnapshot, parseCreateTabResponse, parseVoiceExecutionResult, parsePlannerAccountsView, parsePlannerAccountSelection, type PlannerAccountSelection, type PlannerAccountsView } from "@cloudx/shared";
 
 export interface HealthResponse {
   status: string;
@@ -738,17 +738,26 @@ export async function callHook<T extends Record<string, unknown> = Record<string
 
 export type VoiceClientContext = Record<string, unknown>;
 
-export async function submitTranscript(transcript: string, activeTabId?: string, clientContext?: VoiceClientContext, contextAccountId?: string): Promise<VoiceExecutionResult> {
+export async function getVoicePlannerAccounts(): Promise<PlannerAccountsView> {
+  return parsePlannerAccountsView(await fetchJson("/api/voice/planner-accounts", { cache: "no-store" }));
+}
+
+export async function submitTranscript(transcript: string, selection: PlannerAccountSelection, activeTabId?: string, clientContext?: VoiceClientContext, contextAccountId?: string, signal?: AbortSignal): Promise<VoiceExecutionResult> {
+  signal?.throwIfAborted();
   return parseVoiceExecutionResult(
     await fetchJson<unknown>("/api/voice/transcript", {
       method: "POST",
-      body: JSON.stringify({ transcript, activeTabId, clientContext, contextAccountId })
+      body: JSON.stringify({ transcript, activeTabId, clientContext, contextAccountId, ...parsePlannerAccountSelection(selection) }),
+      ...(signal ? { signal } : {})
     })
   );
 }
 
-export async function submitAudio(audio: Blob, activeTabId?: string, contextAccountId?: string): Promise<VoiceExecutionResult> {
+export async function submitAudio(audio: Blob, selection: PlannerAccountSelection, activeTabId?: string, contextAccountId?: string): Promise<VoiceExecutionResult> {
+  const choice = parsePlannerAccountSelection(selection);
   const url = new URL("/api/voice/audio", window.location.origin);
+  url.searchParams.set("plannerAccountId", choice.plannerAccountId);
+  url.searchParams.set("plannerAccountRevision", choice.plannerAccountRevision);
   if (activeTabId) {
     url.searchParams.set("activeTabId", activeTabId);
   }
@@ -784,14 +793,19 @@ export interface VoiceAudioStreamSession {
 
 export async function startAudioStream(
   stream: MediaStream,
+  selection: PlannerAccountSelection,
   activeTabId?: string,
   clientContext?: VoiceClientContext,
   onStatus?: (status: VoiceAudioStatus) => void,
   onTranscript?: (transcript: VoiceAudioTranscript) => void,
   contextAccountId?: string,
+  signal?: AbortSignal,
 ): Promise<VoiceAudioStreamSession> {
   let recorder: MediaRecorder;
+  let choice: PlannerAccountSelection;
   try {
+    choice = parsePlannerAccountSelection(selection);
+    signal?.throwIfAborted();
     recorder = createAudioRecorder(stream);
   } catch (error) {
     stream.getTracks().forEach((track) => track.stop());
@@ -799,6 +813,8 @@ export async function startAudioStream(
   }
   const url = new URL("/ws/voice/audio", window.location.origin);
   url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set("plannerAccountId", choice.plannerAccountId);
+  url.searchParams.set("plannerAccountRevision", choice.plannerAccountRevision);
   if (activeTabId) {
     url.searchParams.set("activeTabId", activeTabId);
   }
@@ -842,6 +858,7 @@ export async function startAudioStream(
           return;
         }
         settled = true;
+        signal?.removeEventListener("abort", cancel);
         stopRecorderIfActive();
         stopStream();
         if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
@@ -854,6 +871,10 @@ export async function startAudioStream(
         }
         resolveResult(result!);
       }
+
+      function cancel() { finish(normalizeError(signal?.reason ?? new Error("Voice request was canceled."))); }
+      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
 
       function sendBlob(blob: Blob) {
         if (settled || blob.size === 0 || socket.readyState !== WebSocket.OPEN) {

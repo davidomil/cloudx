@@ -23,6 +23,7 @@ import {
   getConfig,
   getCloudxUpdatePreview,
   getHooks,
+  getVoicePlannerAccounts,
   importDocumentationArchive,
   isWorkspaceLayoutDurable,
   persistWindowLayout,
@@ -43,6 +44,8 @@ import {
   voiceAudioConstraints
 } from "./api.js";
 import { defaultLayout } from "./ui/layout.js";
+
+const plannerSelection = { plannerAccountId: "planner-account", plannerAccountRevision: "a".repeat(64) };
 
 describe("api client", () => {
   afterEach(() => {
@@ -404,16 +407,58 @@ describe("api client", () => {
     expect(filenameFromContentDisposition(null)).toBeUndefined();
   });
 
+  it("reads only the configured planner view with caching disabled", async () => {
+    const view = { revision: "a".repeat(64), provider: "codex", model: "gpt-5.6-luna", accounts: [] };
+    const fetch = vi.fn(async () => jsonResponse(view)); vi.stubGlobal("fetch", fetch);
+    expect(await getVoicePlannerAccounts()).toEqual(view);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/voice/planner-accounts", { cache: "no-store", headers: undefined });
+  });
+
+  it.each(["transcript", "upload", "stream"])("refuses an absent planner choice before %s transport effects", async kind => {
+    const fetch = vi.fn(), recorder = vi.fn(), socket = vi.fn(), stop = vi.fn();
+    vi.stubGlobal("fetch", fetch); vi.stubGlobal("MediaRecorder", recorder); vi.stubGlobal("WebSocket", socket);
+    const stream = { getTracks: () => [{ stop }] } as unknown as MediaStream;
+    const result = kind === "transcript" ? submitTranscript("run", undefined as never)
+      : kind === "upload" ? submitAudio(new Blob(["audio"]), undefined as never) : startAudioStream(stream, undefined as never);
+    await expect(result).rejects.toThrow("Choose and confirm");
+    expect(fetch).not.toHaveBeenCalled(); expect(recorder).not.toHaveBeenCalled(); expect(socket).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledTimes(kind === "stream" ? 1 : 0);
+  });
+
+  it("binds manual transport cancellation to its original confirmed request", async () => {
+    const fetch = vi.fn(async () => jsonResponse({ accepted: true, plan: { transcript: "run", summary: "", actions: [] }, results: [] }));
+    vi.stubGlobal("fetch", fetch);
+    const controller = new AbortController();
+    await submitTranscript("run", plannerSelection, undefined, undefined, undefined, controller.signal);
+    expect(fetch).toHaveBeenCalledWith("/api/voice/transcript", expect.objectContaining({ signal: controller.signal }));
+    fetch.mockClear(); controller.abort(new Error("Voice input closed"));
+    await expect(submitTranscript("run", plannerSelection, undefined, undefined, undefined, controller.signal)).rejects.toThrow("Voice input closed");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("closes pending microphone transport on original request cancellation", async () => {
+    const audioStop = vi.fn(), sockets: FakeWebSocket[] = [];
+    const stream = { getTracks: () => [{ stop: audioStop }], getAudioTracks: () => [] } as unknown as MediaStream;
+    class Socket extends FakeWebSocket { constructor(url: string | URL) { super(url); sockets.push(this); } }
+    vi.stubGlobal("window", { location: { origin: "http://localhost", protocol: "http:" } });
+    vi.stubGlobal("WebSocket", Socket); vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const controller = new AbortController();
+    const pending = startAudioStream(stream, plannerSelection, undefined, undefined, undefined, undefined, undefined, controller.signal);
+    controller.abort(new Error("Voice input closed"));
+    await expect(pending).rejects.toThrow("Voice input closed");
+    expect(sockets[0]!.readyState).toBe(3); expect(sockets[0]!.sent).toEqual([]); expect(audioStop).toHaveBeenCalled();
+  });
+
   it("sends client voice context with manual transcripts", async () => {
     const response = { accepted: true, plan: { transcript: "open terminal", summary: "", actions: [] }, results: [] };
     const fetchMock = vi.fn(async () => jsonResponse(response));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(submitTranscript("open terminal", "tab-1", { activePaneId: "pane-2" })).resolves.toEqual(response);
+    await expect(submitTranscript("open terminal", plannerSelection, "tab-1", { activePaneId: "pane-2" })).resolves.toEqual(response);
 
     expect(fetchMock).toHaveBeenCalledWith("/api/voice/transcript", {
       method: "POST",
-      body: JSON.stringify({ transcript: "open terminal", activeTabId: "tab-1", clientContext: { activePaneId: "pane-2" } }),
+      body: JSON.stringify({ transcript: "open terminal", activeTabId: "tab-1", clientContext: { activePaneId: "pane-2" }, ...plannerSelection }),
       headers: { "content-type": "application/json" }
     });
   });
@@ -424,11 +469,11 @@ describe("api client", () => {
     vi.stubGlobal("fetch", fetchMock);
     vi.stubGlobal("window", { location: { origin: "http://localhost:3001" } });
     if (kind === "transcript") {
-      await submitTranscript("run", undefined, { contextAccountId: "untrusted-layout-account" }, "selected-account");
+      await submitTranscript("run", plannerSelection, undefined, { contextAccountId: "untrusted-layout-account" }, "selected-account");
       const [, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit];
-      expect(JSON.parse(String(init.body))).toEqual({ transcript: "run", clientContext: { contextAccountId: "untrusted-layout-account" }, contextAccountId: "selected-account" });
+      expect(JSON.parse(String(init.body))).toEqual({ transcript: "run", clientContext: { contextAccountId: "untrusted-layout-account" }, contextAccountId: "selected-account", ...plannerSelection });
     } else {
-      await submitAudio(new Blob(["audio"], { type: "audio/webm" }), undefined, "selected-account");
+      await submitAudio(new Blob(["audio"], { type: "audio/webm" }), plannerSelection, undefined, "selected-account");
       const url = (fetchMock.mock.calls[0] as unknown[])[0] as URL;
       expect(url.searchParams.get("contextAccountId")).toBe("selected-account");
     }
@@ -437,7 +482,7 @@ describe("api client", () => {
   it("rejects malformed successful transcript responses", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ accepted: "yes", plan: { transcript: "open terminal", summary: "", actions: [] }, results: [] })));
 
-    await expect(submitTranscript("open terminal")).rejects.toThrow("Voice execution result accepted must be a boolean.");
+    await expect(submitTranscript("open terminal", plannerSelection)).rejects.toThrow("Voice execution result accepted must be a boolean.");
   });
 
   it("rejects transcript responses with a foreign result outside the plan", async () => {
@@ -452,7 +497,7 @@ describe("api client", () => {
       )
     );
 
-    await expect(submitTranscript("open terminal")).rejects.toThrow("Voice execution result count must match plan action count.");
+    await expect(submitTranscript("open terminal", plannerSelection)).rejects.toThrow("Voice execution result count must match plan action count.");
   });
 
   it("parses successful uploaded audio responses", async () => {
@@ -465,8 +510,8 @@ describe("api client", () => {
     vi.stubGlobal("window", { location: { origin: "http://localhost:3001" } });
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(submitAudio(new Blob(["audio"], { type: "audio/webm" }), "tab-1")).resolves.toEqual(response);
-    expect(fetchMock).toHaveBeenCalledWith(new URL("http://localhost:3001/api/voice/audio?activeTabId=tab-1&filename=voice.webm"), {
+    await expect(submitAudio(new Blob(["audio"], { type: "audio/webm" }), plannerSelection, "tab-1")).resolves.toEqual(response);
+    expect(fetchMock).toHaveBeenCalledWith(new URL("http://localhost:3001/api/voice/audio?plannerAccountId=planner-account&plannerAccountRevision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&activeTabId=tab-1&filename=voice.webm"), {
       method: "POST",
       headers: { "content-type": "audio/webm" },
       body: expect.any(Blob)
@@ -486,7 +531,7 @@ describe("api client", () => {
       )
     );
 
-    await expect(submitAudio(new Blob(["audio"], { type: "audio/webm" }))).rejects.toThrow("Voice execution result 0 status is invalid.");
+    await expect(submitAudio(new Blob(["audio"], { type: "audio/webm" }), plannerSelection)).rejects.toThrow("Voice execution result 0 status is invalid.");
   });
 
   it("rejects uploaded audio responses whose result action differs from the plan", async () => {
@@ -502,7 +547,7 @@ describe("api client", () => {
       )
     );
 
-    await expect(submitAudio(new Blob(["audio"], { type: "audio/webm" }))).rejects.toThrow(
+    await expect(submitAudio(new Blob(["audio"], { type: "audio/webm" }), plannerSelection)).rejects.toThrow(
       "Voice execution result 0 action must match plan action: create_tab"
     );
   });
@@ -514,7 +559,7 @@ describe("api client", () => {
       vi.fn(async () => new Response(JSON.stringify({ statusCode: 403, error: "Forbidden", message: "Microphone capture is disabled." }), { status: 403 }))
     );
 
-    await expect(submitAudio(new Blob(["audio"], { type: "audio/webm" }))).rejects.toThrow("Microphone capture is disabled.");
+    await expect(submitAudio(new Blob(["audio"], { type: "audio/webm" }), plannerSelection)).rejects.toThrow("Microphone capture is disabled.");
   });
 
   it("loads and updates dynamic config", async () => {
@@ -611,6 +656,7 @@ describe("api client", () => {
 
     const session = await startAudioStream(
       stream,
+      plannerSelection,
       "tab-1",
       { activePaneId: "pane-2" },
       (status) => statuses.push(status.status),
@@ -623,6 +669,8 @@ describe("api client", () => {
     expect(recorders[0]?.audioBitsPerSecond).toBe(96_000);
     expect(new URL(String(sockets[0]!.url)).searchParams.get("filename")).toBe("voice.webm");
     expect(new URL(String(sockets[0]!.url)).searchParams.get("contextAccountId")).toBe("selected-account");
+    expect(new URL(String(sockets[0]!.url)).searchParams.get("plannerAccountId")).toBe("planner-account");
+    expect(new URL(String(sockets[0]!.url)).searchParams.get("plannerAccountRevision")).toBe(plannerSelection.plannerAccountRevision);
     expect(JSON.parse(sockets[0]!.sent[0] as string)).toEqual({
       type: "start",
       clientContext: {
@@ -676,7 +724,7 @@ describe("api client", () => {
     vi.stubGlobal("WebSocket", TestWebSocket);
     vi.stubGlobal("MediaRecorder", TestMediaRecorder);
 
-    const session = await startAudioStream(stream);
+    const session = await startAudioStream(stream, plannerSelection);
 
     expect(recorders[0]?.mimeType).toBe("audio/mp4");
     expect(new URL(String(sockets[0]!.url)).searchParams.get("filename")).toBe("voice.mp4");
@@ -709,7 +757,7 @@ describe("api client", () => {
     vi.stubGlobal("WebSocket", TestWebSocket);
     vi.stubGlobal("MediaRecorder", TestMediaRecorder);
 
-    const session = await startAudioStream(stream);
+    const session = await startAudioStream(stream, plannerSelection);
     expect(recorders[0]?.state).toBe("recording");
 
     session.cancel();
@@ -739,7 +787,7 @@ describe("api client", () => {
     vi.stubGlobal("WebSocket", TestWebSocket);
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
 
-    const session = await startAudioStream(stream);
+    const session = await startAudioStream(stream, plannerSelection);
     const resultPromise = session.stop();
     sockets[0]!.serverRawMessage("{not-json");
 
@@ -766,7 +814,7 @@ describe("api client", () => {
     vi.stubGlobal("WebSocket", TestWebSocket);
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
 
-    const session = await startAudioStream(stream);
+    const session = await startAudioStream(stream, plannerSelection);
     const resultPromise = session.stop();
     sockets[0]!.serverMessage({
       type: "result",
@@ -825,7 +873,7 @@ describe("api client", () => {
     vi.stubGlobal("WebSocket", ClosingWebSocket);
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
 
-    await expect(startAudioStream(stream)).rejects.toThrow("Voice audio socket closed before a result was received.");
+    await expect(startAudioStream(stream, plannerSelection)).rejects.toThrow("Voice audio socket closed before a result was received.");
     expect(stoppedTrack).toHaveBeenCalled();
   });
 
@@ -846,7 +894,7 @@ describe("api client", () => {
     vi.stubGlobal("WebSocket", ThrowingWebSocket);
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
 
-    await expect(startAudioStream(stream)).rejects.toThrow("websocket constructor failed");
+    await expect(startAudioStream(stream, plannerSelection)).rejects.toThrow("websocket constructor failed");
     expect(stoppedTrack).toHaveBeenCalled();
   });
 
@@ -879,7 +927,7 @@ describe("api client", () => {
     vi.stubGlobal("WebSocket", TestWebSocket);
     vi.stubGlobal("MediaRecorder", FailingChunkRecorder);
 
-    const session = await startAudioStream(stream);
+    const session = await startAudioStream(stream, plannerSelection);
     await expect(session.stop()).rejects.toThrow("chunk read failed");
     expect(stoppedTrack).toHaveBeenCalled();
   });

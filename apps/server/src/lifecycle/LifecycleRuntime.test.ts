@@ -1,5 +1,6 @@
 import Fastify from "fastify";
-import { describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LifecycleRuntime,
   registerLifecycleControl,
@@ -8,6 +9,19 @@ import {
 
 const lifecycle = { generation: "lifecycle-1", manifestDigest: "a".repeat(64) };
 const web = { generation: "web-1", manifestDigest: "b".repeat(64) };
+beforeEach(() => {
+  const read = fs.readFileSync, readlink = fs.readlinkSync;
+  vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (file === `/proc/${process.pid}/stat`) return `1 (source-fixture) ${Array(20).fill("1").join(" ")}`;
+    if (file === "/proc/sys/kernel/random/boot_id") return "11111111-1111-4111-8111-111111111111";
+    return Reflect.apply(read, fs, [file, ...args]);
+  }) as typeof read);
+  vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (file === "/proc/self/ns/pid") return "pid:[304]";
+    return Reflect.apply(readlink, fs, [file, ...args]);
+  }) as typeof readlink);
+});
+afterEach(() => vi.restoreAllMocks());
 
 describe("lifecycle owner admission", () => {
   it("S2 refuses a positive writer fence from a successful void settlement callback", async () => {
