@@ -16,6 +16,7 @@ import { LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.j
 import { PathPolicy } from "./pathPolicy.js";
 import { PluginRegistry } from "./pluginRegistry.js";
 import { SessionStore } from "./sessionStore.js";
+import { WorkspaceLayoutStore } from "./workspace/WorkspaceLayoutStore.js";
 import { SessionStateStore } from "./workspace/SessionStateStore.js";
 
 class SyntheticSession implements PluginSession {
@@ -126,6 +127,7 @@ async function fixture(bind = true) {
   const plugin = new SyntheticPlugin();
   registry.register(plugin);
   const saved = new SessionStateStore(root);
+  const reported = vi.fn();
   const store = new SessionStore(
     registry,
     new PathPolicy([root]),
@@ -133,7 +135,7 @@ async function fixture(bind = true) {
     undefined,
     undefined,
     undefined,
-    undefined,
+    reported,
     saved,
   );
   cleanups.push(() => store.dispose());
@@ -143,6 +145,7 @@ async function fixture(bind = true) {
     root,
     plugin,
     saved,
+    reported,
     store,
     domain,
     request: { pluginId: plugin.id, cwd: root },
@@ -352,4 +355,128 @@ it("does not let a delayed callback reuse the admission of an action that ended"
     message: "Lifecycle sessions admission is closed.",
   });
   expect(session.write).not.toHaveBeenCalled();
+});
+
+it("refuses metadata changes before updating the tab or persisted session", async () => {
+  const f = await fixture();
+  const tab = await f.store.createTab(f.request);
+  await f.saved.flush();
+  const before = structuredClone(f.store.getTab(tab.id));
+  const saved = await f.saved.read();
+  f.domain.close();
+  await expect(
+    f.store.updateTabPluginMetadata(tab.id, f.plugin.id, { marker: "late" }),
+  ).rejects.toMatchObject({ statusCode: 503 });
+  expect(f.store.getTab(tab.id)).toEqual(before);
+  await f.saved.flush();
+  expect(await f.saved.read()).toEqual(saved);
+});
+
+it("refuses retained plugin controls and app hooks before their first effects", async () => {
+  const f = await fixture();
+  const tab = await f.store.createTab(f.request);
+  const input = f.plugin.createSession.mock.calls[0]![0];
+  const hook = vi.fn(async () => ({ marker: "called" }));
+  const emit = vi.fn(async () => ({}));
+  f.store.setHookRegistry({ call: hook } as never);
+  f.store.setTriggerRegistry({ emit } as never);
+  await f.saved.flush();
+  const before = await f.saved.read();
+  f.domain.close();
+  await expect(
+    input.controls!.setRestoreInput!({ marker: "late" }),
+  ).rejects.toMatchObject({ statusCode: 503 });
+  await expect(input.app!.callHook("synthetic.hook", {})).rejects.toMatchObject(
+    { statusCode: 503 },
+  );
+  await expect(
+    input.app!.callTabHook(tab.id, "synthetic.hook", {}),
+  ).rejects.toMatchObject({ statusCode: 503 });
+  await expect(
+    input.app!.emitTrigger("synthetic.trigger", {}),
+  ).rejects.toMatchObject({ statusCode: 503 });
+  expect(() =>
+    input.controls!.setTabIndicator({ color: "red", label: "Late" }),
+  ).not.toThrow();
+  expect(() =>
+    input.controls!.closeTab("retained terminal exit"),
+  ).not.toThrow();
+  expect(f.reported.mock.calls).toEqual([
+    [
+      expect.objectContaining({ statusCode: 503 }),
+      { operation: "update plugin indicator", tabId: tab.id },
+    ],
+    [
+      expect.objectContaining({ statusCode: 503 }),
+      { operation: "close plugin tab", tabId: tab.id },
+    ],
+  ]);
+  expect(hook).not.toHaveBeenCalled();
+  expect(emit).not.toHaveBeenCalled();
+  await f.saved.flush();
+  expect(await f.saved.read()).toEqual(before);
+});
+
+it("refuses direct cleanup and publication producers while preserving getters", async () => {
+  const f = await fixture();
+  const tab = await f.store.prepareTab(f.request);
+  const session = f.store.getSession(tab.id) as SyntheticSession;
+  const directoryAction = vi.fn(async () => {
+    await fs.writeFile(path.join(f.root, "late-file"), "late");
+  });
+  f.domain.close();
+  expect(() => f.store.publishPreparedTab(tab.id)).toThrow(
+    "admission is closed",
+  );
+  expect(() => f.store.setActiveTab(tab.id)).toThrow("admission is closed");
+  await expect(
+    f.store.withInactiveDirectory(path.join(f.root, "unused"), directoryAction),
+  ).rejects.toMatchObject({ statusCode: 503 });
+  await expect(f.store.closeTab(tab.id)).rejects.toMatchObject({
+    statusCode: 503,
+  });
+  expect(directoryAction).not.toHaveBeenCalled();
+  expect(session.terminate).not.toHaveBeenCalled();
+  expect(f.store.getTab(tab.id).id).toBe(tab.id);
+  expect(f.store.getSession(tab.id).snapshot().tabId).toBe(tab.id);
+});
+
+it("requires its actual workspace dependency and refuses before directory creation", async () => {
+  const f = await fixture(false);
+  const registry = new PluginRegistry();
+  registry.register(f.plugin);
+  const policy = new PathPolicy([f.root]);
+  const workspace = new WorkspaceLayoutStore(f.root, policy);
+  const store = new SessionStore(
+    registry,
+    policy,
+    new TabContextService(path.join(f.root, "other-context")),
+    undefined,
+    workspace,
+    undefined,
+    undefined,
+    new SessionStateStore(path.join(f.root, "other-data")),
+  );
+  cleanups.push(() => store.dispose());
+  expect(() => store.setLifecycleAdmission(f.domain)).toThrow(
+    "workspace dependency",
+  );
+  const workspaceDomain = new LifecycleDomainAdmission({
+    ...f.domain.snapshot(),
+    domainId: "workspace",
+  });
+  store.setLifecycleAdmission(f.domain, workspaceDomain);
+  workspaceDomain.close();
+  await expect(
+    store.prepareTab({
+      ...f.request,
+      cwd: path.join(f.root, "refused-dependency"),
+      createDirectory: true,
+    }),
+  ).rejects.toMatchObject({ statusCode: 503 });
+  await expect(
+    fs.stat(path.join(f.root, "refused-dependency")),
+  ).rejects.toMatchObject({ code: "ENOENT" });
+  expect(f.plugin.createSession).not.toHaveBeenCalled();
+  expect(f.domain.snapshot()).toMatchObject({ admission: "open", pending: 0 });
 });

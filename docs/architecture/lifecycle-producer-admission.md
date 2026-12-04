@@ -2,7 +2,7 @@
 
 ## Status
 
-This is a partial S2 source implementation for [#304](https://github.com/davidomil/cloudx/issues/304).
+This is a partial S2/S2b source implementation for [#304](https://github.com/davidomil/cloudx/issues/304).
 It does not authorize lifecycle adoption or issue an exclusive writer receipt.
 The [release ADR](immutable-release-activation.md) retains the other replacement gates.
 
@@ -12,8 +12,8 @@ process-parent exit and elapsed time cannot establish writer release.
 
 ## Existing owners and producer inventory
 
-This inventory follows the source at `9ef7944` and the admission changes in this
-slice. Method names identify the boundary even when source line numbers change.
+This inventory follows the original source at `9ef7944` and the S2, S2-F1 and
+S2b admission changes in this branch. Method names identify the boundary even when source line numbers change.
 There is no separate `LifecycleRegistry` or `LocalLifecycleHost` in this source.
 
 | Producer                          | Existing caller and owner                                                                                                                                                                         | Writer or effect boundary                                                                                                                                                                                 |
@@ -44,14 +44,31 @@ The concrete source owners remain in their current modules:
 
 - `LifecycleServer` checks the selected owner and private listener before composition.
 - `LifecycleRuntime` owns selection, lifecycle admission and registered domain admission objects.
-- `LifecycleDomainAdmission.run` captures a local call before its first asynchronous wait.
-- `close` closes new local calls synchronously. It never aborts accepted work or releases a writer.
+- `LifecycleRuntime.run(domains, operation)` requires exact registered domain
+  instances from one owner. It does not register a missing domain.
+- `LifecycleDomainAdmission.runAll` validates every participant before reserving
+  one promise in every declared domain. The callback starts in a later microtask.
+  `run` uses the same path for one domain.
+- Each accepted call has its own active flag and pending promise. A separately
+  registered child remains pending after its parent ends. Delayed inherited
+  callbacks cannot borrow that child's authority.
+- Closed-domain continuation requires the exact domain-local call in the shared
+  context's contiguous active prefix. An expired inner context is a revocation
+  boundary, including when a callback enters another open domain.
+- `close` closes new local calls synchronously and preserves its first closure ID.
+  It never aborts accepted work or releases a writer. Close, drain and global
+  fence refuse from accepted context before changing admission, including when
+  a captured ancestor call is still active.
 - `drain` joins accepted promises, including nested same-domain calls. It never certifies external effects.
 - `snapshot` names the domain, owner instance, generation and closure attempt. These are volatile call-lifetime observations, not native execution or settlement receipts.
 - Existing services retain their queues, state records, supervisors and locks. The admission object owns none of those resources.
 
-`buildServer` binds Forge, Hardware and SessionStore to the same existing runtime
-before startup. Ordinary composition without an opt-in lifecycle runtime retains
+`buildServer` reserves workspace, sessions, Forge and Hardware before its first
+filesystem action. It binds the existing domain services before startup. Native
+and auxiliary callables constructed by `buildServices` receive the same sessions
+admission. Direct `buildServices` also checks admission before construction. Its asynchronous
+startup contributions and other startup owners do not
+constitute a whole-lifecycle startup protocol. Ordinary composition without an opt-in lifecycle runtime retains
 its existing owner path. Binding a service after work begins or replacing its
 binding is refused.
 
@@ -68,32 +85,79 @@ The implemented entrypoints are:
   a replacement target, including a frame queued before replacement. Existing
   duplicate recovery promise identity is retained.
 
-The service bindings do **not** cover every producer in the inventory. In
-particular, raw plugin sessions, provider timers, direct ForgeRuntime/auxiliary
-writers, Hardware monitor/context/secret writers, documentation, automation,
-updates and cache collection still need owner integration. `WorkspaceCommandService`
-also performs placement/publication after `prepareTab` returns; that complete
-outer workspace command is not captured by the session admission object.
+S2b additionally covers these concrete owners:
+
+- `WorkspaceCommandService` reserves workspace and sessions before queueing tab
+  creation and template application, and before window metadata updates or
+  retirement. Metadata and retirement retain their existing store serialization;
+  they do not enter the tab-creation queue.
+  The scope includes preparation, placement, publication, rollback and replaced
+  tab cleanup. The existing HTTP and metadata hook paths use this owner.
+- `WorkspaceLayoutStore` gates its mutating operations before queueing, including
+  `state`, which can reconcile and persist. Actual getters, `snapshot`, search
+  and pure layout mapping remain available. `unregisterEmbeddedTab` remains
+  derived cleanup for the existing disposer; it grants no new-work admission.
+- `SessionStore` requires workspace admission when it has that dependency. Its
+  metadata, publication, active-tab, directory cleanup, aggregate restart/context,
+  close, plugin controls and retained app-hook/trigger entrypoints now check
+  admission before their first effects. Void plugin controls report typed closure
+  refusals without mutating or throwing out of retained terminal callbacks.
+  The actual disposer keeps its private close path.
+- `CodexTerminalPlugin` gates create, restore, recovery, native-recovery preparation,
+  ownership reconciliation and agent switching before account, cache,
+  materialization or terminal-factory effects. Its returned Codex sessions guard
+  raw writes, resize, runtime-context changes and mutating actions. Delayed Enter
+  submission registers a separate child before scheduling and remains pending
+  until dispatch or explicit suppression during cleanup. Timer expiry is not a
+  native-process or remote-effect receipt. Read-only command details, readiness
+  and snapshots remain available.
+- Bound `createAgentExec` and `runCodexExec` refuse before provider dispatch or
+  temporary-directory creation. The composed `AppServerContextProvider` reserves
+  workspace and sessions before context collection or lazy client creation.
+  Both normal and partial-service documentation runner construction receive the
+  native admission binding. This does not cover archive/Python operations.
+
+The service bindings do **not** cover every producer in the inventory. Explicit
+remaining ingresses include direct StandardTerminal and account-login plugins;
+returned delegated Claude raw sessions; provider usage, conversation/fork
+observations and standalone materialization; standalone app-server clients and
+transports; automation's separate native runners and shell hooks; readiness and
+configuration probes; broker/PTY/supervisor ownership; direct ForgeRuntime,
+report/resource/archive/connection auxiliaries; Hardware monitor/context/password
+and human-request writers; documentation/Python archive; updater/GC, configuration,
+accounts, usage, rules/skills, cooperation and other startup contributions.
+Account list/get/resolve can persist imported state and are not inherently
+read-only. `SessionStore.snapshot` can reconcile workspace state and is also not
+an unconditional read-only getter. No missing owner is represented as bound.
 
 ## State transitions and races
 
-| Transition                                         | Required behavior                                                                                                       |
-| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Local open → accepted call                         | Reserve the call synchronously before running its callback.                                                             |
-| Local open → closed                                | Mint one closure attempt. New calls fail before their callback runs.                                                    |
-| Accepted call → nested call after close            | Permit it only while that same admission object's accepted context remains active.                                      |
-| Accepted call → settled promise                    | Revoke the context. Delayed inherited callbacks cannot reuse it after closure.                                          |
-| Different domain or runtime instance               | Do not inherit another admission object's accepted context. Closing one domain does not close another.                  |
-| Global fence with active registered calls          | Refuse with 409 and domain/count blockers before changing admission. Accepted cross-domain continuations remain usable. |
-| Global fence with idle registered calls            | Close all registered domains synchronously before any await. Cache one callback/fence attempt.                          |
-| Callback fails or returns without writer authority | Keep admission draining. Never report `fenced`, reopen admission or replay the callback on duplicate requests.          |
-| Process crash/restart                              | Do not adopt volatile call/closure observations as original effect or writer evidence.                                  |
+| Transition                                            | Required behavior                                                                                                       |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Local open → accepted call                            | Reserve the call synchronously before running its callback.                                                             |
+| Local open → closed                                   | Mint one closure attempt. New calls fail before their callback runs.                                                    |
+| Accepted call → nested call after close               | Permit it only while that same admission object's accepted context remains active.                                      |
+| Accepted call → settled promise                       | Revoke the context. Delayed inherited callbacks cannot reuse it after closure.                                          |
+| Atomic scope with a closed, missing or foreign domain | Refuse before registration and callback execution; no participant gains a partial reservation.                          |
+| Close/drain inside accepted context                   | Refuse before changing any domain; never wait for the caller itself.                                                    |
+| Different domain or runtime instance                  | Do not inherit another admission object's accepted context. Closing one domain does not close another.                  |
+| Global fence with active registered calls             | Refuse with 409 and domain/count blockers before changing admission. Accepted cross-domain continuations remain usable. |
+| Global fence with idle registered calls               | Close all registered domains synchronously before any await. Cache one callback/fence attempt.                          |
+| Callback fails or returns without writer authority    | Keep admission draining. Never report `fenced`, reopen admission or replay the callback on duplicate requests.          |
+| Process crash/restart                                 | Do not adopt volatile call/closure observations as original effect or writer evidence.                                  |
 
-An accepted Forge operation can later enter SessionStore. This slice has no
-atomic reservation of its future cross-domain calls. Global closure therefore
-refuses while any registered calls remain active. It does not create a shared
-capability graph. An individual domain's closure also does not establish such
-a reservation; callers must not use it to perform a cross-domain handoff.
+An outer operation reserves every domain it declares synchronously before its
+first action or await. A closed, missing, foreign or duplicate participant refuses
+without partial registration or callback execution. Accepted continuations can
+enter their declared domains after closure while their own context remains active.
+Callers must declare dependencies; a late join cannot retroactively protect effects
+already performed. Existing Forge operations and other unconverted owners still
+need their full dependency declarations before any earlier mutation.
+
+Global closure still refuses while registered calls remain active. It leaves every
+domain unchanged on that refusal. Volatile operation counts, independent children,
+cancelled waiters and unknown outcomes do not become durable writer, process-tree
+or remote-effect settlement. Cross-process crash/reconcile protocols remain absent.
 
 The legacy `settle(): Promise<void>` callback can still perform its local
 settlement step. Its success is insufficient authority. The private fence control

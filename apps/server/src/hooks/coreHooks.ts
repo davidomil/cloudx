@@ -437,9 +437,7 @@ function coreHooks({ sessions, plugins, pathPolicy, workspace, workspaceCommands
       async execute(input) {
         const windowId = requireString(input.windowId, "windowId");
         const pluginId = requireString(input.pluginId, "pluginId");
-        const window = await workspace.updateWindow(windowId, { pluginMetadata: { [pluginId]: optionalNullableRecord(input.metadata, "metadata") } });
-        await sessions.refreshRuntimeIndicators(window.id);
-        return { window, workspace: await workspace.state(() => ({ tabs: sessions.listTabs(), activeTabId: sessions.getActiveTabId() })) };
+        return workspaceCommands.updateWindowMetadata(windowId, { [pluginId]: optionalNullableRecord(input.metadata, "metadata") });
       }
     },
     {

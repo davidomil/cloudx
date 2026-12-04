@@ -1,3 +1,5 @@
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
+import type { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
 import type { SessionStore } from "../sessionStore.js";
 import type { AppServerClient } from "./AppServerClient.js";
 
@@ -11,10 +13,16 @@ export class AppServerContextProvider implements VoiceContextProvider {
 
   constructor(
     private readonly sessions: SessionStore,
-    private readonly appServerFactory: (() => AppServerClient | undefined) | undefined
+    private readonly appServerFactory: (() => AppServerClient | undefined) | undefined,
+    private readonly lifecycle?: { runtime: LifecycleRuntime; domains: LifecycleDomainAdmission[] }
   ) {}
 
-  async context(activeTabId?: string): Promise<Record<string, unknown>> {
+  context(activeTabId?: string): Promise<Record<string, unknown>> {
+    const read = () => this.readContext(activeTabId);
+    return this.lifecycle ? this.lifecycle.runtime.run(this.lifecycle.domains, read) : read();
+  }
+
+  private async readContext(activeTabId?: string): Promise<Record<string, unknown>> {
     const workspace = await this.sessions.buildVoiceContext(activeTabId);
     this.appServer ??= this.appServerFactory?.();
     if (!this.appServer) {

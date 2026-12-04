@@ -1,3 +1,4 @@
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -223,7 +224,11 @@ export function compactVoicePromptContext(context: Record<string, unknown>): Rec
   };
 }
 
-export function runCodexExec(model: string, prompt: string, options: CodexExecRunOptions = {}): Promise<string> {
+export function runCodexExec(model: string, prompt: string, options: CodexExecRunOptions = {}, admission?: LifecycleDomainAdmission): Promise<string> {
+  return admission ? admission.run(() => runAdmittedCodexExec(model, prompt, options)) : runAdmittedCodexExec(model, prompt, options);
+}
+
+function runAdmittedCodexExec(model: string, prompt: string, options: CodexExecRunOptions): Promise<string> {
   if (options.signal?.aborted) {
     return Promise.reject(codexAbortReason(options.signal));
   }

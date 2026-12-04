@@ -240,6 +240,11 @@ export type TerminalControlMessage = { type: "input"; data: string } | { type: "
 export type VoiceAudioControlMessage = { type?: string; clientContext?: unknown };
 
 export async function buildServer(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime): Promise<FastifyInstance> {
+  if (!lifecycle) return buildServerNow(config, services);
+  return lifecycle.run(["workspace", "sessions", "forge", "hardware"].map(domain => lifecycle.domain(domain)), () => buildServerNow(config, services, lifecycle));
+}
+
+async function buildServerNow(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime): Promise<FastifyInstance> {
   await fs.promises.mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const logs = services?.logs ?? new CloudxLogService();
   const app = Fastify({
@@ -262,11 +267,15 @@ export async function buildServer(config: AppConfig, services?: AppServices, lif
         }
       : null
   });
-  services ??= buildServices(config, app.log);
+  const suppliedServices = services !== undefined;
+  services ??= buildServices(config, app.log, lifecycle);
   if (lifecycle) {
     services.forge?.setLifecycleAdmission(lifecycle.domain("forge"));
     services.hardware?.setLifecycleAdmission(lifecycle.domain("hardware"));
-    services.sessions.setLifecycleAdmission(lifecycle.domain("sessions"));
+    services.sessions.setLifecycleAdmission(lifecycle.domain("sessions"), lifecycle.domain("workspace"));
+    if (suppliedServices) for (const plugin of services.plugins.values()) {
+      if (plugin instanceof CodexTerminalPlugin) plugin.setLifecycleAdmission(lifecycle.domain("sessions"));
+    }
   }
   services.logs = logs;
   services.codexStateSources ??= new CodexStateSources(config.dataDir);
@@ -275,6 +284,10 @@ export async function buildServer(config: AppConfig, services?: AppServices, lif
   services.config ??= new ConfigService(config.dataDir, () => services!.plugins.list(), { voiceModel: config.voiceModel });
   services.workspace ??= new WorkspaceLayoutStore(config.dataDir, services.pathPolicy, app.log);
   services.workspaceCommands ??= new WorkspaceCommandService(services.sessions, services.workspace);
+  if (lifecycle) {
+    services.workspace.setLifecycleAdmission(lifecycle.domain("workspace"));
+    services.workspaceCommands.setLifecycleAdmission(lifecycle);
+  }
   services.pluginData ??= new PluginDataStore(config.dataDir);
   services.installedPlugins ??= new InstalledPluginService(config.dataDir, { logger: app.log });
   services.rulesSkills ??= new RulesSkillsCatalogService(config.dataDir);
@@ -284,7 +297,7 @@ export async function buildServer(config: AppConfig, services?: AppServices, lif
       client: services.documentation,
       config: services.config,
       rulesSkills: services.rulesSkills,
-      runner: new CodexDocumentationEnrichmentRunner(config.voiceModel, config.documentationTimeoutMs),
+      runner: new CodexDocumentationEnrichmentRunner(config.voiceModel, config.documentationTimeoutMs, (model, prompt, options) => runCodexExec(model, prompt, options, lifecycle?.domain("sessions"))),
       asr: services.asr
     });
   }
@@ -670,16 +683,8 @@ export async function buildServer(config: AppConfig, services?: AppServices, lif
 
   app.patch<{ Params: { windowId: string }; Body: unknown }>("/api/windows/:windowId", async (request) => {
     const body = updateWindowBody(request.body);
-    await services.workspace!.updateWindow(request.params.windowId, body);
-    if (body.pluginMetadata !== undefined) {
-      await services.sessions.refreshRuntimeIndicators(request.params.windowId);
-      const windowTabIds = new Set(services.workspace!.tabIdsForWindow(request.params.windowId));
-      await services.sessions.applyRuntimeContexts(
-        (tab) => isAgentTab(tab) && windowTabIds.has(tab.id),
-        "Applying window rules/skills template changes."
-      );
-    }
-    return await workspaceState(services);
+    const state = await services.workspaceCommands!.updateWindow(request.params.windowId, body);
+    return { ...state, persistence: persistenceStatuses(services) };
   });
 
   app.post<{ Params: { windowId: string } }>("/api/windows/:windowId/active", async (request) => {
@@ -688,12 +693,8 @@ export async function buildServer(config: AppConfig, services?: AppServices, lif
   });
 
   app.delete<{ Params: { windowId: string } }>("/api/windows/:windowId", async (request) => {
-    const tabIds = services.workspace!.tabIdsForWindow(request.params.windowId);
-    for (const tabId of tabIds) {
-      await services.sessions.closeTab(tabId);
-    }
-    await services.workspace!.deleteWindow(request.params.windowId);
-    return await workspaceState(services);
+    const state = await services.workspaceCommands!.deleteWindow(request.params.windowId);
+    return { ...state, persistence: persistenceStatuses(services) };
   });
 
   app.post<{ Body: SearchWorkspaceWindowsRequest }>("/api/windows/search-context", async (request) => {
@@ -1572,7 +1573,9 @@ export async function buildServer(config: AppConfig, services?: AppServices, lif
   return app;
 }
 
-export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger): AppServices {
+export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger, lifecycle?: LifecycleRuntime): AppServices {
+  if (lifecycle) for (const domain of ["workspace", "sessions", "forge", "hardware"]) lifecycle.domain(domain).assertOpen();
+  const sessionAdmission = lifecycle?.domain("sessions");
   const plugins = new PluginRegistry();
   const pathPolicy = new PathPolicy([...config.allowedRoots, path.join(config.dataDir, "forge-workers", "checkouts")]);
   const workspace = new WorkspaceLayoutStore(config.dataDir, pathPolicy, logger);
@@ -1636,7 +1639,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   const cooperationNative = new NativeAgentFeedbackPort({ contexts: cooperationContexts });
   let documentationEnrichment: DocumentationEnrichmentService | undefined;
   const agentAccounts = new AgentAccountStore(config.dataDir);
-  const agentExec = createAgentExec(agentAccounts, runCodexExec);
+  const agentExec = createAgentExec(agentAccounts, (model, prompt, options) => runCodexExec(model, prompt, options, sessionAdmission), process.env, sessionAdmission);
   const claudeSettings = new ClaudeSettingsService(config.dataDir, () => agentAccounts.providerHome("claude"));
   const usageLedger = new AgentUsageLedger(config.dataDir);
   const usagePricing = new AgentPricing(config.dataDir);
@@ -1651,11 +1654,13 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   // request owns that initial window; published tabs follow the live layout.
   const usageRecorder = new AgentUsageRecorder(usageLedger, agentAccounts, error => logger?.warn({ err: error }, "Agent usage could not be recorded."),
     (tabId, launchWindow) => workspace.findWindowForTab(tabId)?.id ?? launchWindow);
-  plugins.register(new CodexTerminalPlugin(terminalFactory, config.terminalReplayBytes, config.dataDir, codexStateSources, process.env, {
+  const agentTerminal = new CodexTerminalPlugin(terminalFactory, config.terminalReplayBytes, config.dataDir, codexStateSources, process.env, {
     accounts: agentAccounts,
     claudeSettings,
     usage: usageRecorder
-  }, codexLaunchCaches));
+  }, codexLaunchCaches);
+  if (sessionAdmission) agentTerminal.setLifecycleAdmission(sessionAdmission);
+  plugins.register(agentTerminal);
   const usageOwners = () => {
     const windows = workspace.snapshot().windows;
     return {
@@ -1856,7 +1861,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   voice = new VoiceController(
     sessions,
     new CodexExecVoicePlanner(() => configService.getVoiceModel(), logger, { includeText: config.voiceDebugTranscripts ?? false }, agentExec),
-    new AppServerContextProvider(sessions, config.appServerEnabled ? () => new AppServerClient() : undefined),
+    new AppServerContextProvider(sessions, config.appServerEnabled ? () => new AppServerClient() : undefined, lifecycle ? { runtime: lifecycle, domains: [lifecycle.domain("workspace"), lifecycle.domain("sessions")] } : undefined),
     logger,
     { includeText: config.voiceDebugTranscripts ?? false }
   );

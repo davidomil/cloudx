@@ -19,7 +19,7 @@ import type { WorkspaceLayoutStore } from "./workspace/WorkspaceLayoutStore.js";
 import type { SessionStateStore } from "./workspace/SessionStateStore.js";
 import type { HookRegistry } from "./hooks/HookRegistry.js";
 import type { TriggerRegistry } from "./triggers/TriggerRegistry.js";
-import type { LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.js";
+import { LifecycleAdmissionClosedError, LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.js";
 
 export interface SessionRuntimeContextResolver {
   runtimeContextFor(tab: WorkspaceTab, window?: WorkspaceWindow): Promise<WorkspaceRuntimeContext> | WorkspaceRuntimeContext;
@@ -86,6 +86,7 @@ export class SessionStore {
   private restoring = false;
   private preservingSessions = false;
   private lifecycleAdmission?: LifecycleDomainAdmission;
+  private workspaceAdmission?: LifecycleDomainAdmission;
   private sessionWorkStarted = false;
 
   constructor(
@@ -99,12 +100,20 @@ export class SessionStore {
     private readonly savedSessions?: SessionStateStore
   ) {}
 
-  setLifecycleAdmission(admission: LifecycleDomainAdmission): void {
+  setLifecycleAdmission(admission: LifecycleDomainAdmission, workspaceAdmission?: LifecycleDomainAdmission): void {
     if (this.lifecycleAdmission || this.sessionWorkStarted || this.disposed)
       throw new Error("Session lifecycle admission must be bound once before session work starts.");
     if (admission.snapshot().domainId !== "sessions")
       throw new Error("Session lifecycle admission requires the sessions domain.");
+    if (this.workspace && !workspaceAdmission)
+      throw new Error("Session lifecycle admission requires its workspace dependency.");
+    if (workspaceAdmission) {
+      const own = admission.snapshot(), workspace = workspaceAdmission.snapshot();
+      if (workspace.domainId !== "workspace" || own.ownerInstanceId !== workspace.ownerInstanceId || own.generation !== workspace.generation)
+        throw new Error("Session workspace admission must belong to the same lifecycle owner.");
+    }
     this.lifecycleAdmission = admission;
+    this.workspaceAdmission = workspaceAdmission;
   }
 
   restore(afterSetup?: Promise<unknown>): Promise<void> {
@@ -464,6 +473,10 @@ export class SessionStore {
   }
 
   async withInactiveDirectory<T>(directory: string, operation: () => Promise<T>): Promise<T> {
+    return this.admitAction(undefined, () => this.withInactiveDirectoryNow(directory, operation));
+  }
+
+  private async withInactiveDirectoryNow<T>(directory: string, operation: () => Promise<T>): Promise<T> {
     const resolved = path.resolve(directory);
     if ([...this.deletingDirectories].some(active => isSameOrChildPath(active, resolved) || isSameOrChildPath(resolved, active)))
       throw new WorkspaceCleanupConflictError("This workspace already has a cleanup in progress.");
@@ -590,6 +603,7 @@ export class SessionStore {
   }
 
   publishPreparedTabs(tabIds: string[]): WorkspaceTab[] {
+    this.assertProducerAdmission();
     if (new Set(tabIds).size !== tabIds.length) {
       throw new Error("Prepared tab ids must be unique.");
     }
@@ -623,6 +637,10 @@ export class SessionStore {
   }
 
   async discardPreparedTab(tabId: string): Promise<void> {
+    return this.admitAction(undefined, () => this.discardPreparedTabNow(tabId));
+  }
+
+  private async discardPreparedTabNow(tabId: string): Promise<void> {
     this.assertSessionOwnershipResolved(tabId);
     const tab = this.tabs.get(tabId);
     if (!tab) {
@@ -648,6 +666,10 @@ export class SessionStore {
   }
 
   async reconcileFailedPreparation(tabId: string, owner: { workerId: string; attemptId: string }, confirmEnded: () => Promise<void>): Promise<boolean> {
+    return this.admitAction(undefined, () => this.reconcileFailedPreparationNow(tabId, owner, confirmEnded));
+  }
+
+  private async reconcileFailedPreparationNow(tabId: string, owner: { workerId: string; attemptId: string }, confirmEnded: () => Promise<void>): Promise<boolean> {
     const failure = this.preparedTabFailures.get(tabId);
     if (!(failure instanceof PluginSessionOwnershipError)) return false;
     const tab = this.getTab(tabId);
@@ -795,6 +817,7 @@ export class SessionStore {
   }
 
   setActiveTab(tabId: string): void {
+    this.assertProducerAdmission();
     if (this.getTab(tabId).ownerPluginId) throw new Error("An embedded session cannot become an active workspace tab.");
     this.activeTabId = tabId;
     this.emitTabsChange();
@@ -1020,10 +1043,11 @@ export class SessionStore {
   }
 
   closeTab(tabId: string, options: { stopSession?: boolean } = {}): Promise<void> {
+    try { this.assertProducerAdmission(); } catch (error) { return Promise.reject(error); }
     this.assertSessionOwnershipResolved(tabId);
     const pending = this.tabClosures.get(tabId);
     if (pending) return pending;
-    const closing = this.closeTabNow(tabId, options.stopSession ?? true);
+    const closing = this.admitAction(undefined, () => this.closeTabNow(tabId, options.stopSession ?? true));
     this.tabClosures.set(tabId, closing);
     void closing.then(() => this.tabClosures.delete(tabId), () => this.tabClosures.delete(tabId));
     return closing;
@@ -1096,7 +1120,8 @@ export class SessionStore {
     const errors: unknown[] = [];
     for (const tabId of [...this.tabs.keys()]) {
       try {
-        await this.closeTab(tabId);
+        this.assertSessionOwnershipResolved(tabId);
+        await this.closeTabNow(tabId, true);
       } catch (error) {
         errors.push(error);
       }
@@ -1141,13 +1166,14 @@ export class SessionStore {
   private admitAction<T>(signal: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
     this.sessionWorkStarted = true;
     return this.lifecycleAdmission
-      ? this.lifecycleAdmission.run(() => this.admitLocalAction(signal, action))
+      ? LifecycleDomainAdmission.runAll([this.lifecycleAdmission, ...(this.workspaceAdmission ? [this.workspaceAdmission] : [])], () => this.admitLocalAction(signal, action))
       : this.admitLocalAction(signal, action);
   }
 
   private assertProducerAdmission(): void {
     this.sessionWorkStarted = true;
     this.lifecycleAdmission?.assertOpen();
+    this.workspaceAdmission?.assertOpen();
   }
 
   private admitLocalAction<T>(signal: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -1236,6 +1262,10 @@ export class SessionStore {
   }
 
   async restartTabs(predicate: (tab: WorkspaceTab) => boolean, reason = "Restarting tab."): Promise<WorkspaceTab[]> {
+    return this.admitAction(undefined, () => this.restartTabsNow(predicate, reason));
+  }
+
+  private async restartTabsNow(predicate: (tab: WorkspaceTab) => boolean, reason = "Restarting tab."): Promise<WorkspaceTab[]> {
     const tabs = this.listTabs().filter((tab) => this.sessions.has(tab.id) && predicate(tab));
     const restarted: WorkspaceTab[] = [];
     for (const tab of tabs) {
@@ -1277,6 +1307,10 @@ export class SessionStore {
   }
 
   async applyRuntimeContexts(predicate: (tab: WorkspaceTab) => boolean, reason = "Applying runtime context."): Promise<WorkspaceTab[]> {
+    return this.admitAction(undefined, () => this.applyRuntimeContextsNow(predicate, reason));
+  }
+
+  private async applyRuntimeContextsNow(predicate: (tab: WorkspaceTab) => boolean, reason = "Applying runtime context."): Promise<WorkspaceTab[]> {
     const tabs = this.listTabs().filter((tab) => (this.sessions.has(tab.id) || this.restartingNativeTabs.has(tab.id)) && predicate(tab));
     return Promise.all(tabs.map(tab => this.applyRuntimeContext(tab.id, reason)));
   }
@@ -1300,6 +1334,7 @@ export class SessionStore {
   }
 
   updateTabIndicator(tabId: string, indicator: TabIndicatorUpdate): WorkspaceTab {
+    this.assertProducerAdmission();
     if (!this.tabs.has(tabId)) {
       throw new Error(`Unknown tab: ${tabId}`);
     }
@@ -1308,6 +1343,10 @@ export class SessionStore {
   }
 
   async updateTabPluginMetadata(tabId: string, pluginId: string, metadata: PluginMetadata | null): Promise<WorkspaceTab> {
+    return this.admitAction(undefined, () => this.updateTabPluginMetadataNow(tabId, pluginId, metadata));
+  }
+
+  private async updateTabPluginMetadataNow(tabId: string, pluginId: string, metadata: PluginMetadata | null): Promise<WorkspaceTab> {
     const current = this.getTab(tabId);
     const pluginMetadata = mergePluginMetadata(current.pluginMetadata, pluginId, metadata);
     const nextTab = { ...current, pluginMetadata };
@@ -1322,6 +1361,10 @@ export class SessionStore {
   }
 
   async refreshRuntimeIndicators(windowId?: string): Promise<void> {
+    return this.admitAction(undefined, () => this.refreshRuntimeIndicatorsNow(windowId));
+  }
+
+  private async refreshRuntimeIndicatorsNow(windowId?: string): Promise<void> {
     if (!this.runtimeContextResolver) {
       return;
     }
@@ -1419,10 +1462,20 @@ export class SessionStore {
     this.sessionDisposers.delete(tabId);
   }
 
+  private applyPluginControl(tabId: string, operation: string, apply: () => void): void {
+    try {
+      this.assertProducerAdmission();
+      apply();
+    } catch (error) {
+      if (!(error instanceof LifecycleAdmissionClosedError)) throw error;
+      this.reportBackgroundError(error, operation, tabId);
+    }
+  }
+
   private createControls(tabId: string): PluginTabControls {
     return {
-      setTabIndicator: (indicator) => this.updateTabIndicator(tabId, indicator),
-      setRestoreInput: async (input) => {
+      setTabIndicator: (indicator) => this.applyPluginControl(tabId, "update plugin indicator", () => { this.updateTabIndicator(tabId, indicator); }),
+      setRestoreInput: (input) => this.admitAction(undefined, async () => {
         const tab = this.tabs.get(tabId);
         if (!tab) return;
         this.assertCodexConversationAvailable(tab.pluginId, input);
@@ -1432,9 +1485,9 @@ export class SessionStore {
         await this.savedSessions?.flush();
         if (isAgentTab(tab) && input.codexExecutionId !== previous?.codexExecutionId)
           await this.runtimeContextResolver?.prepareExecution?.(tab);
-      },
+      }),
       openSiblingTab: input => this.openSiblingTab(tabId, input),
-      closeTab: (reason) => {
+      closeTab: (reason) => this.applyPluginControl(tabId, "close plugin tab", () => {
         if (this.unpublishedTabIds.has(tabId)) {
           if (!this.preparedTabFailures.has(tabId)) {
             const detail = reason?.trim();
@@ -1443,7 +1496,7 @@ export class SessionStore {
         } else if (this.tabs.has(tabId)) {
           void this.closeTab(tabId, { stopSession: false }).catch(error => this.reportBackgroundError(error, "close exited tab", tabId));
         }
-      }
+      })
     };
   }
 
@@ -1669,17 +1722,17 @@ export class SessionStore {
 
   private createAppContext(pluginId: string, tabId: string): CloudxAppContext {
     return {
-      callHook: async <T extends Record<string, unknown> = Record<string, unknown>>(hookId: HookId, input = {}) => {
+      callHook: <T extends Record<string, unknown> = Record<string, unknown>>(hookId: HookId, input = {}) => this.admitAction(undefined, async (signal) => {
         if (!this.hooks) {
           throw new Error("Hook registry is not available.");
         }
         return this.hooks.call(hookId, input, {
           caller: { kind: "plugin", pluginId, tabId },
           activeTabId: this.activeTabId,
-          signal: this.actionAdmission.getStore()?.signal
+          signal
         }) as Promise<T>;
-      },
-      callTabHook: async <T extends Record<string, unknown> = Record<string, unknown>>(targetTabId: string, hookId: HookId, input = {}) => {
+      }),
+      callTabHook: <T extends Record<string, unknown> = Record<string, unknown>>(targetTabId: string, hookId: HookId, input = {}) => this.admitAction(undefined, async (signal) => {
         if (!this.hooks) {
           throw new Error("Hook registry is not available.");
         }
@@ -1688,10 +1741,10 @@ export class SessionStore {
           targetTabId,
           targetTab: this.tabs.get(targetTabId),
           activeTabId: this.activeTabId,
-          signal: this.actionAdmission.getStore()?.signal
+          signal
         }) as Promise<T>;
-      },
-      emitTrigger: async (triggerId, payload = {}) => {
+      }),
+      emitTrigger: (triggerId, payload = {}) => this.admitAction(undefined, async () => {
         if (this.disposed && !this.actionAdmission.getStore()?.active) {
           throw new Error("Session store is disposed.");
         }
@@ -1705,7 +1758,7 @@ export class SessionStore {
         } finally {
           this.triggerEmissions.delete(emission);
         }
-      },
+      }),
       getConfig: () => this.configProvider.getPluginConfig(pluginId),
       getTab: () => this.getTab(tabId)
     };

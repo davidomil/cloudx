@@ -78,13 +78,13 @@ it("S2 revokes delayed inherited contexts and cannot reuse them in another owner
   const wait = deferred();
   const effect = vi.fn();
   let late!: Promise<void>;
+  successor.close();
   await admission.run(async () => {
     late = wait.promise.then(() =>
       admission.run(async () => {
         effect();
       }),
     );
-    successor.close();
     await expect(
       successor.run(async () => {
         effect();
@@ -118,12 +118,17 @@ it("S2 isolates unrelated domains and keeps closure after failed accepted work",
   expect(forge.snapshot()).not.toHaveProperty("effectsSettled");
 });
 
-it("S2 refuses to drain from accepted work instead of waiting for itself", async () => {
+it("S2b refuses close and drain from accepted work before changing admission", async () => {
   const admission = new LifecycleDomainAdmission(binding);
   await admission.run(async () => {
-    admission.close();
-    await expect(admission.drain()).rejects.toThrow("from its accepted work");
+    expect(() => admission.close()).toThrow("accepted work");
+    await expect(admission.drain()).rejects.toThrow("accepted work");
+    expect(admission.snapshot()).toMatchObject({
+      admission: "open",
+      pending: 1,
+    });
   });
+  admission.close();
   await admission.drain();
 });
 

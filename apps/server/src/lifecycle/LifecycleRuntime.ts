@@ -126,6 +126,42 @@ export class LifecycleRuntime {
     return domain;
   }
 
+  run<T>(
+    domains: readonly LifecycleDomainAdmission[],
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      if (
+        !Array.isArray(domains) ||
+        !domains.length ||
+        new Set(domains).size !== domains.length
+      )
+        throw new Error(
+          "A nonempty unique set of registered lifecycle domains is required.",
+        );
+      const participants = [...domains];
+      const registered = new Set(this.domains.values());
+      for (const domain of participants) {
+        if (!registered.has(domain))
+          throw new Error(
+            "Lifecycle domains must be the exact instances registered by this runtime.",
+          );
+        const binding = domain.snapshot();
+        if (
+          binding.ownerInstanceId !== this.processIdentity.instanceId ||
+          binding.generation !== this.processIdentity.generation ||
+          this.domains.get(binding.domainId) !== domain
+        )
+          throw new Error(
+            "Lifecycle domains must belong to this runtime owner and generation.",
+          );
+      }
+      return LifecycleDomainAdmission.runAll(participants, operation);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
   async openAdmission(): Promise<void> {
     this.assertCanOpen();
     await this.selected();
@@ -143,6 +179,11 @@ export class LifecycleRuntime {
   }
 
   fence(): Promise<void> {
+    try {
+      LifecycleDomainAdmission.assertControlAllowed();
+    } catch (error) {
+      return Promise.reject(error);
+    }
     if (this.fencing) return this.fencing;
     const domains = [...this.domains.values()]
       .map((domain) => domain.snapshot())

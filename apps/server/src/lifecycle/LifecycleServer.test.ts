@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -19,13 +20,13 @@ import { PathPolicy } from "../pathPolicy.js";
 import { PluginRegistry } from "../pluginRegistry.js";
 import { LocalWebPlugin } from "../plugins/LocalWebPlugin.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
-import type { AppServices } from "../server.js";
+import { buildServer, buildServices, type AppServices } from "../server.js";
 import { SessionStore } from "../sessionStore.js";
 import { SessionStateStore } from "../workspace/SessionStateStore.js";
 import { VoiceController } from "../voice/VoiceController.js";
 import { startLifecycleServer } from "./LifecycleServer.js";
 import { buildWebGeneration } from "./WebGeneration.js";
-import type { RuntimeSelection } from "./LifecycleRuntime.js";
+import { LifecycleRuntime, type RuntimeSelection } from "./LifecycleRuntime.js";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -39,6 +40,60 @@ const browserHeaders = { host: "cloudx.example", origin: "https://cloudx.example
 const operator = { kind: "user", userId: "local" } as const;
 
 describe("retained lifecycle composition", () => {
+  it("reserves startup before creating its data directory or initializing owners", async () => {
+    const fixture = await domainFixture();
+    const runtime = new LifecycleRuntime({ ...lifecycle, readSelection: () => ({ lifecycle, web: first }), settle: async () => {} });
+    runtime.domain("workspace").close();
+    const dataDir = path.join(fixture.root, "refused-startup");
+    let app: Awaited<ReturnType<typeof buildServer>> | undefined;
+    const startup = buildServer({ ...fixture.config, dataDir }, fixture.services, runtime).then(value => { app = value; return value; });
+    try {
+      await expect(startup).rejects.toMatchObject({ statusCode: 503 });
+      await expect(fs.stat(dataDir)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(fixture.restore).not.toHaveBeenCalled();
+      expect(fixture.forgeStart).not.toHaveBeenCalled();
+      expect(fixture.hardwareInit).not.toHaveBeenCalled();
+    } finally { await app?.close(); }
+  });
+
+  it("refuses direct service construction before its first local effect", async () => {
+    const fixture = await domainFixture();
+    const runtime = new LifecycleRuntime({ ...lifecycle, readSelection: () => ({ lifecycle, web: first }), settle: async () => {} });
+    runtime.domain("sessions").close();
+    const dataDir = path.join(fixture.root, "refused-service-construction");
+    expect(() => buildServices({ ...fixture.config, dataDir }, undefined, runtime)).toThrow("admission is closed");
+    await expect(fs.stat(dataDir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refuses a workspace filesystem command through private HTTP while read-only tabs stay available", async () => {
+    const fixture = await domainFixture();
+    const owner = await startLifecycleServer(fixture.config, { ...lifecycle, socketPath: fixture.socketPath, services: fixture.services, readSelection: () => ({ lifecycle, web: first }), settle: async () => {} });
+    cleanup.push(() => owner.app.close());
+    const headers = { "x-cloudx-web-generation": first.generation, "x-cloudx-web-manifest": first.manifestDigest };
+    const ordinary = await privateRequest(fixture.socketPath, "/api/windows", headers, { name: "Ordinary", defaultCwd: fixture.root });
+    expect(ordinary.status).toBe(201);
+    const before = await fs.readFile(fixture.services.workspace!.workspacePath);
+    owner.runtime.domain("workspace").close();
+    const refused = await privateRequest(fixture.socketPath, "/api/windows", headers, { name: "Refused", defaultCwd: path.join(fixture.root, "refused-directory"), createDirectory: true });
+    expect(refused.status).toBe(503);
+    await expect(fs.stat(path.join(fixture.root, "refused-directory"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(fixture.services.workspace!.workspacePath)).toEqual(before);
+    expect((await privateRequest(fixture.socketPath, "/api/tabs", headers)).status).toBe(200);
+    expect(owner.runtime.domain("hardware").snapshot().admission).toBe("open");
+  });
+
+  it("binds the partial-service documentation runner before native temporary files", async () => {
+    const fixture = await domainFixture();
+    fixture.services.documentation = {} as never;
+    const owner = await startLifecycleServer(fixture.config, { ...lifecycle, socketPath: fixture.socketPath, services: fixture.services, readSelection: () => ({ lifecycle, web: first }), settle: async () => {} });
+    cleanup.push(() => owner.app.close());
+    const service = fixture.services.documentationEnrichment as unknown as { options: { runner: { run(prompt: string): Promise<unknown> } } };
+    const mkdir = vi.spyOn(fsSync, "mkdtempSync").mockImplementation(() => { throw new Error("Synthetic native side effect refused"); });
+    owner.runtime.domain("sessions").close();
+    await expect(service.options.runner.run("Synthetic local prompt")).rejects.toMatchObject({ statusCode: 503 });
+    expect(mkdir).not.toHaveBeenCalled();
+  });
+
   it("keeps the real session, Forge writer and fake Hardware access with one owner across two gateways", async () => {
     const fixture = await domainFixture();
     let selection: RuntimeSelection = { lifecycle, web: first };

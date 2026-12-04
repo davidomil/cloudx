@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { isRecord, type ClaudeLaunchMode } from "@cloudx/shared";
 
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 import type { AgentAccountStore } from "./AgentAccountStore.js";
 import { agentCommand, runAgentCli } from "./agentCli.js";
 import { isClaudeModel } from "./claude/ClaudeLaunch.js";
@@ -28,10 +29,13 @@ export type AgentExecFn = (model: string, prompt: string, options?: AgentExecOpt
 
 // The model decides the provider: Claude model ids run on Claude Code with the
 // default Claude account, all other ids run on Codex as before.
-export function createAgentExec(accounts: AgentAccountStore | undefined, codexExec: AgentExecFn, env: NodeJS.ProcessEnv = process.env): AgentExecFn {
-  return (model, prompt, options = {}) => isClaudeModel(model)
-    ? runClaudeExec(accounts, model, prompt, options, env)
-    : codexExec(model, prompt, options);
+export function createAgentExec(accounts: AgentAccountStore | undefined, codexExec: AgentExecFn, env: NodeJS.ProcessEnv = process.env, admission?: LifecycleDomainAdmission): AgentExecFn {
+  return (model, prompt, options = {}) => {
+    const execute = () => isClaudeModel(model)
+      ? runClaudeExec(accounts, model, prompt, options, env)
+      : codexExec(model, prompt, options);
+    return admission ? admission.run(execute) : execute();
+  };
 }
 
 async function runClaudeExec(
