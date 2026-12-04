@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -42,6 +43,12 @@ const API_KEY_FILE = ".cloudx-api-key";
 const MAX_API_KEY_LENGTH = 512;
 const MAX_ACCOUNTS = 64;
 const MAX_CREDENTIALS_BYTES = 1024 * 1024;
+const MAX_ACCOUNT_DOCUMENT_BYTES = 1024 * 1024;
+const accountDocumentCheckpoint = Symbol("original account document checkpoint");
+
+export interface AccountDocumentCheckpoint {
+  readonly [accountDocumentCheckpoint]: true;
+}
 const MISSING_CONTEXT_AUTHORITY = "B1 conversation context requires original credential/principal and native-policy authority producers.";
 
 export interface ConversationContextAuthoritySnapshot {
@@ -129,6 +136,13 @@ export class AgentAccountStore {
   private readonly file: JsonStateFile;
   private readonly root: string;
   private queue: Promise<unknown> = Promise.resolve();
+  #accountOperations = new AsyncLocalStorage<{ active: boolean }>();
+  #accountWrite = new AsyncLocalStorage<boolean>();
+  #acceptedAccountOperations = new Set<Promise<unknown>>();
+  #accountPersistenceClosed = false;
+  #accountPersistenceFailure?: { error: unknown };
+  #accountCheckpointPromise?: Promise<AccountDocumentCheckpoint>;
+  #accountCheckpoint?: { receipt: AccountDocumentCheckpoint; document: StoredAccounts };
   private readonly contextViews = new Map<string, { token: string; fingerprint: string }>();
   private readonly contextGates = new Map<string, ConversationContextGate>();
   private readonly contextGrants = new WeakMap<object, ConversationContextGrantRecord>();
@@ -175,121 +189,123 @@ export class AgentAccountStore {
         : [],
     );
     const requestGate = this.contextGates.get(input.accountId);
-    const persistence = this.serialized(async () => {
-      const account = await this.contextAccount(input.accountId);
-      const authority = await this.contextAuthority(account);
-      const view = this.contextViews.get(account.id)!;
-      if (
-        view.token !== input.expectedView ||
-        view.fingerprint !== contextFingerprint(account, authority)
-      )
-        throw new AgentAccountError(
-          "Conversation context authority or summary changed. Reload before confirming.",
-          409,
-        );
-      const gate = this.contextGates.get(account.id);
-      if (input.decision === "revoke" && gate !== requestGate)
-        throw contextGateFailure(gate);
-      if (gate?.failed) throw gate.failed.error;
-      if (input.decision === "allow") {
+    return this.withAccountPersistence(() => {
+      const persistence = this.serialized(async () => {
+        const account = await this.contextAccount(input.accountId);
+        const authority = await this.contextAuthority(account);
+        const view = this.contextViews.get(account.id)!;
         if (
-          gate?.invalidated ||
-          (gate?.reason !== undefined &&
-            account.conversationContextPermission?.decision !== "revoke")
+          view.token !== input.expectedView ||
+          view.fingerprint !== contextFingerprint(account, authority)
         )
-          throw gate.reason;
-        requireContextSnapshot(authority, account);
-        assertContextSnapshotCurrent(authority);
-      }
-      const meaning = isContextSnapshot(authority)
-        ? authority.meaning
-        : account.conversationContextPermission?.meaning;
-      if (!meaning)
-        throw new AgentAccountError(
-          isContextSnapshot(authority)
-            ? MISSING_CONTEXT_AUTHORITY
-            : authority.blockedReason,
-          409,
+          throw new AgentAccountError(
+            "Conversation context authority or summary changed. Reload before confirming.",
+            409,
+          );
+        const gate = this.contextGates.get(account.id);
+        if (input.decision === "revoke" && gate !== requestGate)
+          throw contextGateFailure(gate);
+        if (gate?.failed) throw gate.failed.error;
+        if (input.decision === "allow") {
+          if (
+            gate?.invalidated ||
+            (gate?.reason !== undefined &&
+              account.conversationContextPermission?.decision !== "revoke")
+          )
+            throw gate.reason;
+          requireContextSnapshot(authority, account);
+          assertContextSnapshotCurrent(authority);
+        }
+        const meaning = isContextSnapshot(authority)
+          ? authority.meaning
+          : account.conversationContextPermission?.meaning;
+        if (!meaning)
+          throw new AgentAccountError(
+            isContextSnapshot(authority)
+              ? MISSING_CONTEXT_AUTHORITY
+              : authority.blockedReason,
+            409,
+          );
+        const revision =
+          (account.conversationContextPermission?.revision ?? 0) + 1;
+        if (!Number.isSafeInteger(revision))
+          throw new AgentAccountError(
+            "Conversation context permission revision is exhausted.",
+            409,
+          );
+        const permission: ConversationContextPermission = {
+          purpose: "conversation-context",
+          decision: input.decision,
+          revision,
+          meaning: { ...meaning },
+        };
+        const stored = await this.readContextAccounts();
+        if (this.contextGates.get(account.id) !== gate)
+          throw contextGateFailure(this.contextGates.get(account.id));
+        stored.accounts = stored.accounts.map((entry) =>
+          entry.id === account.id
+            ? { ...entry, conversationContextPermission: permission }
+            : entry,
         );
-      const revision =
-        (account.conversationContextPermission?.revision ?? 0) + 1;
-      if (!Number.isSafeInteger(revision))
-        throw new AgentAccountError(
-          "Conversation context permission revision is exhausted.",
-          409,
+        if (input.decision === "allow") {
+          for (const child of this.closeContextGate(
+            account.id,
+            new Error("Conversation context purpose permission changed."),
+          ))
+            children.add(child);
+        }
+        const mutationGate = this.contextGates.get(account.id);
+        try {
+          await this.persistContextPermission(stored);
+        } catch (error) {
+          this.contextGates.set(account.id, { reason, failed: { error } });
+          throw error;
+        }
+        if (this.contextGates.get(account.id) !== mutationGate)
+          throw contextGateFailure(this.contextGates.get(account.id));
+        if (input.decision === "allow") this.contextGates.delete(account.id);
+        return this.contextView(
+          { ...account, conversationContextPermission: permission },
+          authority,
         );
-      const permission: ConversationContextPermission = {
-        purpose: "conversation-context",
-        decision: input.decision,
-        revision,
-        meaning: { ...meaning },
-      };
-      const stored = await this.readContextAccounts();
-      if (this.contextGates.get(account.id) !== gate)
-        throw contextGateFailure(this.contextGates.get(account.id));
-      stored.accounts = stored.accounts.map((entry) =>
-        entry.id === account.id
-          ? { ...entry, conversationContextPermission: permission }
-          : entry,
-      );
-      if (input.decision === "allow") {
-        for (const child of this.closeContextGate(
-          account.id,
-          new Error("Conversation context purpose permission changed."),
-        ))
-          children.add(child);
-      }
-      const mutationGate = this.contextGates.get(account.id);
-      try {
-        await this.persistContextPermission(stored);
-      } catch (error) {
-        this.contextGates.set(account.id, { reason, failed: { error } });
-        throw error;
-      }
-      if (this.contextGates.get(account.id) !== mutationGate)
-        throw contextGateFailure(this.contextGates.get(account.id));
-      if (input.decision === "allow") this.contextGates.delete(account.id);
-      return this.contextView(
-        { ...account, conversationContextPermission: permission },
-        authority,
-      );
+      });
+      return (async () => {
+        let failure: { error: unknown } | undefined;
+        let result: ConversationContextPermissionView | undefined;
+        try {
+          result = await persistence;
+        } catch (error) {
+          failure = { error };
+        }
+        const outcomes = await Promise.allSettled(
+          [...children].map((child) => child.joinConversationContext()),
+        );
+        const cleanupErrors = outcomes
+          .filter(
+            (outcome): outcome is PromiseRejectedResult =>
+              outcome.status === "rejected",
+          )
+          .map((outcome) => outcome.reason);
+        if (cleanupErrors.length) {
+          const cleanup =
+            cleanupErrors.length === 1
+              ? cleanupErrors[0]
+              : new AggregateError(
+                  cleanupErrors,
+                  "Original conversation context children failed to clean up.",
+                );
+          const error = new PluginSessionLaunchCleanupError(
+            failure ? failure.error : reason,
+            cleanup,
+            "Conversation context permission change and original cleanup are unresolved.",
+          );
+          this.contextGates.set(input.accountId, { reason, failed: { error } });
+          throw error;
+        }
+        if (failure) throw failure.error;
+        return result!;
+      })();
     });
-    return (async () => {
-      let failure: { error: unknown } | undefined;
-      let result: ConversationContextPermissionView | undefined;
-      try {
-        result = await persistence;
-      } catch (error) {
-        failure = { error };
-      }
-      const outcomes = await Promise.allSettled(
-        [...children].map((child) => child.joinConversationContext()),
-      );
-      const cleanupErrors = outcomes
-        .filter(
-          (outcome): outcome is PromiseRejectedResult =>
-            outcome.status === "rejected",
-        )
-        .map((outcome) => outcome.reason);
-      if (cleanupErrors.length) {
-        const cleanup =
-          cleanupErrors.length === 1
-            ? cleanupErrors[0]
-            : new AggregateError(
-                cleanupErrors,
-                "Original conversation context children failed to clean up.",
-              );
-        const error = new PluginSessionLaunchCleanupError(
-          failure ? failure.error : reason,
-          cleanup,
-          "Conversation context permission change and original cleanup are unresolved.",
-        );
-        this.contextGates.set(input.accountId, { reason, failed: { error } });
-        throw error;
-      }
-      if (failure) throw failure.error;
-      return result!;
-    })();
   }
 
   authorizeConversationContext(
@@ -639,9 +655,102 @@ export class AgentAccountStore {
   }
 
   private serialized<T>(operation: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(operation);
-    this.queue = run.catch(() => undefined);
-    return run;
+    return this.withAccountPersistence(() => {
+      if (this.#accountWrite.getStore())
+        throw new Error(
+          "Reentrant account persistence is not permitted inside its original write.",
+        );
+      const run = this.queue.then(() =>
+        this.#accountWrite.run(true, operation),
+      );
+      this.queue = run.catch(() => undefined);
+      return run;
+    });
+  }
+
+  private withAccountPersistence<T>(operation: () => Promise<T>): Promise<T> {
+    let scope: { active: boolean } | undefined;
+    try {
+      const existing = this.#accountOperations.getStore();
+      if (existing && !existing.active)
+        throw new Error(
+          "The original account persistence operation has ended.",
+        );
+      if (!existing && this.#accountPersistenceClosed)
+        throw new Error("Account persistence admission is closed.");
+      const admitted = { active: true };
+      scope = admitted;
+      const work = this.#accountOperations.run(admitted, operation);
+      const completed = work.then(
+        (value) => {
+          admitted.active = false;
+          this.#acceptedAccountOperations.delete(completed);
+          return value;
+        },
+        (error) => {
+          admitted.active = false;
+          this.#acceptedAccountOperations.delete(completed);
+          this.#accountPersistenceFailure ??= { error };
+          throw error;
+        },
+      );
+      this.#acceptedAccountOperations.add(completed);
+      return completed;
+    } catch (error) {
+      if (scope) {
+        scope.active = false;
+        this.#accountPersistenceFailure ??= { error };
+      }
+      return Promise.reject(error);
+    }
+  }
+
+  closeAccountPersistence(
+    signal?: AbortSignal,
+  ): Promise<AccountDocumentCheckpoint> {
+    if (this.#accountOperations.getStore())
+      return Promise.reject(
+        new Error(
+          "Account checkpoint control cannot run inside an admitted operation.",
+        ),
+      );
+    this.#accountPersistenceClosed = true;
+    this.#accountCheckpointPromise ??= this.captureAccountDocument(signal);
+    return this.#accountCheckpointPromise;
+  }
+
+  private async captureAccountDocument(
+    signal?: AbortSignal,
+  ): Promise<AccountDocumentCheckpoint> {
+    while (this.#acceptedAccountOperations.size)
+      await Promise.allSettled([...this.#acceptedAccountOperations]);
+    await this.queue;
+    if (this.#accountPersistenceFailure)
+      throw this.#accountPersistenceFailure.error;
+    signal?.throwIfAborted();
+    const document = await this.file.readAndSync(
+      MAX_ACCOUNT_DOCUMENT_BYTES,
+      (value) => {
+        const stored = parseStoredAccounts(value);
+        if (stored.accounts.length > MAX_ACCOUNTS)
+          throw new Error("Account checkpoint exceeds its account limit.");
+        return stored;
+      },
+    );
+    signal?.throwIfAborted();
+    const receipt: AccountDocumentCheckpoint = Object.freeze({
+      [accountDocumentCheckpoint]: true as const,
+    });
+    this.#accountCheckpoint = { receipt, document };
+    return receipt;
+  }
+
+  readAccountDocumentCheckpoint(receipt: unknown): StoredAccounts {
+    if (!this.#accountCheckpoint || this.#accountCheckpoint.receipt !== receipt)
+      throw new Error(
+        "Account checkpoint requires its exact original account owner receipt.",
+      );
+    return structuredClone(this.#accountCheckpoint.document);
   }
 
   async state(): Promise<AgentAccountsState> {
@@ -693,34 +802,52 @@ export class AgentAccountStore {
   }
 
   async create(input: AgentAccountCreateInput): Promise<AgentAccount> {
-    if (!isAgentProviderId(input.providerId)) throw new AgentAccountError("Choose Codex or Claude.");
-    const label = validateAgentAccountLabel(input.label);
-    if (input.kind !== "subscription" && input.kind !== "api-key") throw new AgentAccountError("Choose a subscription login or an API key.");
-    const apiKey = input.kind === "api-key" ? validateApiKey(input.apiKey) : undefined;
-    if (apiKey && input.providerId === "claude") {
-      const launch = claudeAccountLaunch(this.env, this.providerHome("claude"), { ANTHROPIC_API_KEY: apiKey });
-      await assertClaudeAccountCompatibility(launch.policy);
-    }
-    const account = await this.mutate(async stored => {
-      if (stored.accounts.length >= MAX_ACCOUNTS) throw new AgentAccountError(`At most ${MAX_ACCOUNTS} agent accounts can be configured.`);
-      const created: AgentAccount = {
-        id: `${input.providerId}-${randomBytes(6).toString("hex")}`,
-        providerId: input.providerId,
-        label,
-        kind: input.kind,
-        isDefault: !stored.accounts.some(entry => entry.providerId === input.providerId),
-        createdAt: new Date().toISOString()
-      };
-      await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
-      return { ...stored, accounts: [...stored.accounts, created] };
-    }).then(stored => publicAccount(stored.accounts[stored.accounts.length - 1]!));
-    try {
-      if (apiKey) await this.storeApiKey(account, apiKey);
-    } catch (error) {
-      await this.delete(account.id).catch(() => undefined);
-      throw error;
-    }
-    return apiKey ? this.verify(account.id) : account;
+    return this.withAccountPersistence(async () => {
+      if (!isAgentProviderId(input.providerId))
+        throw new AgentAccountError("Choose Codex or Claude.");
+      const label = validateAgentAccountLabel(input.label);
+      if (input.kind !== "subscription" && input.kind !== "api-key")
+        throw new AgentAccountError(
+          "Choose a subscription login or an API key.",
+        );
+      const apiKey =
+        input.kind === "api-key" ? validateApiKey(input.apiKey) : undefined;
+      if (apiKey && input.providerId === "claude") {
+        const launch = claudeAccountLaunch(
+          this.env,
+          this.providerHome("claude"),
+          { ANTHROPIC_API_KEY: apiKey },
+        );
+        await assertClaudeAccountCompatibility(launch.policy);
+      }
+      const account = await this.mutate(async (stored) => {
+        if (stored.accounts.length >= MAX_ACCOUNTS)
+          throw new AgentAccountError(
+            `At most ${MAX_ACCOUNTS} agent accounts can be configured.`,
+          );
+        const created: AgentAccount = {
+          id: `${input.providerId}-${randomBytes(6).toString("hex")}`,
+          providerId: input.providerId,
+          label,
+          kind: input.kind,
+          isDefault: !stored.accounts.some(
+            (entry) => entry.providerId === input.providerId,
+          ),
+          createdAt: new Date().toISOString(),
+        };
+        await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
+        return { ...stored, accounts: [...stored.accounts, created] };
+      }).then((stored) =>
+        publicAccount(stored.accounts[stored.accounts.length - 1]!),
+      );
+      try {
+        if (apiKey) await this.storeApiKey(account, apiKey);
+      } catch (error) {
+        await this.delete(account.id).catch(() => undefined);
+        throw error;
+      }
+      return apiKey ? this.verify(account.id) : account;
+    });
   }
 
   async setDefault(accountId: string): Promise<AgentAccount> {
@@ -736,28 +863,51 @@ export class AgentAccountStore {
   }
 
   async delete(accountId: string): Promise<void> {
-    let removed: AgentAccount | undefined;
-    await this.mutate(async current => {
-      removed = current.accounts.find(entry => entry.id === accountId);
-      if (!removed) throw new AgentAccountError("The selected agent account no longer exists.", 404);
-      this.invalidateConversationContext(accountId, new Error("The original conversation context account is being removed."));
-      const remaining = current.accounts.filter(entry => entry.id !== accountId);
-      if (removed.isDefault) {
-        const next = remaining.find(entry => entry.providerId === removed!.providerId);
-        if (next) next.isDefault = true;
-      }
-      return { ...current, accounts: remaining };
+    return this.withAccountPersistence(async () => {
+      let removed: AgentAccount | undefined;
+      await this.mutate(async (current) => {
+        removed = current.accounts.find((entry) => entry.id === accountId);
+        if (!removed)
+          throw new AgentAccountError(
+            "The selected agent account no longer exists.",
+            404,
+          );
+        this.invalidateConversationContext(
+          accountId,
+          new Error(
+            "The original conversation context account is being removed.",
+          ),
+        );
+        const remaining = current.accounts.filter(
+          (entry) => entry.id !== accountId,
+        );
+        if (removed.isDefault) {
+          const next = remaining.find(
+            (entry) => entry.providerId === removed!.providerId,
+          );
+          if (next) next.isDefault = true;
+        }
+        return { ...current, accounts: remaining };
+      });
+      this.contextViews.delete(accountId);
+      if (!this.activeContextGrants.has(accountId))
+        this.contextGates.delete(accountId);
+      // Imported accounts point at the provider's own home, which CloudX does not own.
+      if (removed && !removed.imported)
+        await fs.rm(this.home(removed), { recursive: true, force: true });
     });
-    this.contextViews.delete(accountId);
-    if (!this.activeContextGrants.has(accountId)) this.contextGates.delete(accountId);
-    // Imported accounts point at the provider's own home, which CloudX does not own.
-    if (removed && !removed.imported) await fs.rm(this.home(removed), { recursive: true, force: true });
   }
 
   async verify(accountId: string, signal?: AbortSignal): Promise<AgentAccount> {
-    const account = await this.get(accountId);
-    const status = await this.readLoginStatus(account, signal);
-    return this.update(accountId, current => ({ ...current, ...status, lastVerifiedAt: new Date().toISOString() }));
+    return this.withAccountPersistence(async () => {
+      const account = await this.get(accountId);
+      const status = await this.readLoginStatus(account, signal);
+      return this.update(accountId, (current) => ({
+        ...current,
+        ...status,
+        lastVerifiedAt: new Date().toISOString(),
+      }));
+    });
   }
 
   // The interactive login a terminal tab runs for a subscription account.
