@@ -59,8 +59,8 @@ export class JsonStateFile {
       throw new Error("A bounded document size is required.");
     let directory: Awaited<ReturnType<typeof fsp.open>> | undefined;
     let file: Awaited<ReturnType<typeof fsp.open>> | undefined;
-    let originalFile: fs.Stats | undefined;
-    let originalDirectory: fs.Stats | undefined;
+    let originalFile: fs.BigIntStats | undefined;
+    let originalDirectory: fs.BigIntStats | undefined;
     let value: T | undefined;
     const errors: unknown[] = [];
     try {
@@ -75,17 +75,20 @@ export class JsonStateFile {
           `${this.label} checkpoint requires its original directory.`,
         );
       directory = await openDirectoryNoFollow(this.rootPath, this.label);
-      originalDirectory = await directory.stat();
+      originalDirectory = await directory.stat({ bigint: true });
       file = await fsp.open(
         this.filePath,
         constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       );
-      originalFile = await file.stat();
+      originalFile = await file.stat({ bigint: true });
+      const ownerId = process.getuid?.();
       if (
         !originalFile.isFile() ||
-        originalFile.nlink !== 1 ||
-        originalFile.uid !== process.getuid?.() ||
-        originalFile.size > maximumBytes
+        originalFile.nlink !== 1n ||
+        ownerId === undefined ||
+        originalFile.uid !== BigInt(ownerId) ||
+        originalFile.size < 0n ||
+        originalFile.size > BigInt(maximumBytes)
       )
         throw new Error(
           `${this.label} checkpoint requires a bounded original regular file.`,
@@ -102,7 +105,7 @@ export class JsonStateFile {
         if (!bytesRead) break;
         offset += bytesRead;
       }
-      if (offset > maximumBytes || offset !== originalFile.size)
+      if (offset > maximumBytes || BigInt(offset) !== originalFile.size)
         throw new Error(
           `${this.label} checkpoint document changed or exceeds its size limit.`,
         );
@@ -114,7 +117,7 @@ export class JsonStateFile {
         ),
       );
       await file.sync();
-      const current = await file.stat();
+      const current = await file.stat({ bigint: true });
       if (!sameDocumentFile(originalFile, current))
         throw new Error(`${this.label} checkpoint document changed.`);
     } catch (error) {
@@ -130,8 +133,8 @@ export class JsonStateFile {
     if (!errors.length && directory) {
       try {
         await directory.sync();
-        const namedFile = await fsp.lstat(this.filePath);
-        const namedDirectory = await fsp.lstat(this.rootPath);
+        const namedFile = await fsp.lstat(this.filePath, { bigint: true });
+        const namedDirectory = await fsp.lstat(this.rootPath, { bigint: true });
         if (
           !sameDocumentFile(originalFile!, namedFile) ||
           !namedDirectory.isDirectory() ||
@@ -161,15 +164,18 @@ export class JsonStateFile {
   }
 }
 
-function sameDocumentFile(original: fs.Stats, current: fs.Stats): boolean {
+function sameDocumentFile(
+  original: fs.BigIntStats,
+  current: fs.BigIntStats,
+): boolean {
   return (
     current.isFile() &&
-    current.nlink === 1 &&
+    current.nlink === 1n &&
     original.dev === current.dev &&
     original.ino === current.ino &&
     original.size === current.size &&
-    original.mtimeMs === current.mtimeMs &&
-    original.ctimeMs === current.ctimeMs
+    original.mtimeNs === current.mtimeNs &&
+    original.ctimeNs === current.ctimeNs
   );
 }
 

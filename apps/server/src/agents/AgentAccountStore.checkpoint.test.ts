@@ -660,3 +660,36 @@ it("joins an independently accepted nested verification after its caller has ret
     f.store.readAccountDocumentCheckpoint(await closing).accounts[0]!.loggedIn,
   ).toBe(false);
 });
+
+it("refuses rounded file inode aliases before minting the original account receipt", async () => {
+  const f = await fixture();
+  const originalInode = 9007199254740992n;
+  const namedInode = 9007199254740993n;
+  expect(Number(originalInode)).toBe(Number(namedInode));
+  const originalOpen = fs.open.bind(fs);
+  const originalLstat = fs.lstat.bind(fs);
+  vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+    const handle = await originalOpen(...args);
+    if (args[0] === f.file) {
+      const stat = handle.stat.bind(handle);
+      vi.spyOn(handle, "stat").mockImplementation(async (options) =>
+        Object.assign(await stat(options), {
+          ino: options?.bigint ? originalInode : Number(originalInode),
+        }),
+      );
+    }
+    return handle;
+  });
+  vi.spyOn(fs, "lstat").mockImplementation(async (...args) => {
+    const actual = await originalLstat(...args);
+    return args[0] === f.file
+      ? Object.assign(actual, {
+          ino: args[1]?.bigint ? namedInode : Number(namedInode),
+        })
+      : actual;
+  });
+  const closing = f.store.closeAccountPersistence();
+  await expect(closing).rejects.toThrow(/ownership changed/i);
+  expect(f.store.closeAccountPersistence()).toBe(closing);
+  expect(() => f.store.readAccountDocumentCheckpoint({})).toThrow(/original/i);
+});
