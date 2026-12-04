@@ -24,9 +24,17 @@ import { buildServer, buildServices, type AppServices } from "../server.js";
 import { SessionStore } from "../sessionStore.js";
 import { SessionStateStore } from "../workspace/SessionStateStore.js";
 import { VoiceController } from "../voice/VoiceController.js";
-import { startLifecycleServer } from "./LifecycleServer.js";
+import { startLifecycleServer as startPassiveLifecycleServer, type LifecycleServerOptions } from "./LifecycleServer.js";
 import { buildWebGeneration } from "./WebGeneration.js";
 import { LifecycleRuntime, type RuntimeSelection } from "./LifecycleRuntime.js";
+
+// Native harness explicitly admits its synthetic owner; managed startup remains passive.
+async function startLifecycleServer(config: Parameters<typeof startPassiveLifecycleServer>[0],
+  options: Omit<LifecycleServerOptions, "assertOwnership">) {
+  const owner = await startPassiveLifecycleServer(config, { ...options, assertOwnership: async () => {} });
+  await owner.runtime.openAdmission();
+  return owner;
+}
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {

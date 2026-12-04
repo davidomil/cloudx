@@ -57,6 +57,14 @@ export class ReleaseJournal {
   read(): Promise<InstallationState>;
   readActive(): Promise<ActiveGeneration | null>;
   initialize(): Promise<void>;
+  bindOriginalMutator(
+    custody: import("./installation-lock.mjs").OriginalInstallationLock,
+    options: { epoch: number },
+  ): void;
+  delegateOriginalMutator<T>(
+    next: OriginalJournalMutator,
+    change: (state: InstallationState) => T | Promise<T>,
+  ): Promise<T>;
   metrics: {
     reads: Record<string, number>;
     writes: Record<string, number>;
@@ -65,6 +73,17 @@ export class ReleaseJournal {
   withTransaction<T>(
     change: (state: InstallationState) => T | Promise<T>,
   ): Promise<T>;
+}
+export interface OriginalLockIdentity {
+  hostInstanceId: string;
+  pid: number;
+  processIdentity: string;
+  pidNamespace: string;
+}
+export interface OriginalJournalMutator {
+  epoch: number;
+  identity: OriginalLockIdentity;
+  transferId: string;
 }
 export function dependencyRoots(state: InstallationState): Set<string>;
 

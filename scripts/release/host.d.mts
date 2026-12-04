@@ -30,12 +30,16 @@ export function createReleaseHost(options: {
   serviceRuntime?: InstallationOptions["serviceRuntime"];
   accountAuthorityCheckpointSource?: InstallationOptions["accountAuthorityCheckpointSource"];
   approvedTargetSource?: InstallationOptions["approvedTargetSource"];
+  originalAllocation?: {
+    grant?: import("./original-installer.mjs").OriginalInstallerGrant;
+    custody: import("./installation-lock.mjs").OriginalInstallationLock;
+  };
   roleConfigurations?: Record<
     string,
     {
       endpoint: string;
       env: Record<string, string>;
-      assets: { componentId: string; path: string };
+      assets?: { componentId: string; path: string };
     }
   >;
   ingress?: {
@@ -45,6 +49,10 @@ export function createReleaseHost(options: {
     tls?: { key: Buffer; cert: Buffer };
   };
 }): ReleaseHost;
+export function createFreshReleaseHost(
+  options: Parameters<typeof createReleaseHost>[0],
+  input: { domains: string[] },
+): Promise<ReleaseHost>;
 export class ReleaseHost {
   owner: InstallationOwner;
   constructor(options: {
@@ -56,9 +64,25 @@ export class ReleaseHost {
     hostInstanceId?: string;
     launches?: import("./role-launches.mjs").OriginalRoleLaunches;
     ingress?: import("./stable-ingress.mjs").StableIngress;
+    manager?: import("./systemd-candidate-manager.mjs").SystemdCandidateManager;
+    store?: import("./artifact-store.mjs").ArtifactStore;
+    originalAllocation?: {
+      grant?: import("./original-installer.mjs").OriginalInstallerGrant;
+      custody: import("./installation-lock.mjs").OriginalInstallationLock;
+    };
   });
   listen(): Promise<this>;
   close(): Promise<void>;
+  beginBootstrapTransfer(
+    input: import("./release-owner.mjs").BootstrapReservation,
+    options: {
+      signal: AbortSignal;
+      stopScopes: [
+        import("./systemd-candidate-manager.mjs").OriginalManagerScope,
+        import("./systemd-candidate-manager.mjs").OriginalManagerScope,
+      ];
+    },
+  ): Promise<unknown>;
   status(): Promise<object>;
   activate(operationId: string): Promise<void>;
   observeRuntimeSelection(

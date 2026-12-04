@@ -1,4 +1,14 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
+import {
+  originalMutatorBinding,
+  assertOriginalLockReceipt,
+} from "./installation-lock.mjs";
+import {
+  assertOriginalInstallerGrant,
+  assertOriginalInstallerCustody,
+} from "./original-installer.mjs";
+import { OriginalRoleLaunches } from "./role-launches.mjs";
 import {
   assert,
   canonicalJson,
@@ -183,7 +193,65 @@ function sameRoleRuntime(state, manifest, role, previous) {
     ) === canonicalJson(resolveComponentClosure(manifest, [entry.componentId]))
   );
 }
+function bootstrapFor(state, reference) {
+  const transfer = state.handoffs["original-bootstrap"];
+  assert(
+    transfer?.kind === "original-bootstrap" &&
+      transfer.schema === 1 &&
+      ["operationId", "attempt", "transferId"].every(
+        (key) => transfer[key] === reference?.[key],
+      ) &&
+      state.operations[reference.operationId]?.attempt === reference.attempt,
+    "Original bootstrap operation, attempt or transfer is stale, foreign or unknown.",
+  );
+  return transfer;
+}
+function bootstrapSelection(state, operation) {
+  if (state.active)
+    for (const contract of ["lifecycle", "broker", "state"])
+      assert(
+        state.active.contracts[contract] ===
+          operation.manifest.contracts[contract],
+        `Unsupported ${contract} contract transition before bootstrap selection.`,
+      );
+  const components = new Set(
+    operation.manifest.components.map((component) => component.digest),
+  );
+  const runtimes = {};
+  for (const role of runtimeRoles) {
+    const entry = operation.manifest.entrypoints?.[role];
+    assert(entry, "Initial ownership requires every closed installation role.");
+    const component = operation.manifest.components.find(
+      (item) => item.id === entry.componentId,
+    );
+    const previous = state.active?.runtimes?.[role];
+    if (sameRoleRuntime(state, operation.manifest, role, previous)) {
+      runtimes[role] = structuredClone(previous);
+      const origin = findOperationByDigest(state, previous.manifestDigest);
+      for (const digest of resolveComponentClosure(origin.manifest, [
+        origin.manifest.entrypoints[role].componentId,
+      ]))
+        components.add(digest);
+    } else
+      runtimes[role] = {
+        generation: operation.expectedGeneration + 1,
+        manifestDigest: operation.manifestDigest,
+        componentDigest: component.digest,
+      };
+  }
+  return {
+    generation: operation.expectedGeneration + 1,
+    manifestDigest: operation.manifestDigest,
+    components: [...components],
+    runtimes,
+    contracts: structuredClone(operation.manifest.contracts),
+    operationId: operation.id,
+  };
+}
 export class InstallationOwner {
+  #bootstrapCustody;
+  #installerGrant;
+  #roleLaunches;
   #accountAuthorities = new Map();
   #accountMutations = new WeakSet();
   #mutatedAuthorities = new WeakSet();
@@ -215,6 +283,431 @@ export class InstallationOwner {
     this.serviceAccountAuthority = serviceAccountAuthority;
     this.serviceExecutionAuthority = serviceExecutionAuthority;
     this.ordinaryServiceLaunchAuthority = ordinaryServiceLaunchAuthority;
+  }
+  bindBootstrapCustody(custody) {
+    assert(
+      !this.#bootstrapCustody,
+      "Bind original bootstrap custody exactly once.",
+    );
+    const original = originalMutatorBinding(custody);
+    assert(
+      original.root === this.journal.root,
+      "Original bootstrap custody names another installation.",
+    );
+    original.assertHeld();
+    this.#bootstrapCustody = custody;
+  }
+  bindRoleLaunches(launches) {
+    assert(
+      !this.#roleLaunches && launches instanceof OriginalRoleLaunches,
+      "Use the original installation role launcher exactly once.",
+    );
+    this.#roleLaunches = launches;
+  }
+  async initializeBootstrapInstaller(grant) {
+    assert(
+      !this.#installerGrant,
+      "Original installer custody is initialized once.",
+    );
+    const original = originalMutatorBinding(this.#bootstrapCustody);
+    await assertOriginalInstallerGrant(grant, {
+      root: this.journal.root,
+      domains: grant?.domains,
+      custody: this.#bootstrapCustody,
+      consume: true,
+    });
+    const transferId = randomUUID();
+    await this.journal.withTransaction((state) => {
+      assert(
+        !state.active && !state.handoffs["original-bootstrap"],
+        "Fresh installer custody cannot adopt an existing selection or bootstrap.",
+      );
+      state.handoffs["original-bootstrap"] = {
+        kind: "original-bootstrap",
+        schema: 1,
+        stage: "installer-custody",
+        installer: {
+          allocationId: grant.allocationId,
+          domains: [...grant.domains],
+        },
+        mutator: {
+          epoch: 0,
+          identity: structuredClone(original.identity),
+          transferId,
+        },
+      };
+    });
+    this.#installerGrant = grant;
+  }
+  async reserveBootstrapTransfer(input) {
+    const { installerGrant, ...serialized } = input;
+    const {
+      operationId,
+      attempt,
+      transferId,
+      previous,
+      selected,
+      bootstrap,
+      deadlineMs,
+    } = structuredClone(serialized);
+    const custody = this.#bootstrapCustody;
+    const original = originalMutatorBinding(custody);
+    await custody.assertCurrent();
+    assert(
+      validId(operationId) &&
+        validId(attempt) &&
+        validId(transferId) &&
+        Number.isSafeInteger(deadlineMs) &&
+        deadlineMs > 0 &&
+        deadlineMs <= 60000,
+      "Bootstrap transfer requires an exact one-use operation, attempt and bounded deadline.",
+    );
+    if (previous === null) {
+      assert(
+        installerGrant === this.#installerGrant,
+        "An original initialized installer grant is required.",
+      );
+      await assertOriginalInstallerCustody(installerGrant, {
+        root: this.journal.root,
+        custody,
+      });
+    }
+    const before = await this.journal.read();
+    const pending = operationFor(before, operationId);
+    const entries = pending.manifest.entrypoints;
+    assert(
+      entries?.bootstrap && entries.node,
+      "The fixed bootstrap and Node interpreter must be in the approved manifest.",
+    );
+    const closure = resolveComponentClosure(pending.manifest, [
+      entries.bootstrap.componentId,
+      entries.node.componentId,
+    ]);
+    for (const component of pending.manifest.components.filter((item) =>
+      closure.includes(item.digest),
+    ))
+      await this.store.verify(
+        this.store.componentPath(component.digest),
+        component,
+      );
+    const file = (entry) => {
+      const component = pending.manifest.components.find(
+        (item) => item.id === entry.componentId,
+      );
+      assert(
+        component?.files.some(
+          (item) => item.path === entry.path && item.mode === 0o555,
+        ),
+        "The fixed bootstrap and interpreter must be approved executable files.",
+      );
+      return path.join(this.store.componentPath(component.digest), entry.path);
+    };
+    const fixed = {
+      command: file(entries.node),
+      entry: file(entries.bootstrap),
+      args: [file(entries.bootstrap)],
+      componentDirectories: closure.map((digest) =>
+        this.store.componentPath(digest),
+      ),
+    };
+    await custody.assertCurrent();
+    return this.journal.withTransaction((state) => {
+      const operation = operationFor(state, operationId);
+      const old = state.handoffs["original-bootstrap"];
+      assert(
+        old && ["installer-custody", "complete"].includes(old.stage),
+        "Original installer or completed ownership custody is required before transfer.",
+      );
+      assert(
+        same(operation, pending) &&
+          same(old, before.handoffs["original-bootstrap"]),
+        "Original bootstrap operation changed during immutable closure verification.",
+      );
+      if (previous === null)
+        assert(
+          old.stage === "installer-custody" &&
+            old.installer.allocationId === installerGrant.allocationId,
+          "Fresh installation cannot be inferred from an empty journal.",
+        );
+      assert(
+        operation.stage === "ready" &&
+          operation.attempt === attempt &&
+          same(state.active, previous) &&
+          operation.expectedGeneration === generation(state),
+        "Original operation, attempt or previous selection changed before bootstrap reservation.",
+      );
+      validateManifest(operation.manifest, {
+        approvedDigest: operation.manifestDigest,
+      });
+      const expected = bootstrapSelection(state, operation);
+      assert(
+        same(selected, expected),
+        "Bootstrap must reserve the complete original selected generation.",
+      );
+      const entries = operation.manifest.entrypoints;
+      assert(
+        entries?.bootstrap && entries.node,
+        "The fixed bootstrap and Node interpreter must be in the approved manifest.",
+      );
+      assert(
+        !entries.bootstrap.args?.length && !entries.node.args?.length,
+        "The fixed bootstrap and interpreter do not accept manifest command overrides.",
+      );
+      const closure = resolveComponentClosure(operation.manifest, [
+        entries.bootstrap.componentId,
+        entries.node.componentId,
+      ]);
+      assert(
+        bootstrap?.generation === selected.generation &&
+          bootstrap.manifestDigest === selected.manifestDigest &&
+          same([...bootstrap.components].sort(), [...closure].sort()),
+        "Bootstrap dependencies must be the complete fixed manifest closure.",
+      );
+      validateExecutionIdentity(bootstrap.execution);
+      assert(
+        bootstrap.execution.owner.kind === "installation" &&
+          bootstrap.execution.owner.hostInstanceId ===
+            original.identity.hostInstanceId &&
+          bootstrap.execution.owner.operationId === operationId &&
+          bootstrap.execution.owner.attemptId === attempt &&
+          bootstrap.execution.bootId ===
+            original.identity.processIdentity.split(":")[0] &&
+          bootstrap.execution.pidNamespace === original.identity.pidNamespace,
+        "Bootstrap reservation must belong to the original installation execution.",
+      );
+      const reference = { operationId, attempt, transferId };
+      state.handoffs["original-bootstrap"] = {
+        kind: "original-bootstrap",
+        schema: 1,
+        ...reference,
+        stage: "reserved",
+        previous: structuredClone(previous),
+        selected: structuredClone(selected),
+        bootstrap: { ...structuredClone(bootstrap), ...fixed },
+        deadlineMs,
+        ownerHostInstanceId: original.identity.hostInstanceId,
+        mutator: old?.mutator ?? {
+          epoch: 0,
+          identity: structuredClone(original.identity),
+          transferId,
+        },
+        roleCustody: {},
+        ownership: null,
+      };
+      const leaseId = `bootstrap:${transferId}`;
+      assert(
+        !state.leases[leaseId],
+        "Original bootstrap dependency reservation cannot be replayed.",
+      );
+      state.leases[leaseId] = {
+        id: leaseId,
+        kind: "pending",
+        components: [
+          ...new Set([
+            ...(previous?.components ?? []),
+            ...selected.components,
+            ...closure,
+          ]),
+        ],
+        consumer: { type: "bootstrap-transfer", ...reference },
+        execution: structuredClone(bootstrap.execution),
+      };
+      return reference;
+    });
+  }
+  async delegateBootstrapMutator(
+    reference,
+    { expectedMutator, nextMutator, lockReceipt },
+  ) {
+    reference = structuredClone(reference);
+    expectedMutator = structuredClone(expectedMutator);
+    nextMutator = structuredClone(nextMutator);
+    await assertOriginalLockReceipt(lockReceipt, {
+      custody: this.#bootstrapCustody,
+      transfer: reference,
+      target: nextMutator.identity,
+    });
+    return this.journal.delegateOriginalMutator(nextMutator, (state) => {
+      const transfer = bootstrapFor(state, reference);
+      assert(
+        ["reserved", "ownership-committed"].includes(transfer.stage) &&
+          same(transfer.mutator, expectedMutator) &&
+          nextMutator.epoch === expectedMutator.epoch + 1 &&
+          nextMutator.transferId === transfer.transferId,
+        "Original sole-mutator delegation is stale or replayed.",
+      );
+      transfer.mutator = structuredClone(nextMutator);
+      transfer.stage =
+        transfer.stage === "reserved" ? "helper-custody" : "successor-custody";
+      return structuredClone(transfer);
+    });
+  }
+  async commitBootstrapSelection(reference, { helperIdentity }) {
+    reference = structuredClone(reference);
+    helperIdentity = structuredClone(helperIdentity);
+    await this.#bootstrapCustody.assertCurrent();
+    return this.journal.withTransaction((state) => {
+      const transfer = bootstrapFor(state, reference);
+      const operation = operationFor(state, reference.operationId);
+      assert(
+        transfer.stage === "helper-custody" &&
+          same(transfer.mutator.identity, helperIdentity) &&
+          same(
+            originalMutatorBinding(this.#bootstrapCustody).identity,
+            helperIdentity,
+          ) &&
+          same(state.active, transfer.previous) &&
+          operation.stage === "ready" &&
+          same(bootstrapSelection(state, operation), transfer.selected),
+        "Original helper custody or reserved selection changed before selection commit.",
+      );
+      for (const role of fencedRoles) {
+        const previous = transfer.previous?.runtimes?.[role];
+        if (!previous || same(previous, transfer.selected.runtimes[role]))
+          continue;
+        const handoff = transfer.writerHandoffs?.[role];
+        const receipt = state.handoffs[handoff];
+        assert(
+          receipt?.operationId === operation.id &&
+            receipt.role === role &&
+            same(receipt.from, previous) &&
+            receipt.consumedBy === null &&
+            receipt.toComponentDigest ===
+              transfer.selected.runtimes[role]?.componentDigest,
+          "Replacing an original writer requires its settled one-use handoff before selection.",
+        );
+        receipt.consumedBy = operation.id;
+      }
+      operation.previous = structuredClone(transfer.previous);
+      if (transfer.previous)
+        state.leases[`previous:${operation.id}`] = {
+          id: `previous:${operation.id}`,
+          kind: "previous",
+          components: [...transfer.previous.components],
+          consumer: { operationId: operation.id },
+        };
+      operation.stage = "committed";
+      operation.committedGeneration = transfer.selected.generation;
+      state.active = structuredClone(transfer.selected);
+      transfer.stage = "selection-committed";
+      return structuredClone(state.active);
+    });
+  }
+  async commitBootstrapOwnership(reference, { helperIdentity }) {
+    reference = structuredClone(reference);
+    helperIdentity = structuredClone(helperIdentity);
+    assert(
+      this.#roleLaunches,
+      "The original role custody producers are required before ownership commit.",
+    );
+    await this.#bootstrapCustody.assertCurrent();
+    const before = await this.journal.read();
+    const reserved = bootstrapFor(before, reference);
+    assert(
+      reserved.stage === "selection-committed" &&
+        same(reserved.mutator.identity, helperIdentity),
+      "Original helper must commit selection before constructing selected writers.",
+    );
+    const roles = {};
+    for (const role of runtimeRoles) {
+      const selected = before.active?.runtimes[role];
+      assert(
+        selected?.launchRef,
+        "Every selected role requires original launch or received custody.",
+      );
+      const observed = await this.#roleLaunches.observeForOwnership(
+        selected.launchRef,
+      );
+      assert(
+        observed.hostInstanceId === this.#roleLaunches.hostInstanceId &&
+          observed.generation === selected.generation &&
+          observed.manifestDigest === selected.manifestDigest &&
+          observed.componentDigest === selected.componentDigest,
+        "Original role custody does not match the reserved writer.",
+      );
+      roles[role] = observed;
+    }
+    for (const role of runtimeRoles) {
+      const current = await this.#roleLaunches.observeForOwnership(
+        before.active.runtimes[role].launchRef,
+      );
+      assert(
+        same(current, roles[role]),
+        "Original role custody changed before ownership commit.",
+      );
+      roles[role] = current;
+    }
+    await this.#bootstrapCustody.assertCurrent();
+    return this.journal.withTransaction((state) => {
+      const transfer = bootstrapFor(state, reference);
+      assert(
+        same(transfer, reserved) && same(state.active, before.active),
+        "Original selection or transfer changed while observing writer custody.",
+      );
+      for (const role of runtimeRoles)
+        this.#roleLaunches.commitCustody(
+          state,
+          before.active.runtimes[role].launchRef,
+          roles[role],
+        );
+      transfer.ownerHostInstanceId = this.#roleLaunches.hostInstanceId;
+      transfer.ownership = {
+        operationId: reference.operationId,
+        attempt: reference.attempt,
+        ownerHostInstanceId: transfer.ownerHostInstanceId,
+        selected: structuredClone(state.active),
+        roles,
+      };
+      transfer.stage = "ownership-committed";
+      return structuredClone(transfer.ownership);
+    });
+  }
+  async completeBootstrapTransfer(
+    reference,
+    { newHostIdentity, helperSettlement },
+  ) {
+    await this.#bootstrapCustody.assertCurrent();
+    const before = await this.journal.read(),
+      transfer = bootstrapFor(before, reference);
+    assert(
+      transfer.stage === "successor-custody" &&
+        same(transfer.mutator.identity, newHostIdentity) &&
+        same(
+          originalMutatorBinding(this.#bootstrapCustody).identity,
+          newHostIdentity,
+        ) &&
+        transfer.ownership,
+      "The original successor lock and durable sole-mutator delegation are required.",
+    );
+    assert(
+      before.operations[reference.operationId]?.stage === "active" &&
+        transfer.ownership.ownerHostInstanceId ===
+          newHostIdentity.hostInstanceId,
+      "Observe the original successor, ingress and attachments before retiring bootstrap dependencies.",
+    );
+    const scope = {
+      purpose: "writer-handoff",
+      resourceId: `bootstrap:${reference.transferId}`,
+      revision: transfer.selected.generation,
+      execution: transfer.bootstrap.execution,
+    };
+    const proof = await verifySettlement(
+      this.settlementAuthority,
+      scope,
+      helperSettlement,
+    );
+    return this.journal.withTransaction((state) => {
+      const current = bootstrapFor(state, reference);
+      assert(
+        same(current, transfer) && same(state.active, before.active),
+        "Original successor or helper settlement changed before transfer completion.",
+      );
+      consumeSettlement(state, proof, scope);
+      current.stage = "complete";
+      current.helperSettlementReceiptId = proof.receiptId;
+      delete state.leases[`bootstrap:${reference.transferId}`];
+      return structuredClone(current);
+    });
   }
   async prepare({
     operationId,
@@ -405,6 +898,11 @@ export class InstallationOwner {
   async promote({ operationId, expectedGeneration, handoffs = {} }) {
     return this.journal.withTransaction(async (state) => {
       const operation = operationFor(state, operationId);
+      const bootstrap = state.handoffs["original-bootstrap"];
+      assert(
+        !bootstrap || bootstrap.stage === "complete",
+        "The original bootstrap must commit its reserved selection and ownership.",
+      );
       if (["committed", "active"].includes(operation.stage)) {
         assert(
           state.active?.operationId === operationId,
@@ -543,7 +1041,10 @@ export class InstallationOwner {
             digestPattern.test(actual.allocationDigest) &&
             Array.isArray(actual.components) &&
             entry &&
-            same(actual.components, resolveComponentClosure(origin.manifest, [entry.componentId])) &&
+            same(
+              actual.components,
+              resolveComponentClosure(origin.manifest, [entry.componentId]),
+            ) &&
             authorityId(actual.instanceId) &&
             authorityId(actual.executionId) &&
             authorityId(actual.endpoint) &&
@@ -659,6 +1160,7 @@ export class InstallationOwner {
     });
   }
   async recordHandoff({ operationId, role, owner, receiptRef }) {
+    owner = structuredClone(owner);
     assert(
       fencedRoles.includes(role) &&
         validId(operationId) &&
@@ -667,45 +1169,55 @@ export class InstallationOwner {
         typeof receiptRef === "string",
       "Invalid lifecycle handoff receipt.",
     );
-    return this.journal.withTransaction(async (state) => {
-      const operation = operationFor(state, operationId),
-        previous = state.active?.runtimes?.[role];
-      const observed =
-        state.operations[state.active?.operationId]?.observation?.runtimes?.[
-          role
-        ];
+    const state = await this.journal.read();
+    const operation = operationFor(state, operationId),
+      previous = state.active?.runtimes?.[role];
+    const observed =
+      state.operations[state.active?.operationId]?.observation?.runtimes?.[
+        role
+      ];
+    assert(
+      operation.stage === "ready" &&
+        previous &&
+        observed &&
+        canonicalJson(observed.owner) === canonicalJson(owner),
+      "Handoff must refer to the actually observed selected owner.",
+    );
+    assert(
+      (await processIdentity(owner.pid)) !== owner.identity,
+      "Previous lifecycle owner has not exited.",
+    );
+    const entry = operation.manifest.entrypoints?.[role];
+    const component = operation.manifest.components.find(
+      (item) => item.id === entry?.componentId,
+    );
+    assert(
+      component && !sameRoleRuntime(state, operation.manifest, role, previous),
+      "Handoff does not name a replacement runtime.",
+    );
+    const scope = {
+      purpose: "writer-handoff",
+      resourceId: `${role}:${previous.generation}`,
+      revision: previous.generation,
+      execution: validateExecutionIdentity(observed.owner.execution),
+    };
+    const proof = await verifySettlement(
+      this.settlementAuthority,
+      scope,
+      receiptRef,
+    );
+    return this.journal.withTransaction((current) => {
       assert(
-        operation.stage === "ready" &&
-          previous &&
-          observed &&
-          canonicalJson(observed.owner) === canonicalJson(owner),
-        "Handoff must refer to the actually observed selected owner.",
+        same(current.active, state.active) &&
+          same(current.operations[operationId], operation) &&
+          same(
+            current.operations[state.active.operationId]?.observation
+              ?.runtimes?.[role],
+            observed,
+          ),
+        "Original selected writer changed while awaiting handoff settlement.",
       );
-      assert(
-        (await processIdentity(owner.pid)) !== owner.identity,
-        "Previous lifecycle owner has not exited.",
-      );
-      const entry = operation.manifest.entrypoints?.[role];
-      const component = operation.manifest.components.find(
-        (item) => item.id === entry?.componentId,
-      );
-      assert(
-        component &&
-          !sameRoleRuntime(state, operation.manifest, role, previous),
-        "Handoff does not name a replacement runtime.",
-      );
-      const scope = {
-        purpose: "writer-handoff",
-        resourceId: `${role}:${previous.generation}`,
-        revision: previous.generation,
-        execution: observed.owner.execution,
-      };
-      const proof = await verifySettlement(
-        this.settlementAuthority,
-        scope,
-        receiptRef,
-      );
-      consumeSettlement(state, proof, scope);
+      consumeSettlement(current, proof, scope);
       const receipt = {
         id: randomUUID(),
         operationId,
@@ -716,7 +1228,19 @@ export class InstallationOwner {
         settlementReceiptId: proof.receiptId,
         consumedBy: null,
       };
-      state.handoffs[receipt.id] = receipt;
+      current.handoffs[receipt.id] = receipt;
+      const bootstrap = current.handoffs["original-bootstrap"];
+      if (
+        bootstrap?.operationId === operationId &&
+        ["reserved", "helper-custody"].includes(bootstrap.stage)
+      ) {
+        bootstrap.writerHandoffs ??= {};
+        assert(
+          !bootstrap.writerHandoffs[role],
+          "Original writer handoff was already recorded for this transfer.",
+        );
+        bootstrap.writerHandoffs[role] = receipt.id;
+      }
       return structuredClone(receipt);
     });
   }
@@ -791,7 +1315,9 @@ export class InstallationOwner {
       const lease = state.leases[leaseId];
       assert(lease, "Unknown dependency lease.");
       assert(
-        !["service-query", "service-execution"].includes(lease.consumer?.type) &&
+        !["service-query", "service-execution"].includes(
+          lease.consumer?.type,
+        ) &&
           lease.execution?.owner?.kind !== "service" &&
           lease.consumer?.execution?.owner?.kind !== "service",
         "Use exact service settlement for a service-owned dependency lease.",
@@ -1066,18 +1592,34 @@ export class InstallationOwner {
     );
   }
   async fenceAccountCredentialMutation(accountId, kind) {
-    assert(typeof accountId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(accountId) && ["login", "api-key", "deletion"].includes(kind), "An explicit account and original credential mutation kind are required.");
+    assert(
+      typeof accountId === "string" &&
+        /^[a-z0-9][a-z0-9-]{0,63}$/.test(accountId) &&
+        ["login", "api-key", "deletion"].includes(kind),
+      "An explicit account and original credential mutation kind are required.",
+    );
     const reference = this.#accountAuthorities.get(accountId);
     if (reference) this.#mutatedAuthorities.add(reference);
     await this.journal.withTransaction((state) => {
-      assert(!Object.values(state.leases).some((lease) =>
-        lease.consumer?.type === "service-execution" && lease.consumer.accountId === accountId),
-      "Original ordinary service work must settle before its account credentials can change.");
+      assert(
+        !Object.values(state.leases).some(
+          (lease) =>
+            lease.consumer?.type === "service-execution" &&
+            lease.consumer.accountId === accountId,
+        ),
+        "Original ordinary service work must settle before its account credentials can change.",
+      );
       const key = accountAuthorityKey(accountId);
       const prior = state.handoffs[key];
-      assert(!prior?.credentialWriter, `The original ${kind} credential writer remains unresolved; another allocation is refused.`);
+      assert(
+        !prior?.credentialWriter,
+        `The original ${kind} credential writer remains unresolved; another allocation is refused.`,
+      );
       state.handoffs[key] = {
-        ...(prior ?? { kind: "conversation-context-authority", status: "blocked" }),
+        ...(prior ?? {
+          kind: "conversation-context-authority",
+          status: "blocked",
+        }),
         credentialWriter: `unresolved-${kind}`,
       };
     });
@@ -1388,35 +1930,72 @@ export class InstallationOwner {
   }
   requireOrdinaryServiceAuthority(accountGrant, requestGrant, input) {
     const { owner } = validateExecutionIdentity(input.execution);
-    assert(owner.kind === "service" && owner.serviceId === "voice-planner",
-      "An original ordinary voice-planner request is required.");
+    assert(
+      owner.kind === "service" && owner.serviceId === "voice-planner",
+      "An original ordinary voice-planner request is required.",
+    );
     const identity = this.serviceRuntime?.identity();
-    assert(identity && owner.lifecycleInstanceId === identity.instanceId && owner.lifecycleGeneration === identity.generation,
-      "The ordinary request must belong to this original lifecycle and generation.");
+    assert(
+      identity &&
+        owner.lifecycleInstanceId === identity.instanceId &&
+        owner.lifecycleGeneration === identity.generation,
+      "The ordinary request must belong to this original lifecycle and generation.",
+    );
     for (const [authority, check, grant, binding, message] of [
-      [this.serviceExecutionAuthority, "assertCurrent", requestGrant, input.execution, "The original ordinary request allocation is unavailable."],
-      [this.serviceAccountAuthority, "assertExecutionCurrent", accountGrant, input, "The original ordinary account/source/policy grant is unavailable."],
+      [
+        this.serviceExecutionAuthority,
+        "assertCurrent",
+        requestGrant,
+        input.execution,
+        "The original ordinary request allocation is unavailable.",
+      ],
+      [
+        this.serviceAccountAuthority,
+        "assertExecutionCurrent",
+        accountGrant,
+        input,
+        "The original ordinary account/source/policy grant is unavailable.",
+      ],
     ]) {
       assert(typeof authority?.[check] === "function", message);
       const result = authority[check](grant, binding);
-      if (result !== undefined) void Promise.resolve(result).catch(() => undefined);
-      assert(result === undefined, "Original ordinary authority checks must be synchronous and cannot return authorization flags.");
+      if (result !== undefined)
+        void Promise.resolve(result).catch(() => undefined);
+      assert(
+        result === undefined,
+        "Original ordinary authority checks must be synchronous and cannot return authorization flags.",
+      );
     }
   }
   async admitOrdinaryServiceRuntime(input, options) {
-    this.requireOrdinaryServiceAuthority(options.accountGrant, options.requestGrant, input);
+    this.requireOrdinaryServiceAuthority(
+      options.accountGrant,
+      options.requestGrant,
+      input,
+    );
     options.signal?.throwIfAborted();
-    assert(typeof this.serviceRuntime?.admit === "function", "The existing lifecycle admission owner is unavailable.");
+    assert(
+      typeof this.serviceRuntime?.admit === "function",
+      "The existing lifecycle admission owner is unavailable.",
+    );
     await this.serviceRuntime.admit();
     options.signal?.throwIfAborted();
-    this.requireOrdinaryServiceAuthority(options.accountGrant, options.requestGrant, input);
+    this.requireOrdinaryServiceAuthority(
+      options.accountGrant,
+      options.requestGrant,
+      input,
+    );
   }
   async resolveServiceExecutionTarget(input, options = {}) {
     input = structuredClone(input);
     await this.admitOrdinaryServiceRuntime(input, options);
     const state = await this.journal.read();
     options.signal?.throwIfAborted();
-    this.requireOrdinaryServiceAuthority(options.accountGrant, options.requestGrant, input);
+    this.requireOrdinaryServiceAuthority(
+      options.accountGrant,
+      options.requestGrant,
+      input,
+    );
     return resolveServiceExecutionTarget(state, input);
   }
   async acceptServiceExecution(input, options = {}) {
@@ -1425,24 +2004,44 @@ export class InstallationOwner {
     await this.admitOrdinaryServiceRuntime(input, options);
     return this.journal.withTransaction((current) => {
       options.signal?.throwIfAborted();
-      this.requireOrdinaryServiceAuthority(options.accountGrant, options.requestGrant, input);
-      assert(same(resolveServiceExecutionTarget(current, input), target),
-        "The original approved ordinary target changed before reservation.");
+      this.requireOrdinaryServiceAuthority(
+        options.accountGrant,
+        options.requestGrant,
+        input,
+      );
+      assert(
+        same(resolveServiceExecutionTarget(current, input), target),
+        "The original approved ordinary target changed before reservation.",
+      );
       return admitServiceExecution(current, input);
     });
   }
-  async verifyServiceExecutionDependencies({ scope, signal, accountGrant, requestGrant }) {
+  async verifyServiceExecutionDependencies({
+    scope,
+    signal,
+    accountGrant,
+    requestGrant,
+  }) {
     scope = structuredClone(scope);
     const options = { signal, accountGrant, requestGrant };
     await this.admitOrdinaryServiceRuntime(scope, options);
     const state = await this.journal.read();
     const components = serviceExecutionDependencies(state, scope);
-    const approvedComponents = new Map(scope.writerSet.runtimes.flatMap((runtime) =>
-      findPreparedManifest(state, runtime.manifestDigest)?.manifest.components ?? []
-    ).map((component) => [component.digest, component]));
+    const approvedComponents = new Map(
+      scope.writerSet.runtimes
+        .flatMap(
+          (runtime) =>
+            findPreparedManifest(state, runtime.manifestDigest)?.manifest
+              .components ?? [],
+        )
+        .map((component) => [component.digest, component]),
+    );
     for (const digest of components) {
       const component = approvedComponents.get(digest);
-      assert(component && await this.store.has(component), "An ordinary execution dependency is unavailable.");
+      assert(
+        component && (await this.store.has(component)),
+        "An ordinary execution dependency is unavailable.",
+      );
       signal?.throwIfAborted();
       this.requireOrdinaryServiceAuthority(accountGrant, requestGrant, scope);
     }
@@ -1451,14 +2050,35 @@ export class InstallationOwner {
     serviceExecutionDependencies(current, scope);
     signal?.throwIfAborted();
     this.requireOrdinaryServiceAuthority(accountGrant, requestGrant, scope);
-    assert(same(resolveServiceExecutionTarget(current, { ...scope, runtimeId: scope.runtime.id }), {
-      runtime: scope.runtime, roots: scope.roots, writerSet: scope.writerSet,
-      domainOwnershipReceiptDigest: scope.domainOwnershipReceiptDigest,
-    }), "The original approved ordinary target changed during dependency verification.");
+    assert(
+      same(
+        resolveServiceExecutionTarget(current, {
+          ...scope,
+          runtimeId: scope.runtime.id,
+        }),
+        {
+          runtime: scope.runtime,
+          roots: scope.roots,
+          writerSet: scope.writerSet,
+          domainOwnershipReceiptDigest: scope.domainOwnershipReceiptDigest,
+        },
+      ),
+      "The original approved ordinary target changed during dependency verification.",
+    );
   }
-  async dispatchServiceExecution({ scope, signal, accountGrant, requestGrant }) {
+  async dispatchServiceExecution({
+    scope,
+    signal,
+    accountGrant,
+    requestGrant,
+  }) {
     scope = structuredClone(scope);
-    await this.verifyServiceExecutionDependencies({ scope, signal, accountGrant, requestGrant });
+    await this.verifyServiceExecutionDependencies({
+      scope,
+      signal,
+      accountGrant,
+      requestGrant,
+    });
     return this.journal.withTransaction((state) => {
       signal?.throwIfAborted();
       this.requireOrdinaryServiceAuthority(accountGrant, requestGrant, scope);
@@ -1467,19 +2087,36 @@ export class InstallationOwner {
   }
   async recordServiceExecutionLaunch({ scope, receiptRef }) {
     scope = structuredClone(scope);
-    const proof = await verifyServiceExecutionLaunch(this.ordinaryServiceLaunchAuthority, scope, receiptRef);
-    return this.journal.withTransaction((state) => recordServiceExecutionLaunch(state, { scope, proof }));
+    const proof = await verifyServiceExecutionLaunch(
+      this.ordinaryServiceLaunchAuthority,
+      scope,
+      receiptRef,
+    );
+    return this.journal.withTransaction((state) =>
+      recordServiceExecutionLaunch(state, { scope, proof }),
+    );
   }
   async quarantineServiceExecution(input) {
     input = structuredClone(input);
-    return this.journal.withTransaction((state) => quarantineServiceExecution(state, input));
+    return this.journal.withTransaction((state) =>
+      quarantineServiceExecution(state, input),
+    );
   }
   async completeServiceExecution({ scope, receiptRef }) {
     scope = structuredClone(scope);
-    const proof = await verifySettlement(this.settlementAuthority, {
-      purpose: "execution", resourceId: scope.resourceId, revision: scope.revision, execution: scope.execution,
-    }, receiptRef);
-    return this.journal.withTransaction((state) => completeServiceExecution(state, { scope, proof }));
+    const proof = await verifySettlement(
+      this.settlementAuthority,
+      {
+        purpose: "execution",
+        resourceId: scope.resourceId,
+        revision: scope.revision,
+        execution: scope.execution,
+      },
+      receiptRef,
+    );
+    return this.journal.withTransaction((state) =>
+      completeServiceExecution(state, { scope, proof }),
+    );
   }
   async reconcileServiceExecution(input) {
     input = structuredClone(input);

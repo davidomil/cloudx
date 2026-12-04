@@ -7,6 +7,27 @@ const fake = vi.hoisted(() => ({
   endpointInstance: null,
   endpointInode: 10,
 }));
+vi.mock("node:net", async () => {
+  const { EventEmitter } = await import("node:events");
+  return {
+    default: {
+      Socket: class extends EventEmitter {
+        readable = true;
+        writable = true;
+        destroyed = false;
+        connecting = false;
+        pending = false;
+        setEncoding() {}
+        write(data, done) {
+          queueMicrotask(() => {
+            done();
+            this.peer.emit("data", data);
+          });
+        }
+      },
+    },
+  };
+});
 vi.mock("node:child_process", () => ({ spawn: fake.spawn }));
 vi.mock("./process-identity.mjs", () => ({
   processIdentity: fake.pidIdentity,
@@ -29,10 +50,12 @@ vi.mock("node:fs/promises", () => ({
     realpath: vi.fn(async (file) => file),
     readFile: vi.fn(
       async () =>
-        "Num RefCount Protocol Flags Type St Inode Path\n0: 1 0 10000 0001 01 99 /owned/web.sock\n",
+        `Num RefCount Protocol Flags Type St Inode Path\n0: 1 0 10000 0001 01 99 ${fake.ready?.allocation.endpoint ?? "/owned/web.sock"}\n`,
     ),
     readdir: vi.fn(async () => ["4"]),
-    readlink: vi.fn(async () => "socket:[99]"),
+    readlink: vi.fn(async (file) =>
+      file.endsWith("/ns/pid") ? "pid:[304]" : "socket:[99]",
+    ),
   },
 }));
 vi.mock("node:http", () => ({
@@ -50,7 +73,7 @@ vi.mock("node:http", () => ({
             "data",
             Buffer.from(
               JSON.stringify({
-                component: "web",
+                component: a.role,
                 generation: String(a.generation),
                 manifestDigest: a.manifestDigest.slice(7),
                 instanceId: fake.endpointInstance ?? fake.ready.instanceId,
@@ -71,8 +94,10 @@ vi.mock("node:http", () => ({
     }),
   },
 }));
-import { OriginalRoleLaunches } from "./role-launches.mjs";
+import { OriginalRoleLaunches, assertRoleOwnership } from "./role-launches.mjs";
 import fs from "node:fs/promises";
+import net from "node:net";
+import { RoleCustodyChannel } from "./role-custody.mjs";
 
 const hash = (letter) => `sha256:${letter.repeat(64)}`;
 function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
@@ -159,13 +184,13 @@ function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
       journal,
       store,
       hostInstanceId,
+      parent: Object.assign(new EventEmitter(), { connected: true }),
       configurations: {
         web: {
           assets: { componentId: "web", path: "public" },
           endpoint: "/owned/web.sock",
           env: {
             CLOUDX_TRUSTED_ORIGINS: "http://localhost:3001",
-            EXACT_ACCOUNT_FREE_CONFIG: "yes",
           },
         },
       },
@@ -179,7 +204,9 @@ beforeEach(() => {
   fake.endpointInstance = null;
   fake.endpointInode = 10;
   fake.ready = null;
-  fs.readlink.mockResolvedValue("socket:[99]");
+  fs.readlink.mockImplementation(async (file) =>
+    file.endsWith("/ns/pid") ? "pid:[304]" : "socket:[99]",
+  );
   fake.pidIdentity.mockResolvedValue("11111111-1111-1111-1111-111111111111:10");
   fake.spawn.mockImplementation(() => {
     const child = new EventEmitter();
@@ -190,6 +217,17 @@ beforeEach(() => {
       signalCode: null,
     });
     child.send = (message, done) => {
+      if (message.type === "cloudx-role-admit") {
+        done();
+        queueMicrotask(() =>
+          child.emit("message", {
+            type: "cloudx-role-admitted",
+            allocationDigest: message.allocationDigest,
+            instanceId: fake.ready.instanceId,
+          }),
+        );
+        return;
+      }
       const instanceId = "22222222-2222-2222-2222-222222222222";
       fake.ready = { allocation: message.allocation, instanceId };
       done();
@@ -220,10 +258,10 @@ it("reserves the full closure before verified exact parent launch and reuses the
     expect(args).toEqual([`/artifacts/${"c".repeat(64)}/bootstrap.mjs`]);
     expect(options.env).toEqual({
       CLOUDX_TRUSTED_ORIGINS: "http://localhost:3001",
-      EXACT_ACCOUNT_FREE_CONFIG: "yes",
       CLOUDX_RELEASE_ROOT: "/owned/install",
       CLOUDX_RELEASE_GENERATION: "2",
       CLOUDX_RELEASE_MANIFEST_DIGEST: hash("d"),
+      CLOUDX_ROLE_ALLOCATION_ID: expect.any(String),
       CLOUDX_WEB_SOCKET: "/owned/web.sock",
       CLOUDX_LIFECYCLE_SOCKET: "/owned/lifecycle.sock",
       CLOUDX_WEB_DIST_DIR: `/artifacts/${"a".repeat(64)}/public`,
@@ -324,7 +362,7 @@ it("does not turn initial writer startup into legacy adoption", async () => {
   const f = fixture();
   f.state.active.runtimes.lifecycle = { ...f.state.active.runtimes.web };
   await expect(f.launches.launch("update", "lifecycle")).rejects.toThrow(
-    /bootstrap ownership transfer/i,
+    /bootstrap selection commit/i,
   );
   expect(fake.spawn).not.toHaveBeenCalled();
   expect(f.state.leases).toEqual({});
@@ -351,7 +389,9 @@ it("rejects a replayed foreign IPC receipt while retaining the exact original al
 });
 it("rejects a matching endpoint whose kernel socket belongs to another process", async () => {
   const f = fixture();
-  fs.readlink.mockResolvedValue("socket:[100]");
+  fs.readlink.mockImplementation(async (file) =>
+    file.endsWith("/ns/pid") ? "pid:[304]" : "socket:[100]",
+  );
   await expect(f.launches.launch("update", "web")).rejects.toThrow(
     /not held by the original role/i,
   );
@@ -372,4 +412,245 @@ it("rechecks original kernel socket ownership after the asynchronous endpoint pr
   );
   expect(f.state.operations.update.roleLaunches.web.stage).toBe("unknown");
   expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+function initialLifecycleFixture() {
+  const f = fixture();
+  const manifest = f.state.operations.update.manifest;
+  manifest.entrypoints.lifecycle = manifest.entrypoints.web;
+  f.state.active.runtimes.lifecycle = { ...f.state.active.runtimes.web };
+  f.state.handoffs = {
+    "original-bootstrap": {
+      schema: 1,
+      kind: "original-bootstrap",
+      stage: "selection-committed",
+      operationId: "update",
+      attempt: "original-attempt",
+      ownerHostInstanceId: "original-host",
+      selected: structuredClone(f.state.active),
+    },
+  };
+  f.launches.configurations.lifecycle = {
+    endpoint: "/owned/lifecycle.sock",
+    env: { CLOUDX_DATA_DIR: "/owned/data" },
+  };
+  return f;
+}
+it("starts the selected original lifecycle without a circular lifecycle endpoint and leaves admission passive", async () => {
+  const f = initialLifecycleFixture();
+  const ready = await f.launches.launch("update", "lifecycle");
+  expect(ready.admission).toBe("passive");
+  expect(ready.endpointIdentity).toBeNull();
+  expect(fake.spawn.mock.calls[0][2].env).toEqual({
+    CLOUDX_DATA_DIR: "/owned/data",
+    CLOUDX_RELEASE_ROOT: "/owned/install",
+    CLOUDX_RELEASE_GENERATION: "2",
+    CLOUDX_RELEASE_MANIFEST_DIGEST: hash("d"),
+    CLOUDX_ROLE_ALLOCATION_ID: expect.any(String),
+    CLOUDX_LIFECYCLE_SOCKET: "/owned/lifecycle.sock",
+  });
+  await expect(f.launches.admit(ready.launchRef)).rejects.toThrow(
+    /ownership commit/i,
+  );
+  expect(f.state.operations.update.roleLaunches.lifecycle.admission).toBe(
+    "passive",
+  );
+  f.state.handoffs["original-bootstrap"].stage = "ownership-committed";
+  expect((await f.launches.admit(ready.launchRef)).admission).toBe("active");
+  await expect(f.launches.admit(ready.launchRef)).rejects.toThrow(
+    /not pending/i,
+  );
+});
+it("keeps original writer ownership after a compatible web-only selection", async () => {
+  const f = initialLifecycleFixture();
+  const ready = await f.launches.launch("update", "lifecycle");
+  const allocation = f.state.operations.update.roleLaunches.lifecycle;
+  f.state.handoffs["original-bootstrap"].stage = "ownership-committed";
+  f.state.active.operationId = "web-next";
+  f.state.active.generation = 3;
+  f.state.active.components = [hash("f")];
+  f.state.active.runtimes.web = {
+    generation: 3,
+    manifestDigest: hash("f"),
+    componentDigest: hash("f"),
+  };
+  expect(() =>
+    assertRoleOwnership(f.state, allocation, "original-host"),
+  ).not.toThrow();
+  expect((await f.launches.observe(ready.launchRef)).admission).toBe("passive");
+  f.state.active.runtimes.lifecycle.generation++;
+  expect(() =>
+    assertRoleOwnership(f.state, allocation, "original-host"),
+  ).toThrow(/selection commit/i);
+});
+it("refuses a saved retained-role label without original parent handle delivery", async () => {
+  const f = fixture();
+  const ready = await f.launches.launch("update", "web");
+  const allocation = f.state.operations.update.roleLaunches.web;
+  f.state.handoffs = {
+    "original-bootstrap": {
+      schema: 1,
+      kind: "original-bootstrap",
+      stage: "selection-committed",
+      transferId: "transfer",
+      operationId: "update",
+      attempt: "original-attempt",
+      roleCustody: {
+        [allocation.allocationId]: {
+          stage: "offered",
+          transferId: "transfer",
+          allocationDigest: allocation.allocationDigest,
+          nonce: "33333333-3333-3333-3333-333333333333",
+          fromHostInstanceId: "original-host",
+          toHostInstanceId: "next-host",
+        },
+      },
+    },
+  };
+  await expect(
+    f.make("next-host").acceptCustody(ready.launchRef, "transfer"),
+  ).rejects.toThrow(/original parent sendHandle/i);
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it("commits retained role custody only after original handle delivery and fresh producer acknowledgements", async () => {
+  const f = fixture();
+  const ready = await f.launches.launch("update", "web");
+  const allocation = f.state.operations.update.roleLaunches.web;
+  const transferId = "transfer",
+    nonce = "33333333-3333-4333-8333-333333333333";
+  f.state.handoffs = {
+    "original-bootstrap": {
+      schema: 1,
+      kind: "original-bootstrap",
+      stage: "selection-committed",
+      transferId,
+      operationId: "update",
+      attempt: "original-attempt",
+      roleCustody: {
+        [allocation.allocationId]: {
+          transferId,
+          stage: "offered",
+          nonce,
+          allocationDigest: allocation.allocationDigest,
+          fromHostInstanceId: "original-host",
+          toHostInstanceId: "next-host",
+        },
+      },
+    },
+  };
+  const roleSocket = new net.Socket(),
+    hostSocket = new net.Socket();
+  roleSocket.peer = hostSocket;
+  hostSocket.peer = roleSocket;
+  const child = fake.spawn.mock.results[0].value;
+  child.send = (message, handle, options, done) => {
+    expect(message.type).toBe("cloudx-role-custody-offer");
+    expect(handle).toBe(roleSocket);
+    expect(options).toEqual({ keepOpen: true });
+    const producer = new RoleCustodyChannel(handle);
+    producer.listen((request) => ({
+      type: "cloudx-role-custody-receipt",
+      challenge: request.challenge,
+      transferId,
+      nonce,
+      allocationDigest: allocation.allocationDigest,
+      executionId: allocation.execution.executionId,
+      identity: {
+        component: "web",
+        generation: "2",
+        manifestDigest: hash("d").slice(7),
+        instanceId: ready.instanceId,
+        pid: 999,
+        pidNamespace: "pid:[304]",
+        bootId: allocation.execution.bootId,
+        processStarted: "10",
+      },
+    }));
+    done();
+    queueMicrotask(() =>
+      child.emit("message", {
+        type: "cloudx-role-custody-offered",
+        transferId,
+        nonce,
+        allocationDigest: allocation.allocationDigest,
+      }),
+    );
+  };
+  const parent = Object.assign(new EventEmitter(), { connected: true });
+  const recipient = new OriginalRoleLaunches({
+    journal: f.journal,
+    store: f.store,
+    hostInstanceId: "next-host",
+    configurations: f.launches.configurations,
+    parent,
+  });
+  parent.emit(
+    "message",
+    {
+      type: "cloudx-role-custody-receive",
+      transferId,
+      allocationId: allocation.allocationId,
+    },
+    hostSocket,
+  );
+  await f.launches.offerCustody(ready.launchRef, transferId, roleSocket);
+  const accepted = await recipient.acceptCustody(ready.launchRef, transferId);
+  await expect(
+    recipient.assertCustodyAccepted({ ...accepted }),
+  ).rejects.toThrow(/original received-channel/i);
+  await recipient.assertCustodyAccepted(accepted);
+  const observed = await recipient.observeForOwnership(ready.launchRef);
+  expect(() =>
+    recipient.commitCustody(f.state, ready.launchRef, { ...observed }),
+  ).toThrow(/exact original live observation/i);
+  recipient.commitCustody(f.state, ready.launchRef, observed);
+  expect(f.state.operations.update.roleLaunches.web.custody).toEqual({
+    transferId,
+    hostInstanceId: "next-host",
+  });
+  expect((await recipient.observe(ready.launchRef)).hostInstanceId).toBe(
+    "next-host",
+  );
+  await expect(f.launches.observe(ready.launchRef)).rejects.toThrow(
+    /original role allocation is unavailable/i,
+  );
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+it("refuses replayed or edited original local ownership observations", async () => {
+  const f = initialLifecycleFixture();
+  const observed = await f.launches.launch("update", "lifecycle");
+  f.launches.commitCustody(f.state, observed.launchRef, observed);
+  observed.owner.execution.pidNamespace = "pid:[foreign]";
+  expect(() =>
+    f.launches.commitCustody(f.state, observed.launchRef, observed),
+  ).toThrow(/exact original live observation/i);
+});
+
+it("allows the exact delegated helper to start passive writers without granting domain ownership", async () => {
+  const f = initialLifecycleFixture();
+  const anchor = f.state.handoffs["original-bootstrap"];
+  anchor.ownerHostInstanceId = "prior-original-host";
+  anchor.transferId = "transfer";
+  anchor.mutator = {
+    epoch: 1,
+    transferId: "transfer",
+    identity: { hostInstanceId: "original-host" },
+  };
+  const ready = await f.launches.launch("update", "lifecycle");
+  expect(ready.admission).toBe("passive");
+  await expect(f.launches.admit(ready.launchRef)).rejects.toThrow(
+    /ownership commit/i,
+  );
+});
+
+it("refuses environment keys outside the selected role's closed configuration", async () => {
+  const f = initialLifecycleFixture();
+  f.launches.configurations.lifecycle.env.CLOUDX_WEB_SOCKET =
+    "/caller/authority.sock";
+  await expect(f.launches.launch("update", "lifecycle")).rejects.toThrow(
+    /configuration is invalid/i,
+  );
+  expect(fake.spawn).not.toHaveBeenCalled();
+  expect(f.state.leases).toEqual({});
 });

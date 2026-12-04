@@ -1,0 +1,411 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+const fake = vi.hoisted(() => ({
+  servers: [],
+  namespace: "pid:[owned]",
+  transactionCloseFailure: null,
+}));
+vi.mock("node:net", async () => {
+  const { EventEmitter } = await import("node:events");
+  class Server extends EventEmitter {
+    listening = false;
+    address() {
+      return this.bound;
+    }
+    listen(address, ready) {
+      this.bound = address;
+      this.listening = true;
+      queueMicrotask(() => {
+        this.emit("listening");
+        ready?.();
+      });
+    }
+    close(done) {
+      this.listening = false;
+      this.emit("close");
+      done?.(
+        this.bound?.startsWith("\0cloudx-release-")
+          ? fake.transactionCloseFailure
+          : undefined,
+      );
+    }
+  }
+  return {
+    default: {
+      Server,
+      createServer: () => {
+        const server = new Server();
+        fake.servers.push(server);
+        return server;
+      },
+    },
+    Server,
+  };
+});
+vi.mock("./process-identity.mjs", () => ({
+  processIdentity: async (pid) => `11111111-1111-1111-1111-111111111111:${pid}`,
+  isProcessIdentity: (value) =>
+    typeof value === "string" && value.includes(":"),
+}));
+import {
+  OriginalInstaller,
+  assertOriginalInstallerGrant,
+  assertOriginalInstallerCustody,
+} from "./original-installer.mjs";
+import { OriginalInstallationLock } from "./installation-lock.mjs";
+import { ReleaseJournal } from "./journal.mjs";
+import { runBootstrapHelper } from "./bootstrap-entry.mjs";
+import { DatabaseSync } from "node:sqlite";
+
+beforeEach(() => {
+  fake.namespace = "pid:[owned]";
+  fake.servers.length = 0;
+  fake.transactionCloseFailure = null;
+  const readlink = fs.readlink.bind(fs);
+  vi.spyOn(fs, "readlink").mockImplementation((file, ...args) =>
+    /^\/proc\/\d+\/ns\/pid$/.test(String(file))
+      ? Promise.resolve(fake.namespace)
+      : readlink(file, ...args),
+  );
+});
+afterEach(() => vi.restoreAllMocks());
+async function installation() {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "bootstrap-journal-"));
+  const root = path.join(parent, "installation");
+  const allocated = await OriginalInstaller.allocate({
+    root,
+    domains: ["session", "broker"],
+    hostInstanceId: "original-host",
+  });
+  const journal = new ReleaseJournal(root);
+  journal.bindOriginalMutator(allocated.custody, { epoch: 0 });
+  const reference = {
+    operationId: "install",
+    attempt: "attempt",
+    transferId: "transfer",
+  };
+  await assertOriginalInstallerGrant(allocated.grant, {
+    root,
+    domains: ["session", "broker"],
+    custody: allocated.custody,
+    consume: true,
+  });
+  await journal.withTransaction((state) => {
+    state.handoffs["original-bootstrap"] = {
+      kind: "original-bootstrap",
+      schema: 1,
+      ...reference,
+      stage: "installer-custody",
+      mutator: {
+        epoch: 0,
+        identity: allocated.custody.identity,
+        transferId: "transfer",
+      },
+    };
+  });
+  return { ...allocated, root, journal, reference };
+}
+
+it("requires exclusive new installation and domain directory allocations instead of an empty registry", async () => {
+  const f = await installation();
+  await expect(
+    OriginalInstaller.allocate({
+      root: f.root,
+      domains: ["session", "broker"],
+      hostInstanceId: "other-host",
+    }),
+  ).rejects.toMatchObject({ code: "EEXIST" });
+  await expect(
+    assertOriginalInstallerGrant(structuredClone(f.grant), {
+      root: f.root,
+      domains: f.grant.domains,
+      custody: f.custody,
+    }),
+  ).rejects.toThrow("unused original installer");
+  await expect(
+    assertOriginalInstallerGrant(f.grant, {
+      root: f.root,
+      domains: f.grant.domains,
+      custody: f.custody,
+    }),
+  ).rejects.toThrow("unused original installer");
+  await expect(
+    assertOriginalInstallerCustody(f.grant, {
+      root: f.root,
+      custody: f.custody,
+    }),
+  ).resolves.toBeUndefined();
+});
+
+it("refuses a moved original installation domain even when an empty replacement has the same name", async () => {
+  const f = await installation();
+  const directory = path.join(f.root, "domains", "session");
+  await fs.rename(directory, `${directory}-original`);
+  await fs.mkdir(directory, { mode: 0o700 });
+  await expect(
+    assertOriginalInstallerCustody(f.grant, {
+      root: f.root,
+      custody: f.custody,
+    }),
+  ).rejects.toThrow("directory identity");
+});
+
+it("fences reconstructed journal writers once the original durable custody anchor exists", async () => {
+  const f = await installation();
+  const reconstructed = new ReleaseJournal(f.root);
+  await expect(
+    reconstructed.withTransaction((state) => {
+      state.bindings.foreign = { effect: "forbidden" };
+    }),
+  ).rejects.toThrow("unbound journal writer");
+  expect((await f.journal.read()).bindings.foreign).toBeUndefined();
+});
+
+it.each(["epoch", "transferId", "identity"])(
+  "prevents ordinary callbacks from changing sole-mutator %s",
+  async (field) => {
+    const f = await installation();
+    await expect(
+      f.journal.withTransaction((state) => {
+        const mutator = state.handoffs["original-bootstrap"].mutator;
+        if (field === "identity")
+          mutator.identity = { ...mutator.identity, hostInstanceId: "forged" };
+        else mutator[field] = field === "epoch" ? 1 : "forged";
+      }),
+    ).rejects.toThrow(/sole-mutator|custody changes/);
+    expect(
+      (await f.journal.read()).handoffs["original-bootstrap"].mutator,
+    ).toMatchObject({
+      epoch: 0,
+      transferId: "transfer",
+      identity: { hostInstanceId: "original-host" },
+    });
+  },
+);
+
+it("rolls back a callback whose original namespace changes while its await is pending", async () => {
+  const f = await installation();
+  await expect(
+    f.journal.withTransaction(async (state) => {
+      state.bindings.pending = { effect: "forbidden" };
+      await Promise.resolve();
+      fake.namespace = "pid:[foreign]";
+    }),
+  ).rejects.toThrow("namespace");
+  fake.namespace = "pid:[owned]";
+  expect((await f.journal.read()).bindings.pending).toBeUndefined();
+});
+
+it("revokes old journal writes after durable delegation while the same lock remains continuously held", async () => {
+  const f = await installation();
+  const parent = Object.assign(new EventEmitter(), {
+    pid: process.pid,
+    ppid: process.pid,
+    connected: true,
+    send: vi.fn((_message, done) => done?.()),
+  });
+  const target = { ...f.custody.identity, hostInstanceId: "helper" };
+  const helper = await OriginalInstallationLock.receive({
+    parent,
+    handle: fake.servers[0],
+    message: {
+      type: "cloudx-bootstrap-lock-offer",
+      root: f.root,
+      transfer: f.reference,
+      nonce: "nonce",
+      source: f.custody.identity,
+      target,
+    },
+  });
+  const next = { epoch: 1, identity: target, transferId: "transfer" };
+  await f.journal.delegateOriginalMutator(next, (state) => {
+    state.handoffs["original-bootstrap"].mutator = next;
+    state.handoffs["original-bootstrap"].stage = "helper-custody";
+  });
+  expect(fake.servers[0].listening).toBe(true);
+  await expect(f.journal.withTransaction(() => {})).rejects.toThrow("revoked");
+  const successor = new ReleaseJournal(f.root);
+  await helper.confirmDelegation(successor, next);
+  successor.bindOriginalMutator(helper, { epoch: 1 });
+  parent.connected = false;
+  parent.emit("disconnect");
+  await successor.withTransaction((state) => {
+    state.bindings.accepted = { effect: "original helper" };
+  });
+  expect((await successor.read()).bindings.accepted).toEqual({
+    effect: "original helper",
+  });
+});
+
+it("revokes a delegation attempt after an unknown commit failure without releasing the installation lock", async () => {
+  const f = await installation();
+  const failure = new Error("delegation checkpoint failed");
+  await expect(
+    f.journal.delegateOriginalMutator(
+      {
+        epoch: 1,
+        identity: { ...f.custody.identity, hostInstanceId: "helper" },
+        transferId: "transfer",
+      },
+      () => {
+        throw failure;
+      },
+    ),
+  ).rejects.toBe(failure);
+  await expect(f.journal.withTransaction(() => {})).rejects.toThrow("revoked");
+  expect(fake.servers[0].listening).toBe(true);
+});
+
+it("refuses to repair a partial delegated registry when an old or unbound reader asks for a view", async () => {
+  const f = await installation();
+  const db = new DatabaseSync(f.journal.file);
+  db.exec("DROP TABLE protection_roots");
+  db.close();
+  await expect(new ReleaseJournal(f.root).read()).rejects.toThrow(
+    "partial or foreign",
+  );
+  const inspected = new DatabaseSync(f.journal.file, { readOnly: true });
+  expect(
+    inspected
+      .prepare("SELECT name FROM sqlite_schema WHERE name='protection_roots'")
+      .get(),
+  ).toBeUndefined();
+  inspected.close();
+});
+
+it("uses actual fixed helper reception and a durable same-journal handoff before acknowledging sole custody", async () => {
+  const f = await installation();
+  const target = { ...f.custody.identity, hostInstanceId: "helper" };
+  await f.journal.withTransaction((state) => {
+    Object.assign(state.handoffs["original-bootstrap"], {
+      stage: "reserved",
+      deadlineMs: 1000,
+      helper: { stage: "placed", identity: target },
+    });
+  });
+  const next = { epoch: 1, identity: target, transferId: "transfer" };
+  const parent = Object.assign(new EventEmitter(), {
+    pid: process.pid,
+    ppid: process.pid,
+    connected: true,
+  });
+  const messages = [];
+  parent.send = (message, done) => {
+    messages.push(message.type);
+    done?.();
+    if (message.type === "cloudx-bootstrap-lock-ack") {
+      void f.journal
+        .delegateOriginalMutator(next, (state) => {
+          state.handoffs["original-bootstrap"].mutator = next;
+          state.handoffs["original-bootstrap"].stage = "helper-custody";
+        })
+        .then(() =>
+          parent.emit("message", {
+            type: "cloudx-bootstrap-mutator-commit",
+            transfer: f.reference,
+            mutator: next,
+          }),
+        );
+    }
+  };
+  const running = runBootstrapHelper(parent);
+  parent.emit(
+    "message",
+    {
+      type: "cloudx-bootstrap-lock-offer",
+      root: f.root,
+      transfer: f.reference,
+      nonce: "source-nonce",
+      source: f.custody.identity,
+      target,
+    },
+    fake.servers[0],
+  );
+  const helper = await running;
+  expect(messages).toEqual([
+    "cloudx-bootstrap-lock-ack",
+    "cloudx-bootstrap-mutator-ready",
+  ]);
+  await helper.journal.withTransaction((state) => {
+    state.bindings.helper = { accepted: true };
+  });
+  expect((await helper.journal.read()).bindings.helper).toEqual({
+    accepted: true,
+  });
+  expect(parent.listenerCount("message")).toBe(0);
+});
+
+it("preserves an original transaction failure together with lock-close failure while retaining its dependency roots", async () => {
+  const f = await installation();
+  const root = `sha256:${"a".repeat(64)}`;
+  await f.journal.withTransaction((state) => {
+    state.leases.retained = {
+      id: "retained",
+      kind: "pending",
+      components: [root],
+      consumer: { transferId: "transfer" },
+    };
+  });
+  const primary = new Error("original callback failed"),
+    closeFailure = new Error("transaction lock close failed");
+  fake.transactionCloseFailure = closeFailure;
+  const failure = await f.journal
+    .withTransaction((state) => {
+      delete state.leases.retained;
+      throw primary;
+    })
+    .catch((error) => error);
+  expect(failure).toBeInstanceOf(AggregateError);
+  expect(failure.errors).toEqual([primary, closeFailure]);
+  expect(failure.cause).toBe(primary);
+  expect((await f.journal.read()).leases.retained.components).toEqual([root]);
+  expect(fake.servers[0].listening).toBe(true);
+});
+
+it("preserves primary, rollback, and close failures in order without treating cleanup as settlement", async () => {
+  const f = await installation();
+  const primary = new Error("original admission failed"),
+    rollback = new Error("rollback outcome unknown"),
+    closeFailure = new Error("lock close failed");
+  const execute = DatabaseSync.prototype.exec;
+  const execSpy = vi
+    .spyOn(DatabaseSync.prototype, "exec")
+    .mockImplementation(function (sql) {
+      const result = execute.call(this, sql);
+      if (sql === "ROLLBACK") throw rollback;
+      return result;
+    });
+  fake.transactionCloseFailure = closeFailure;
+  const failure = await f.journal
+    .withTransaction((state) => {
+      state.bindings.uncommitted = { effect: "forbidden" };
+      throw primary;
+    })
+    .catch((error) => error);
+  expect(failure).toBeInstanceOf(AggregateError);
+  expect(failure.errors).toEqual([primary, rollback, closeFailure]);
+  execSpy.mockRestore();
+  expect((await f.journal.read()).bindings.uncommitted).toBeUndefined();
+  expect(fake.servers[0].listening).toBe(true);
+});
+
+it.each([undefined, 0, false])(
+  "preserves a falsey original failure %s when transaction lock close also fails",
+  async (primary) => {
+    const f = await installation();
+    const cleanup = new Error("transaction lock close failed");
+    fake.transactionCloseFailure = cleanup;
+    const failure = await f.journal
+      .withTransaction(() => {
+        throw primary;
+      })
+      .catch((error) => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(failure.errors).toEqual([primary, cleanup]);
+    expect(failure.cause).toBe(primary);
+    expect(fake.servers[0].listening).toBe(true);
+  },
+);

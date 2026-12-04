@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 
 import { PluginSessionLaunchCleanupError, PluginSessionMissingError, PluginSessionOwnershipError, pluginActionHookId } from "@cloudx/plugin-api";
-import type { CloudxAppContext, CreatePluginSessionInput, HookCaller, PluginActionDefinition, PluginSession, PluginSessionLaunchOptions, PluginTabControls, WorkspacePlugin } from "@cloudx/plugin-api";
+import type { CloudxAppContext, CreatePluginSessionInput, HookCaller, PluginActionDefinition, PluginSession, PluginSessionLaunchOptions, PluginTabControls, TerminalBrokerAttachment, WorkspacePlugin } from "@cloudx/plugin-api";
 import { AGENT_ACCOUNTS_PLUGIN_ID, AGENT_TERMINAL_PLUGIN_ID, isAgentTab, isRecord, listTabLayoutPanes, readAgentSelection, type AgentProviderId, type AgentSwitchRequest } from "@cloudx/shared";
 import type { CodexNativeWork, ConfigValue, DirectoryOwnershipAvailability, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, RecoverTabRequest, TabRecovery } from "@cloudx/shared";
 import type { HookId, PluginId, PluginMetadata, PluginMetadataMap, TabIndicator, TabIndicatorUpdate, VoiceAction, WorkspaceRuntimeContext, WorkspaceSnapshot, WorkspaceTab, WorkspaceTabsUpdate, WorkspaceWindow } from "@cloudx/shared";
@@ -21,6 +21,7 @@ import type { HookRegistry } from "./hooks/HookRegistry.js";
 import type { TriggerRegistry } from "./triggers/TriggerRegistry.js";
 import type { AppServerClient, AppServerTransport } from "./appServer/AppServerClient.js";
 import type { AgentAccountStore, ConversationContextGrant } from "./agents/AgentAccountStore.js";
+import { isTerminalBrokerAttachment, sameTerminalBrokerAttachment } from "./terminal/TerminalBrokerProtocol.js";
 import { LifecycleAdmissionClosedError, LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.js";
 
 export interface SessionRuntimeContextResolver {
@@ -275,7 +276,8 @@ export class SessionStore {
   private readonly startingDirectories = new Map<string, number>();
   private readonly sessions = new Map<string, PluginSession>();
   private readonly sessionIdentities = new WeakMap<PluginSession, string>();
-  private readonly terminalAttachments = new Map<string, { tabId: string; session: PluginSession }>();
+  private readonly sessionTerminals = new WeakMap<PluginSession, TerminalBrokerAttachment | null>();
+  private readonly terminalAttachments = new Map<string, { tabId: string; session: PluginSession; terminal: TerminalBrokerAttachment | null }>();
   private readonly observationInstanceId = crypto.randomUUID();
   private observationRevision = 0;
   private preparingTerminalAttachments = 0;
@@ -1165,11 +1167,13 @@ export class SessionStore {
       instanceId: this.observationInstanceId,
       revision: this.observationRevision,
       lifecycle: domain ? { domainId: domain.domainId, ownerInstanceId: domain.ownerInstanceId, generation: domain.generation } : null,
-      sessions: [...this.sessions].map(([tabId, session]) => ({ tabId, sessionId: sessionIdentity(session) })).sort((a, b) => a.tabId.localeCompare(b.tabId)),
-      attachments: [...this.terminalAttachments].map(([attachmentId, { tabId, session }]) => {
+      sessions: [...this.sessions].map(([tabId, session]) => ({ tabId, sessionId: sessionIdentity(session), terminal: this.observeSessionTerminal(session) })).sort((a, b) => a.tabId.localeCompare(b.tabId)),
+      attachments: [...this.terminalAttachments].map(([attachmentId, { tabId, session, terminal }]) => {
         if (this.sessions.get(tabId) !== session)
           throw new Error("An attachment retains a replaced original session.");
-        return { attachmentId, tabId, sessionId: sessionIdentity(session) };
+        const current = this.observeSessionTerminal(session);
+        if (!sameOptionalAttachment(current, terminal)) throw new Error("The original session/client attachment changed.");
+        return { attachmentId, tabId, sessionId: sessionIdentity(session), terminal: structuredClone(terminal) };
       }).sort((a, b) => a.attachmentId.localeCompare(b.attachmentId)),
     };
   }
@@ -1178,16 +1182,23 @@ export class SessionStore {
     return this.admitAction(undefined, async () => {
       this.assertOriginalTerminalSession(tabId, expectedSession);
       if (!expectedSession.attachTerminal) throw new Error("The original session has no terminal attachment.");
+      this.assertTerminalAttachmentBudget();
+      const originalTerminal = this.observeSessionTerminal(expectedSession);
       this.preparingTerminalAttachments++;
       this.observationRevision++;
       try {
         let attachment;
         try { attachment = await expectedSession.attachTerminal(listener); }
         catch (error) { this.recordTerminalAttachmentFailure(error); throw error; }
-        const dispose = this.retainTerminalAttachment(tabId, expectedSession, () => attachment.dispose());
-        try { this.assertOriginalTerminalSession(tabId, expectedSession); }
+        let dispose: (() => void) | undefined;
+        try {
+          this.assertOriginalTerminalSession(tabId, expectedSession);
+          if (!sameOptionalAttachment(originalTerminal, this.observeSessionTerminal(expectedSession)))
+            throw new Error("The original broker/client attachment changed during preparation.");
+          dispose = this.retainTerminalAttachment(tabId, expectedSession, () => attachment.dispose());
+        }
         catch (error) {
-          try { dispose(); }
+          try { if (dispose) dispose(); else attachment.dispose(); }
           catch (cleanup) {
             const failure = new AggregateError([error, cleanup], "Terminal attachment changed and original cleanup failed.");
             this.recordTerminalAttachmentFailure(failure);
@@ -1195,7 +1206,7 @@ export class SessionStore {
           }
           throw error;
         }
-        return { screen: attachment.screen, dispose };
+        return { screen: attachment.screen, dispose: dispose! };
       } finally {
         this.preparingTerminalAttachments--;
         this.observationRevision++;
@@ -1206,10 +1217,21 @@ export class SessionStore {
   subscribeTerminalOutput(tabId: string, expectedSession: PluginSession, listener: (data: string) => void): (() => void) | undefined {
     this.assertProducerAdmission();
     this.assertOriginalTerminalSession(tabId, expectedSession);
+    this.assertTerminalAttachmentBudget();
+    this.observeSessionTerminal(expectedSession);
     let dispose;
     try { dispose = expectedSession.onData?.(listener); }
     catch (error) { this.recordTerminalAttachmentFailure(error); throw error; }
-    return dispose ? this.retainTerminalAttachment(tabId, expectedSession, dispose) : undefined;
+    if (!dispose) return undefined;
+    try { return this.retainTerminalAttachment(tabId, expectedSession, dispose); }
+    catch (error) {
+      try { dispose(); }
+      catch (cleanup) {
+        const failure = new AggregateError([error, cleanup], "Terminal output attachment changed and original cleanup failed.");
+        this.recordTerminalAttachmentFailure(failure); throw failure;
+      }
+      throw error;
+    }
   }
 
   private assertOriginalTerminalSession(tabId: string, session: PluginSession): void {
@@ -1218,8 +1240,9 @@ export class SessionStore {
   }
 
   private retainTerminalAttachment(tabId: string, session: PluginSession, release: () => void): () => void {
+    const terminal = this.observeSessionTerminal(session);
     const attachmentId = crypto.randomUUID();
-    this.terminalAttachments.set(attachmentId, { tabId, session });
+    this.terminalAttachments.set(attachmentId, { tabId, session, terminal });
     this.observationRevision++;
     let disposed = false;
     let failure: { error: unknown } | undefined;
@@ -1232,6 +1255,28 @@ export class SessionStore {
       this.terminalAttachments.delete(attachmentId);
       this.observationRevision++;
     };
+  }
+
+  private assertTerminalAttachmentBudget(): void {
+    if (this.terminalAttachments.size + this.preparingTerminalAttachments >= 2048)
+      throw new Error("Original terminal attachments reached their bounded admission limit.");
+  }
+
+  private readSessionTerminal(session: PluginSession): TerminalBrokerAttachment | null {
+    const attachment = session.terminalAttachment?.();
+    if (attachment === undefined) return null;
+    if (!isTerminalBrokerAttachment(attachment) || attachment.sessionId !== session.tab.id)
+      throw new Error("The original plugin session returned an invalid or foreign broker attachment.");
+    return structuredClone(attachment);
+  }
+
+  private observeSessionTerminal(session: PluginSession): TerminalBrokerAttachment | null {
+    try {
+      const current = this.readSessionTerminal(session);
+      if (!this.sessionTerminals.has(session) || !sameOptionalAttachment(current, this.sessionTerminals.get(session)!))
+        throw new Error("The original plugin session changed its broker/client attachment.");
+      return current;
+    } catch (error) { this.recordTerminalAttachmentFailure(error); throw error; }
   }
 
   private recordTerminalAttachmentFailure(error: unknown): void {
@@ -1836,6 +1881,10 @@ export class SessionStore {
     this.assertCodexConversationAvailable(session.tab.pluginId, agentInput);
     if (agentInput) this.initialInputs.set(tabId, structuredClone(agentInput));
     this.sessions.set(tabId, session);
+    if (!this.sessionTerminals.has(session)) {
+      try { this.sessionTerminals.set(session, this.readSessionTerminal(session)); }
+      catch (error) { this.recordTerminalAttachmentFailure(error); }
+    }
     if (!this.sessionIdentities.has(session)) this.sessionIdentities.set(session, crypto.randomUUID());
     this.observationRevision++;
     const offersRecovery = !session.tab.ownerPluginId && this.plugins.get(session.tab.pluginId).panelKind === "terminal";
@@ -2394,4 +2443,8 @@ function isIdleAgent(session: PluginSession): boolean {
   if (state?.turn === "idle") return true;
   const readiness = state?.readiness;
   return Boolean(readiness && typeof readiness === "object" && (readiness as Record<string, unknown>).state === "ready");
+}
+
+function sameOptionalAttachment(left: TerminalBrokerAttachment | null, right: TerminalBrokerAttachment | null): boolean {
+  return left === null || right === null ? left === right : sameTerminalBrokerAttachment(left, right);
 }

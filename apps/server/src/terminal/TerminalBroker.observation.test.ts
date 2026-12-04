@@ -1,11 +1,13 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs/promises";
 import net, { type Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DurableTerminalProcessFactory } from "./DurableTerminalProcess.js";
 import { TerminalBroker } from "./TerminalBroker.js";
-import { isTerminalRequest, isTerminalResponse } from "./TerminalBrokerProtocol.js";
+import { isTerminalRequest, isTerminalResponse, type TerminalBrokerAttachment, type TerminalBrokerObservation } from "./TerminalBrokerProtocol.js";
 import type { TerminalExecutionBinding, TerminalProducer, TerminalSpawnOptions } from "./TerminalProcess.js";
+import { TerminalScreen } from "./TerminalScreen.js";
 import type { TerminalExit } from "./TerminalSupervisor.js";
 
 vi.mock("node:net", () => ({ default: { createServer: vi.fn(() => ({ maxConnections: 0 })), createConnection: vi.fn() } }));
@@ -17,19 +19,7 @@ vi.mock("node:fs/promises", () => ({ default: {
   })),
 } }));
 
-interface Observation {
-  brokerInstanceId: string;
-  revision: number;
-  stopping: boolean;
-  allocations: Array<{
-    sessionId: string;
-    allocationId: string;
-    revision: number;
-    state: "starting" | "open" | "exited" | "terminating";
-    execution: TerminalExecutionBinding | null;
-    attachments: Array<{ attachmentId: string; revision: number }>;
-  }>;
-}
+type Observation = TerminalBrokerObservation;
 
 const sockets = new Set<MemorySocket>();
 beforeEach(() => vi.clearAllMocks());
@@ -87,7 +77,8 @@ describe("read-only broker attachment observation", () => {
     const snapshot = await observe(factory);
     expect(snapshot.allocations).toEqual([{
       sessionId: "tab", allocationId: expect.any(String), revision: expect.any(Number), state: "open",
-      execution: accepted, attachments: [{ attachmentId: expect.any(String), revision: expect.any(Number) }],
+      execution: accepted, attachments: [{ brokerInstanceId: snapshot.brokerInstanceId, sessionId: "tab", allocationId: expect.any(String),
+        attachmentId: expect.any(String), revision: expect.any(Number), clientId: expect.any(String), requestId: expect.any(String), nonce: expect.any(String), execution: accepted, acknowledged: true }],
     }]);
     for (const secret of ["private-command", "private-argument", "private-working-directory", "private-token", "private-terminal-output"]) {
       expect(JSON.stringify(snapshot)).not.toContain(secret);
@@ -132,6 +123,7 @@ describe("read-only broker attachment observation", () => {
     const snapshot = sample();
     const { attemptId: _attemptId, ...owner } = plannerExecution().owner;
     snapshot.allocations[0]!.execution!.owner = { ...owner, serviceId: "voice-context" };
+    for (const attachment of snapshot.allocations[0]!.attachments) attachment.execution = structuredClone(snapshot.allocations[0]!.execution);
     expect(isTerminalResponse({ type: "observation", snapshot })).toBe(true);
     Object.assign(snapshot.allocations[0]!.execution!.owner, { attemptId: "11111111-1111-1111-1111-111111111111" });
     expect(isTerminalResponse({ type: "observation", snapshot })).toBe(false);
@@ -185,11 +177,11 @@ describe("read-only broker attachment observation", () => {
     expect(opened.allocations[0]!.state).toBe("open");
   });
 
-  it("refuses an unrepresentable original execution without changing spawn acceptance", async () => {
+  it("retains an accepted producer whose original execution cannot supply a receipt", async () => {
     const { factory, spawn, producer } = fixture();
     const original = { ...execution(), command: "must-not-be-disclosed" };
-    await factory.spawn("shell", [], options("tab", original));
-    await expect(observe(factory)).rejects.toThrow(/observation|execution/i);
+    await expect(factory.spawn("shell", [], options("tab", original))).rejects.toThrow(/execution|receipt/i);
+    await expect(observe(factory)).rejects.toThrow(/observation|execution|receipt/i);
     expect(spawn).toHaveBeenCalledOnce();
     expect(producer.terminate).not.toHaveBeenCalled();
     expect(producer.write).not.toHaveBeenCalled();
@@ -206,6 +198,104 @@ describe("read-only broker attachment observation", () => {
     expect(direct.spawn).not.toHaveBeenCalled();
     expect(observationRequests()).toEqual([{ type: "observe" }]);
   });
+  it("captures the requested execution and command before socket validation awaits", async () => {
+    const { factory, spawn } = fixture();
+    const originalLstat = vi.mocked(fs.lstat).getMockImplementation()!;
+    let release!: () => void;
+    vi.mocked(fs.lstat).mockImplementationOnce(location => new Promise(resolve => {
+      release = () => { void Promise.resolve(originalLstat(location)).then(resolve); };
+    }));
+    const requested = options("tab", execution());
+    const accepted = structuredClone(requested);
+    const opening = factory.spawn("original-command", ["original-argument"], requested);
+    requested.execution!.executionId = "caller-replacement";
+    requested.cwd = "/caller-replacement";
+    requested.env.TOKEN = "caller-replacement";
+    release();
+    const terminal = await opening;
+    expect(terminal.observeAttachment!().execution).toEqual(accepted.execution);
+    expect(spawn).toHaveBeenCalledWith("original-command", ["original-argument"], accepted);
+  });
+
+  it("joins the original acknowledged client to the exact broker allocation and rejects detached copies", async () => {
+    const { factory } = fixture();
+    const terminal = await factory.spawn("shell", [], options("tab", execution()));
+    const original = terminal.observeAttachment!();
+    const broker = await observe(factory);
+    expect(broker.allocations[0]!.attachments).toEqual([{ ...original, acknowledged: true }]);
+    original.nonce = "caller-copy";
+    expect(terminal.observeAttachment!().nonce).not.toBe("caller-copy");
+    terminal.detach!();
+    expect(() => terminal.observeAttachment!()).toThrow(/original|closed|acknowledged/);
+  });
+
+  it.each(["clientId", "requestId", "sessionId", "execution"] as const)("rejects a foreign ready %s before returning a terminal", async key => {
+    handshakeConnection(attachment => {
+      if (key === "execution") attachment.execution = { ...execution(), executionId: "foreign" };
+      else attachment[key] = "foreign";
+    });
+    const factory = new DurableTerminalProcessFactory("/owned/broker.sock", { spawn: vi.fn() });
+    await expect(factory.spawn("shell", [], options("tab", execution()))).rejects.toThrow(/foreign|invalid/);
+  });
+
+  it("does not return a ready terminal until the original broker acknowledges the exact client ACK", async () => {
+    const handshake = handshakeConnection(undefined, attachment => { attachment.nonce = "foreign"; });
+    const factory = new DurableTerminalProcessFactory("/owned/broker.sock", { spawn: vi.fn() });
+    await expect(factory.spawn("shell", [], options("tab", execution()))).rejects.toThrow(/foreign|drifting/);
+    expect(handshake.requests.filter(value => value.type === "acknowledge")).toHaveLength(1);
+  });
+
+  it("keeps failed original attachment disposal sticky in broker observation", async () => {
+    const originalAttach = TerminalScreen.prototype.attach;
+    const failure = new Error("original screen detach failed");
+    let subscriptions = 0;
+    const attach = vi.spyOn(TerminalScreen.prototype, "attach").mockImplementation(async function (this: TerminalScreen, listener) {
+      const result = await originalAttach.call(this, listener);
+      return ++subscriptions === 2 ? { ...result, dispose: () => { throw failure; } } : result;
+    });
+    try {
+      const { factory, broker } = fixture();
+      const terminal = await factory.spawn("shell", [], options("tab", execution()));
+      terminal.detach!();
+      expect(() => broker.observation()).toThrow(failure);
+      await expect(factory.observe()).rejects.toMatchObject({
+        message: "The original terminal broker observation failed: original screen detach failed",
+        cause: { message: "original screen detach failed" },
+      });
+      expect(() => broker.observation()).toThrow(failure);
+    } finally { attach.mockRestore(); }
+  });
+
+  it("creates the broker passive and opens admission only once on the original object", async () => {
+    const producer = new MemoryTerminal();
+    const spawn = vi.fn(async () => producer);
+    const broker = new TerminalBroker("/owned/broker.sock", { spawn }, 1024, { passive: true });
+    const accept = vi.mocked(net.createServer).mock.calls.at(-1)![0] as (socket: Socket) => void;
+    vi.mocked(net.createConnection).mockImplementation(() => connection(accept));
+    const factory = new DurableTerminalProcessFactory("/owned/broker.sock", { spawn });
+    await expect(factory.spawn("shell", [], options("tab", execution()))).rejects.toThrow(/admission is closed/);
+    expect(spawn).not.toHaveBeenCalled();
+    expect(await factory.observe()).toEqual(broker.observation());
+    broker.activateAdmission();
+    await factory.spawn("shell", [], options("tab", execution()));
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(broker.identity().admissionOpen).toBe(true);
+    broker.closeAdmission();
+    expect(() => broker.activateAdmission()).toThrow(/passive/);
+    expect(broker.identity().admissionOpen).toBe(false);
+  });
+
+  it("makes a replayed broker receipt sticky on the original connection", async () => {
+    const handshake = handshakeConnection();
+    const factory = new DurableTerminalProcessFactory("/owned/broker.sock", { spawn: vi.fn() });
+    const terminal = await factory.spawn("shell", [], options("tab", execution()));
+    handshake.server!.write(JSON.stringify({ type: "attached", attachment: terminal.observeAttachment!() }) + "\n");
+    await Promise.resolve();
+    expect(() => terminal.observeAttachment!()).toThrow(/replayed|closed/);
+    expect(() => terminal.write("no replay")).toThrow(/replayed|closed/);
+  });
+
+
 });
 
 function observe(factory: DurableTerminalProcessFactory): Promise<Observation> {
@@ -215,10 +305,34 @@ function observe(factory: DurableTerminalProcessFactory): Promise<Observation> {
 function fixture() {
   const producer = new MemoryTerminal();
   const spawn = vi.fn(async (_command: string, _args: string[], _options: TerminalSpawnOptions): Promise<TerminalProducer> => producer);
-  new TerminalBroker("/owned/broker.sock", { spawn });
+  const broker = new TerminalBroker("/owned/broker.sock", { spawn });
   const accept = vi.mocked(net.createServer).mock.calls.at(-1)![0] as (socket: Socket) => void;
   vi.mocked(net.createConnection).mockImplementation(() => connection(accept));
-  return { factory: new DurableTerminalProcessFactory("/owned/broker.sock", { spawn }), producer, spawn };
+  return { factory: new DurableTerminalProcessFactory("/owned/broker.sock", { spawn }), producer, spawn, broker };
+}
+
+
+function handshakeConnection(changeReady?: (attachment: TerminalBrokerAttachment) => void, changeAttached?: (attachment: TerminalBrokerAttachment) => void) {
+  const state: { server?: MemorySocket; requests: Array<{ type: string }> } = { requests: [] };
+  vi.mocked(net.createConnection).mockImplementation(() => connection(socket => {
+    state.server = socket as unknown as MemorySocket;
+    let original: TerminalBrokerAttachment;
+    socket.on("data", raw => {
+      const request = JSON.parse(String(raw));
+      state.requests.push(request);
+      if (request.type === "spawn" || request.type === "attach") {
+        original = { ...sample().allocations[0]!.attachments[0]!, clientId: request.clientId, requestId: request.requestId, sessionId: request.sessionId };
+        delete (original as TerminalBrokerAttachment & { acknowledged?: boolean }).acknowledged;
+        const ready = structuredClone(original); changeReady?.(ready);
+        socket.write(JSON.stringify({ type: "screen", data: "", cols: 80, rows: 24, complete: true }) + "\n");
+        socket.write(JSON.stringify({ type: "ready", attachment: ready }) + "\n");
+      } else if (request.type === "acknowledge") {
+        const attached = structuredClone(original); changeAttached?.(attached);
+        socket.write(JSON.stringify({ type: "attached", attachment: attached }) + "\n");
+      }
+    });
+  }));
+  return state;
 }
 
 function respondingConnection(response: unknown) {
@@ -261,7 +375,7 @@ function options(sessionId: string, acceptedExecution?: TerminalExecutionBinding
 function sample(): Observation {
   return { brokerInstanceId: "original-broker", revision: 2, stopping: false,
     allocations: [{ sessionId: "tab", allocationId: "original-allocation", revision: 2, state: "open", execution: execution(),
-      attachments: [{ attachmentId: "original-attachment", revision: 2 }] }] };
+      attachments: [{ brokerInstanceId: "original-broker", sessionId: "tab", allocationId: "original-allocation", attachmentId: "original-attachment", revision: 2, clientId: "original-client", requestId: "original-request", nonce: "original-nonce", execution: execution(), acknowledged: true }] }] };
 }
 
 class MemorySocket extends EventEmitter {

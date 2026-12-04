@@ -20,7 +20,7 @@ export type SelectionReader = () =>
 export type LifecycleAdmission = "passive" | "active" | "draining" | "fenced";
 export interface RuntimeIdentity extends RuntimeBinding {
   protocolVersion: 1;
-  component: "web" | "lifecycle";
+  component: "web" | "lifecycle" | "broker";
   pid: number;
   processStarted: string | null;
   bootId: string | null;
@@ -101,6 +101,7 @@ export class LifecycleRuntime {
     private readonly options: RuntimeBinding & {
       readSelection: SelectionReader;
       settle: () => Promise<void>;
+      assertOwnership?: () => void | Promise<void>;
     },
   ) {
     this.processIdentity = runtimeIdentity("lifecycle", options);
@@ -168,7 +169,11 @@ export class LifecycleRuntime {
 
   async openAdmission(): Promise<void> {
     this.assertCanOpen();
+    await this.options.assertOwnership?.();
+    this.assertCanOpen();
     await this.selected();
+    this.assertCanOpen();
+    await this.options.assertOwnership?.();
     this.assertCanOpen();
     this.admission = "active";
   }

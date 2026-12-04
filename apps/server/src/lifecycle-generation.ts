@@ -1,34 +1,54 @@
 import { loadConfig } from "./config.js";
 import { ReleaseJournal } from "../../../scripts/release/journal.mjs";
+import { assertRoleOwnership, assertRoleSelection } from "../../../scripts/release/role-launches.mjs";
 import type { RoleAllocation } from "../../../scripts/release/role-launches.mjs";
 import { startLifecycleServer } from "./lifecycle/LifecycleServer.js";
+import { LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
 import { readRuntimeSelection } from "./lifecycle/WebGenerationConfig.js";
 import { ProcessShutdownController } from "./lifecycle/ProcessShutdownController.js";
 
-/** Domain composition is reachable only from the original selected role bootstrap. */
+/** The selected child starts with identity only. Domain construction waits for ownership admission. */
 export async function startReleaseRole(allocation: RoleAllocation) {
-  if (allocation.role !== "lifecycle")
-    throw new Error("A lifecycle launch allocation is required.");
+  if (allocation.role !== "lifecycle") throw new Error("A lifecycle launch allocation is required.");
   const root = process.env.CLOUDX_RELEASE_ROOT;
-  if (!root) throw new Error("The original installation root is required.");
+  if (!root || root !== allocation.installationRoot || process.env.CLOUDX_LIFECYCLE_SOCKET !== allocation.endpoint)
+    throw new Error("Lifecycle configuration differs from its original allocation.");
   const journal = new ReleaseJournal(root);
-  const owner = await startLifecycleServer(loadConfig(), {
+  const assertOriginal = async (admission: boolean) => {
+    const state = await journal.read();
+    const stored = (state.operations[allocation.operationId]?.roleLaunches as Record<string, RoleAllocation & {
+      custody?: { hostInstanceId: string }; execution?: { pid: number };
+    }> | undefined)?.lifecycle;
+    if (stored?.allocationDigest !== allocation.allocationDigest || stored.execution?.pid !== process.pid)
+      throw new Error("Lifecycle construction requires its exact original parent execution.");
+    const owner = stored.custody?.hostInstanceId ?? allocation.hostInstanceId;
+    (admission ? assertRoleOwnership : assertRoleSelection)(state, allocation, owner);
+  };
+  await assertOriginal(false);
+  const binding = {
     generation: String(allocation.generation),
     manifestDigest: allocation.manifestDigest.replace(/^sha256:/u, ""),
-    socketPath: allocation.endpoint,
     readSelection: () => readRuntimeSelection(journal),
-    // Local disposal cannot manufacture the missing writer/effect settlement proof.
-    settle: async () => {
-      throw new Error("Original lifecycle writer settlement is unavailable.");
+    assertOwnership: () => assertOriginal(true),
+    settle: async () => { throw new Error("Original lifecycle writer settlement is unavailable."); },
+  };
+  const runtime = new LifecycleRuntime(binding);
+  let admitting: Promise<void> | undefined;
+  return {
+    identity: () => runtime.identity(),
+    admit() {
+      if (admitting) return Promise.reject(new Error("Original lifecycle admission cannot be replayed."));
+      admitting = (async () => {
+        await assertOriginal(true);
+        const owner = await startLifecycleServer(loadConfig(), { ...binding, runtime, socketPath: allocation.endpoint });
+        const shutdown = new ProcessShutdownController(() => owner.app.close(), process, error => {
+          console.error("Lifecycle shutdown failed.", error);
+          process.exitCode = 1;
+        });
+        shutdown.start();
+        await runtime.openAdmission();
+      })();
+      return admitting;
     },
-  });
-  new ProcessShutdownController(
-    () => owner.app.close(),
-    process,
-    (error) => {
-      console.error("Lifecycle shutdown failed.", error);
-      process.exitCode = 1;
-    },
-  ).start();
-  return { identity: () => owner.runtime.identity() };
+  };
 }

@@ -2,18 +2,27 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const fake = vi.hoisted(() => ({ create: vi.fn(), listen: vi.fn() }));
-vi.mock("./host.mjs", () => ({ createReleaseHost: fake.create }));
-import { startReleaseHost } from "./host-entry.mjs";
+const fake = vi.hoisted(() => ({
+  create: vi.fn(),
+  fresh: vi.fn(),
+  listen: vi.fn(),
+}));
+vi.mock("./host.mjs", () => ({
+  createReleaseHost: fake.create,
+  createFreshReleaseHost: fake.fresh,
+}));
+import { startReleaseHost, startFreshReleaseHost } from "./host-entry.mjs";
 const roots = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) await fs.rm(root, { recursive: true });
 });
 beforeEach(() => {
   fake.create.mockReset();
+  fake.fresh.mockReset();
   fake.listen.mockReset();
   fake.listen.mockResolvedValue({ originalHost: true });
   fake.create.mockReturnValue({ listen: fake.listen });
+  fake.fresh.mockResolvedValue({ listen: fake.listen });
 });
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "source-release-host-"));
@@ -64,4 +73,26 @@ it("refuses a null ingress configuration before composing any original owner", a
     /explicit ingress configuration/i,
   );
   expect(fake.create).not.toHaveBeenCalled();
+});
+
+it("routes explicit fresh startup through the original exclusive installer instead of an empty-state flag", async () => {
+  const f = await fixture();
+  expect(
+    await startFreshReleaseHost(f.file, { domains: ["session", "broker"] }),
+  ).toEqual({ originalHost: true });
+  expect(fake.fresh).toHaveBeenCalledWith(f.config, {
+    domains: ["session", "broker"],
+  });
+  expect(fake.create).not.toHaveBeenCalled();
+});
+it("preserves an exclusive installer refusal without trying ordinary startup", async () => {
+  const f = await fixture();
+  fake.fresh.mockRejectedValueOnce(
+    new Error("Original installation already exists"),
+  );
+  await expect(
+    startFreshReleaseHost(f.file, { domains: ["session", "broker"] }),
+  ).rejects.toThrow(/already exists/);
+  expect(fake.create).not.toHaveBeenCalled();
+  expect(fake.listen).not.toHaveBeenCalled();
 });

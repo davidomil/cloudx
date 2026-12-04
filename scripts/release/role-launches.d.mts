@@ -8,6 +8,7 @@ export interface RoleLaunchReference {
 }
 export interface RoleAllocation {
   schema: 1;
+  installationRoot: string;
   allocationId: string;
   allocationDigest: string;
   hostInstanceId: string;
@@ -26,8 +27,8 @@ export interface RoleAllocation {
   args: string[];
   entry: string;
   endpoint: string;
-  lifecycleEndpoint: string;
-  assetsDirectory: string;
+  lifecycleEndpoint?: string;
+  assetsDirectory?: string;
   observationHost: string;
   configurationDigest: string;
   stage: "accepted" | "dispatched" | "live" | "unknown";
@@ -43,28 +44,71 @@ export interface RoleObservation {
   endpoint: string;
   instanceId: string;
   executionId: string;
+  admission: "passive" | "active";
   endpointIdentity: {
     device: number;
     inode: number;
     uid: number;
     socketInode: string;
+  } | null;
+  owner: {
+    pid: number;
+    identity: string;
+    execution: {
+      executionId: string;
+      bootId: string;
+      pidNamespace: string;
+      owner: {
+        kind: "installation";
+        hostInstanceId: string;
+        operationId: string;
+        attemptId: string;
+      };
+    };
   };
-  owner: { pid: number; identity: string };
 }
 export class OriginalRoleLaunches {
   constructor(options: {
     journal: ReleaseJournal;
     store: ArtifactStore;
     hostInstanceId: string;
+    parent?: NodeJS.Process;
     configurations?: Record<
       string,
       {
         endpoint: string;
         env: Record<string, string>;
-        assets: { componentId: string; path: string };
+        assets?: { componentId: string; path: string };
       }
     >;
   });
+  admit(reference: RoleLaunchReference): Promise<RoleObservation>;
+  offerCustody(
+    reference: RoleLaunchReference,
+    transferId: string,
+    handle: import("node:net").Socket,
+  ): Promise<unknown>;
+  acceptCustody(
+    reference: RoleLaunchReference,
+    transferId: string,
+  ): Promise<
+    Readonly<{
+      transferId: string;
+      allocationId: string;
+      allocationDigest: string;
+      instanceId: string;
+      executionId: string;
+      hostInstanceId: string;
+      nonce: string;
+    }>
+  >;
+  assertCustodyAccepted(receipt: object): Promise<boolean>;
+  observeForOwnership(reference: RoleLaunchReference): Promise<RoleObservation>;
+  commitCustody(
+    state: import("./journal.mjs").InstallationState,
+    reference: RoleLaunchReference,
+    observation: RoleObservation,
+  ): void;
   launch(operationId: string, role: string): Promise<RoleObservation>;
   observe(
     reference: RoleLaunchReference | RoleAllocation,
@@ -75,3 +119,18 @@ export function readRoleJson(
   pathname: string,
   host?: string,
 ): Promise<any>;
+
+export function assertRoleOwnership(
+  state: import("./journal.mjs").InstallationState,
+  allocation: Pick<
+    RoleAllocation,
+    | "operationId"
+    | "attempt"
+    | "role"
+    | "generation"
+    | "manifestDigest"
+    | "componentDigest"
+  >,
+  hostInstanceId: string,
+): void;
+export const assertRoleSelection: typeof assertRoleOwnership;

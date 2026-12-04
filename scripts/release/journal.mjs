@@ -4,7 +4,8 @@ import path from "node:path";
 import net from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { assert, digestPattern } from "./manifest.mjs";
+import { assert, digestPattern, canonicalJson } from "./manifest.mjs";
+import { originalMutatorBinding } from "./installation-lock.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { IndexedRecords } from "./indexed-records.mjs";
 export {
@@ -156,10 +157,63 @@ const metadata = (db) => {
 };
 
 export class ReleaseJournal {
+  #mutator;
+  #delegation;
   constructor(root) {
     this.root = path.resolve(root);
     this.file = path.join(this.root, "registry.sqlite");
     this.metrics = { reads: {}, writes: {}, enumerations: {} };
+  }
+  bindOriginalMutator(custody, { epoch }) {
+    assert(
+      !this.#mutator && Number.isSafeInteger(epoch) && epoch >= 0,
+      "Bind the original installation mutator exactly once at its durable epoch.",
+    );
+    const original = originalMutatorBinding(custody);
+    assert(
+      original.root === this.root,
+      "Original lock custody belongs to another installation.",
+    );
+    original.assertHeld();
+    this.#mutator = { ...original, epoch, custody };
+  }
+  async delegateOriginalMutator(next, change) {
+    assert(
+      this.#mutator &&
+        !this.#delegation &&
+        typeof change === "function" &&
+        next?.epoch === this.#mutator.epoch + 1 &&
+        next.transferId &&
+        next.identity &&
+        canonicalJson(next.identity) !== canonicalJson(this.#mutator.identity),
+      "Original sole-mutator delegation requires one exact successor epoch and identity.",
+    );
+    this.#delegation = structuredClone(next);
+    try {
+      return await this.#withTransaction(change, this.#delegation);
+    } finally {
+      // A failed commit can be unknown. Never authorize the old writer to replay it.
+      this.#mutator.custody.revokeAfterDelegation();
+      this.#delegation = undefined;
+    }
+  }
+  #assertMutator(state, delegation, after = false) {
+    const current = state.handoffs["original-bootstrap"]?.mutator;
+    if (!current && !this.#mutator) return;
+    this.#mutator?.assertHeld();
+    assert(
+      this.#mutator,
+      "Durable installation custody refuses an unbound journal writer.",
+    );
+    const expected = after && delegation ? delegation : this.#mutator;
+    if (!current && !after) return; // First reservation still requires the original held lock.
+    assert(
+      current &&
+        current.epoch === expected.epoch &&
+        canonicalJson(current.identity) === canonicalJson(expected.identity) &&
+        (!delegation || !after || current.transferId === expected.transferId),
+      "Original installation sole-mutator custody changed or is unknown.",
+    );
   }
   async initialize() {
     await trustedDirectory(this.root);
@@ -187,6 +241,32 @@ export class ReleaseJournal {
       );
     } finally {
       await handle.close();
+    }
+    const inspection = new DatabaseSync(this.file, { readOnly: true });
+    let tables;
+    try {
+      tables = inspection
+        .prepare(
+          "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .all()
+        .map((row) => row.name)
+        .sort();
+    } finally {
+      inspection.close();
+    }
+    if (tables.length) {
+      assert(
+        canonicalJson(tables) ===
+          canonicalJson([
+            "manifests",
+            "metadata",
+            "protection_roots",
+            "records",
+          ]),
+        "The existing registry schema is partial or foreign; explicit reconciliation is required before writes.",
+      );
+      return; // Existing readers never create, repair, or alter a delegated registry.
     }
     this.withDatabase((db) =>
       db.exec(`
@@ -266,6 +346,10 @@ export class ReleaseJournal {
     return new IndexedRecords(query, this.metrics).state(snapshot);
   }
   async withTransaction(change) {
+    return this.#withTransaction(change);
+  }
+  async #withTransaction(change, delegation) {
+    await this.#mutator?.custody.assertCurrent();
     assert(
       process.platform === "linux",
       "Release authority requires the supported Linux host.",
@@ -287,7 +371,9 @@ export class ReleaseJournal {
         );
         authority.listen(`\0cloudx-release-${key}`, resolve);
       });
-      let db;
+      let db, failure;
+      let failed = false;
+      const cleanupErrors = [];
       try {
         await this.initialize();
         db = new DatabaseSync(this.file, { timeout: 0 });
@@ -298,7 +384,20 @@ export class ReleaseJournal {
           true,
         );
         const state = records.state(metadata(db));
+        this.#assertMutator(state, delegation);
+        const beforeMutator = canonicalJson(
+          state.handoffs["original-bootstrap"]?.mutator ?? null,
+        );
         const result = await change(state);
+        await this.#mutator?.custody.assertCurrent();
+        this.#assertMutator(state, delegation, true);
+        if (!delegation && beforeMutator !== "null")
+          assert(
+            canonicalJson(
+              state.handoffs["original-bootstrap"]?.mutator ?? null,
+            ) === beforeMutator,
+            "Sole-mutator custody changes require original IPC delegation.",
+          );
         assert(
           state.schema === 1 &&
             Number.isSafeInteger(state.revision) &&
@@ -325,13 +424,35 @@ export class ReleaseJournal {
         db.exec("COMMIT");
         return result;
       } catch (error) {
-        if (db?.isTransaction) db.exec("ROLLBACK");
+        failure = error;
+        failed = true;
+        try {
+          if (db?.isTransaction) db.exec("ROLLBACK");
+        } catch (rollbackError) {
+          cleanupErrors.push(rollbackError);
+        }
         throw error;
       } finally {
-        db?.close();
-        await new Promise((resolve, reject) =>
-          authority.close((error) => (error ? reject(error) : resolve())),
-        );
+        try {
+          db?.close();
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+        try {
+          await new Promise((resolve, reject) =>
+            authority.close((error) => (error ? reject(error) : resolve())),
+          );
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+        if (cleanupErrors.length) {
+          if (!failed && cleanupErrors.length === 1) throw cleanupErrors[0];
+          throw new AggregateError(
+            failed ? [failure, ...cleanupErrors] : cleanupErrors,
+            "Installation transaction or publication failed and original rollback or close also failed; retain the outcome and dependency roots.",
+            { cause: failed ? failure : cleanupErrors[0] },
+          );
+        }
       }
     });
   }

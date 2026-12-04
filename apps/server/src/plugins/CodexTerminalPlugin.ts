@@ -1237,6 +1237,10 @@ export class CodexTerminalSession implements PluginSession {
     return () => this.nativeWorkListeners.delete(listener);
   }
 
+  terminalAttachment() {
+    return this.terminalProcess.observeAttachment?.();
+  }
+
   hasExited(): boolean {
     return this.terminalClosed;
   }

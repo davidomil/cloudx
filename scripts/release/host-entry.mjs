@@ -2,11 +2,11 @@ import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { createReleaseHost } from "./host.mjs";
+import { createReleaseHost, createFreshReleaseHost } from "./host.mjs";
 import { assert } from "./manifest.mjs";
 
 /** Explicit installation startup. It neither discovers nor adopts an existing role process. */
-export async function startReleaseHost(configurationFile) {
+async function readHostConfiguration(configurationFile) {
   assert(
     typeof configurationFile === "string" &&
       path.isAbsolute(configurationFile) &&
@@ -61,7 +61,22 @@ export async function startReleaseHost(configurationFile) {
     !config.ingress.tls,
     "TLS key bytes must be supplied through the original in-process host composition; JSON startup cannot carry private key material.",
   );
-  return createReleaseHost(config).listen();
+  return config;
+}
+
+export async function startReleaseHost(configurationFile) {
+  return createReleaseHost(
+    await readHostConfiguration(configurationFile),
+  ).listen();
+}
+
+/** A caller must supply explicit new domain identities; existing roots refuse allocation. */
+export async function startFreshReleaseHost(configurationFile, { domains }) {
+  const host = await createFreshReleaseHost(
+    await readHostConfiguration(configurationFile),
+    { domains },
+  );
+  return host.listen();
 }
 
 if (

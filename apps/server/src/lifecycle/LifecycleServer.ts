@@ -14,21 +14,28 @@ export interface LifecycleServerOptions extends RuntimeBinding {
   socketPath: string;
   readSelection: SelectionReader;
   settle(): Promise<void>;
+  assertOwnership(): void | Promise<void>;
   services?: AppServices;
+  runtime?: LifecycleRuntime;
 }
 
 /** Opt-in composition; production adoption still requires the old owner's release. */
 export async function startLifecycleServer(config: AppConfig, options: LifecycleServerOptions) {
+  await options.assertOwnership();
   await requirePrivateListener(options.socketPath);
-  const runtime = new LifecycleRuntime(options);
+  await options.assertOwnership();
+  const runtime = options.runtime ?? new LifecycleRuntime(options);
+  if (!(runtime instanceof LifecycleRuntime) || !sameRuntime(runtime.identity(), options) || runtime.identity().admission !== "passive")
+    throw new Error("Lifecycle construction requires the original passive runtime instance.");
   const selection = await options.readSelection();
   assertRuntimeSelection(selection);
   if (!sameRuntime(selection.lifecycle, runtime.identity()))
     throw new Error("Only the selected lifecycle generation can construct domain services.");
 
+  await options.assertOwnership();
   const app = await buildServer(config, options.services, runtime);
   try {
-    await runtime.openAdmission();
+    await options.assertOwnership();
     await app.listen({ path: options.socketPath });
     await fs.chmod(options.socketPath, 0o600);
     return { app, runtime };

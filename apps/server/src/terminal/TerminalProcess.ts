@@ -1,4 +1,4 @@
-import type { TerminalExecutionBinding } from "@cloudx/plugin-api";
+import type { TerminalBrokerAttachment, TerminalExecutionBinding } from "@cloudx/plugin-api";
 import type { TerminalScreenSnapshot } from "./TerminalScreen.js";
 import type { TerminalExit } from "./TerminalSupervisor.js";
 
@@ -12,6 +12,7 @@ export interface TerminalProcess {
   kill(): void;
   terminate(): Promise<void>;
   detach?(): void;
+  observeAttachment?(): TerminalBrokerAttachment;
   onDisconnect?(listener: (error: Error) => void): () => void;
   /** Synchronously supplies the initial screen, including all output delivered before this subscription. */
   onScreen?(listener: (screen: TerminalScreenSnapshot) => void): () => void;

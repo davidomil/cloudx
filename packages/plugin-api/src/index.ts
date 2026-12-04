@@ -144,6 +144,8 @@ export interface PluginSession {
   terminate?(): Promise<void>;
   detach?(): void;
   hasExited?(): boolean;
+  /** Exact acknowledged original broker connection, when this session has one. */
+  terminalAttachment?(): TerminalBrokerAttachment | undefined;
   restoreInput?(): Record<string, unknown> | undefined;
   nativeWork?(): CodexNativeWork | undefined;
   onNativeWorkChange?(listener: (state: CodexNativeWork | undefined) => void): () => void;
@@ -223,6 +225,19 @@ export interface TerminalExecutionBinding {
   directory: string;
   bootId: string;
   pidNamespace: string;
+}
+
+/** A broker allocation acknowledged on the exact original client connection. */
+export interface TerminalBrokerAttachment {
+  brokerInstanceId: string;
+  sessionId: string;
+  allocationId: string;
+  attachmentId: string;
+  revision: number;
+  clientId: string;
+  requestId: string;
+  nonce: string;
+  execution: TerminalExecutionBinding | null;
 }
 
 interface PreparedAgentLaunchInput {

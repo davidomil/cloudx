@@ -145,6 +145,7 @@ describe("lifecycle owner admission", () => {
       settle: vi.fn(),
     });
     const admission = delayed.openAdmission();
+    await vi.waitFor(() => expect(pending).toHaveBeenCalledOnce());
     resolve({
       lifecycle: { generation: "successor", manifestDigest: "d".repeat(64) },
       web,

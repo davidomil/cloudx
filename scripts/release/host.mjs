@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -21,6 +21,16 @@ import { ContainedCandidateValidator } from "./validation.mjs";
 import { OriginalRoleLaunches, readRoleJson } from "./role-launches.mjs";
 import { StableIngress } from "./stable-ingress.mjs";
 import { assert } from "./manifest.mjs";
+import { BootstrapTransfer } from "./bootstrap-transfer.mjs";
+import { assertOriginalAttachmentJoins } from "./attachment-custody.mjs";
+import {
+  OriginalInstaller,
+  assertOriginalInstallerGrant,
+} from "./original-installer.mjs";
+import {
+  OriginalInstallationLock,
+  assertReceivedInstallationLock,
+} from "./installation-lock.mjs";
 
 const MAX_CONTROL_BYTES = 4 * 1024 * 1024;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -72,8 +82,10 @@ export function createReleaseHost({
   approvedTargetSource,
   roleConfigurations,
   ingress: ingressOptions,
+  originalAllocation,
 }) {
-  const hostInstanceId = randomUUID();
+  const hostInstanceId =
+    originalAllocation?.custody.identity.hostInstanceId ?? randomUUID();
   const journal = new ReleaseJournal(root);
   const store = new ArtifactStore({
     root: path.join(root, "artifacts"),
@@ -83,10 +95,11 @@ export function createReleaseHost({
     directory: approvalDirectory,
     trustedKeys,
   });
+  const manager = new SystemdCandidateManager({ io: managerIO });
   const supervisor = new CandidateSupervisor({
     root: path.join(root, "preparations"),
     hostInstanceId,
-    manager: new SystemdCandidateManager({ io: managerIO }),
+    manager,
   });
   const validator = new ContainedCandidateValidator({
     supervisor,
@@ -126,6 +139,7 @@ export function createReleaseHost({
     hostInstanceId,
     configurations: roleConfigurations,
   });
+  owner.bindRoleLaunches(launches);
   const ingress = ingressOptions
     ? new StableIngress({ ...ingressOptions, journal, hostInstanceId })
     : undefined;
@@ -138,8 +152,21 @@ export function createReleaseHost({
     hostInstanceId,
     launches,
     ingress,
+    originalAllocation,
+    manager,
+    store,
   });
   return host;
+}
+
+/** Allocates fresh original directories. It never adopts an existing installation. */
+export async function createFreshReleaseHost(options, { domains }) {
+  const originalAllocation = await OriginalInstaller.allocate({
+    root: options.root,
+    domains,
+    hostInstanceId: randomUUID(),
+  });
+  return createReleaseHost({ ...options, originalAllocation });
 }
 
 /** This operation owner survives web generations; clients submit fixed protocol actions. */
@@ -153,6 +180,9 @@ export class ReleaseHost {
     hostInstanceId = randomUUID(),
     launches,
     ingress,
+    originalAllocation,
+    manager,
+    store,
   }) {
     if (
       !path.isAbsolute(root) ||
@@ -170,26 +200,56 @@ export class ReleaseHost {
     this.hostInstanceId = hostInstanceId;
     this.launches = launches;
     this.ingress = ingress;
+    this.originalAllocation = originalAllocation;
+    this.manager = manager;
+    this.store = store;
   }
 
   async listen() {
     await trustedDirectory(this.root);
     await trustedDirectory(path.dirname(this.socketPath));
     await privateSocketDirectory(this.socketPath);
-    const identity = createHash("sha256")
-      .update(`${process.getuid()}:${await fs.realpath(this.root)}`)
-      .digest("hex");
-    this.authority = net.createServer((socket) => socket.destroy());
     try {
-      await new Promise((resolve, reject) => {
-        this.authority.once("error", () =>
-          reject(
-            conflict(
-              "The installation authority is already owned by another host.",
-            ),
-          ),
+      assert(
+        this.originalAllocation?.custody instanceof OriginalInstallationLock,
+        "Original installer or received bootstrap custody is required; legacy adoption is unavailable.",
+      );
+      this.custody = this.originalAllocation.custody;
+      await this.custody.assertCurrent();
+      assert(
+        this.custody.root === this.root &&
+          this.custody.identity.hostInstanceId === this.hostInstanceId,
+        "Original installation lock custody belongs to another host or root.",
+      );
+      if (this.originalAllocation.grant)
+        await assertOriginalInstallerGrant(this.originalAllocation.grant, {
+          root: this.root,
+          domains: this.originalAllocation.grant.domains,
+          custody: this.custody,
+        });
+      else assertReceivedInstallationLock(this.custody);
+      const state = await this.journal.read();
+      const epoch = state.handoffs["original-bootstrap"]?.mutator?.epoch ?? 0;
+      this.journal.bindOriginalMutator(this.custody, { epoch });
+      this.owner.bindBootstrapCustody(this.custody);
+      if (this.originalAllocation.grant)
+        await this.owner.initializeBootstrapInstaller(
+          this.originalAllocation.grant,
         );
-        this.authority.listen(`\0cloudx-install-host-${identity}`, resolve);
+      else
+        assert(
+          state.handoffs["original-bootstrap"]?.mutator &&
+            canonicalJson(
+              state.handoffs["original-bootstrap"].mutator.identity,
+            ) === canonicalJson(this.custody.identity),
+          "Received bootstrap custody requires its exact durable sole-mutator delegation.",
+        );
+      this.bootstrap = new BootstrapTransfer({
+        journal: this.journal,
+        owner: this.owner,
+        store: this.store,
+        manager: this.manager,
+        custody: this.custody,
       });
       await this.reconcileEndpoint();
       this.server = http.createServer((request, response) => {
@@ -211,7 +271,14 @@ export class ReleaseHost {
       if (this.ingress) await this.ingress.listen();
       return this;
     } catch (error) {
-      await this.close();
+      try {
+        await this.close();
+      } catch (cleanup) {
+        throw new AggregateError(
+          [error, cleanup],
+          "Release host startup and cleanup failed.",
+        );
+      }
       throw error;
     }
   }
@@ -390,6 +457,16 @@ export class ReleaseHost {
     };
   }
 
+  async beginBootstrapTransfer(input, options) {
+    assert(
+      this.bootstrap,
+      "The original installation host must hold current bootstrap custody.",
+    );
+    const reference = await this.bootstrap.reserve(input);
+    await this.bootstrap.start(reference, options);
+    return this.bootstrap.delegate(reference);
+  }
+
   async status() {
     const state = await this.journal.read();
     const operations = new Map(
@@ -458,7 +535,9 @@ export class ReleaseHost {
         active.runtimes[role].launchRef,
       );
       assert(
-        runtimes[role].hostInstanceId === this.hostInstanceId,
+        runtimes[role].hostInstanceId === this.hostInstanceId &&
+          runtimes[role].admission === "active" &&
+          runtimes[role].endpointIdentity,
         "A foreign host launch cannot prove this selection.",
       );
     }
@@ -509,10 +588,7 @@ export class ReleaseHost {
         this.server.close((error) => (error ? reject(error) : resolve())),
       );
     await this.job?.finished;
-    if (this.authority?.listening)
-      await new Promise((resolve, reject) =>
-        this.authority.close((error) => (error ? reject(error) : resolve())),
-      );
+    // Original lock custody remains held until durable delegation. Closing HTTP is not writer settlement.
   }
 }
 
@@ -536,13 +612,7 @@ function assertAttachmentOwners(value, runtimes) {
       Array.isArray(value.broker.allocations),
     "Original attachment collections are unavailable.",
   );
-  // Existing snapshots do not yet expose the original cross-owner session/client join. Never infer it from matching labels.
-  assert(
-    value.sessions.sessions.length === 0 &&
-      value.sessions.attachments.length === 0 &&
-      value.broker.allocations.length === 0,
-    "Original session-to-broker attachment joins are required while work is retained.",
-  );
+  assertOriginalAttachmentJoins(value.sessions, value.broker);
 }
 
 async function privateSocketDirectory(socketPath) {

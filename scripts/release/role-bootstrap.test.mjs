@@ -1,7 +1,19 @@
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import { beforeEach, expect, it, vi } from "vitest";
-const fake = vi.hoisted(() => ({ identity: vi.fn(), imports: vi.fn() }));
+const fake = vi.hoisted(() => ({
+  identity: vi.fn(),
+  imports: vi.fn(),
+  state: null,
+}));
+vi.mock("./journal.mjs", () => ({
+  ReleaseJournal: class {
+    async read() {
+      return structuredClone(fake.state);
+    }
+  },
+  findOperationByDigest: () => undefined,
+}));
 vi.mock("./process-identity.mjs", () => ({ processIdentity: fake.identity }));
 vi.mock("./role-imports.mjs", () => ({
   installRoleImportBoundary: fake.imports,
@@ -29,6 +41,7 @@ function fixture() {
     allocation,
     execution: {
       pid: 999,
+      pidNamespace: "pid:[304]",
       identity: "11111111-1111-1111-1111-111111111111:10",
     },
   };
@@ -36,6 +49,7 @@ function fixture() {
 }
 beforeEach(() => {
   fake.imports.mockReset();
+  fake.state = null;
   fake.identity.mockResolvedValue("11111111-1111-1111-1111-111111111111:10");
 });
 it("accepts only the original parent invocation before calling its explicit synthetic role entry", async () => {
@@ -91,4 +105,53 @@ it("preserves an unknown original parent disconnect without starting another own
   f.parent.emit("disconnect");
   await expect(pending).rejects.toThrow(/original parent disconnected/i);
   expect(f.parent.send).not.toHaveBeenCalled();
+});
+
+it("keeps initial lifecycle admission passive until the original parent ownership action", async () => {
+  const f = fixture();
+  Object.assign(f.message.allocation, {
+    role: "lifecycle",
+    installationRoot: "/owned/install",
+    hostInstanceId: "original-host",
+    operationId: "initial",
+    attempt: "attempt",
+    componentDigest: `sha256:${"c".repeat(64)}`,
+  });
+  const a = f.message.allocation;
+  const selected = {
+    generation: a.generation,
+    manifestDigest: a.manifestDigest,
+    componentDigest: a.componentDigest,
+  };
+  fake.state = {
+    operations: { initial: { attempt: "attempt" } },
+    active: { runtimes: { lifecycle: selected } },
+    handoffs: {
+      "original-bootstrap": {
+        schema: 1,
+        kind: "original-bootstrap",
+        stage: "selection-committed",
+        operationId: "initial",
+        attempt: "attempt",
+        ownerHostInstanceId: "original-host",
+        selected: { runtimes: { lifecycle: selected } },
+      },
+    },
+  };
+  const pending = runRoleBootstrap(f.parent);
+  f.parent.emit("message", f.message);
+  const role = await pending;
+  expect(role.identity().admission).toBe("passive");
+  fake.state.handoffs["original-bootstrap"].stage = "ownership-committed";
+  f.parent.emit("message", {
+    type: "cloudx-role-admit",
+    allocationDigest: a.allocationDigest,
+  });
+  await vi.waitFor(() =>
+    expect(f.parent.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "cloudx-role-admitted" }),
+      expect.any(Function),
+    ),
+  );
+  expect(role.identity().admission).toBe("active");
 });

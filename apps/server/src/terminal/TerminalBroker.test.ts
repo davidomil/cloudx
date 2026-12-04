@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -6,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DurableTerminalProcessFactory } from "./DurableTerminalProcess.js";
 import { TerminalBroker } from "./TerminalBroker.js";
-import { isTerminalRequest, isTerminalResponse, MAX_TERMINAL_INPUT_BYTES, MAX_TERMINAL_MESSAGE_BYTES, readTerminalMessages, terminalSocketPath } from "./TerminalBrokerProtocol.js";
+import { isTerminalRequest, isTerminalResponse, MAX_TERMINAL_INPUT_BYTES, MAX_TERMINAL_MESSAGE_BYTES, sameTerminalBrokerAttachment, readTerminalMessages, terminalSocketPath } from "./TerminalBrokerProtocol.js";
 import type { TerminalProducer } from "./TerminalProcess.js";
 import type { TerminalExit } from "./TerminalSupervisor.js";
 import { retainTerminalDiagnostics, type TerminalDiagnostics } from "./testing/TerminalDiagnostics.js";
@@ -192,7 +193,7 @@ describe("durable terminal broker", () => {
       if (type === "ready") resolve();
     }));
     await new Promise<void>(resolve => socket.once("connect", resolve));
-    socket.write(JSON.stringify({ type: "attach", sessionId: "exited-shell" }) + "\n");
+    socket.write(JSON.stringify({ type: "attach", sessionId: "exited-shell", clientId: randomUUID(), requestId: randomUUID() }) + "\n");
     await ready;
     expect(messages.slice(-2)).toEqual(["exit", "ready"]);
   });
@@ -254,7 +255,7 @@ describe("durable terminal broker", () => {
     });
     await new Promise<void>((resolve) => socket.once("connect", resolve));
     socket.pause();
-    socket.write(JSON.stringify({ type: "attach", sessionId: "large-replay" }) + "\n");
+    socket.write(JSON.stringify({ type: "attach", sessionId: "large-replay", clientId: randomUUID(), requestId: randomUUID() }) + "\n");
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(socket.destroyed).toBe(false);
     socket.resume();
@@ -396,13 +397,7 @@ describe("durable terminal broker", () => {
   });
 
   it("reports transport loss without claiming that the terminal exited", async () => {
-    const directory = await temporaryDirectory();
-    const socketPath = path.join(directory, "broker.sock");
-    const server = net.createServer((socket) => socket.once("data", () => socket.end('{"type":"ready"}\n')));
-    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-    await fs.chmod(socketPath, 0o600);
-    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
-    const factory = new DurableTerminalProcessFactory(socketPath, { spawn: vi.fn() });
+    const factory = await respondingBroker([{ type: "ready" }], true);
     const terminal = await factory.attach("retained");
     const exit = vi.fn();
     terminal.onExit(exit);
@@ -450,7 +445,7 @@ describe("durable terminal broker", () => {
     { ...options("id"), cwd: "relative" },
     { ...options("id"), env: { TOKEN: { secret: true } } }
   ])("validates serialized spawn options before host execution", (invalid) => {
-    expect(isTerminalRequest({ type: "spawn", sessionId: "id", command: "sh", args: [], options: invalid })).toBe(false);
+    expect(isTerminalRequest({ type: "spawn", sessionId: "id", clientId: randomUUID(), requestId: randomUUID(), command: "sh", args: [], options: invalid })).toBe(false);
   });
 });
 
@@ -460,7 +455,7 @@ async function temporaryDirectory(): Promise<string> {
   return directory;
 }
 
-async function respondingBroker(messages: unknown[]) {
+async function respondingBroker(messages: unknown[], closeAfterReceipt = false) {
   const directory = await temporaryDirectory();
   const socketPath = path.join(directory, "broker.sock");
   const sockets = new Set<net.Socket>();
@@ -468,7 +463,26 @@ async function respondingBroker(messages: unknown[]) {
     sockets.add(socket);
     socket.on("error", () => {});
     socket.once("close", () => sockets.delete(socket));
-    socket.once("data", () => socket.write(messages.map((message) => JSON.stringify(message) + "\n").join("")));
+    readTerminalMessages(socket, request => {
+      const value = request as { type: string; clientId: string; requestId: string; sessionId: string; options?: { execution?: unknown } };
+      if (value.type !== "spawn" && value.type !== "attach") return;
+      const attachment = { brokerInstanceId: "fixture-broker", sessionId: value.sessionId, allocationId: "fixture-allocation",
+        attachmentId: "fixture-attachment", revision: 1, clientId: value.clientId, requestId: value.requestId, nonce: "fixture-nonce", execution: value.options?.execution ?? null };
+      const readyIndex = messages.findIndex(message => (message as { type?: string }).type === "ready");
+      const before = readyIndex < 0 ? messages : messages.slice(0, readyIndex);
+      if (!before.some(message => (message as { type?: string }).type === "screen"))
+        socket.write(JSON.stringify({ type: "screen", data: "", cols: 80, rows: 24, complete: true }) + "\n");
+      socket.write(before.map(message => JSON.stringify(message) + "\n").join(""));
+      if (readyIndex < 0) return;
+      socket.write(JSON.stringify({ type: "ready", attachment }) + "\n");
+      readTerminalMessages(socket, acknowledgement => {
+        if (!isTerminalRequest(acknowledgement) || acknowledgement.type !== "acknowledge"
+          || !sameTerminalBrokerAttachment(acknowledgement.attachment, attachment as Parameters<typeof sameTerminalBrokerAttachment>[0])) return socket.destroy();
+        socket.write(JSON.stringify({ type: "attached", attachment }) + "\n");
+        socket.write(messages.slice(readyIndex + 1).map(message => JSON.stringify(message) + "\n").join(""));
+        if (closeAfterReceipt) socket.end();
+      });
+    });
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   await fs.chmod(socketPath, 0o600);

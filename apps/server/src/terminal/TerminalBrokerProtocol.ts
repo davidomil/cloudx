@@ -2,9 +2,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Socket } from "node:net";
+import type { TerminalBrokerAttachment } from "@cloudx/plugin-api";
+export type { TerminalBrokerAttachment } from "@cloudx/plugin-api";
 
 import type { TerminalExecutionBinding, TerminalSpawnOptions } from "./TerminalProcess.js";
 import type { TerminalExit } from "./TerminalSupervisor.js";
+import { isOriginalTerminalAttachment, isOriginalTerminalExecution, sameOriginalTerminalAttachment, sameOriginalTerminalExecution } from "../../../../scripts/release/attachment-custody.mjs";
 
 export const MAX_TERMINAL_MESSAGE_BYTES = 2 * 1024 * 1024;
 export const MAX_TERMINAL_INPUT_BYTES = 256 * 1024;
@@ -22,21 +25,23 @@ export interface TerminalBrokerObservation {
     revision: number;
     state: "starting" | "open" | "exited" | "terminating";
     execution: TerminalExecutionBinding | null;
-    attachments: Array<{ attachmentId: string; revision: number }>;
+    attachments: Array<TerminalBrokerAttachment & { acknowledged: boolean }>;
   }>;
 }
 
 export type TerminalRequest =
   | { type: "observe" }
-  | { type: "spawn"; sessionId: string; command: string; args: string[]; options: TerminalSpawnOptions }
-  | { type: "attach"; sessionId: string }
+  | { type: "spawn"; clientId: string; requestId: string; sessionId: string; command: string; args: string[]; options: TerminalSpawnOptions }
+  | { type: "attach"; clientId: string; requestId: string; sessionId: string }
+  | { type: "acknowledge"; attachment: TerminalBrokerAttachment }
   | { type: "write"; data: string }
   | { type: "resize"; cols: number; rows: number }
   | { type: "kill" | "terminate" };
 
 export type TerminalResponse =
   | { type: "observation"; snapshot: TerminalBrokerObservation }
-  | { type: "ready" | "terminated" | "missing" }
+  | { type: "ready" | "attached"; attachment: TerminalBrokerAttachment }
+  | { type: "terminated" | "missing" }
   | { type: "data"; data: string }
   | { type: "screen"; data: string; cols: number; rows: number; complete: boolean }
   | { type: "exit"; event: TerminalExit }
@@ -93,8 +98,9 @@ export function isTerminalRequest(value: unknown): value is TerminalRequest {
   if (!isRecord(value)) return false;
   switch (value.type) {
     case "observe": return exactKeys(value, ["type"]);
-    case "attach": return isSessionId(value.sessionId);
-    case "spawn": return isSessionId(value.sessionId) && isText(value.command, 16_384) && value.command.length > 0
+    case "attach": return exactKeys(value, ["type", "sessionId", "clientId", "requestId"]) && isSessionId(value.sessionId) && isSessionId(value.clientId) && isSessionId(value.requestId);
+    case "acknowledge": return exactKeys(value, ["type", "attachment"]) && isTerminalBrokerAttachment(value.attachment);
+    case "spawn": return exactKeys(value, ["type", "sessionId", "clientId", "requestId", "command", "args", "options"]) && isSessionId(value.clientId) && isSessionId(value.requestId) && isSessionId(value.sessionId) && isText(value.command, 16_384) && value.command.length > 0
       && Array.isArray(value.args) && value.args.length <= 4096 && value.args.every((arg) => isText(arg, 128 * 1024))
       && isRecord(value.options) && isText(value.options.cwd, 16_384) && path.isAbsolute(value.options.cwd)
       && isDimension(value.options.cols) && isDimension(value.options.rows)
@@ -110,7 +116,8 @@ export function isTerminalResponse(value: unknown): value is TerminalResponse {
   if (!isRecord(value)) return false;
   switch (value.type) {
     case "observation": return exactKeys(value, ["type", "snapshot"]) && isTerminalBrokerObservation(value.snapshot);
-    case "ready": case "terminated": case "missing": return true;
+    case "ready": case "attached": return exactKeys(value, ["type", "attachment"]) && isTerminalBrokerAttachment(value.attachment);
+    case "terminated": case "missing": return exactKeys(value, ["type"]);
     case "data": return typeof value.data === "string";
     case "screen": return typeof value.data === "string" && isDimension(value.cols) && isDimension(value.rows) && typeof value.complete === "boolean";
     case "error": case "termination-failed": return typeof value.message === "string";
@@ -139,31 +146,24 @@ export function isTerminalBrokerObservation(value: unknown): value is TerminalBr
     sessions.add(allocation.sessionId);
     allocations.add(allocation.allocationId);
     for (const attachment of allocation.attachments) {
-      if (!isRecord(attachment) || !exactKeys(attachment, ["attachmentId", "revision"])
-        || !isSessionId(attachment.attachmentId) || attachments.has(attachment.attachmentId)
-        || !isRevision(attachment.revision) || attachment.revision > allocation.revision) return false;
-      attachments.add(attachment.attachmentId);
+      if (!isRecord(attachment) || !exactKeys(attachment, [...attachmentKeys, "acknowledged"])
+        || typeof attachment.acknowledged !== "boolean" || !isTerminalBrokerAttachment(Object.fromEntries(Object.entries(attachment).filter(([key]) => key !== "acknowledged")))
+        || attachments.has(attachment.attachmentId as string) || Number(attachment.revision) > allocation.revision
+        || attachment.brokerInstanceId !== value.brokerInstanceId || attachment.sessionId !== allocation.sessionId
+        || attachment.allocationId !== allocation.allocationId || !sameTerminalExecution(attachment.execution, allocation.execution)) return false;
+      attachments.add(attachment.attachmentId as string);
       if (attachments.size > 512) return false;
     }
   }
   return Buffer.byteLength(JSON.stringify(value)) <= MAX_TERMINAL_OBSERVATION_BYTES;
 }
 
-function isObservedExecution(value: unknown): value is TerminalExecutionBinding {
-  if (!isRecord(value) || !exactKeys(value, ["executionId", "directory", "bootId", "pidNamespace"], ["owner"])
-    || ![value.executionId, value.directory, value.bootId, value.pidNamespace].every(isObservationText)) return false;
-  if (!Object.hasOwn(value, "owner")) return true;
-  const owner = value.owner;
-  if (!isRecord(owner)) return false;
-  return owner.kind === "service"
-    ? exactKeys(owner, ["kind", "serviceId", "lifecycleInstanceId", "lifecycleGeneration", "taskId", "voiceRequestId",
-        ...(owner.serviceId === "voice-planner" ? ["attemptId"] : [])])
-      && (owner.serviceId === "voice-context" || owner.serviceId === "voice-planner"
-        && typeof owner.attemptId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(owner.attemptId))
-      && [owner.lifecycleInstanceId, owner.lifecycleGeneration, owner.taskId, owner.voiceRequestId].every(isObservationText)
-    : exactKeys(owner, ["workerId", "attemptId", "tabId"])
-      && [owner.workerId, owner.attemptId, owner.tabId].every(isObservationText);
-}
+const attachmentKeys = ["brokerInstanceId", "sessionId", "allocationId", "attachmentId", "revision", "clientId", "requestId", "nonce", "execution"];
+
+export const isTerminalBrokerAttachment = isOriginalTerminalAttachment;
+export const sameTerminalExecution = sameOriginalTerminalExecution;
+export const sameTerminalBrokerAttachment = sameOriginalTerminalAttachment;
+const isObservedExecution = isOriginalTerminalExecution;
 
 function exactKeys(value: Record<string, unknown>, required: string[], optional: string[] = []): boolean {
   return required.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
@@ -171,10 +171,6 @@ function exactKeys(value: Record<string, unknown>, required: string[], optional:
 
 function isRevision(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isObservationText(value: unknown): value is string {
-  return isText(value, 4096) && value.length > 0;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

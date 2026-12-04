@@ -7,9 +7,9 @@ import { PluginSessionMissingError } from "@cloudx/plugin-api";
 import type { TerminalProducer, TerminalProducerFactory } from "./TerminalProcess.js";
 import type { TerminalExit } from "./TerminalSupervisor.js";
 import {
-  isTerminalBrokerObservation, isTerminalRequest, readTerminalMessages,
+  isTerminalBrokerAttachment, isTerminalBrokerObservation, isTerminalRequest, readTerminalMessages, sameTerminalBrokerAttachment,
   TERMINAL_REPLAY_BYTES, validateTerminalSocketDirectory,
-  type TerminalBrokerObservation, type TerminalRequest
+  type TerminalBrokerAttachment, type TerminalBrokerObservation, type TerminalRequest
 } from "./TerminalBrokerProtocol.js";
 
 import { TerminalBrokerOutput } from "./TerminalBrokerOutput.js";
@@ -32,7 +32,7 @@ interface OwnedTerminal {
   output: TerminalReplayBuffer;
   exit?: TerminalExit;
   termination?: Promise<void>;
-  clients: Map<Socket, { attachmentId: string; revision: number; output: TerminalBrokerOutput; dispose: () => void }>;
+  clients: Map<Socket, { attachment: TerminalBrokerAttachment; acknowledged: boolean; output: TerminalBrokerOutput; dispose: () => void }>;
 }
 
 /** Owns terminal processes independently of web-server connections. */
@@ -44,16 +44,37 @@ export class TerminalBroker {
   private readonly instanceId = randomUUID();
   private revision = 0;
   private stopping = false;
+  private admission: "passive" | "open" | "closed";
+  private observationFailure?: unknown;
+  private readonly requests = new Set<string>();
 
   constructor(
     private readonly socketPath: string,
     private readonly factory: TerminalProducerFactory,
-    private readonly replayBytes = TERMINAL_REPLAY_BYTES
+    private readonly replayBytes = TERMINAL_REPLAY_BYTES,
+    options: { passive?: boolean } = {},
   ) {
+    this.admission = options.passive ? "passive" : "open";
     if (!Number.isSafeInteger(replayBytes) || replayBytes <= 0) {
       throw new Error("Terminal replay must be a positive safe integer number of bytes.");
     }
     this.server.maxConnections = 512;
+  }
+
+  identity() {
+    return { instanceId: this.instanceId, revision: this.revision, stopping: this.stopping, admissionOpen: this.admission === "open" };
+  }
+
+  activateAdmission(): void {
+    if (this.admission !== "passive" || this.stopping || this.observationFailure)
+      throw new Error("Only the original passive broker can activate admission once.");
+    this.admission = "open";
+    this.revision++;
+  }
+
+  closeAdmission(): void {
+    this.admission = "closed";
+    this.revision++;
   }
 
   async start(): Promise<void> {
@@ -71,6 +92,7 @@ export class TerminalBroker {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.closeAdmission();
     this.revision++;
     const closed = new Promise<void>((resolve, reject) => this.server.close((error) => error ? reject(error) : resolve()));
     await Promise.allSettled([...this.starting.values()].map(value => value.started));
@@ -93,10 +115,12 @@ export class TerminalBroker {
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {
       this.clients.delete(socket);
-      terminal?.clients.get(socket)?.dispose();
+      const client = terminal?.clients.get(socket);
+      try { client?.dispose(); }
+      catch (error) { this.recordObservationFailure(error); return; }
       if (terminal?.clients.delete(socket)) this.changed(terminal.allocation);
     });
-    socket.setTimeout(10_000, () => { if (!terminal) socket.destroy(); });
+    socket.setTimeout(10_000, () => { if (!terminal?.clients.get(socket)?.acknowledged) socket.destroy(); });
     readTerminalMessages(socket, (value) => {
       if (!isTerminalRequest(value)) return socket.destroy();
       if (value.type === "observe") {
@@ -108,8 +132,13 @@ export class TerminalBroker {
         } catch (error) { this.fail(output, error); }
         return;
       }
+      if (this.admission !== "open" || this.stopping) return this.fail(output, new Error("The terminal broker admission is closed."));
       if (!terminal) {
         if (opening || (value.type !== "spawn" && value.type !== "attach")) return socket.destroy();
+        const requestKey = `${value.clientId}:${value.requestId}`;
+        if (this.requests.has(requestKey) || this.requests.size >= 4096)
+          return this.fail(output, new Error("The original terminal request was replayed or exceeds its lifetime budget."));
+        this.requests.add(requestKey);
         opening = true;
         sessionId = value.sessionId;
         void this.open(value).then(async (owned) => {
@@ -120,19 +149,38 @@ export class TerminalBroker {
           const { screen, dispose } = await owned.screen.attach((data) => {
             if (attached) output.data(data); else live.push(data);
           });
-          if (socket.destroyed) { dispose(); return; }
-          owned.clients.set(socket, { attachmentId: randomUUID(), revision: this.changed(owned.allocation), output, dispose });
+          if (socket.destroyed) { try { dispose(); } catch (error) { this.recordObservationFailure(error); } return; }
+          const attachment: TerminalBrokerAttachment = {
+            brokerInstanceId: this.instanceId, sessionId: value.sessionId, allocationId: owned.allocation.allocationId,
+            attachmentId: randomUUID(), revision: this.changed(owned.allocation), clientId: value.clientId,
+            requestId: value.requestId, nonce: randomUUID(), execution: owned.allocation.execution === undefined ? null : structuredClone(owned.allocation.execution) as TerminalBrokerAttachment["execution"],
+          };
+          if (!isTerminalBrokerAttachment(attachment)) {
+            try { dispose(); } catch (cleanup) { this.recordObservationFailure(cleanup); }
+            throw new Error("The original terminal execution cannot produce an attachment receipt.");
+          }
+          owned.clients.set(socket, { attachment, acknowledged: false, output, dispose });
           output.replay(owned.output.snapshot());
           output.screen(screen);
-          socket.setTimeout(0);
           attached = true;
           for (const data of live) output.data(data);
           if (owned.exit) output.send({ type: "exit", event: owned.exit });
-          output.send({ type: "ready" });
-        }).catch((error: unknown) => this.fail(output, error));
+          output.send({ type: "ready", attachment });
+        }).catch((error: unknown) => { this.recordObservationFailure(error); this.fail(output, error); });
         return;
       }
       if (value.type === "spawn" || value.type === "attach") return socket.destroy();
+      const client = terminal.clients.get(socket);
+      if (!client) return socket.destroy();
+      if (value.type === "acknowledge") {
+        if (client.acknowledged || !sameTerminalBrokerAttachment(client.attachment, value.attachment)) return socket.destroy();
+        client.acknowledged = true;
+        this.changed(terminal.allocation);
+        socket.setTimeout(0);
+        output.send({ type: "attached", attachment: structuredClone(client.attachment) });
+        return;
+      }
+      if (!client.acknowledged) return socket.destroy();
       try {
         switch (value.type) {
           case "write": terminal.process.write(value.data); break;
@@ -235,14 +283,15 @@ export class TerminalBroker {
     return terminal.termination;
   }
 
-  private observation(): TerminalBrokerObservation {
+  observation(): TerminalBrokerObservation {
+    if (this.observationFailure) throw this.observationFailure;
     const allocations = [...new Set([...this.starting.keys(), ...this.terminals.keys()])].sort().map(sessionId => {
       const terminal = this.terminals.get(sessionId);
       const allocation = terminal?.allocation ?? this.starting.get(sessionId)!.allocation;
       return {
         sessionId, ...allocation,
         state: !terminal ? "starting" : terminal.termination ? "terminating" : terminal.exit ? "exited" : "open",
-        attachments: terminal ? [...terminal.clients.values()].map(({ attachmentId, revision }) => ({ attachmentId, revision })) : [],
+        attachments: terminal ? [...terminal.clients.values()].map(({ attachment, acknowledged }) => ({ ...structuredClone(attachment), acknowledged })) : [],
       };
     });
     // An absent original binding is explicit. An invalid original binding is never omitted.
@@ -256,6 +305,12 @@ export class TerminalBroker {
     };
     if (!isTerminalBrokerObservation(snapshot)) throw new Error("The broker observation is invalid or exceeds its bounded snapshot budget.");
     return structuredClone(snapshot);
+  }
+
+  private recordObservationFailure(error: unknown): void {
+    if (!this.observationFailure) this.observationFailure = error;
+    else if (this.observationFailure !== error)
+      this.observationFailure = new AggregateError([this.observationFailure, error], "Original broker attachment ownership is unresolved.");
   }
 
   private changed(allocation: TerminalAllocation): number {

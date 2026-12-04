@@ -87,6 +87,23 @@ declare const originalAccountMutation: unique symbol;
 export interface AccountMutationReservation {
   readonly [originalAccountMutation]: true;
 }
+export interface BootstrapReference {
+  operationId: string;
+  attempt: string;
+  transferId: string;
+}
+export interface BootstrapReservation extends BootstrapReference {
+  previous: ActiveGeneration | null;
+  selected: ActiveGeneration;
+  bootstrap: {
+    generation: number;
+    manifestDigest: string;
+    components: string[];
+    execution: SettlementExecution;
+  };
+  installerGrant?: import("./original-installer.mjs").OriginalInstallerGrant;
+  deadlineMs: number;
+}
 export class InstallationOwner {
   constructor(options: {
     preparationAuthority?: import("./candidate-supervisor.mjs").PreparationAuthority;
@@ -104,10 +121,16 @@ export class InstallationOwner {
     };
     serviceExecutionAuthority?: {
       /** Synchronous validation of the original VoiceController allocation and lifetime. */
-      assertCurrent(requestGrant: unknown, execution: ServiceExecutionInput["execution"]): void;
+      assertCurrent(
+        requestGrant: unknown,
+        execution: ServiceExecutionInput["execution"],
+      ): void;
     };
     ordinaryServiceLaunchAuthority?: {
-      readLaunchReceipt(receiptRef: string, expected: ServiceExecutionScope): Promise<ServiceExecutionLaunchReceipt | undefined>;
+      readLaunchReceipt(
+        receiptRef: string,
+        expected: ServiceExecutionScope,
+      ): Promise<ServiceExecutionLaunchReceipt | undefined>;
     };
     /** Original owners verify adoption/account checkpoints and writer settlement. No production producer is supplied by this contract. */
     accountAuthorityCheckpointSource?: {
@@ -154,7 +177,10 @@ export class InstallationOwner {
         inputOrScope: ServiceQueryInput | ServiceQueryScope,
       ): void;
       /** Independent of private-purpose permission. The original account admission gate is held. */
-      assertExecutionCurrent?(grant: unknown, inputOrScope: ServiceExecutionInput | ServiceExecutionScope): void;
+      assertExecutionCurrent?(
+        grant: unknown,
+        inputOrScope: ServiceExecutionInput | ServiceExecutionScope,
+      ): void;
     };
     journal: ReleaseJournal;
     store: ArtifactStore;
@@ -174,6 +200,41 @@ export class InstallationOwner {
   });
   journal: ReleaseJournal;
   store: ArtifactStore;
+  bindBootstrapCustody(
+    custody: import("./installation-lock.mjs").OriginalInstallationLock,
+  ): void;
+  bindRoleLaunches(
+    launches: import("./role-launches.mjs").OriginalRoleLaunches,
+  ): void;
+  initializeBootstrapInstaller(
+    grant: import("./original-installer.mjs").OriginalInstallerGrant,
+  ): Promise<void>;
+  reserveBootstrapTransfer(
+    input: BootstrapReservation,
+  ): Promise<BootstrapReference>;
+  delegateBootstrapMutator(
+    reference: BootstrapReference,
+    input: {
+      expectedMutator: import("./journal.mjs").OriginalJournalMutator;
+      nextMutator: import("./journal.mjs").OriginalJournalMutator;
+      lockReceipt: import("./installation-lock.mjs").InstallationLockReceipt;
+    },
+  ): Promise<unknown>;
+  commitBootstrapSelection(
+    reference: BootstrapReference,
+    input: { helperIdentity: import("./journal.mjs").OriginalLockIdentity },
+  ): Promise<ActiveGeneration>;
+  commitBootstrapOwnership(
+    reference: BootstrapReference,
+    input: { helperIdentity: import("./journal.mjs").OriginalLockIdentity },
+  ): Promise<unknown>;
+  completeBootstrapTransfer(
+    reference: BootstrapReference,
+    input: {
+      newHostIdentity: import("./journal.mjs").OriginalLockIdentity;
+      helperSettlement: string;
+    },
+  ): Promise<unknown>;
   prepare(request: {
     operationId: string;
     manifest: ReleaseManifest;
@@ -192,7 +253,7 @@ export class InstallationOwner {
   recordHandoff(request: {
     operationId: string;
     role: "lifecycle" | "broker" | "host";
-    owner: { pid: number; identity: string };
+    owner: { pid: number; identity: string; execution: SettlementExecution };
     receiptRef: string;
   }): Promise<{
     id: string;
@@ -213,7 +274,10 @@ export class InstallationOwner {
     permission: AccountPurposePermission,
     options?: { signal?: AbortSignal },
   ): Promise<AccountMutationReservation>;
-  fenceAccountCredentialMutation(accountId: string, kind: "login" | "api-key" | "deletion"): Promise<void>;
+  fenceAccountCredentialMutation(
+    accountId: string,
+    kind: "login" | "api-key" | "deletion",
+  ): Promise<void>;
   verifyConversationContextMutation(
     reservation: AccountMutationReservation,
     options?: { signal?: AbortSignal },
@@ -251,21 +315,49 @@ export class InstallationOwner {
     scope: ServiceQueryScope;
     receiptRef: string;
   }): Promise<{ status: "released"; receiptRef: string }>;
-  resolveServiceExecutionTarget(input: ServiceExecutionInput, options?: {
-    signal?: AbortSignal; accountGrant?: unknown; requestGrant?: unknown;
-  }): Promise<ServiceExecutionTarget>;
-  acceptServiceExecution(input: ServiceExecutionInput, options?: {
-    signal?: AbortSignal; accountGrant?: unknown; requestGrant?: unknown;
-  }): Promise<ServiceExecutionAdmission>;
+  resolveServiceExecutionTarget(
+    input: ServiceExecutionInput,
+    options?: {
+      signal?: AbortSignal;
+      accountGrant?: unknown;
+      requestGrant?: unknown;
+    },
+  ): Promise<ServiceExecutionTarget>;
+  acceptServiceExecution(
+    input: ServiceExecutionInput,
+    options?: {
+      signal?: AbortSignal;
+      accountGrant?: unknown;
+      requestGrant?: unknown;
+    },
+  ): Promise<ServiceExecutionAdmission>;
   dispatchServiceExecution(input: {
-    scope: ServiceExecutionScope; signal?: AbortSignal; accountGrant?: unknown; requestGrant?: unknown;
+    scope: ServiceExecutionScope;
+    signal?: AbortSignal;
+    accountGrant?: unknown;
+    requestGrant?: unknown;
   }): Promise<void>;
   verifyServiceExecutionDependencies(input: {
-    scope: ServiceExecutionScope; signal?: AbortSignal; accountGrant?: unknown; requestGrant?: unknown;
+    scope: ServiceExecutionScope;
+    signal?: AbortSignal;
+    accountGrant?: unknown;
+    requestGrant?: unknown;
   }): Promise<void>;
-  recordServiceExecutionLaunch(input: { scope: ServiceExecutionScope; receiptRef: string }): Promise<void>;
-  quarantineServiceExecution(input: { scope: ServiceExecutionScope; reason: string }): Promise<void>;
-  completeServiceExecution(input: { scope: ServiceExecutionScope; receiptRef: string }): Promise<void>;
-  reconcileServiceExecution(input: { scope: ServiceExecutionScope; receiptRef: string }): Promise<{ status: "released"; receiptRef: string }>;
+  recordServiceExecutionLaunch(input: {
+    scope: ServiceExecutionScope;
+    receiptRef: string;
+  }): Promise<void>;
+  quarantineServiceExecution(input: {
+    scope: ServiceExecutionScope;
+    reason: string;
+  }): Promise<void>;
+  completeServiceExecution(input: {
+    scope: ServiceExecutionScope;
+    receiptRef: string;
+  }): Promise<void>;
+  reconcileServiceExecution(input: {
+    scope: ServiceExecutionScope;
+    receiptRef: string;
+  }): Promise<{ status: "released"; receiptRef: string }>;
   collect(): Promise<string[]>;
 }

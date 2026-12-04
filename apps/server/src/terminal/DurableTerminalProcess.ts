@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import net, { type Socket } from "node:net";
 import { PluginSessionMissingError } from "@cloudx/plugin-api";
 
@@ -5,9 +6,9 @@ import type { TerminalProcess, TerminalProcessFactory, TerminalSpawnOptions } fr
 import type { TerminalExit } from "./TerminalSupervisor.js";
 import { MAX_TERMINAL_SCREEN_BYTES, type TerminalScreenSnapshot } from "./TerminalScreen.js";
 import {
-  isTerminalResponse, readTerminalMessages, sendTerminalMessage,
+  isTerminalResponse, readTerminalMessages, sendTerminalMessage, sameTerminalBrokerAttachment, sameTerminalExecution,
   MAX_TERMINAL_INPUT_BYTES, MAX_TERMINAL_MESSAGE_BYTES,
-  TERMINAL_REPLAY_BYTES, validateTerminalSocket, type TerminalBrokerObservation, type TerminalRequest, type TerminalResponse
+  TERMINAL_REPLAY_BYTES, validateTerminalSocket, type TerminalBrokerAttachment, type TerminalBrokerObservation, type TerminalRequest, type TerminalResponse
 } from "./TerminalBrokerProtocol.js";
 import { TerminalReplayBuffer } from "./TerminalReplayBuffer.js";
 
@@ -22,11 +23,11 @@ export class DurableTerminalProcessFactory implements TerminalProcessFactory {
 
   spawn(command: string, args: string[], options: TerminalSpawnOptions): Promise<TerminalProcess> {
     if (!options.sessionId) return this.directFactory.spawn(command, args, options);
-    return this.connect({ type: "spawn", sessionId: options.sessionId, command, args, options });
+    return this.connect({ type: "spawn", clientId: randomUUID(), requestId: randomUUID(), sessionId: options.sessionId, command, args, options });
   }
 
   attach(sessionId: string): Promise<TerminalProcess> {
-    return this.connect({ type: "attach", sessionId });
+    return this.connect({ type: "attach", clientId: randomUUID(), requestId: randomUUID(), sessionId });
   }
 
   /** Reads original broker attachment facts without opening or controlling a terminal. */
@@ -46,7 +47,11 @@ export class DurableTerminalProcessFactory implements TerminalProcessFactory {
       socket.once("error", error => finish(error));
       socket.once("close", () => finish(new Error("The terminal broker closed before returning an observation.")));
       readTerminalMessages(socket, value => {
-        if (!isTerminalResponse(value) || value.type !== "observation")
+        if (!isTerminalResponse(value))
+          return finish(new Error("The terminal broker returned an invalid observation."));
+        if (value.type === "error")
+          return finish(new Error(`The original terminal broker observation failed: ${value.message}`, { cause: new Error(value.message) }));
+        if (value.type !== "observation")
           return finish(new Error("The terminal broker returned an invalid observation."));
         finish(undefined, value.snapshot);
       });
@@ -58,17 +63,21 @@ export class DurableTerminalProcessFactory implements TerminalProcessFactory {
   }
 
   private async connect(request: Extract<TerminalRequest, { type: "spawn" | "attach" }>): Promise<TerminalProcess> {
+    const originalRequest = structuredClone(request);
     try { await validateTerminalSocket(this.socketPath); } catch (error) {
       throw new Error("The terminal broker is unavailable. Start the CloudX terminal broker service before opening or restoring terminal tabs.", { cause: error });
     }
-    return new DurableTerminalProcess(net.createConnection(this.socketPath), this.replayBytes).open(request);
+    return new DurableTerminalProcess(net.createConnection(this.socketPath), this.replayBytes).open(originalRequest);
   }
 }
 
-class DurableTerminalProcess implements TerminalProcess {
+export class DurableTerminalProcess implements TerminalProcess {
   private readonly dataListeners = new Set<(data: string) => void>();
   private readonly exitListeners = new Set<(event: TerminalExit) => void>();
   private readonly disconnectListeners = new Set<(error: Error) => void>();
+  private request?: Extract<TerminalRequest, { type: "spawn" | "attach" }>;
+  private pendingAttachment?: TerminalBrokerAttachment;
+  private attachment?: TerminalBrokerAttachment;
   private screen?: TerminalScreenSnapshot;
   private screenBytes = 0;
   private screenComplete = false;
@@ -77,6 +86,7 @@ class DurableTerminalProcess implements TerminalProcess {
   private exit?: TerminalExit;
   private disconnected?: Error;
   private detached = false;
+  private detaching = false;
   private terminated = false;
   private opened?: { resolve: () => void; reject: (error: Error) => void };
   private termination?: Promise<void>;
@@ -86,7 +96,7 @@ class DurableTerminalProcess implements TerminalProcess {
     this.output = new TerminalReplayBuffer(replayBytes);
     socket.on("error", (error) => this.disconnect(error));
     socket.on("close", () => {
-      if (!this.detached && !this.terminated) this.disconnect(new Error("The terminal broker connection closed. The running terminal was not confirmed stopped."));
+      if (!this.detached && !this.detaching && !this.terminated) this.disconnect(new Error("The terminal broker connection is closed. The running terminal was not confirmed stopped."));
     });
     readTerminalMessages(socket, (value) => {
       if (!isTerminalResponse(value)) {
@@ -99,17 +109,27 @@ class DurableTerminalProcess implements TerminalProcess {
   }
 
   async open(request: Extract<TerminalRequest, { type: "spawn" | "attach" }>): Promise<this> {
+    if (this.request) throw new Error("The original terminal connection cannot be opened again.");
+    this.request = structuredClone(request);
     const ready = new Promise<void>((resolve, reject) => { this.opened = { resolve, reject }; });
     this.socket.setTimeout(10_000, () => {
       this.disconnect(new Error("The terminal broker did not acknowledge the session before the deadline."));
       this.socket.destroy();
     });
     this.socket.once("connect", () => {
-      try { sendTerminalMessage(this.socket, request); } catch (error) { this.disconnect(error as Error); }
+      try { sendTerminalMessage(this.socket, this.request!); } catch (error) { this.disconnect(error as Error); }
     });
     await ready;
     this.socket.setTimeout(0);
+    this.observeAttachment();
     return this;
+  }
+
+  observeAttachment(): TerminalBrokerAttachment {
+    if (this.disconnected) throw this.disconnected;
+    if (this.socket.destroyed || this.detached || this.terminated || !this.attachment)
+      throw new Error("The original terminal attachment is not acknowledged and current.");
+    return structuredClone(this.attachment);
   }
 
   onData(listener: (data: string) => void): () => void {
@@ -143,6 +163,7 @@ class DurableTerminalProcess implements TerminalProcess {
   }
 
   write(data: string): void {
+    this.observeAttachment();
     const messages: TerminalRequest[] = [];
     let encodedBytes = 0;
     for (let start = 0; start < data.length;) {
@@ -160,11 +181,12 @@ class DurableTerminalProcess implements TerminalProcess {
     }
     for (const message of messages) sendTerminalMessage(this.socket, message);
   }
-  resize(cols: number, rows: number): void { if (!this.exit) sendTerminalMessage(this.socket, { type: "resize", cols, rows }); }
-  kill(): void { if (!this.terminated) sendTerminalMessage(this.socket, { type: "kill" }); }
+  resize(cols: number, rows: number): void { this.observeAttachment(); if (!this.exit) sendTerminalMessage(this.socket, { type: "resize", cols, rows }); }
+  kill(): void { this.observeAttachment(); if (!this.terminated) sendTerminalMessage(this.socket, { type: "kill" }); }
 
   terminate(): Promise<void> {
     if (this.terminated) return Promise.resolve();
+    try { this.observeAttachment(); } catch (error) { return Promise.reject(error); }
     this.termination ??= new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("The terminal broker did not confirm terminal shutdown before the deadline.")), 10_000);
       this.terminating = {
@@ -180,20 +202,39 @@ class DurableTerminalProcess implements TerminalProcess {
   }
 
   detach(): void {
-    this.detached = true;
     this.terminating?.reject(new Error("The terminal was detached before shutdown was confirmed."));
-    this.socket.destroy();
+    this.detaching = true;
+    try { this.socket.destroy(); }
+    catch (error) { this.detaching = false; this.disconnect(error instanceof Error ? error : new Error("Original terminal detach failed.", { cause: error })); throw error; }
+    this.detached = true;
+    this.detaching = false;
   }
 
   private receive(response: TerminalResponse): void {
+    if (this.disconnected || this.detached || this.socket.destroyed) return;
     switch (response.type) {
       case "observation":
         this.disconnect(new Error("The terminal broker returned an observation on a terminal attachment."));
         this.socket.destroy();
         break;
-      case "ready":
+      case "ready": {
+        const request = this.request;
         if (this.screen && !this.screenComplete) return this.invalidScreen();
-        this.opened?.resolve();
+        if (!this.opened || this.pendingAttachment || this.attachment || !this.screenComplete || !request
+          || response.attachment.clientId !== request.clientId || response.attachment.requestId !== request.requestId
+          || response.attachment.sessionId !== request.sessionId
+          || request.type === "spawn" && !sameTerminalExecution(response.attachment.execution, request.options.execution ?? null))
+          return this.invalidAttachment();
+        this.pendingAttachment = structuredClone(response.attachment);
+        try { sendTerminalMessage(this.socket, { type: "acknowledge", attachment: structuredClone(this.pendingAttachment) }); }
+        catch (error) { this.disconnect(error instanceof Error ? error : new Error("The original attachment acknowledgement failed.", { cause: error })); this.socket.destroy(); }
+        break;
+      }
+      case "attached":
+        if (!this.opened || !this.pendingAttachment || this.attachment || !sameTerminalBrokerAttachment(this.pendingAttachment, response.attachment))
+          return this.invalidAttachment();
+        this.attachment = structuredClone(response.attachment);
+        this.opened.resolve();
         this.opened = undefined;
         break;
       case "data":
@@ -221,6 +262,11 @@ class DurableTerminalProcess implements TerminalProcess {
         break;
       case "error": this.disconnect(new Error(response.message)); this.socket.destroy(); break;
     }
+  }
+
+  private invalidAttachment(): void {
+    this.disconnect(new Error("The terminal broker returned a foreign, replayed or drifting original attachment receipt."));
+    this.socket.destroy();
   }
 
   private invalidScreen(): void {

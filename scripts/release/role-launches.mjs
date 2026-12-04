@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawnOriginalChild } from "./original-child.mjs";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -12,8 +12,38 @@ import {
 } from "./manifest.mjs";
 import { findOperationByDigest } from "./journal.mjs";
 import { processIdentity } from "./process-identity.mjs";
+import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
 
 const roles = ["web", "lifecycle", "broker", "host"];
+const processEnvironment = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
+const roleEnvironment = {
+  web: new Set([...processEnvironment, "CLOUDX_TRUSTED_ORIGINS"]),
+  lifecycle: new Set([
+    ...processEnvironment,
+    "CLOUDX_DATA_DIR",
+    "CLOUDX_ALLOWED_ROOTS",
+    "CLOUDX_TRUSTED_ORIGINS",
+    "CLOUDX_LOG_LEVEL",
+    "CLOUDX_ASR_URL",
+    "CLOUDX_ASR_TIMEOUT_MS",
+    "CLOUDX_VOICE_MODEL",
+    "CLOUDX_APP_SERVER_ENABLED",
+    "CLOUDX_AUTOMATION_START_DISABLED",
+    "CLOUDX_TERMINAL_REPLAY_BYTES",
+    "CLOUDX_VOICE_AUDIO_UPLOAD_MAX_BYTES",
+    "CLOUDX_DOCUMENTATION_URL",
+    "CLOUDX_DOCUMENTATION_TIMEOUT_MS",
+    "CLOUDX_DOCUMENTATION_RESPONSE_MAX_BYTES",
+    "CLOUDX_DOCUMENTATION_UPLOAD_MAX_BYTES",
+    "CLOUDX_VOICE_DEBUG_TRANSCRIPTS",
+  ]),
+  broker: new Set([
+    ...processEnvironment,
+    "CLOUDX_DATA_DIR",
+    "CLOUDX_TERMINAL_REPLAY_BYTES",
+    "CLOUDX_LOG_LEVEL",
+  ]),
+};
 const same = (a, b) => canonicalJson(a) === canonicalJson(b);
 const digest = (value) =>
   `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
@@ -27,11 +57,36 @@ const reference = (allocation) => ({
 export class OriginalRoleLaunches {
   #live = new Map();
   #launching = new Map();
-  constructor({ journal, store, hostInstanceId, configurations = {} }) {
+  #receivedCustody = new Map();
+  #acceptedCustody = new WeakMap();
+  #custodyObservations = new WeakMap();
+  constructor({
+    journal,
+    store,
+    hostInstanceId,
+    configurations = {},
+    parent = process,
+  }) {
     this.journal = journal;
     this.store = store;
     this.hostInstanceId = hostInstanceId;
     this.configurations = structuredClone(configurations);
+    // Only public sendHandle delivery on this host's original parent channel can populate custody.
+    parent.on("message", (message, handle) => {
+      if (message?.type !== "cloudx-role-custody-receive") return;
+      const key = `${message.transferId}:${message.allocationId}`;
+      if (this.#receivedCustody.has(key)) {
+        this.#receivedCustody.get(key).fault ??= new Error(
+          "Duplicate original role custody delivery.",
+        );
+        return;
+      }
+      this.#receivedCustody.set(key, {
+        handle,
+        parent,
+        message: structuredClone(message),
+      });
+    });
   }
 
   async launch(operationId, role) {
@@ -68,11 +123,23 @@ export class OriginalRoleLaunches {
         !operation.roleLaunches?.[role],
         "An existing role allocation requires original reconciliation, never replay.",
       );
-      // Writer startup needs the original ownership-transfer/bootstrap producer. A matching PID is not a grant.
       assert(
-        role === "web",
-        "Initial and replacement writer roles require an original bootstrap ownership transfer.",
+        role !== "host",
+        "Host startup requires the original bootstrap helper, not a role child.",
       );
+      if (role !== "web")
+        assertRoleSelection(
+          state,
+          {
+            operationId,
+            attempt: operation.attempt,
+            role,
+            generation: selected.generation,
+            manifestDigest: selected.manifestDigest,
+            componentDigest: selected.componentDigest,
+          },
+          this.hostInstanceId,
+        );
       const origin = findOperationByDigest(state, selected.manifestDigest);
       assert(origin, "The selected role manifest is unavailable.");
       const manifest = origin.manifest;
@@ -104,7 +171,8 @@ export class OriginalRoleLaunches {
       const config = this.configurations[role];
       assert(
         config &&
-          Object.keys(config).sort().join() === "assets,endpoint,env" &&
+          Object.keys(config).sort().join() ===
+            (role === "web" ? "assets,endpoint,env" : "endpoint,env") &&
           path.isAbsolute(config.endpoint) &&
           !/\s|\0/.test(config.endpoint) &&
           Buffer.byteLength(config.endpoint) <= 100,
@@ -115,7 +183,7 @@ export class OriginalRoleLaunches {
           Object.getPrototypeOf(config.env) === Object.prototype &&
           Object.entries(config.env).every(
             ([name, value]) =>
-              /^[A-Z_][A-Z0-9_]*$/.test(name) &&
+              roleEnvironment[role].has(name) &&
               typeof value === "string" &&
               !value.includes("\0"),
           ) &&
@@ -133,6 +201,8 @@ export class OriginalRoleLaunches {
               "CLOUDX_WEB_SOCKET",
               "CLOUDX_LIFECYCLE_SOCKET",
               "CLOUDX_WEB_DIST_DIR",
+              "CLOUDX_BROKER_SOCKET",
+              "CLOUDX_ROLE_ALLOCATION_ID",
             ].includes(name),
         ),
         "Interpreter injection and configured runtime authority overrides are forbidden.",
@@ -141,14 +211,15 @@ export class OriginalRoleLaunches {
         (item) => item.id === config.assets?.componentId,
       );
       assert(
-        config.assets &&
-          Object.keys(config.assets).sort().join() === "componentId,path" &&
-          assets &&
-          components.includes(assets.digest) &&
-          relativePath(config.assets.path) &&
-          assets.files.some((file) =>
-            file.path.startsWith(`${config.assets.path}/`),
-          ),
+        role !== "web" ||
+          (config.assets &&
+            Object.keys(config.assets).sort().join() === "componentId,path" &&
+            assets &&
+            components.includes(assets.digest) &&
+            relativePath(config.assets.path) &&
+            assets.files.some((file) =>
+              file.path.startsWith(`${config.assets.path}/`),
+            )),
         "Web assets must name an explicit directory in the approved complete role closure.",
       );
       const lifecycleRef = state.active.runtimes.lifecycle?.launchRef;
@@ -156,10 +227,11 @@ export class OriginalRoleLaunches {
         lifecycleRef &&
         state.operations[lifecycleRef.operationId]?.roleLaunches?.lifecycle;
       assert(
-        lifecycle &&
-          lifecycle.allocationId === lifecycleRef.allocationId &&
-          lifecycle.hostInstanceId === this.hostInstanceId &&
-          path.isAbsolute(lifecycle.endpoint),
+        role !== "web" ||
+          (lifecycle &&
+            lifecycle.allocationId === lifecycleRef.allocationId &&
+            lifecycle.hostInstanceId === this.hostInstanceId &&
+            path.isAbsolute(lifecycle.endpoint)),
         "Web launch requires the original selected lifecycle endpoint binding.",
       );
       assert(
@@ -168,6 +240,7 @@ export class OriginalRoleLaunches {
       );
       const allocation = {
         schema: 1,
+        installationRoot: this.journal.root,
         allocationId: randomUUID(),
         hostInstanceId: this.hostInstanceId,
         operationId,
@@ -187,11 +260,15 @@ export class OriginalRoleLaunches {
         args: [...(node.args ?? []), file(bootstrap)],
         entry: file(entry),
         endpoint: config.endpoint,
-        lifecycleEndpoint: lifecycle.endpoint,
-        assetsDirectory: path.join(
-          this.store.componentPath(assets.digest),
-          config.assets.path,
-        ),
+        ...(role === "web"
+          ? {
+              lifecycleEndpoint: lifecycle.endpoint,
+              assetsDirectory: path.join(
+                this.store.componentPath(assets.digest),
+                config.assets.path,
+              ),
+            }
+          : {}),
         observationHost:
           role === "web"
             ? new URL(config.env.CLOUDX_TRUSTED_ORIGINS?.split(",")[0]).host
@@ -248,7 +325,7 @@ export class OriginalRoleLaunches {
         digest(config) === allocation.configurationDigest,
         "Original role configuration changed before dispatch.",
       );
-      const child = spawn(allocation.command, allocation.args, {
+      const child = spawnOriginalChild(allocation.command, allocation.args, {
         env: { ...config.env },
         stdio: ["ignore", "ignore", "ignore", "ipc"],
         shell: false,
@@ -293,7 +370,24 @@ export class OriginalRoleLaunches {
         identity,
         "The original launched process has no boot/start identity.",
       );
-      live.execution = { executionId: randomUUID(), pid: child.pid, identity };
+      const pidNamespace = await fs.readlink(`/proc/${child.pid}/ns/pid`);
+      assert(
+        /^pid:\[\d+\]$/.test(pidNamespace),
+        "Original role PID namespace is unavailable.",
+      );
+      live.execution = {
+        executionId: randomUUID(),
+        pid: child.pid,
+        identity,
+        bootId: identity.split(":")[0],
+        pidNamespace,
+        owner: {
+          kind: "installation",
+          hostInstanceId: allocation.hostInstanceId,
+          operationId: allocation.operationId,
+          attemptId: allocation.attempt,
+        },
+      };
       await this.#record(allocation, (stored) => {
         stored.stage = "dispatched";
         stored.execution = live.execution;
@@ -320,11 +414,13 @@ export class OriginalRoleLaunches {
         "Bootstrap receipt does not belong to the original parent allocation.",
       );
       live.receipt = structuredClone(receipt);
+      live.admission = role === "web" ? "active" : "passive";
       await this.observe(allocation);
       await this.#record(allocation, (stored) => {
         stored.stage = "live";
         stored.receipt = live.receipt;
-        stored.endpointIdentity = live.endpointIdentity;
+        stored.endpointIdentity = live.endpointIdentity ?? null;
+        stored.admission = live.admission;
       });
       return this.observe(allocation);
     } catch (error) {
@@ -352,9 +448,16 @@ export class OriginalRoleLaunches {
         CLOUDX_RELEASE_ROOT: this.journal.root,
         CLOUDX_RELEASE_GENERATION: String(allocation.generation),
         CLOUDX_RELEASE_MANIFEST_DIGEST: allocation.manifestDigest,
-        CLOUDX_WEB_SOCKET: allocation.endpoint,
-        CLOUDX_LIFECYCLE_SOCKET: allocation.lifecycleEndpoint,
-        CLOUDX_WEB_DIST_DIR: allocation.assetsDirectory,
+        CLOUDX_ROLE_ALLOCATION_ID: allocation.allocationId,
+        ...(allocation.role === "web"
+          ? {
+              CLOUDX_WEB_SOCKET: allocation.endpoint,
+              CLOUDX_LIFECYCLE_SOCKET: allocation.lifecycleEndpoint,
+              CLOUDX_WEB_DIST_DIR: allocation.assetsDirectory,
+            }
+          : allocation.role === "lifecycle"
+            ? { CLOUDX_LIFECYCLE_SOCKET: allocation.endpoint }
+            : { CLOUDX_BROKER_SOCKET: allocation.endpoint }),
       },
     };
   }
@@ -365,7 +468,8 @@ export class OriginalRoleLaunches {
     assert(
       allocation &&
         same(reference(allocation), ref) &&
-        allocation.hostInstanceId === this.hostInstanceId &&
+        (allocation.custody?.hostInstanceId ?? allocation.hostInstanceId) ===
+          this.hostInstanceId &&
         this.#live.has(ref.allocationId),
       "The original role allocation is unavailable; do not adopt or relaunch a discovered process.",
     );
@@ -382,11 +486,14 @@ export class OriginalRoleLaunches {
         selected.componentDigest === allocation.componentDigest,
       "Role selection changed during original launch or observation.",
     );
+    if (allocation.role !== "web")
+      assertRoleSelection(state, allocation, this.hostInstanceId);
     const stored =
       state.operations[allocation.operationId]?.roleLaunches?.[allocation.role];
     assert(
       stored?.allocationDigest === allocation.allocationDigest &&
-        stored.hostInstanceId === this.hostInstanceId,
+        (stored.custody?.hostInstanceId ?? stored.hostInstanceId) ===
+          this.hostInstanceId,
       "Original role allocation changed during launch.",
     );
   }
@@ -403,40 +510,390 @@ export class OriginalRoleLaunches {
       change(stored);
     });
   }
-  async observe(allocationOrReference) {
+  async admit(ref) {
     const state = await this.journal.read();
-    const allocation = this.#requireOriginal(
-      state,
-      allocationOrReference.allocationDigest
-        ? reference(allocationOrReference)
-        : allocationOrReference,
+    const allocation = this.#requireOriginal(state, ref);
+    assertRoleOwnership(state, allocation, this.hostInstanceId);
+    const live = this.#live.get(allocation.allocationId);
+    assert(
+      live.admission === "passive" && live.child && !live.fault,
+      "Original writer admission is not pending on this original child.",
     );
+    live.admission = "opening";
+    try {
+      await this.#record(allocation, (stored) => {
+        assert(
+          stored.admission === "passive",
+          "Original writer admission was already attempted.",
+        );
+        stored.admission = "opening";
+      });
+      const admitted = waitForRoleMessage(
+        live.child,
+        "cloudx-role-admitted",
+        (failed) =>
+          live.child.send(
+            {
+              type: "cloudx-role-admit",
+              allocationDigest: allocation.allocationDigest,
+            },
+            (error) => {
+              if (error) {
+                live.fault ??= error;
+                failed(error);
+              }
+            },
+          ),
+      );
+      const acknowledgement = await admitted;
+      assert(
+        acknowledgement.allocationDigest === allocation.allocationDigest &&
+          acknowledgement.instanceId === live.receipt.instanceId &&
+          !live.fault,
+        "Original writer admission did not acknowledge this allocation.",
+      );
+      assertRoleOwnership(
+        await this.journal.read(),
+        allocation,
+        this.hostInstanceId,
+      );
+      live.admission = "active";
+      await this.#record(allocation, (stored) => {
+        stored.admission = "active";
+      });
+      return await this.observe(ref);
+    } catch (error) {
+      live.fault ??= error;
+      throw error;
+    }
+  }
+
+  async offerCustody(ref, transferId, handle) {
+    const state = await this.journal.read();
+    const allocation = this.#requireOriginal(state, ref);
+    const live = this.#live.get(allocation.allocationId);
+    assert(
+      live?.child && !live.fault && live.child.connected,
+      "Only the original role parent can offer retained custody.",
+    );
+    const offer = assertCustodyOffer(state, allocation, transferId, "offered");
+    assert(
+      !live.custodyOfferAttempt,
+      "Original role custody was already offered; reconcile the exact attempt.",
+    );
+    live.custodyOfferAttempt = transferId;
+    assert(
+      offer.fromHostInstanceId === this.hostInstanceId,
+      "Custody offer belongs to another original host.",
+    );
+    RoleCustodyChannel.assertHandle(handle);
+    await this.observe(ref);
+    const acknowledged = waitForRoleMessage(
+      live.child,
+      "cloudx-role-custody-offered",
+      (failed) =>
+        live.child.send(
+          {
+            type: "cloudx-role-custody-offer",
+            transferId,
+            allocationDigest: allocation.allocationDigest,
+            nonce: offer.nonce,
+          },
+          handle,
+          { keepOpen: true },
+          (error) => {
+            if (error) {
+              live.fault ??= error;
+              failed(error);
+            }
+          },
+        ),
+    );
+    const receipt = await acknowledged;
+    assert(
+      receipt.transferId === transferId &&
+        receipt.nonce === offer.nonce &&
+        receipt.allocationDigest === allocation.allocationDigest &&
+        !live.fault,
+      "The role did not acknowledge original custody handle receipt.",
+    );
+    assertCustodyOffer(
+      await this.journal.read(),
+      allocation,
+      transferId,
+      "offered",
+    );
+    return structuredClone(receipt);
+  }
+
+  async acceptCustody(ref, transferId) {
+    const state = await this.journal.read();
+    const allocation =
+      state.operations[ref.operationId]?.roleLaunches?.[ref.role];
+    assert(
+      allocation && same(reference(allocation), ref),
+      "Original retained role allocation is missing.",
+    );
+    const offer = assertCustodyOffer(state, allocation, transferId, "offered");
+    assert(
+      offer.toHostInstanceId === this.hostInstanceId &&
+        !this.#live.has(ref.allocationId),
+      "Original role custody cannot be replayed or assigned to another host.",
+    );
+    const key = `${transferId}:${ref.allocationId}`;
+    const received = this.#receivedCustody.get(key);
+    assert(
+      received &&
+        !received.fault &&
+        !received.consumed &&
+        received.parent.connected,
+      "Retained role custody requires original parent sendHandle delivery.",
+    );
+    received.consumed = true;
+    const custody = new RoleCustodyChannel(received.handle);
+    const execution = allocation.execution,
+      receipt = allocation.receipt;
+    assert(
+      execution && receipt,
+      "Original retained role execution and receipt are missing.",
+    );
+    const ack = await custody.request({
+      type: "cloudx-role-custody-ack",
+      transferId,
+      nonce: offer.nonce,
+      challenge: randomUUID(),
+    });
+    assert(
+      ack.transferId === transferId && ack.nonce === offer.nonce,
+      "Custody ACK belongs to another original offer.",
+    );
+    assertRoleCustodyReceipt(ack, allocation, execution, receipt);
+    assertCustodyOffer(
+      await this.journal.read(),
+      allocation,
+      transferId,
+      "offered",
+    );
+    assert(
+      !received.fault && received.parent.connected,
+      "Original parent custody delivery changed during ACK.",
+    );
+    this.#live.set(ref.allocationId, {
+      allocation,
+      execution,
+      receipt,
+      custody,
+      endpointIdentity: allocation.endpointIdentity,
+      admission: allocation.admission,
+      transferId,
+      nonce: offer.nonce,
+      delivery: received,
+      fault: null,
+    });
+    const accepted = Object.freeze({
+      transferId,
+      allocationId: ref.allocationId,
+      allocationDigest: allocation.allocationDigest,
+      instanceId: receipt.instanceId,
+      executionId: execution.executionId,
+      hostInstanceId: this.hostInstanceId,
+      nonce: offer.nonce,
+    });
+    this.#acceptedCustody.set(accepted, { ref, custody, allocation, offer });
+    return accepted;
+  }
+
+  async assertCustodyAccepted(receipt) {
+    const accepted = this.#acceptedCustody.get(receipt);
+    assert(
+      accepted && !accepted.custody.fault,
+      "Custody acknowledgement is not an original received-channel receipt.",
+    );
+    assertCustodyOffer(
+      await this.journal.read(),
+      accepted.allocation,
+      receipt.transferId,
+      "offered",
+    );
+    const ack = await accepted.custody.request({
+      type: "cloudx-role-custody-ack",
+      transferId: receipt.transferId,
+      nonce: accepted.offer.nonce,
+      challenge: randomUUID(),
+    });
+    const live = this.#live.get(receipt.allocationId);
+    assertRoleCustodyReceipt(
+      ack,
+      accepted.allocation,
+      live.execution,
+      live.receipt,
+    );
+    assert(
+      !accepted.custody.fault,
+      "Original role custody changed before commit.",
+    );
+    return true;
+  }
+
+  observe(allocationOrReference) {
+    return this.#observe(allocationOrReference, false);
+  }
+  observeForOwnership(ref) {
+    return this.#observe(ref, true);
+  }
+  commitCustody(state, ref, observation) {
+    const original = this.#custodyObservations.get(observation);
+    assert(
+      original &&
+        same(original.ref, ref) &&
+        original.live === this.#live.get(ref.allocationId) &&
+        !original.live.fault &&
+        digest(observation) === original.observationDigest,
+      "Role custody commit requires its exact original live observation.",
+    );
+    const stored = state.operations[ref.operationId]?.roleLaunches?.[ref.role];
+    assert(
+      stored?.allocationDigest === original.allocation.allocationDigest &&
+        same(state.active?.runtimes?.[ref.role]?.launchRef, ref),
+      "Original role selection changed before custody commit.",
+    );
+    const lease = state.leases[`role:${ref.allocationId}`];
+    assert(
+      lease && lease.kind === "role-launch" && same(lease.consumer, ref),
+      "Original role roots are not reserved by their exact allocation.",
+    );
+    if (!original.live.custody) {
+      assert(
+        original.live.child.connected &&
+          original.live.child.exitCode === null &&
+          original.live.child.signalCode === null &&
+          stored.hostInstanceId === this.hostInstanceId &&
+          !stored.custody,
+        "Original local role parent changed before ownership commit.",
+      );
+      if (stored.role !== "web")
+        assertRoleSelection(state, stored, this.hostInstanceId);
+      return;
+    }
+    assert(
+      !original.live.custody.fault,
+      "Original received role channel changed before custody commit.",
+    );
+    const offer = assertCustodyOffer(
+      state,
+      original.allocation,
+      original.live.transferId,
+      "offered",
+    );
+    assert(
+      same(offer, original.offer) &&
+        offer.toHostInstanceId === this.hostInstanceId,
+      "Original retained role custody offer changed before its commit.",
+    );
+    assert(
+      !original.live.delivery.fault && original.live.delivery.parent.connected,
+      "Original recipient parent custody changed before commit.",
+    );
+    stored.custody = {
+      hostInstanceId: this.hostInstanceId,
+      transferId: original.live.transferId,
+    };
+    lease.hostInstanceId = this.hostInstanceId;
+    offer.stage = "committed";
+  }
+  async #observe(allocationOrReference, forOwnership) {
+    const state = await this.journal.read();
+    const ref = allocationOrReference.allocationDigest
+      ? reference(allocationOrReference)
+      : allocationOrReference;
+    let allocation;
+    if (forOwnership) {
+      allocation = state.operations[ref.operationId]?.roleLaunches?.[ref.role];
+      assert(
+        allocation && same(reference(allocation), ref),
+        "Original retained role selection is unavailable.",
+      );
+      const received = this.#live.get(ref.allocationId);
+      if (!received?.custody) return this.observe(ref);
+      const offer = assertCustodyOffer(
+        state,
+        allocation,
+        received.transferId,
+        "offered",
+      );
+      assert(
+        offer.toHostInstanceId === this.hostInstanceId &&
+          !received.custody.fault &&
+          !received.delivery.fault &&
+          received.delivery.parent.connected,
+        "Original retained role custody is not offered to this host.",
+      );
+      allocation = structuredClone(allocation);
+    } else allocation = this.#requireOriginal(state, ref);
     const live = this.#live.get(allocation.allocationId);
     assert(
       live &&
         !live.fault &&
         live.receipt &&
-        live.child.connected &&
-        live.child.pid === live.execution.pid &&
-        live.child.exitCode === null &&
-        live.child.signalCode === null &&
-        (await processIdentity(live.execution.pid)) === live.execution.identity,
+        ["passive", "active"].includes(live.admission) &&
+        (live.custody
+          ? !live.custody.fault
+          : live.child.connected &&
+            live.child.pid === live.execution.pid &&
+            live.child.exitCode === null &&
+            live.child.signalCode === null) &&
+        (await processIdentity(live.execution.pid)) ===
+          live.execution.identity &&
+        (await fs.readlink(`/proc/${live.execution.pid}/ns/pid`)) ===
+          live.execution.pidNamespace,
       "The original role invocation is no longer live and proven.",
     );
-    const endpointIdentity = await observeRoleEndpoint(allocation, live);
-    if (live.endpointIdentity)
+    if (live.custody) {
+      const observation = await live.custody.request({
+        type: forOwnership ? "cloudx-role-custody-ack" : "cloudx-role-observe",
+        transferId: live.transferId,
+        nonce: live.nonce,
+        challenge: randomUUID(),
+      });
+      assertRoleCustodyReceipt(
+        observation,
+        allocation,
+        live.execution,
+        live.receipt,
+      );
+    }
+    const endpointIdentity =
+      live.admission === "passive"
+        ? null
+        : await observeRoleEndpoint(allocation, live, forOwnership);
+    if (live.endpointIdentity && endpointIdentity)
       assert(
         same(endpointIdentity, live.endpointIdentity),
         "Original role endpoint ownership changed.",
       );
-    else live.endpointIdentity = endpointIdentity;
-    await this.#current(allocation);
+    else if (endpointIdentity) live.endpointIdentity = endpointIdentity;
+    if (forOwnership && live.custody) {
+      const current = await this.journal.read();
+      assertCustodyOffer(current, allocation, live.transferId, "offered");
+      assert(
+        same(
+          current.active?.runtimes?.[allocation.role]?.launchRef,
+          reference(allocation),
+        ),
+        "Original retained role selection changed during custody observation.",
+      );
+      if (allocation.role !== "web")
+        assertRoleSelection(current, allocation, this.hostInstanceId);
+    } else await this.#current(allocation);
     assert(
       !live.fault &&
-        (await processIdentity(live.execution.pid)) === live.execution.identity,
+        (await processIdentity(live.execution.pid)) ===
+          live.execution.identity &&
+        (await fs.readlink(`/proc/${live.execution.pid}/ns/pid`)) ===
+          live.execution.pidNamespace,
       "Original role changed during observation.",
     );
-    return {
+    const result = {
       generation: allocation.generation,
       manifestDigest: allocation.manifestDigest,
       componentDigest: allocation.componentDigest,
@@ -447,9 +904,38 @@ export class OriginalRoleLaunches {
       endpoint: allocation.endpoint,
       endpointIdentity,
       instanceId: live.receipt.instanceId,
-      owner: { pid: live.execution.pid, identity: live.execution.identity },
+      owner: {
+        pid: live.execution.pid,
+        identity: live.execution.identity,
+        execution: {
+          executionId: live.execution.executionId,
+          bootId: live.execution.bootId,
+          pidNamespace: live.execution.pidNamespace,
+          owner: structuredClone(live.execution.owner),
+        },
+      },
+      admission: live.admission ?? "active",
       executionId: live.execution.executionId,
     };
+    this.#custodyObservations.set(result, {
+      ref: reference(allocation),
+      allocation,
+      live,
+      observationDigest: digest(result),
+      ...(forOwnership && live.custody
+        ? {
+            offer: structuredClone(
+              assertCustodyOffer(
+                await this.journal.read(),
+                allocation,
+                live.transferId,
+                "offered",
+              ),
+            ),
+          }
+        : {}),
+    });
+    return result;
   }
 }
 
@@ -469,18 +955,59 @@ async function privateSocketIdentity(endpoint) {
   );
   return { device: info.dev, inode: info.ino, uid: info.uid };
 }
-async function observeRoleEndpoint(allocation, live) {
+async function observeRoleEndpoint(allocation, live, forOwnership = false) {
   const before = await privateSocketIdentity(allocation.endpoint);
   // The pathname alone is not ownership. Correlate the kernel Unix socket with the original child descriptor.
   const inode = await originalSocketInode(
     allocation.endpoint,
     live.execution.pid,
   );
-  const value = await readRoleJson(
-    allocation.endpoint,
-    allocation.role === "web" ? "/api/runtime" : "/internal/lifecycle",
-    allocation.observationHost,
-  );
+  let value;
+  if (allocation.role === "broker") {
+    if (live.custody)
+      value = (
+        await live.custody.request({
+          type: forOwnership
+            ? "cloudx-role-custody-ack"
+            : "cloudx-role-observe",
+          transferId: live.transferId,
+          nonce: live.nonce,
+          challenge: randomUUID(),
+        })
+      ).identity;
+    else {
+      const challenge = randomUUID();
+      const response = waitForRoleMessage(
+        live.child,
+        "cloudx-role-observation",
+        (failed) =>
+          live.child.send(
+            {
+              type: "cloudx-role-observe",
+              allocationDigest: allocation.allocationDigest,
+              challenge,
+            },
+            (error) => {
+              if (error) {
+                live.fault ??= error;
+                failed(error);
+              }
+            },
+          ),
+      );
+      const observed = await response;
+      assert(
+        observed.challenge === challenge && !live.fault,
+        "Original broker observation has a foreign challenge.",
+      );
+      value = observed.identity;
+    }
+  } else
+    value = await readRoleJson(
+      allocation.endpoint,
+      allocation.role === "web" ? "/api/runtime" : "/internal/lifecycle",
+      allocation.observationHost,
+    );
   assert(
     value.component === allocation.role &&
       value.generation === String(allocation.generation) &&
@@ -570,5 +1097,105 @@ export function readRoleJson(endpoint, pathname, host = "localhost") {
     request.once("close", () => clearTimeout(deadline));
     request.on("error", reject);
     request.end();
+  });
+}
+
+/** Passive construction is bound to the exact reserved selected writer and original bootstrap. */
+export function assertRoleSelection(state, allocation, hostInstanceId) {
+  const ownership = state.handoffs?.["original-bootstrap"];
+  const operation = state.operations?.[allocation.operationId];
+  const selected = state.active?.runtimes?.[allocation.role];
+  const committed = ownership?.selected?.runtimes?.[allocation.role];
+  const passiveCustodian =
+    ownership?.stage === "selection-committed" &&
+    ((ownership.mutator?.identity?.hostInstanceId === hostInstanceId &&
+      ownership.mutator.transferId === ownership.transferId &&
+      Number.isSafeInteger(ownership.mutator.epoch)) ||
+      (allocation.allocationId &&
+        ownership.roleCustody?.[allocation.allocationId]?.toHostInstanceId ===
+          hostInstanceId &&
+        ownership.roleCustody[allocation.allocationId].stage === "offered"));
+  assert(
+    ownership?.schema === 1 &&
+      ownership.kind === "original-bootstrap" &&
+      ["selection-committed", "ownership-committed", "complete"].includes(
+        ownership.stage,
+      ) &&
+      ownership.attempt ===
+        state.operations?.[ownership.operationId]?.attempt &&
+      (ownership.ownerHostInstanceId === hostInstanceId || passiveCustodian) &&
+      operation?.attempt === allocation.attempt &&
+      selected &&
+      committed &&
+      same(withoutLaunchRef(selected), withoutLaunchRef(committed)) &&
+      selected.generation === allocation.generation &&
+      selected.manifestDigest === allocation.manifestDigest &&
+      selected.componentDigest === allocation.componentDigest,
+    "Writer startup requires the original bootstrap selection commit.",
+  );
+}
+/** Selection authorizes no domain writes. Only the original ownership commit opens admission. */
+export function assertRoleOwnership(state, allocation, hostInstanceId) {
+  assertRoleSelection(state, allocation, hostInstanceId);
+  assert(
+    ["ownership-committed", "complete"].includes(
+      state.handoffs["original-bootstrap"].stage,
+    ) &&
+      state.handoffs["original-bootstrap"].ownerHostInstanceId ===
+        hostInstanceId,
+    "Writer admission requires the original bootstrap ownership commit.",
+  );
+}
+function withoutLaunchRef({ launchRef: _launchRef, ...binding }) {
+  return binding;
+}
+function assertRoleCustodyReceipt(value, allocation, execution, receipt) {
+  assert(
+    value?.allocationDigest === allocation.allocationDigest &&
+      value.executionId === execution.executionId &&
+      value.identity?.instanceId === receipt.instanceId &&
+      value.identity.component === allocation.role &&
+      value.identity.pid === execution.pid &&
+      value.identity.pidNamespace === execution.pidNamespace &&
+      value.identity.generation === String(allocation.generation) &&
+      value.identity.manifestDigest ===
+        allocation.manifestDigest.replace(/^sha256:/, "") &&
+      `${value.identity.bootId}:${value.identity.processStarted}` ===
+        execution.identity,
+    "Received role custody does not acknowledge the original execution identity.",
+  );
+}
+function waitForRoleMessage(child, type, send) {
+  return new Promise((resolve, reject) => {
+    const deadline = setTimeout(
+      () =>
+        finish(
+          new Error("Original role acknowledgement timed out; keep all roots."),
+        ),
+      10_000,
+    );
+    const receive = (message) => {
+      if (message?.type === type) finish(null, message);
+    };
+    const fail = (error) => finish(error);
+    const exited = () =>
+      finish(new Error("Original role exited before acknowledgement."));
+    function finish(error, message) {
+      clearTimeout(deadline);
+      child.removeListener("message", receive);
+      child.removeListener("error", fail);
+      child.removeListener("exit", exited);
+      child.removeListener("disconnect", exited);
+      error ? reject(error) : resolve(message);
+    }
+    child.on("message", receive);
+    child.once("error", fail);
+    child.once("exit", exited);
+    child.once("disconnect", exited);
+    try {
+      send?.(fail);
+    } catch (error) {
+      finish(error);
+    }
   });
 }
