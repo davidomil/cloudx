@@ -162,14 +162,13 @@ accepts a direct RPC and writes to the synthetic transport. Both expected refusa
 assertions fail. This proves the local coverage gap; it does not measure native
 process, remote effect or writer settlement.
 
-The preferred direction is for the existing native/session owner to supply a
-prepared voice transport. Before implementation, decide its native/account state
-policy, working directory, execution ownership and awaited cleanup contract.
-Then define the factory's creation boundary and bind the exact runtime/domain
-instances before any launch effect. Do not invent a voice tab identity or reuse
-an ephemeral receipt as durable ownership. An alternative requires explicit
-approval to defer the optional app-server integration in the bound prototype and
-refuse before launch; it must not silently change behavior or act as a fallback.
+The proposed service-owned, request-scoped creation contract is now specified in
+[Prepared native voice-context tasks](prepared-native-voice-tasks.md). It requires
+an explicitly authorized account/domain/runtime/settings selection and original
+execution/settlement ownership through the existing session/native owner. This
+is a design proposal for review, not an implementation grant. Enabled context
+must remain functional when its required authority exists; silently disabling it
+or retaining an unowned global process is not the proposed solution.
 
 Until that decision, preserve the existing producer behavior. Direct client and
 transport admission, successful bound factory composition and standalone Forge
