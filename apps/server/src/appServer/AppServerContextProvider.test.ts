@@ -438,3 +438,46 @@ it("closes an admitted grant on revoke and waits for its original cleanup before
     await provider.dispose();
   }
 });
+
+it.each(["credential", "caller"])(
+  "F2 joins the composed original child after %s cancellation at the authorize/bind gap",
+  async (cause) => {
+    const f = await createConversationContextFixture();
+    const caller = new AbortController();
+    const reason = { originalProviderCancellation: cause };
+    const authorize = f.accounts.authorizeConversationContext.bind(f.accounts);
+    vi.spyOn(f.accounts, "authorizeConversationContext").mockImplementation(
+      async (...args) => {
+        const grant = await authorize(...args);
+        (cause === "credential" ? f.source : caller).abort(reason);
+        return grant;
+      },
+    );
+    const finish = vi.spyOn(f.accounts, "finishConversationContextGrant");
+    const factory = vi.fn(
+      (child) => new AppServerClient(child, () => f.transport),
+    );
+    const dispatch = vi.spyOn(f.installation, "dispatchServiceQuery");
+    const provider = new AppServerContextProvider(
+      f.sessions,
+      factory,
+      undefined,
+      f.authorization,
+    );
+    await expect(
+      provider.context(undefined, caller.signal, f.accountId),
+    ).rejects.toBe(reason);
+    await provider.dispose();
+    expect(f.domain.snapshot().pending).toBe(0);
+    const allocated = (
+      f.accounts as unknown as {
+        activeContextGrants: Map<string, Set<unknown>>;
+      }
+    ).activeContextGrants;
+    expect(allocated.get(f.accountId)?.size ?? 0).toBe(0);
+    expect(finish).toHaveBeenCalledOnce();
+    expect(factory).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(f.transport.dispose).not.toHaveBeenCalled();
+  },
+);

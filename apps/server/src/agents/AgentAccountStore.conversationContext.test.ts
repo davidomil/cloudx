@@ -664,9 +664,14 @@ it("binds a controlled source-contract grant to the actual original child and ex
         f.accounts.assertConversationContextGrant(grant, foreignChild),
       ).toThrow(/original/);
       expect(() =>
+        f.accounts.finishConversationContextGrant(grant, foreignChild),
+      ).toThrow(/original/);
+      expect(allocatedContextGrants(f.accounts, f.accountId)).toBe(1);
+      expect(() =>
         f.accounts.assertConversationContextServiceGrant(grant, input),
       ).toThrow(/original active SessionStore child/);
     });
+    f.accounts.assertConversationContextGrant(grant, child);
   });
 });
 
@@ -930,3 +935,162 @@ it.each([undefined, null])(
     ).rejects.toBe(failure);
   },
 );
+
+function allocatedContextGrants(
+  accounts: AgentAccountStore,
+  accountId: string,
+): number {
+  const owner = accounts as unknown as {
+    activeContextGrants: Map<string, Set<unknown>>;
+  };
+  return owner.activeContextGrants.get(accountId)?.size ?? 0;
+}
+
+function authorizeFixtureContext(
+  f: Awaited<ReturnType<typeof createConversationContextFixture>>,
+  child: import("../sessionStore.js").AppServerContext,
+  accounts = f.accounts,
+) {
+  return accounts.authorizeConversationContext(
+    f.accountId,
+    child,
+    f.installation,
+    {
+      query: { method: "thread/list", cwd: f.cwd, limit: 10 },
+      checkpointRef: f.checkpointRef,
+      execution: f.authorization.serviceExecution(child),
+    },
+  );
+}
+
+it("F1 keeps unresolved credential fencing after the last grant finishes without a Settings view", async () => {
+  const f = await createConversationContextFixture();
+  const accounts = new AgentAccountStore(
+    f.dataDir,
+    { HOME: path.join(f.root, "fresh-home") },
+    {
+      conversationContextAuthority: { inspect: async () => f.authority },
+    },
+  );
+  const reason = new Error("Original credential transition is unresolved.");
+  const arm = vi.spyOn(f.installation, "armConversationContextAuthority");
+  const factory = vi.fn(
+    (child) => new AppServerClient(child, () => f.transport),
+  );
+  await f.sessions.withAppServerContext(undefined, async (child) => {
+    const grant = await authorizeFixtureContext(f, child, accounts);
+    child.bindConversationContext(accounts, grant);
+    accounts.invalidateConversationContext(f.accountId, reason);
+    expect(grant.signal.reason).toBe(reason);
+  });
+  expect(allocatedContextGrants(accounts, f.accountId)).toBe(0);
+  expect(
+    (accounts as unknown as { contextViews: Map<string, unknown> }).contextViews
+      .size,
+  ).toBe(0);
+  await expect(
+    f.sessions.withAppServerContext(undefined, async (child) => {
+      const grant = await authorizeFixtureContext(f, child, accounts);
+      child.bindConversationContext(accounts, grant);
+      factory(child);
+    }),
+  ).rejects.toBe(reason);
+  expect(arm).toHaveBeenCalledOnce();
+  expect(factory).not.toHaveBeenCalled();
+  await accounts.delete(f.accountId);
+  expect(
+    (
+      accounts as unknown as { contextGates: Map<string, unknown> }
+    ).contextGates.has(f.accountId),
+  ).toBe(false);
+});
+
+it.each(["credential", "caller"])(
+  "F2 releases an allocated grant when %s cancellation wins before binding",
+  async (cause) => {
+    const f = await createConversationContextFixture();
+    const caller = new AbortController();
+    const reason = { originalCancellation: cause };
+    const factory = vi.fn(
+      (child) => new AppServerClient(child, () => f.transport),
+    );
+    const dispatch = vi.spyOn(f.installation, "dispatchServiceQuery");
+    const finish = vi.spyOn(f.accounts, "finishConversationContextGrant");
+    await expect(
+      f.sessions.withAppServerContext(caller.signal, async (child) => {
+        const grant = await authorizeFixtureContext(f, child);
+        (cause === "credential" ? f.source : caller).abort(reason);
+        child.bindConversationContext(f.accounts, grant);
+        factory(child);
+      }),
+    ).rejects.toBe(reason);
+    expect(f.domain.snapshot().pending).toBe(0);
+    expect(allocatedContextGrants(f.accounts, f.accountId)).toBe(0);
+    expect(finish).toHaveBeenCalledOnce();
+    expect(factory).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(f.transport.dispose).not.toHaveBeenCalled();
+  },
+);
+
+it("F2 gives one original child responsibility for only one allocated grant", async () => {
+  const f = await createConversationContextFixture();
+  await f.sessions.withAppServerContext(undefined, async (child) => {
+    const original = await authorizeFixtureContext(f, child);
+    await expect(authorizeFixtureContext(f, child)).rejects.toThrow(
+      /one original conversation context grant/,
+    );
+    expect(allocatedContextGrants(f.accounts, f.accountId)).toBe(1);
+    f.accounts.assertConversationContextGrant(original, child);
+    child.bindConversationContext(f.accounts, original);
+  });
+  expect(allocatedContextGrants(f.accounts, f.accountId)).toBe(0);
+});
+
+it("F2 retains an unbound allocation when original cleanup rejects without retrying it", async () => {
+  const f = await createConversationContextFixture();
+  const caller = new AbortController();
+  const cancellation = new Error("Original unbound child cancellation.");
+  const cleanup = new Error(
+    "Original unbound transport cleanup is unresolved.",
+  );
+  f.transport.dispose = vi.fn(async () => {
+    throw cleanup;
+  });
+  const finish = vi.spyOn(f.accounts, "finishConversationContextGrant");
+  let child!: import("../sessionStore.js").AppServerContext;
+  await expect(
+    f.sessions.withAppServerContext(caller.signal, async (owner) => {
+      child = owner;
+      const grant = await authorizeFixtureContext(f, owner);
+      new AppServerClient(owner, () => f.transport);
+      caller.abort(cancellation);
+      owner.bindConversationContext(f.accounts, grant);
+    }),
+  ).rejects.toMatchObject({ launchError: cancellation, cleanupError: cleanup });
+  await expect(child.dispose()).rejects.toBe(cleanup);
+  expect(f.transport.dispose).toHaveBeenCalledOnce();
+  expect(finish).not.toHaveBeenCalled();
+  expect(allocatedContextGrants(f.accounts, f.accountId)).toBe(1);
+});
+
+it("F2 releases repeated cancelled allocations in the same account owner", async () => {
+  const f = await createConversationContextFixture();
+  const finish = vi.spyOn(f.accounts, "finishConversationContextGrant");
+  for (let request = 0; request < 3; request++) {
+    const caller = new AbortController();
+    const reason = { cancelledOriginalRequest: request };
+    await expect(
+      f.sessions.withAppServerContext(caller.signal, async (child) => {
+        const grant = await authorizeFixtureContext(f, child);
+        caller.abort(reason);
+        child.bindConversationContext(f.accounts, grant);
+      }),
+    ).rejects.toBe(reason);
+    expect(allocatedContextGrants(f.accounts, f.accountId)).toBe(0);
+  }
+  expect(finish).toHaveBeenCalledTimes(3);
+  expect(f.domain.snapshot().pending).toBe(0);
+  expect(f.transport.send).not.toHaveBeenCalled();
+  expect(f.transport.dispose).not.toHaveBeenCalled();
+});

@@ -406,6 +406,10 @@ export class AgentAccountStore {
         grant,
         execution,
       };
+      child.ownConversationContextGrant(() => {
+        if (this.contextGrants.get(grant) === record)
+          this.finishConversationContextGrant(grant, child);
+      });
       this.contextGrants.set(grant, record);
       const active =
         this.activeContextGrants.get(accountId) ??
@@ -489,8 +493,6 @@ export class AgentAccountStore {
     active?.delete(record);
     if (!active?.size) {
       this.activeContextGrants.delete(record.binding.accountId);
-      if (!this.contextViews.has(record.binding.accountId))
-        this.contextGates.delete(record.binding.accountId);
     }
   }
 

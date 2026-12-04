@@ -58,6 +58,7 @@ export class AppServerContext {
   private accepting = true;
   private clientReserved = false;
   private client?: AppServerClient;
+  private releaseContextGrant?: () => void;
   private readonly contextAbort = new AbortController();
   private contextAccess?: {
     accounts: AgentAccountStore;
@@ -84,6 +85,20 @@ export class AppServerContext {
         this.contextAccess.grant,
         this,
       );
+  }
+
+  ownConversationContextGrant(release: () => void): void {
+    this.assertActive();
+    if (
+      this.releaseContextGrant ||
+      this.clientReserved ||
+      this.reservation ||
+      this.transport
+    )
+      throw new Error(
+        "An AppServer child owns one original conversation context grant before effects.",
+      );
+    this.releaseContextGrant = release;
   }
 
   bindConversationContext(
@@ -142,9 +157,10 @@ export class AppServerContext {
 
   finishConversationContext(): void {
     this.sessions.assertAppServerContextOwnership(this);
+    this.releaseContextGrant?.();
+    this.releaseContextGrant = undefined;
     if (this.contextAccess) {
-      const { accounts, grant, onAbort } = this.contextAccess;
-      accounts.finishConversationContextGrant(grant, this);
+      const { grant, onAbort } = this.contextAccess;
       grant.signal.removeEventListener("abort", onAbort);
     }
   }
