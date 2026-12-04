@@ -5,7 +5,7 @@ import path from "node:path";
 
 import { PluginSessionLaunchCleanupError, PluginSessionMissingError, PluginSessionOwnershipError, pluginActionHookId } from "@cloudx/plugin-api";
 import type { CloudxAppContext, CreatePluginSessionInput, HookCaller, PluginActionDefinition, PluginSession, PluginSessionLaunchOptions, PluginTabControls, WorkspacePlugin } from "@cloudx/plugin-api";
-import { AGENT_TERMINAL_PLUGIN_ID, isAgentTab, isRecord, listTabLayoutPanes, readAgentSelection, type AgentProviderId, type AgentSwitchRequest } from "@cloudx/shared";
+import { AGENT_ACCOUNTS_PLUGIN_ID, AGENT_TERMINAL_PLUGIN_ID, isAgentTab, isRecord, listTabLayoutPanes, readAgentSelection, type AgentProviderId, type AgentSwitchRequest } from "@cloudx/shared";
 import type { CodexNativeWork, ConfigValue, DirectoryOwnershipAvailability, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, RecoverTabRequest, TabRecovery } from "@cloudx/shared";
 import type { HookId, PluginId, PluginMetadata, PluginMetadataMap, TabIndicator, TabIndicatorUpdate, VoiceAction, WorkspaceRuntimeContext, WorkspaceSnapshot, WorkspaceTab, WorkspaceTabsUpdate, WorkspaceWindow } from "@cloudx/shared";
 
@@ -274,7 +274,7 @@ export class SessionStore {
   private readonly deletingDirectories = new Set<string>();
   private readonly startingDirectories = new Map<string, number>();
   private readonly sessions = new Map<string, PluginSession>();
-  private readonly launchOptions = new Map<string, PluginSessionLaunchOptions>();
+  private readonly launchOptions = new Map<string, PluginSessionLaunchOptions & { preparingLogin?: true }>();
   private readonly unpublishedTabIds = new Set<string>();
   private readonly preparedTabFailures = new Map<string, Error>();
   private readonly sessionDisposers = new Map<string, Array<() => void>>();
@@ -472,6 +472,7 @@ export class SessionStore {
     const window = this.workspace?.findWindowForTab(tab.id);
     return {
       tab: this.getTab(tab.id), cwd, workspaceId: window?.id, initialInput: this.initialInputs.get(tab.id),
+      signal: this.actionAdmission.getStore()?.signal,
       runtimeContext: await this.runtimeContextResolver?.runtimeContextFor(tab, window),
       app: this.createAppContext(plugin.id, tab.id), controls: this.createControls(tab.id),
       config: this.configProvider.getPluginConfig(plugin.id),
@@ -487,7 +488,7 @@ export class SessionStore {
       throw new Error(`${plugin.displayName} does not support reconnecting an existing session.`);
     }
     const session = await (plugin.restoreSession ? plugin.restoreSession(input) : plugin.createSession(input));
-    if (plugin.panelKind === "terminal" && session.hasExited?.()) {
+    if (plugin.panelKind === "terminal" && session.hasExited?.() && !session.terminateOnShutdown) {
       try { await session.terminate?.(); }
       finally { session.detach?.(); }
       throw new PluginSessionMissingError("The previous terminal process ended.");
@@ -564,6 +565,13 @@ export class SessionStore {
     }
     if (recoveringConversation && !plugin.recoverSession) throw new Error("Conversation recovery is unavailable.");
     const previous = this.sessions.get(tabId);
+    if (previous?.terminateOnShutdown) {
+      const original = await plugin.restoreSession?.(await this.sessionInput(tab));
+      if (original !== previous) throw new PluginSessionOwnershipError("Login recovery requires its exact original session allocation.");
+      this.disposeSessionListeners(tabId);
+      this.bindSession(tabId, original);
+      return this.getTab(tabId);
+    }
     if (previous && !previous.hasExited?.() && !tab.recovery && tab.status === "running") return tab;
     const restoreInput = previous?.restoreInput?.();
     if (restoreInput) this.initialInputs.set(tabId, restoreInput);
@@ -870,7 +878,7 @@ export class SessionStore {
       this.tabs.set(id, tab);
       this.initialInputs.set(id, request.initialInput);
       if (ownerPluginId) this.workspace?.registerEmbeddedTab(id);
-      if (launchOptions) this.launchOptions.set(id, { authorizeProjectTrust: launchOptions.authorizeProjectTrust, prepareAgentSession: launchOptions.prepareAgentSession, prepareExecution: launchOptions.prepareExecution, recordExecutionNotDispatched: launchOptions.recordExecutionNotDispatched, prepareTerminalExecution: launchOptions.prepareTerminalExecution, agentTurn: launchOptions.agentTurn });
+      if (launchOptions || plugin.id === AGENT_ACCOUNTS_PLUGIN_ID) this.launchOptions.set(id, { authorizeProjectTrust: launchOptions?.authorizeProjectTrust, prepareAgentSession: launchOptions?.prepareAgentSession, prepareExecution: launchOptions?.prepareExecution, recordExecutionNotDispatched: launchOptions?.recordExecutionNotDispatched, prepareTerminalExecution: launchOptions?.prepareTerminalExecution, agentTurn: launchOptions?.agentTurn, ...(plugin.id === AGENT_ACCOUNTS_PLUGIN_ID ? { preparingLogin: true } : {}) });
       this.unpublishedTabIds.add(id);
       await launchOptions?.prepareLaunch?.(id);
       const runtimeContext = await this.runtimeContextResolver?.runtimeContextFor(tab, window);
@@ -882,6 +890,7 @@ export class SessionStore {
       const session = await plugin.createSession({
         tab,
         cwd,
+        signal: this.actionAdmission.getStore()?.signal,
         workspaceId: window?.id,
         runtimeContext,
         app: this.createAppContext(plugin.id, id),
@@ -903,13 +912,19 @@ export class SessionStore {
         this.updateTab(id, { status: "failed", statusMessage: error.message });
         throw error;
       }
+      const preparation = this.launchOptions.get(id);
+      if (preparation) delete preparation.preparingLogin;
       try {
         await this.discardPreparedTab(id);
       } catch (cleanupError) {
         throw new AggregateError([error, cleanupError], "Plugin session creation failed and its cleanup is incomplete.");
       }
       throw error;
-    } finally { releaseDirectory(); }
+    } finally {
+      const preparation = this.launchOptions.get(id);
+      if (preparation) delete preparation.preparingLogin;
+      releaseDirectory();
+    }
     return this.getTab(id);
   }
 
@@ -956,6 +971,7 @@ export class SessionStore {
   }
 
   private async discardPreparedTabNow(tabId: string): Promise<void> {
+    this.assertLoginPreparationFinished(tabId);
     this.assertSessionOwnershipResolved(tabId);
     const tab = this.tabs.get(tabId);
     if (!tab) {
@@ -1369,6 +1385,7 @@ export class SessionStore {
   }
 
   private async closeTabNow(tabId: string, stopSession: boolean): Promise<void> {
+    this.assertLoginPreparationFinished(tabId);
     const closingTab = this.tabs.get(tabId);
     if (this.tabRecoveries.has(tabId)) await this.tabRecoveries.get(tabId)!.catch(() => {});
     if (this.tabOwnershipActions.has(tabId)) await this.tabOwnershipActions.get(tabId)!.catch(() => {});
@@ -1431,6 +1448,11 @@ export class SessionStore {
     if (failure instanceof PluginSessionOwnershipError) throw failure;
   }
 
+  private assertLoginPreparationFinished(tabId: string): void {
+    if (this.launchOptions.get(tabId)?.preparingLogin)
+      throw new PluginSessionOwnershipError("The original login preparation is still admitted. Its tab and context must remain owned until preparation and cancellation cleanup join.");
+  }
+
   private async stopSessions(): Promise<unknown[]> {
     const errors: unknown[] = [];
     for (const tabId of [...this.tabs.keys()]) {
@@ -1454,20 +1476,30 @@ export class SessionStore {
       this.persistSessions();
       try { await this.savedSessions.flush(); } catch (error) { errors.push(error); }
       this.preservingSessions = true;
+      const retainedLogins = new Set<string>();
       for (const tab of [...this.tabs.values()]) {
         try {
-          this.disposeSessionListeners(tab.id);
+          this.assertSessionOwnershipResolved(tab.id);
           const session = this.sessions.get(tab.id);
-          if (!tab.ownerPluginId && !this.unpublishedTabIds.has(tab.id) && session?.detach) session.detach();
+          if (session?.terminateOnShutdown) await session.terminate?.();
+          else if (!tab.ownerPluginId && !this.unpublishedTabIds.has(tab.id) && session?.detach) session.detach();
           else session?.stop?.();
-        } catch (error) { errors.push(error); }
+          this.disposeSessionListeners(tab.id);
+        } catch (error) {
+          errors.push(error);
+          if (this.sessions.get(tab.id)?.terminateOnShutdown || this.preparedTabFailures.get(tab.id) instanceof PluginSessionOwnershipError)
+            retainedLogins.add(tab.id);
+        }
       }
       this.tabsListeners.clear();
-      this.sessions.clear();
-      this.tabs.clear();
-      this.initialInputs.clear();
-      this.launchOptions.clear();
-      this.activeTabId = undefined;
+      for (const tabId of [...this.tabs.keys()]) {
+        if (retainedLogins.has(tabId)) continue;
+        this.sessions.delete(tabId);
+        this.tabs.delete(tabId);
+        this.initialInputs.delete(tabId);
+        this.launchOptions.delete(tabId);
+      }
+      if (!this.activeTabId || !retainedLogins.has(this.activeTabId)) this.activeTabId = undefined;
     } else {
       errors.push(...await this.stopSessions());
     }
@@ -1546,6 +1578,7 @@ export class SessionStore {
       const session = await plugin.createSession({
         tab,
         cwd: tab.cwd,
+        signal: this.actionAdmission.getStore()?.signal,
         workspaceId: window?.id,
         authorizeProjectTrust: this.launchOptions.get(tabId)?.authorizeProjectTrust,
         prepareAgentSession: this.launchOptions.get(tabId)?.prepareAgentSession,

@@ -136,6 +136,8 @@ export interface PluginVoiceContext {
 
 export interface PluginSession {
   tab: WorkspaceTab;
+  /** Join termination on shutdown. Keep the exact original session on unresolved cleanup or recovery. */
+  readonly terminateOnShutdown?: true;
   write?(data: string): void;
   resize?(cols: number, rows: number): void;
   stop?(): void;
@@ -274,6 +276,7 @@ export class PluginSessionLaunchCleanupError extends PluginSessionOwnershipError
 export class PluginSessionMissingError extends Error {}
 
 export interface CreatePluginSessionInput extends PluginSessionLaunchOptions {
+  signal?: AbortSignal;
   tab: WorkspaceTab;
   cwd: string;
   workspaceId?: string;

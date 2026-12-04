@@ -70,11 +70,12 @@ it("B1 keeps native login exit unresolved instead of treating successful status 
       controls: { setTabIndicator() {}, closeTab() {} },
       initialInput: { accountId: account.id },
     };
-    await plugin.createSession(input);
+    const session = await plugin.createSession(input);
     const beforeExit = invalidated.mock.calls.length;
     exits[0]!({ exitCode: 0 });
     expect(invalidated).toHaveBeenCalledTimes(beforeExit + 1);
     expect(invalidated.mock.calls.at(-1)?.[1]).toBeInstanceOf(Error);
+    await session.terminate!();
     expect(verify).toHaveBeenCalledOnce();
     expect(spawn).toHaveBeenCalledOnce();
     expect(

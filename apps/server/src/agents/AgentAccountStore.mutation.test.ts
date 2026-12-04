@@ -12,7 +12,7 @@ import {
   admitDomainWriters,
   setProviderDefault,
 } from "../../../../scripts/release/provider-state.mjs";
-import { InstallationOwner } from "../../../../scripts/release/release-owner.mjs";
+import { InstallationOwner, type AccountAuthorityCheckpoint } from "../../../../scripts/release/release-owner.mjs";
 import { JsonStateFile } from "../jsonStateFile.js";
 import { AgentAccountStore } from "./AgentAccountStore.js";
 import { SessionStore } from "../sessionStore.js";
@@ -198,7 +198,7 @@ async function fixture({ bind = true } = {}) {
   };
   const checkpointSource = {
     currentAccountAuthorityCheckpoint: vi.fn(async () => checkpoint.receiptId),
-    readAccountAuthorityCheckpoint: vi.fn(async () =>
+    readAccountAuthorityCheckpoint: vi.fn(async (): Promise<AccountAuthorityCheckpoint> =>
       structuredClone(checkpoint),
     ),
   };
@@ -716,3 +716,36 @@ it.each(["sealed activation", "changed lifecycle"])(
     expect(await fs.readFile(f.file, "utf8")).toBe(before);
   },
 );
+
+it("synchronously fences the original activation when login begins and refuses reconstructed initialization", async () => {
+  const f = await fixture();
+  const reference = await f.owner.armConversationContextAuthority(f.binding, f.checkpoint.receiptId);
+  const fenced = f.owner.fenceAccountLogin("account");
+  expect(() => f.owner.assertConversationContextAuthority(reference, f.binding)).toThrow(/unavailable|stale/);
+  await fenced;
+  await expect(f.makeOwner().armConversationContextAuthority(f.binding, f.checkpoint.receiptId)).rejects.toThrow(/original initialization\/adoption/);
+  expect(await f.record()).toMatchObject({ status: "open", credentialWriter: "unresolved-login" });
+});
+
+it("refuses a sealed predecessor with unresolved original login instead of transferring it", async () => {
+  const f = await fixture();
+  const reference = await f.owner.armConversationContextAuthority(f.binding, f.checkpoint.receiptId);
+  await f.owner.fenceAccountLogin("account");
+  await f.journal.withTransaction(state => { (state.handoffs["account-authority:account"] as { status: string }).status = "sealed"; });
+  const checkpoint: AccountAuthorityCheckpoint = structuredClone(f.checkpoint);
+  checkpoint.receiptId = "clean-transfer-claim";
+  Object.assign(checkpoint.binding, { predecessor: { activationId: reference.activationId, ...reference.binding.successor } });
+  checkpoint.proof = { kind: "clean-transfer", receiptRef: "controlled-claim" };
+  f.checkpointSource.readAccountAuthorityCheckpoint.mockResolvedValue(checkpoint);
+  await expect(f.makeOwner().armConversationContextAuthority(f.binding, checkpoint.receiptId)).rejects.toThrow(/predecessor|unsealed/);
+});
+
+it("keeps a pending purpose reservation unresolved when login changes its original credential boundary", async () => {
+  const f = await fixture();
+  const permission = { purpose: "conversation-context" as const, decision: "revoke" as const, revision: 2, meaning: f.binding.meaning };
+  const reservation = await f.owner.reserveConversationContextMutation(f.binding, { purpose: "conversation-context", decision: "allow", revision: 1, meaning: f.binding.meaning }, permission);
+  const before = await f.record();
+  await f.owner.fenceAccountLogin("account");
+  await expect(f.owner.completeConversationContextMutation(reservation)).rejects.toThrow(/activation/);
+  expect(await f.record()).toEqual({ ...before, credentialWriter: "unresolved-login" });
+});

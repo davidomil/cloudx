@@ -198,6 +198,7 @@ export class InstallationOwner {
     permission: AccountPurposePermission,
     options?: { signal?: AbortSignal },
   ): Promise<AccountMutationReservation>;
+  fenceAccountLogin(accountId: string): Promise<void>;
   verifyConversationContextMutation(
     reservation: AccountMutationReservation,
     options?: { signal?: AbortSignal },

@@ -23,7 +23,8 @@ import {
   type ConversationContextPermissionMeaning,
   type ConversationContextPermissionView
 } from "@cloudx/shared";
-import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError, type PluginSession } from "@cloudx/plugin-api";
+import type { TerminalProcess } from "../terminal/TerminalProcess.js";
 
 import { InstallationOwner, type ConversationContextAccountBinding, type ConversationContextAuthorityReference } from "../../../../scripts/release/release-owner.mjs";
 import type { ServiceQuery, ServiceQueryInput, ServiceQueryScope } from "../../../../scripts/release/provider-state.mjs";
@@ -99,6 +100,23 @@ interface ConversationContextGate {
   reason?: unknown;
   failed?: { error: unknown };
   invalidated?: true;
+  login?: AccountLoginAllocation;
+}
+
+interface AccountLoginAllocation {
+  owner: object;
+  tabId: string;
+  session?: PluginSession;
+  terminal?: TerminalProcess;
+  completion?: Promise<void>;
+  failure?: { error: unknown };
+}
+
+export interface AgentLoginLifetime {
+  readonly completion: Promise<void>;
+  end(): void;
+  bindTerminal(terminal: TerminalProcess): void;
+  bindSession(session: PluginSession, cleanup: () => Promise<void>): void;
 }
 
 interface StoredAgentAccount extends AgentAccount {
@@ -588,6 +606,7 @@ export class AgentAccountStore {
   ): AppServerContext[] {
     const prior = this.contextGates.get(accountId);
     this.contextGates.set(accountId, {
+      ...prior,
       reason,
       ...(prior?.failed ? { failed: prior.failed } : {}),
       ...(prior?.invalidated ? { invalidated: true } : {}),
@@ -792,6 +811,8 @@ export class AgentAccountStore {
     await this.queue;
     if (this.#accountPersistenceFailure)
       throw this.#accountPersistenceFailure.error;
+    if ([...this.contextGates.values()].some(gate => gate.login))
+      throw new PluginSessionOwnershipError("The original login credential writer settlement remains unresolved.");
     signal?.throwIfAborted();
     const document = await this.file.readAndSync(
       MAX_ACCOUNT_DOCUMENT_BYTES,
@@ -931,6 +952,8 @@ export class AgentAccountStore {
     return this.withAccountPersistence(async () => {
       let removed: AgentAccount | undefined;
       await this.mutate(async (current) => {
+        if (this.contextGates.get(accountId)?.login)
+          throw new PluginSessionOwnershipError("The original login allocation must be reconciled before removing its account.");
         removed = current.accounts.find((entry) => entry.id === accountId);
         if (!removed)
           throw new AgentAccountError(
@@ -975,16 +998,139 @@ export class AgentAccountStore {
     });
   }
 
-  // The interactive login a terminal tab runs for a subscription account.
-  async loginCommand(accountId: string): Promise<AgentLoginCommand> {
-    const account = await this.get(accountId);
+  async loginAccount(accountId: string): Promise<AgentAccount> {
+    const account = await this.contextAccount(accountId);
     if (account.kind !== "subscription") throw new AgentAccountError("API key accounts do not use an interactive login. Remove the account and add the new key instead.");
-    this.invalidateConversationContext(accountId, new Error("The original account login may change credential authority."));
+    return publicAccount(account);
+  }
+
+  startLogin(
+    accountId: string,
+    owner: object,
+    tabId: string,
+    signal: AbortSignal | undefined,
+    launch: (account: AgentAccount, command: AgentLoginCommand, lifetime: AgentLoginLifetime) => Promise<PluginSession>,
+  ): Promise<PluginSession> {
+    let resolveReady!: (session: PluginSession) => void;
+    let rejectReady!: (error: unknown) => void;
+    const ready = new Promise<PluginSession>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+    let end!: () => void;
+    const ended = new Promise<void>(resolve => { end = resolve; });
+    const allocation: AccountLoginAllocation = { owner, tabId };
+    let terminal: TerminalProcess | undefined;
+    let cleanup: (() => Promise<void>) | undefined;
+    let unsubscribe: (() => void) | undefined;
+    let work!: Promise<void>;
+    let acceptingBindings = false;
+    let readyResolved = false;
+    const lifetime: AgentLoginLifetime = Object.freeze({
+      get completion() { return work; },
+      end,
+      bindTerminal: (original: TerminalProcess) => {
+        if (!acceptingBindings || terminal || [...this.contextGates.values()].some(gate => gate.login?.terminal === original))
+          throw new PluginSessionOwnershipError("The original login terminal is already bound or belongs to another allocation.");
+        terminal = original;
+        allocation.terminal = original;
+        cleanup = () => original.terminate();
+        unsubscribe = original.onExit(() => {
+          this.invalidateConversationContext(accountId, new Error("The original managed credential writer outcome is unresolved after login terminal exit."));
+          end();
+        });
+      },
+      bindSession: (session: PluginSession, originalCleanup: () => Promise<void>) => {
+        if (!acceptingBindings || !terminal || allocation.session || session.tab.id !== tabId)
+          throw new PluginSessionOwnershipError("Login requires its exact original terminal and session allocation.");
+        allocation.session = session;
+        cleanup = originalCleanup;
+      },
+    });
+    work = this.withAccountPersistence(async () => {
+      let failure: { error: unknown } | undefined;
+      const onAbort = () => end();
+      try {
+        signal?.throwIfAborted();
+        if (!AGENT_ACCOUNT_ID_PATTERN.test(accountId) || !tabId || !owner)
+          throw new PluginSessionOwnershipError("Login requires an explicit original account and session allocation.");
+        if (this.contextGates.get(accountId)?.login)
+          throw new PluginSessionOwnershipError("The original login allocation is already retained for this account.");
+        const children = [...new Set([...(this.activeContextGrants.get(accountId) ?? [])].map(record => record.child))];
+        this.invalidateConversationContext(accountId, new Error("The original account login may change credential authority."));
+        this.contextGates.get(accountId)!.login = allocation;
+        signal?.addEventListener("abort", onAbort, { once: true });
+        const joined = await Promise.allSettled(children.map(child => child.joinConversationContext()));
+        const failures = joined.filter((result): result is PromiseRejectedResult => result.status === "rejected").map(result => result.reason);
+        if (failures.length) throw new AggregateError(failures, "Original account context cleanup failed before login preparation.");
+        signal?.throwIfAborted();
+        const account = await this.serialized(() => this.loginAccount(accountId));
+        signal?.throwIfAborted();
+        // This records refusal, never initialization or credential authority.
+        await this.#installationOwner?.fenceAccountLogin(accountId);
+        signal?.throwIfAborted();
+        const command = await this.prepareLogin(account, signal);
+        signal?.throwIfAborted();
+        acceptingBindings = true;
+        const session = await launch(account, command, lifetime);
+        acceptingBindings = false;
+        if (allocation.session !== session)
+          throw new PluginSessionOwnershipError("The original login session was not bound to its allocation.");
+        signal?.throwIfAborted();
+        readyResolved = true;
+        resolveReady(session);
+        await ended;
+        signal?.throwIfAborted();
+      } catch (error) {
+        failure = { error: signal?.aborted && error !== signal.reason ? new PluginSessionLaunchCleanupError(signal.reason, error, "Original login cancellation and accepted work failed.") : error };
+      }
+      acceptingBindings = false;
+      if (cleanup) {
+        try { await cleanup(); }
+        catch (error) {
+          if (!failure && signal?.aborted) failure = { error: signal.reason };
+          failure = { error: failure ? new PluginSessionLaunchCleanupError(failure.error, error, "Original account login and terminal cleanup failed.") : error };
+        }
+      }
+      if (!failure && signal?.aborted) failure = { error: signal.reason };
+      if (terminal && !failure) {
+        try { await this.verify(accountId, signal); }
+        catch (error) {
+          failure = { error: signal?.aborted && error !== signal.reason ? new PluginSessionLaunchCleanupError(signal.reason, error, "Original login cancellation and status verification failed.") : error };
+        }
+      }
+      try { unsubscribe?.(); }
+      catch (error) {
+        failure = { error: failure ? new PluginSessionLaunchCleanupError(failure.error, error, "Original account login and observation cleanup failed.") : error };
+      }
+      signal?.removeEventListener("abort", onAbort);
+      if (!failure && signal?.aborted) failure = { error: signal.reason };
+      if (failure) {
+        if (!readyResolved && this.contextGates.get(accountId)?.login === allocation && !(failure.error instanceof PluginSessionOwnershipError))
+          throw new PluginSessionOwnershipError("The original account login preparation or dispatch remains unresolved.", { cause: failure.error });
+        throw failure.error;
+      }
+    });
+    allocation.completion = work;
+    void work.then(() => {}, error => {
+      allocation.failure = { error };
+      rejectReady(error);
+    });
+    return ready;
+  }
+
+  restoreLogin(accountId: string, owner: object, tabId: string): PluginSession {
+    const allocation = this.contextGates.get(accountId)?.login;
+    if (!allocation || allocation.owner !== owner || allocation.tabId !== tabId || !allocation.session)
+      throw new PluginSessionOwnershipError("The original account login allocation is unavailable. Credential writer ownership remains unresolved.");
+    return allocation.session;
+  }
+
+  private async prepareLogin(account: AgentAccount, signal?: AbortSignal): Promise<AgentLoginCommand> {
+    signal?.throwIfAborted();
     const home = this.home(account);
     await fs.mkdir(home, { recursive: true, mode: 0o700 });
+    signal?.throwIfAborted();
     const command = agentCommand(account.providerId, this.env);
     if (account.providerId === "claude") {
-      const launch = await this.claudeAccountCommand(account);
+      const launch = await this.claudeAccountCommand(account, this.env, signal);
       return { command: agentCommand("claude", launch.env), args: [...launch.args, "auth", "login"], env: launch.env, enforced: launch.enforced, cwd: home };
     }
     return { command, args: ["login"], env: { ...this.env, CODEX_HOME: home }, enforced: { set: { CODEX_HOME: home }, unset: [] }, cwd: home };
@@ -1003,17 +1149,23 @@ export class AgentAccountStore {
     return this.claudeAccountCommand(account, baseEnv);
   }
 
-  private async claudeAccountCommand(account: AgentAccount, baseEnv: NodeJS.ProcessEnv = this.env) {
+  private async claudeAccountCommand(account: AgentAccount, baseEnv: NodeJS.ProcessEnv = this.env, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const home = this.home(account);
     const launch = claudeAccountLaunch(buildToolEnv(baseEnv), home, await this.launchEnv(account));
     await pinClaudeExecutable(launch.env, home);
-    await verifyClaudeAccountPolicyVersion(agentCommand("claude", launch.env), launch.env);
+    signal?.throwIfAborted();
+    await verifyClaudeAccountPolicyVersion(agentCommand("claude", launch.env), launch.env, undefined, signal);
+    signal?.throwIfAborted();
     await assertClaudeAccountCompatibility(launch.policy);
+    signal?.throwIfAborted();
     const text = `${JSON.stringify(launch.policy.settings, null, 2)}\n`;
     const directory = path.join(home, ".cloudx-account-policy");
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    signal?.throwIfAborted();
     const settingsPath = path.join(directory, `${createHash("sha256").update(text).digest("hex")}.json`);
     await writeTextFileAtomic(directory, settingsPath, text, "Claude account launch policy", 0o600);
+    signal?.throwIfAborted();
     return { ...launch, args: ["--settings", settingsPath] };
   }
 
@@ -1021,7 +1173,7 @@ export class AgentAccountStore {
     const home = this.home(account);
     const command = agentCommand(account.providerId, this.env);
     if (account.providerId === "claude") {
-      const launch = await this.claudeAccountCommand(account);
+      const launch = await this.claudeAccountCommand(account, this.env, signal);
       const result = await runAgentCli(agentCommand("claude", launch.env), [...launch.args, "auth", "status", "--json"], { env: launch.env, cwd: home, signal });
       return parseClaudeNativeAccountStatus(result, launch.policy);
     }

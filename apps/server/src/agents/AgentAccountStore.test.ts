@@ -4,7 +4,8 @@ import path from "node:path";
 
 import { describe, expect, it, onTestFinished } from "vitest";
 
-import { AgentAccountStore } from "./AgentAccountStore.js";
+import { AgentAccountStore, type AgentLoginCommand } from "./AgentAccountStore.js";
+import { PluginSessionOwnershipError, type PluginSession } from "@cloudx/plugin-api";
 import { runAgentCli } from "./agentCli.js";
 import { buildEnforcedLoginShellLaunch } from "../terminal/ShellLaunch.js";
 
@@ -48,6 +49,34 @@ async function setup() {
   return { root, env, dataDir, store: new AgentAccountStore(dataDir, env) };
 }
 
+// These legacy process fixtures inspect prepared command routing. Production
+// callers must keep their original allocation open through real terminal work.
+async function preparedLogin(store: AgentAccountStore, accountId: string): Promise<AgentLoginCommand> {
+  let selected!: AgentLoginCommand;
+  let finish!: () => void;
+  let completed!: Promise<void>;
+  const session: PluginSession = {
+    tab: { id: "owned-login-fixture", pluginId: "agent-accounts", title: "Login fixture", cwd: store.dataDir, status: "running", contextPath: "", createdAt: "synthetic", updatedAt: "synthetic", indicator: { color: "green", label: "Fixture", updatedAt: "synthetic" } },
+    snapshot: () => ({ tabId: "owned-login-fixture", pluginId: "agent-accounts", title: "Fixture", cwd: store.dataDir, status: "running" }),
+    voiceContext: () => ({ kind: "terminal", cwd: store.dataDir, summary: "Owned fixture" }),
+    handleAction: () => ({}),
+  };
+  await store.startLogin(accountId, session, session.tab.id, undefined, async (_account, command, lifetime) => {
+    selected = command;
+    finish = lifetime.end;
+    completed = lifetime.completion;
+    lifetime.bindTerminal({ onData: () => () => {}, onExit: () => () => {}, write() {}, resize() {}, kill() {}, terminate: async () => {} });
+    lifetime.bindSession(session, async () => {});
+    return session;
+  }).catch(error => {
+    if (error instanceof PluginSessionOwnershipError && error.cause) throw error.cause;
+    throw error;
+  });
+  finish();
+  await completed;
+  return selected;
+}
+
 describe("AgentAccountStore", () => {
   describe.each([
     { source: "CLOUDX_TOOL_PATH alone", competingPath: false },
@@ -77,7 +106,7 @@ echo "2.1.317 (Claude Code)"
       if (operation === "verification") {
         expect(await store.verify(account.id)).toMatchObject({ loggedIn: true, authMethod: "claude.ai" });
       } else if (operation === "login") {
-        const login = await store.loginCommand(account.id);
+        const login = await preparedLogin(store, account.id);
         expect(login.command).toBe(reviewed);
         const launch = buildEnforcedLoginShellLaunch(login.command, login.args, login.env, login.enforced);
         expect(await runAgentCli(launch.command, launch.args, { env: launch.env, cwd: login.cwd })).toMatchObject({ code: 0, stdout: "verified-login\n" });
@@ -106,7 +135,7 @@ if [ "$1" = "--version" ]; then echo "2.1.317 (Claude Code)"; exit 0; fi
 touch ${unexpected}
 exit 1
 `, { mode: 0o755 });
-    for (const action of [() => store.loginCommand(account.id), () => store.verify(account.id), () => store.defaultClaudeLaunch()])
+    for (const action of [() => preparedLogin(store, account.id), () => store.verify(account.id), () => store.defaultClaudeLaunch()])
       await expect(action()).rejects.toThrow("reviewed for native 2.1.316");
     expect(await store.list()).toEqual(saved);
     expect((await store.resolve("claude")).id).toBe(account.id);
@@ -181,7 +210,7 @@ exit 1
     expect(await store.verify(account.id)).toMatchObject({ loggedIn: false });
     await fs.writeFile(path.join(store.home(account), ".credentials.json"), "{}");
     expect(await store.verify(account.id)).toMatchObject({ loggedIn: true, authMethod: "claude.ai" });
-    const login = await store.loginCommand(account.id);
+    const login = await preparedLogin(store, account.id);
     expect(login).toMatchObject({ args: ["--settings", expect.stringContaining(".cloudx-account-policy"), "auth", "login"], env: { CLAUDE_CONFIG_DIR: store.home(account) } });
     expect((await fs.stat(login.args[1]!)).mode & 0o777).toBe(0o600);
     expect(JSON.parse(await fs.readFile(login.args[1]!, "utf8"))).toMatchObject({ apiKeyHelper: "", awsAuthRefresh: "", awsCredentialExport: "", gcpAuthRefresh: "", env: { CLAUDE_CONFIG_DIR: store.home(account) } });
@@ -201,7 +230,7 @@ exit 1
     const { dataDir, env } = await setup();
     const store = new AgentAccountStore(dataDir, { ...env, ANTHROPIC_BASE_URL: "https://gateway.invalid", CLAUDE_CODE_USE_MANTLE: "1" });
     const account = await store.create({ providerId: "claude", label: "Service route", kind: "subscription" });
-    const launch = await store.loginCommand(account.id);
+    const launch = await preparedLogin(store, account.id);
     expect(launch.env.ANTHROPIC_BASE_URL).toBe("https://gateway.invalid");
     expect(launch.enforced.set).toMatchObject({ ANTHROPIC_BASE_URL: "https://gateway.invalid", CLAUDE_CODE_USE_MANTLE: "1", CLAUDE_CONFIG_DIR: store.home(account) });
     expect(launch.enforced.unset).toContain("ANTHROPIC_AWS_API_KEY");
@@ -238,7 +267,7 @@ it("runs account login with the canonical executable verified before a hostile l
   await fs.writeFile(profile, `export PATH=${other}:$PATH\n`);
   Object.assign(env, { SHELL: "/bin/bash", BASH_ENV: profile });
   const account = await store.create({ providerId: "claude", label: "Pinned login", kind: "subscription" });
-  const selected = await store.loginCommand(account.id);
+  const selected = await preparedLogin(store, account.id);
   const launch = buildEnforcedLoginShellLaunch(selected.command, selected.args, selected.env, selected.enforced);
   const result = await runAgentCli(launch.command, launch.args, { cwd: selected.cwd, env: launch.env });
   expect(result.code).toBe(0);

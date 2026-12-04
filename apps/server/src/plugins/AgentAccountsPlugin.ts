@@ -1,8 +1,8 @@
-import type { CreatePluginSessionInput, HookDefinition, PluginSession, WorkspacePlugin } from "@cloudx/plugin-api";
-import { PluginSessionNotStartedError } from "@cloudx/plugin-api";
+import type { CreatePluginSessionInput, HookDefinition, PluginSession, PluginActionContext, WorkspacePlugin } from "@cloudx/plugin-api";
+import { PluginSessionNotStartedError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
 import { AGENT_ACCOUNT_HOOKS, AGENT_ACCOUNTS_PLUGIN_ID, AGENT_PROVIDER_IDS, agentProviderLabel, type AgentAccountCreateInput } from "@cloudx/shared";
 
-import type { AgentAccountStore } from "../agents/AgentAccountStore.js";
+import type { AgentAccountStore, AgentLoginLifetime } from "../agents/AgentAccountStore.js";
 import type { TerminalProcessFactory } from "../terminal/TerminalProcess.js";
 import { buildEnforcedLoginShellLaunch, buildToolEnv } from "../terminal/ShellLaunch.js";
 import { CodexTerminalSession, DEFAULT_TERMINAL_REPLAY_BYTES } from "./CodexTerminalPlugin.js";
@@ -61,8 +61,8 @@ export class AgentAccountsPlugin implements WorkspacePlugin {
         description: "Describe the login tab for a subscription account. The caller opens it as a workspace tab.",
         inputSchema: { type: "object", properties: { accountId: ACCOUNT_ID_SCHEMA }, required: ["accountId"], additionalProperties: false },
         execute: async (input) => {
-          const account = await accounts.get(String(input.accountId));
-          await accounts.loginCommand(account.id);
+          if (typeof input.accountId !== "string") throw new Error("Choose the explicit account to sign in.");
+          const account = await accounts.loginAccount(input.accountId);
           return { tab: { pluginId: this.id, title: `Login: ${account.label}`, initialInput: { accountId: account.id } } };
         }
       },
@@ -106,42 +106,77 @@ export class AgentAccountsPlugin implements WorkspacePlugin {
 
   async createSession(input: CreatePluginSessionInput): Promise<PluginSession> {
     const accountId = input.initialInput?.accountId;
-    let login;
-    let account;
-    try {
-      if (typeof accountId !== "string") throw new Error("Choose the account to sign in.");
-      account = await this.accounts.get(accountId);
-      login = await this.accounts.loginCommand(accountId);
-    } catch (error) {
-      throw new PluginSessionNotStartedError(error);
-    }
-    const launch = buildEnforcedLoginShellLaunch(login.command, login.args, buildToolEnv(login.env), login.enforced);
-    const terminal = await this.factory.spawn(launch.command, launch.args, {
-      cwd: login.cwd,
-      env: launch.env,
-      cols: 100,
-      rows: 30,
-      sessionId: input.tab.id
-    });
-    terminal.onExit(() => {
-      this.accounts.invalidateConversationContext(account.id, new Error("The original managed credential writer outcome is unresolved after login terminal exit."));
-      void this.accounts.verify(account.id).catch(() => undefined);
-    });
-    return new CodexTerminalSession(input.tab, terminal, input.controls, {
-      closeOnExit: false,
-      replayBytes: this.replayBytes,
-      voiceKind: "terminal",
-      voiceSummary: `${agentProviderLabel(account.providerId)} login for ${account.label}.`
+    if (typeof accountId !== "string") throw new PluginSessionNotStartedError(new Error("Choose the account to sign in."));
+    return this.accounts.startLogin(accountId, this, input.tab.id, input.signal, async (account, login, lifetime) => {
+      const launch = buildEnforcedLoginShellLaunch(login.command, login.args, buildToolEnv(login.env), login.enforced);
+      input.signal?.throwIfAborted();
+      const terminal = await this.factory.spawn(launch.command, launch.args, {
+        cwd: login.cwd, env: launch.env, cols: 100, rows: 30, sessionId: input.tab.id,
+      });
+      lifetime.bindTerminal(terminal);
+      input.signal?.throwIfAborted();
+      const session = new AccountLoginSession(input, terminal, lifetime, this.replayBytes, `${agentProviderLabel(account.providerId)} login for ${account.label}.`);
+      lifetime.bindSession(session, () => session.cleanupTerminal());
+      return session;
     });
   }
 
   async restoreSession(input: CreatePluginSessionInput): Promise<PluginSession> {
-    if (!this.factory.attach) throw new Error("Login terminal reconnection is unavailable.");
-    return new CodexTerminalSession(input.tab, await this.factory.attach(input.tab.id), input.controls, {
-      closeOnExit: false,
-      replayBytes: this.replayBytes,
-      voiceKind: "terminal"
-    });
+    const accountId = input.initialInput?.accountId;
+    if (typeof accountId !== "string") throw new PluginSessionOwnershipError("The original account login allocation is unavailable.");
+    input.signal?.throwIfAborted();
+    return this.accounts.restoreLogin(accountId, this, input.tab.id);
   }
 }
 
+class AccountLoginSession extends CodexTerminalSession {
+  readonly terminateOnShutdown = true;
+  private loginFailure?: { error: unknown };
+  private loginJoined = false;
+  private loginEnding = false;
+  private readonly loginStatusListeners = new Set<(status: CreatePluginSessionInput["tab"]["status"], message?: string) => void>();
+
+  constructor(input: CreatePluginSessionInput, terminal: Parameters<AgentLoginLifetime["bindTerminal"]>[0], private readonly lifetime: AgentLoginLifetime, replayBytes: number, voiceSummary: string) {
+    super(input.tab, terminal, input.controls, { closeOnExit: false, replayBytes, voiceKind: "terminal", voiceSummary, restoreInput: () => ({ accountId: input.initialInput?.accountId }) });
+    void lifetime.completion.then(() => {
+      this.loginJoined = true;
+      for (const listener of this.loginStatusListeners) listener(super.snapshot().status, "Login terminal cleanup joined. Native credential continuity remains unresolved.");
+    }, error => {
+      this.loginJoined = true;
+      this.loginFailure = { error };
+      for (const listener of this.loginStatusListeners) listener("failed", this.failureMessage());
+    });
+  }
+
+  private failureMessage() {
+    return `Original account login cleanup or verification failed: ${this.loginFailure?.error instanceof Error ? this.loginFailure.error.message : String(this.loginFailure?.error)}`;
+  }
+
+  override snapshot() {
+    return { ...super.snapshot(), ...(this.loginFailure ? { status: "failed" as const, statusMessage: this.failureMessage() } : this.pendingCleanup() ? { status: "running" as const, statusMessage: "Original login cleanup and status verification are pending; native credential settlement remains unresolved." } : this.loginJoined ? { statusMessage: "Login terminal cleanup joined. Native credential continuity remains unresolved." } : {}) };
+  }
+
+  private pendingCleanup() { return !this.loginJoined && (this.loginEnding || this.hasExited()); }
+
+  override onStatusChange(listener: (status: CreatePluginSessionInput["tab"]["status"], message?: string) => void) {
+    this.loginStatusListeners.add(listener);
+    const dispose = super.onStatusChange((status, message) => {
+      const snapshot = this.snapshot();
+      listener(this.loginFailure || this.pendingCleanup() ? snapshot.status : status, this.loginFailure || this.pendingCleanup() ? snapshot.statusMessage : message);
+    });
+    return () => { dispose(); this.loginStatusListeners.delete(listener); };
+  }
+
+  cleanupTerminal(): Promise<void> { return super.terminate(); }
+  override terminate(): Promise<void> { this.stop(); return this.lifetime.completion; }
+  override stop(): void { this.loginEnding = true; this.lifetime.end(); }
+  override write(data: string): void {
+    if (this.loginEnding || this.loginJoined || this.hasExited()) throw new PluginSessionOwnershipError("The original account login no longer accepts terminal input.");
+    super.write(data);
+  }
+  override handleAction(action: string, input: Record<string, unknown>, context?: PluginActionContext) {
+    if (action === "stop") return this.terminate().then(() => ({ stopped: true }));
+    return super.handleAction(action, input, context);
+  }
+  override detach(): void { throw new PluginSessionOwnershipError("The original login allocation cannot detach while credential writer settlement is unresolved."); }
+}

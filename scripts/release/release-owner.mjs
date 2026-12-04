@@ -894,6 +894,7 @@ export class InstallationOwner {
             previous?.kind === "conversation-context-authority" &&
               previous.status === "sealed" &&
               !previous.mutation &&
+              !previous.credentialWriter &&
               same(checkpoint.binding.predecessor, {
                 activationId: previous.reference.activationId,
                 ...previous.reference.binding.successor,
@@ -984,6 +985,7 @@ export class InstallationOwner {
     const consumed = state.consumedSettlements[reference.checkpointReceiptRef];
     assert(
       persisted?.kind === "conversation-context-authority" &&
+        !persisted.credentialWriter &&
         same(persisted.reference, reference) &&
         same(consumed, {
           purpose: "account-authority-activation",
@@ -1036,6 +1038,22 @@ export class InstallationOwner {
       persisted.status === "open" && !persisted.mutation,
       "The original account activation has unresolved permission mutation or reconciliation work.",
     );
+  }
+  async fenceAccountLogin(accountId) {
+    assert(typeof accountId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(accountId), "An explicit account is required for the original login fence.");
+    const reference = this.#accountAuthorities.get(accountId);
+    if (reference) this.#mutatedAuthorities.add(reference);
+    await this.journal.withTransaction((state) => {
+      const key = accountAuthorityKey(accountId);
+      const prior = state.handoffs[key];
+      assert(!prior?.credentialWriter, "The original login credential writer remains unresolved; another allocation is refused.");
+      state.handoffs[key] = {
+        ...(prior ?? { kind: "conversation-context-authority", status: "blocked" }),
+        credentialWriter: "unresolved-login",
+      };
+    });
+    const current = this.#accountAuthorities.get(accountId);
+    if (current) this.#mutatedAuthorities.add(current);
   }
   async reserveConversationContextMutation(
     account,
