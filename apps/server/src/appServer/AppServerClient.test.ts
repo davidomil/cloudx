@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 
 import { TabContextService } from "../context/TabContextService.js";
 import { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
@@ -546,9 +547,13 @@ describe("StdioAppServerTransport", () => {
       f.stdout.write('{"id":1,"result":{"data":[]}}\n');
       await expect(request).resolves.toEqual({ data: [] });
       const disposal = client.dispose();
-      expect(f.native.kill).toHaveBeenCalledOnce();
-      f.emitClose();
-      await disposal;
+      try {
+        await flushAsyncWork();
+        expect(f.native.kill).toHaveBeenCalledOnce();
+      } finally {
+        f.emitClose();
+        await disposal;
+      }
     });
     expect(spawn).toHaveBeenCalledOnce();
   });
@@ -656,12 +661,16 @@ describe("StdioAppServerTransport", () => {
       const disposal = client.dispose().then(() => {
         settled = true;
       });
-      expect(f.stop).toHaveBeenCalledOnce();
-      f.emitExit();
-      await flushAsyncWork();
-      expect(settled).toBe(false);
-      f.emitClose();
-      await disposal;
+      try {
+        await flushAsyncWork();
+        expect(f.stop).toHaveBeenCalledOnce();
+        f.emitExit();
+        await flushAsyncWork();
+        expect(settled).toBe(false);
+      } finally {
+        f.emitClose();
+        await disposal;
+      }
       expect(settled).toBe(true);
     });
   });
@@ -673,29 +682,86 @@ describe("StdioAppServerTransport", () => {
     f.stop.mockImplementation(() => {
       throw reason;
     });
-    await store.withAppServerContext(undefined, async (owner) => {
-      const transport = new StdioAppServerTransport(owner, {
-        process: f.native,
-        stop: f.stop,
-      });
-      const client = new AppServerClient(owner, () => transport);
-      const disposal = client.dispose();
-      let settled = false;
-      void disposal.then(
-        () => {
-          settled = true;
-        },
-        () => {
-          settled = true;
-        },
-      );
-      try {
-        await flushAsyncWork();
-        expect(settled).toBe(false);
-      } finally {
-        f.emitClose();
-        await expect(disposal).rejects.toBe(reason);
-      }
-    });
+    await expect(
+      store.withAppServerContext(undefined, async (owner) => {
+        const transport = new StdioAppServerTransport(owner, {
+          process: f.native,
+          stop: f.stop,
+        });
+        const client = new AppServerClient(owner, () => transport);
+        const disposal = client.dispose();
+        let settled = false;
+        void disposal.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        );
+        try {
+          await flushAsyncWork();
+          expect(settled).toBe(false);
+        } finally {
+          f.emitClose();
+          await expect(disposal).rejects.toBe(reason);
+        }
+      }),
+    ).rejects.toBe(reason);
   });
+});
+
+it("retains original close and cleanup failures in the memoized owner finalizer", async () => {
+  const { store, domain } = await fixture();
+  const closeError = new Error("Original physical close failed.");
+  const cleanupError = new Error("Original asynchronous cleanup failed.");
+  const transport = new ControlledTransport(),
+    cleanup = deferred(),
+    returned = deferred(),
+    ready = deferred<AppServerClient>();
+  transport.close.mockImplementation(() => {
+    throw closeError;
+  });
+  transport.dispose = vi.fn(async () => {
+    await cleanup.promise;
+    throw cleanupError;
+  });
+  const child = store.withAppServerContext(undefined, async (owner) => {
+    ready.resolve(new AppServerClient(owner, () => transport));
+    await returned.promise;
+  });
+  const childOutcome = child.catch((error) => error);
+  const client = await ready.promise;
+  domain.close();
+  const disposal = client.dispose(),
+    outcome = disposal.catch((error) => error);
+  try {
+    expect(client.dispose()).toBe(disposal);
+    await vi.waitFor(() => expect(transport.dispose).toHaveBeenCalledOnce());
+    let settled = false;
+    void outcome.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(domain.snapshot().pending).toBeGreaterThan(0);
+    cleanup.resolve();
+    const error = await outcome;
+    expect(error).toBeInstanceOf(PluginSessionLaunchCleanupError);
+    expect(error.launchError).toBe(closeError);
+    expect(error.cleanupError).toBe(cleanupError);
+    expect(error.cleanupErrors).toEqual([cleanupError]);
+    expect(error.cause.errors).toEqual([closeError, cleanupError]);
+    expect(client.dispose()).toBe(disposal);
+    await expect(client.dispose()).rejects.toBe(error);
+    returned.resolve();
+    expect(await childOutcome).toBe(error);
+    expect(transport.close).toHaveBeenCalledOnce();
+    expect(transport.dispose).toHaveBeenCalledOnce();
+  } finally {
+    cleanup.resolve();
+    returned.resolve();
+    await outcome;
+    await childOutcome;
+  }
 });

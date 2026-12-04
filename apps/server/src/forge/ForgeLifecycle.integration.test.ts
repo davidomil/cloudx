@@ -1,11 +1,16 @@
-import { execFile } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import nativeFs from "node:fs";
 import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PluginSessionOwnershipError } from "@cloudx/plugin-api";
+import { PluginSessionOwnershipError, type PreparedTabAgentLaunch } from "@cloudx/plugin-api";
 import type {
   ForgeChangeRequest,
   ForgeChangeRequestStatus,
@@ -34,6 +39,7 @@ import { NotificationsPlugin } from "../plugins/NotificationsPlugin.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { RulesSkillsCatalogService } from "../rulesSkills/RulesSkillsCatalogService.js";
 import { SessionStore } from "../sessionStore.js";
+import { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 import { NodePtyTerminalProcessFactory } from "../terminal/NodePtyTerminalProcess.js";
 import type { TerminalProcess } from "../terminal/TerminalProcess.js";
 import { WorkspaceCommandService } from "../workspace/WorkspaceCommandService.js";
@@ -65,8 +71,204 @@ afterEach(async () => {
   } finally {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+    syncBuiltinESMExports();
   }
 });
+
+function preparationDeferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, failed) => {
+    resolve = done;
+    reject = failed;
+  });
+  return { promise, resolve, reject };
+}
+
+function startUnpublishedPreparation(
+  sessions: SessionStore,
+  launch: PreparedTabAgentLaunch,
+) {
+  const ready = preparationDeferred<OwnedAppServerTransport>();
+  const released = preparationDeferred();
+  const child = sessions.withAppServerContext(undefined, async (owner) => {
+    ready.resolve(await OwnedAppServerTransport.create(owner, launch));
+    await released.promise;
+  });
+  void child.catch(ready.reject);
+  return {
+    transport: ready.promise,
+    terminate() {
+      released.resolve();
+      return child;
+    },
+  };
+}
+
+it.skipIf(process.platform !== "linux")(
+  "synthetic preparation child: stays live across failure until original cleanup is released and joined",
+  async () => {
+    const sessions = new SessionStore(
+      new PluginRegistry(),
+      new PathPolicy([os.tmpdir()]),
+      new TabContextService(os.tmpdir()),
+    );
+    const domain = new LifecycleDomainAdmission({
+      domainId: "sessions",
+      ownerInstanceId: randomUUID(),
+      generation: "synthetic-preparation",
+    });
+    sessions.setLifecycleAdmission(domain);
+    let alive = true;
+    let automaticClose = true;
+    const cleanupStarted = preparationDeferred();
+    const native = Object.assign(new EventEmitter(), {
+      pid: 91_000_003,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      kill: vi.fn(() => {
+        cleanupStarted.resolve();
+        if (automaticClose) queueMicrotask(close);
+        return true;
+      }),
+    });
+    function close() {
+      alive = false;
+      native.emit("close", 0);
+    }
+    const execution = {
+      executionId: "synthetic-preparation",
+      directory: "/synthetic/preparation",
+      bootId: "synthetic-boot",
+      pidNamespace: "synthetic-namespace",
+    };
+    const receipt = {
+      ...execution,
+      pid: native.pid,
+      started: "1234",
+      exitCode: 0,
+    };
+    const readFile = fs.readFile;
+    vi.spyOn(fs, "readFile").mockImplementation(async (file, ...args) => {
+      if (
+        [
+          `${execution.directory}/ready.json`,
+          `${execution.directory}/complete.json`,
+        ].includes(String(file))
+      )
+        return JSON.stringify(receipt);
+      return readFile(file, ...args);
+    });
+    const readdir = fs.readdir;
+    vi.spyOn(fs, "readdir").mockImplementation(async (directory, ...args) =>
+      directory === execution.directory ? [] : readdir(directory, ...args),
+    );
+    const readFileSync = nativeFs.readFileSync;
+    vi.spyOn(nativeFs, "readFileSync").mockImplementation((file, ...args) =>
+      file === `/proc/${native.pid}/stat`
+        ? `${native.pid} (synthetic) ${"0 ".repeat(19)}1234`
+        : readFileSync(file, ...args),
+    );
+    const spawn = vi
+      .spyOn(childProcess, "spawn")
+      .mockReturnValue(native as never);
+    syncBuiltinESMExports();
+    const preparation = startUnpublishedPreparation(sessions, {
+      command: "/synthetic/codex",
+      configurationArgs: [],
+      cwd: "/synthetic/workspace",
+      env: {},
+      tabId: "synthetic-tab",
+      prepareExecution: async () => execution,
+    });
+    let disposed: Promise<void> | undefined;
+    try {
+      const failure = new PluginSessionOwnershipError(
+        "Synthetic preparation fails while its original helper remains active.",
+      );
+      const injectedPrepare = async () => {
+        await preparation.transport;
+        throw failure;
+      };
+      await expect(injectedPrepare()).rejects.toBe(failure);
+      const cleanup = vi.spyOn(await preparation.transport, "dispose");
+      expect(alive).toBe(true);
+      expect(native.kill).not.toHaveBeenCalled();
+      expect(spawn).toHaveBeenCalledOnce();
+      domain.close();
+      expect(domain.snapshot()).toMatchObject({
+        admission: "closed",
+        pending: 1,
+      });
+      automaticClose = false;
+      let disposalFinished = false;
+      disposed = sessions.dispose().then(() => {
+        disposalFinished = true;
+      });
+      const terminating = preparation.terminate();
+      await cleanupStarted.promise;
+      expect(alive).toBe(true);
+      expect(disposalFinished).toBe(false);
+      expect(domain.snapshot()).toMatchObject({
+        admission: "closed",
+        pending: 1,
+      });
+      close();
+      await terminating;
+      await disposed;
+      expect(alive).toBe(false);
+      expect(domain.snapshot()).toMatchObject({
+        admission: "closed",
+        pending: 0,
+      });
+      await preparation.terminate();
+      expect(cleanup).toHaveBeenCalledOnce();
+    } finally {
+      automaticClose = true;
+      close();
+      await preparation.terminate();
+      await (disposed ?? sessions.dispose());
+    }
+  },
+  1_000,
+);
+
+it.skipIf(process.platform !== "linux")(
+  "synthetic preparation child: rejects readiness and joins the original child after startup failure",
+  async () => {
+    const sessions = new SessionStore(
+      new PluginRegistry(),
+      new PathPolicy([os.tmpdir()]),
+      new TabContextService(os.tmpdir()),
+    );
+    const failure = new Error(
+      "Synthetic helper access failed before preparation.",
+    );
+    vi.spyOn(fs, "access").mockRejectedValue(failure);
+    const spawn = vi.spyOn(childProcess, "spawn").mockImplementation(() => {
+      throw new Error("A failed preparation must not spawn a helper.");
+    });
+    syncBuiltinESMExports();
+    const preparation = startUnpublishedPreparation(sessions, {
+      command: "/synthetic/codex",
+      configurationArgs: [],
+      cwd: "/synthetic/workspace",
+      env: {},
+      tabId: "synthetic-tab",
+    });
+    try {
+      await expect(preparation.transport).rejects.toBe(failure);
+      await expect(preparation.terminate()).rejects.toBe(failure);
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      await preparation.terminate().catch((error) => {
+        expect(error).toBe(failure);
+      });
+      await sessions.dispose();
+    }
+  },
+  1_000,
+);
 
 describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Codex tabs", () => {
   it("retires held issue and reviewer snapshots across attempts after merge and restart", async () => {
@@ -1022,13 +1224,14 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     await fixture.seedReview();
     const conversations = new ForgeReviewConversation(fixture.dataDir, fixture.sessions);
     let preparingTabId!: string;
-    let transport: OwnedAppServerTransport | undefined;
+    let preparation: ReturnType<typeof startUnpublishedPreparation> | undefined;
     let executionDirectory!: string;
     vi.spyOn(conversations, "prepare").mockImplementationOnce(async launch => {
       preparingTabId = launch.tabId;
-      transport = await fixture.sessions.withAppServerContext(undefined, owner => OwnedAppServerTransport.create(owner, {
+      preparation = startUnpublishedPreparation(fixture.sessions, {
         ...launch, command: process.execPath, configurationArgs: ["-e", "setInterval(() => {}, 1000)"],
-      }));
+      });
+      await preparation.transport;
       const ownership = JSON.parse(await fs.readFile(path.join(fixture.dataDir, "forge-workers", "tabs", `${launch.tabId}.json`), "utf8"));
       expect(ownership.execution).toBeUndefined();
       expect(ownership.preparationExecutions).toHaveLength(1);
@@ -1055,7 +1258,7 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
       expect(fixture.factory.processes).toEqual([]);
       expect(await fixture.nativeStarts()).toEqual([]);
 
-      await transport!.terminate();
+      await preparation!.terminate();
       const complete = JSON.parse(await fs.readFile(path.join(executionDirectory, "complete.json"), "utf8"));
       expect(complete).toMatchObject({ owner: ready.owner, executionId: ready.executionId, pid: ready.pid, started: ready.started });
       const currentHead = await fixture.advanceReview("Review the new head only after preparation termination.\n");
@@ -1071,7 +1274,7 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
       expect((await fixture.workflow.dashboard()).workers.filter(worker => worker.kind === "review")).toHaveLength(1);
       expect(fixture.factory.processes).toHaveLength(1);
       expect(fixture.provider.submissions).toEqual([]);
-    } finally { await transport?.terminate(); }
+    } finally { await preparation?.terminate(); }
   }, 20_000);
 
   it("blocks a reviewer for a different configured repository and resumes after settings are restored", async () => {

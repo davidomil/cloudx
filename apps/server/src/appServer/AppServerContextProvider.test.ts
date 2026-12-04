@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 import { TabContextService } from "../context/TabContextService.js";
 import { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 import { PathPolicy } from "../pathPolicy.js";
@@ -159,4 +160,121 @@ it("reports the original cleanup failure during disposal without replacing or re
   expect(factory).toHaveBeenCalledOnce();
   expect(f.transport.dispose).toHaveBeenCalledOnce();
   await f.sessions.dispose();
+});
+
+it.each([
+  "cancellation",
+  "transport failure",
+  "cancellation during cleanup",
+] as const)(
+  "retains original %s and cleanup failures without retrying either phase",
+  async (failureKind) => {
+    const f = fixture(),
+      controller = new AbortController();
+    const operationError = new Error("Original request failure.");
+    const cleanupError = new Error("Original transport cleanup failure.");
+    let started!: () => void, release!: () => void;
+    const initialized = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const cleanup = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let failTransport!: (error: Error) => void;
+    let originalSignal: AbortSignal | undefined;
+    f.transport.onError = (listener) => {
+      failTransport = listener;
+    };
+    const send = f.transport.send;
+    f.transport.send = vi.fn((message) => {
+      if (failureKind === "cancellation during cleanup") send(message);
+      else expect(message.method).toBe("initialize");
+      if (message.method === "initialize") started();
+    });
+    f.transport.dispose = vi.fn(async () => {
+      await cleanup;
+      throw cleanupError;
+    });
+    const factory = vi.fn(async (owner) => {
+      originalSignal = owner.signal;
+      return new AppServerClient(owner, () => f.transport);
+    });
+    const provider = new AppServerContextProvider(f.sessions, factory);
+    const reading = provider.context(undefined, controller.signal);
+    const outcome = reading.catch((error) => error);
+    try {
+      await initialized;
+      if (failureKind === "cancellation during cleanup")
+        await vi.waitFor(() =>
+          expect(f.transport.dispose).toHaveBeenCalledOnce(),
+        );
+      f.domain.close();
+      if (failureKind === "transport failure") failTransport(operationError);
+      else controller.abort(operationError);
+      await vi.waitFor(() =>
+        expect(f.transport.dispose).toHaveBeenCalledOnce(),
+      );
+      let settled = false;
+      void outcome.then(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      expect(f.domain.snapshot().pending).toBeGreaterThan(0);
+      if (failureKind !== "transport failure")
+        expect(originalSignal?.reason).toBe(operationError);
+      release();
+      const error = await outcome;
+      expect(error).toBeInstanceOf(PluginSessionLaunchCleanupError);
+      expect(error.launchError).toBe(operationError);
+      expect(error.cleanupError).toBe(cleanupError);
+      expect(error.cleanupErrors).toEqual([cleanupError]);
+      expect(error.cause.errors).toEqual([operationError, cleanupError]);
+      await expect(provider.context()).rejects.toBe(error);
+      const disposal = provider.dispose();
+      expect(provider.dispose()).toBe(disposal);
+      await expect(disposal).rejects.toBe(error);
+      expect(factory).toHaveBeenCalledOnce();
+      expect(f.transport.close).toHaveBeenCalledOnce();
+      expect(f.transport.dispose).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await outcome;
+      await provider.dispose().catch(() => {});
+      await f.sessions.dispose();
+    }
+  },
+);
+
+it("keeps the identical original cancellation reason when cleanup succeeds", async () => {
+  const f = fixture(),
+    controller = new AbortController(),
+    reason = { request: "original cancellation" };
+  let started!: () => void;
+  const initialized = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let originalSignal: AbortSignal | undefined;
+  f.transport.send = vi.fn(() => {
+    started();
+  });
+  const provider = new AppServerContextProvider(f.sessions, async (owner) => {
+    originalSignal = owner.signal;
+    return new AppServerClient(owner, () => f.transport);
+  });
+  const reading = provider.context(undefined, controller.signal);
+  const outcome = reading.catch((error) => error);
+  try {
+    await initialized;
+    controller.abort(reason);
+    expect(await outcome).toBe(reason);
+    expect(originalSignal?.reason).toBe(reason);
+    expect(f.transport.close).toHaveBeenCalledOnce();
+    expect(f.transport.dispose).toHaveBeenCalledOnce();
+    await provider.dispose();
+  } finally {
+    await outcome;
+    await provider.dispose();
+    await f.sessions.dispose();
+  }
 });

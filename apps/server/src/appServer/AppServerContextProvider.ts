@@ -1,4 +1,7 @@
-import { PluginSessionOwnershipError } from "@cloudx/plugin-api";
+import {
+  PluginSessionLaunchCleanupError,
+  PluginSessionOwnershipError,
+} from "@cloudx/plugin-api";
 import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 import type { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
 import type { AppServerContext, SessionStore } from "../sessionStore.js";
@@ -53,6 +56,7 @@ export class AppServerContextProvider implements VoiceContextProvider {
         const client = await this.appServerFactory(owner);
         // A returned foreign client remains its original child's cleanup responsibility.
         client.assertOwnedBy(owner);
+        let failure: { error: unknown } | undefined;
         try {
           const activeTab = activeTabId
             ? this.sessions.getTab(activeTabId)
@@ -61,6 +65,7 @@ export class AppServerContextProvider implements VoiceContextProvider {
             const appServer = await client.readVoiceContext(activeTab?.cwd);
             return { workspace, appServer: { enabled: true, ...appServer } };
           } catch (error) {
+            failure = { error };
             owner.assertActive();
             return {
               workspace,
@@ -70,12 +75,27 @@ export class AppServerContextProvider implements VoiceContextProvider {
               },
             };
           }
+        } catch (error) {
+          failure = { error };
+          throw error;
         } finally {
           try {
             await client.dispose();
           } catch (error) {
-            this.cleanupFailure ??= { error };
-            throw error;
+            const requestFailure =
+              failure ??
+              (owner.signal.aborted
+                ? { error: owner.signal.reason }
+                : undefined);
+            const cleanupFailure = requestFailure
+              ? new PluginSessionLaunchCleanupError(
+                  requestFailure.error,
+                  error,
+                  "App-server context failed and original cleanup is unresolved.",
+                )
+              : error;
+            this.cleanupFailure ??= { error: cleanupFailure };
+            throw cleanupFailure;
           }
           owner.signal.throwIfAborted();
         }

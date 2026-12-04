@@ -223,7 +223,6 @@ export class AppServerClient {
   private initialized = false;
   private initializePromise: Promise<void> | undefined;
   private closed = false;
-  private disposePromise?: Promise<void>;
   private readonly transport: AppServerTransport;
   private readonly pending = new Map<
     number,
@@ -314,14 +313,7 @@ export class AppServerClient {
   }
 
   dispose(): Promise<void> {
-    this.disposePromise ??= (async () => {
-      try {
-        this.close();
-      } finally {
-        await this.owner.dispose();
-      }
-    })();
-    return this.disposePromise;
+    return this.owner.dispose();
   }
 
   request(
