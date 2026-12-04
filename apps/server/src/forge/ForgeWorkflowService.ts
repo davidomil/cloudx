@@ -3570,7 +3570,7 @@ export class ForgeWorkflowService {
     this.requireUnretiredRewrite(worker);
     this.requireRecoveryPublication(worker);
     this.requireIdleReviewers(worker);
-    if (worker.kind !== "issue" || !["paused", "stopped", "failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
+    if (worker.kind !== "issue" || !["paused", "stopped", "failed", "cleanup_failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
       throw new Error("Only an idle published issue worker can resume saved conflict recovery.");
     const launch = worker.rebaseRecovery!.launch;
     if (worker.pendingContinuation?.deliveryAttemptId || worker.ciRepair?.phase !== "blocked" ||
@@ -3593,8 +3593,13 @@ export class ForgeWorkflowService {
         throw new Error("The prior native turn identity or completion is uncertain. The saved conflict recovery remains undispatched.");
     }
     controller.signal.throwIfAborted();
+    const recoveringResources = worker.status === "cleanup_failed";
+    if (recoveringResources) {
+      try { await this.recoverResources(worker); }
+      catch (error) { await this.cleanupFailed(worker, error); return structuredClone(worker); }
+    }
     try {
-      await this.recoverResources(worker);
+      if (!recoveringResources) await this.recoverResources(worker);
       await this.startRebaseRecovery(worker, placement, { resumePinnedTarget: true });
     } catch (error) { await this.fail(worker, error, { retryProvider: false }); }
     return structuredClone(worker);

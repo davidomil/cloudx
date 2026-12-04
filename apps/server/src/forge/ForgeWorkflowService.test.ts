@@ -8785,6 +8785,79 @@ describe("Forge issue auto review", () => {
     return { ...f, saved: structuredClone(issue) };
   }
 
+  it.each((["prepared", "completed"] as const).flatMap(proof => [false, true].map(restart => ({ proof, restart }))))
+  ("resumes saved recovery after failed cleanup with $proof dispatch proof (restart: $restart)", async ({ proof, restart }) => {
+    const f = await savedCiRebaseRecovery(proof);
+    const recover = f.runtime.recover.getMockImplementation()!;
+    const preparations = f.reports.prepare.mock.calls.length;
+    f.runtime.recover.mockRejectedValue(new Error("Owned resources are unavailable."));
+    expect(await f.service.resume(f.issue.id, placement)).toMatchObject({ status: "cleanup_failed",
+      rebaseRecovery: f.saved.rebaseRecovery, pendingContinuation: f.saved.pendingContinuation, ciRepair: f.saved.ciRepair });
+    expect(f.runtime.prepareIssueRebase).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+
+    f.runtime.recover.mockImplementation(recover);
+    const service = restart ? new ForgeWorkflowService(f.deps) : f.service;
+    const running = await service.resume(f.issue.id, placement);
+    expect(running).toMatchObject({ status: "running", ciRepair: f.saved.ciRepair,
+      rebaseRecovery: { targetHeadSha: f.saved.rebaseRecovery!.targetHeadSha, launch: { state: "dispatched" } } });
+    expect(running.pendingContinuation).toBeUndefined();
+    expect(f.reports.prepare).toHaveBeenCalledTimes(preparations + 1);
+    expect(f.reports.prepare).toHaveBeenLastCalledWith(running.attemptId, expect.objectContaining({
+      manualContinuation: { message: f.saved.pendingContinuation!.message, previousError: f.saved.pendingContinuation!.previousError },
+      rebaseRecovery: expect.objectContaining({ phase: "resolving" }),
+    }));
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("ciRepair");
+    expect(f.runtime.prepareIssueRebase).toHaveBeenCalledOnce();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    await expect(service.resume(f.issue.id, placement)).rejects.toThrow(/waiting to resume/);
+    const restarted = new ForgeWorkflowService(f.deps);
+    await restarted.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.reports.prepare).toHaveBeenCalledTimes(preparations + 1);
+    expect(f.currentIssue().ciRepair).toEqual(f.saved.ciRepair);
+  });
+
+  it.each(["unavailable", "changed ownership"] as const)("keeps saved recovery cleanup fenced while resources have %s", async failure => {
+    const f = await savedCiRebaseRecovery();
+    f.runtime.recover.mockRejectedValue(new Error("Owned resources are unavailable."));
+    await f.service.resume(f.issue.id, placement);
+    const failed = f.currentIssue();
+    if (failure === "changed ownership") f.runtime.recover.mockResolvedValue({ tabIds: [],
+      workspace: { id: failed.id, branch: failed.branch!, worktreePath: "/other/work", repositoryPath: "/other/work" } });
+    const service = new ForgeWorkflowService(f.deps);
+    const held = await service.resume(f.issue.id, placement);
+    expect(held).toMatchObject({ status: "cleanup_failed", worktreePath: f.saved.worktreePath,
+      rebaseRecovery: f.saved.rebaseRecovery, pendingContinuation: f.saved.pendingContinuation, ciRepair: f.saved.ciRepair });
+    expect(held.error).toMatch(failure === "unavailable" ? /resources are unavailable/ : /workspace identity differs/);
+    expect(f.runtime.prepareIssueRebase).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps saved recovery cleanup fenced when a prior dispatch has no matching native receipt", async () => {
+    const f = await savedCiRebaseRecovery();
+    const recover = f.runtime.recover.getMockImplementation()!;
+    f.runtime.recover.mockImplementationOnce(recover).mockRejectedValue(new Error("Owned resources are unavailable."));
+    f.runtime.launch.mockRejectedValueOnce(new Error("Lost launch acknowledgement."));
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    await f.service.resume(f.issue.id, placement);
+    const failed = f.currentIssue();
+    expect(failed).toMatchObject({ status: "cleanup_failed", ciRepair: f.saved.ciRepair,
+      pendingContinuation: { ...f.saved.pendingContinuation, deliveryAttemptId: failed.attemptId },
+      rebaseRecovery: { launch: { state: "dispatching", attemptId: failed.attemptId } } });
+    f.runtime.recover.mockImplementation(recover);
+    const service = new ForgeWorkflowService(f.deps);
+    await expect(service.resume(f.issue.id, placement)).rejects.toThrow(/uncertain/);
+    expect(f.currentIssue()).toMatchObject({ ciRepair: f.saved.ciRepair,
+      pendingContinuation: failed.pendingContinuation, rebaseRecovery: failed.rebaseRecovery });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+  });
+
   it.each(["prepared", "completed"] as const)("resumes saved conflict recovery before pending CI admission with %s dispatch proof", async proof => {
     const f = await savedCiRebaseRecovery(proof);
     const running = await f.service.resume(f.issue.id, placement);
