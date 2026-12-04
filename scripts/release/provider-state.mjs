@@ -873,6 +873,7 @@ function requireServiceScope(scope) {
   const runtime = scope.runtime;
   assert(
     execution.owner.kind === "service" &&
+      execution.owner.serviceId === "voice-context" &&
       exactKeys(runtime, [
         "id",
         "provider",
@@ -1060,8 +1061,9 @@ export function admitServiceQuery(state, input) {
   requireServiceQuery(input.query);
   const execution = validateExecutionIdentity(input.execution);
   assert(
-    execution.owner.kind === "service",
-    "A genuine service owner is required.",
+    execution.owner.kind === "service" &&
+      execution.owner.serviceId === "voice-context",
+    "A genuine private voice-context service owner is required.",
   );
   const { runtime, roots } = resolveServiceQueryTarget(state, input);
   const domain = domainFor(state, input.domainId);

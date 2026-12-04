@@ -28,6 +28,7 @@ export function validateExecutionIdentity(execution) {
               "lifecycleGeneration",
               "taskId",
               "voiceRequestId",
+              ...(owner.serviceId === "voice-planner" ? ["attemptId"] : []),
             ]
           : [];
   assert(
@@ -45,7 +46,8 @@ export function validateExecutionIdentity(execution) {
       (owner.kind !== "installation" ||
         (uuid(owner.hostInstanceId) && uuid(owner.attemptId))) &&
       (owner.kind !== "service" ||
-        (owner.serviceId === "voice-context" &&
+        ((owner.serviceId === "voice-context" ||
+          (owner.serviceId === "voice-planner" && uuid(owner.attemptId))) &&
           uuid(owner.lifecycleInstanceId) &&
           uuid(owner.taskId) &&
           uuid(owner.voiceRequestId) &&

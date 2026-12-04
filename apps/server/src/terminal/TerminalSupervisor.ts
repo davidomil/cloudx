@@ -215,14 +215,16 @@ function sameExecutionOwner(value: unknown, owner: NonNullable<TerminalExecution
 function isExecutionOwner(value: unknown): value is NonNullable<TerminalExecutionBinding["owner"]> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const owner = value as Record<string, unknown>;
+  const serviceIdentityFields = ["lifecycleInstanceId", "taskId", "voiceRequestId",
+    ...(owner.serviceId === "voice-planner" ? ["attemptId"] : [])];
   const fields = "kind" in owner
-    ? ["kind", "serviceId", "lifecycleInstanceId", "lifecycleGeneration", "taskId", "voiceRequestId"]
+    ? ["kind", "serviceId", "lifecycleGeneration", ...serviceIdentityFields]
     : ["workerId", "attemptId", "tabId"];
   if (Object.keys(owner).length !== fields.length || !fields.every(key => Object.hasOwn(owner, key))) return false;
   if (!("kind" in owner)) return fields.every(key => typeof owner[key] === "string" && owner[key] !== "");
-  return owner.kind === "service" && owner.serviceId === "voice-context"
+  return owner.kind === "service" && (owner.serviceId === "voice-context" || owner.serviceId === "voice-planner")
     && typeof owner.lifecycleGeneration === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u.test(owner.lifecycleGeneration)
-    && ["lifecycleInstanceId", "taskId", "voiceRequestId"].every(key =>
+    && serviceIdentityFields.every(key =>
       typeof owner[key] === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(owner[key]));
 }
 

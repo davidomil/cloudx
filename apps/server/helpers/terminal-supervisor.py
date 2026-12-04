@@ -272,18 +272,24 @@ class TerminalSupervisor:
 
 def validate_execution_owner(owner):
     forge_fields = {"workerId", "attemptId", "tabId"}
-    service_fields = {"kind", "serviceId", "lifecycleInstanceId", "lifecycleGeneration", "taskId", "voiceRequestId"}
     if isinstance(owner, dict) and set(owner) == forge_fields and all(
         isinstance(value, str) and value for value in owner.values()
     ):
         return
-    if isinstance(owner, dict) and set(owner) == service_fields and (
-        owner["kind"] == "service" and owner["serviceId"] == "voice-context"
-        and isinstance(owner["lifecycleGeneration"], str)
+    if not isinstance(owner, dict) or owner.get("kind") != "service":
+        raise RuntimeError("Terminal execution owner is invalid")
+    identity_fields = ("lifecycleInstanceId", "taskId", "voiceRequestId")
+    if owner.get("serviceId") == "voice-planner":
+        identity_fields += ("attemptId",)
+    elif owner.get("serviceId") != "voice-context":
+        raise RuntimeError("Terminal execution owner is invalid")
+    service_fields = {"kind", "serviceId", "lifecycleGeneration", *identity_fields}
+    if set(owner) == service_fields and (
+        isinstance(owner["lifecycleGeneration"], str)
         and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", owner["lifecycleGeneration"])
         and all(isinstance(owner[key], str) and re.fullmatch(
             r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", owner[key]
-        ) for key in ("lifecycleInstanceId", "taskId", "voiceRequestId"))
+        ) for key in identity_fields)
     ):
         return
     raise RuntimeError("Terminal execution owner is invalid")

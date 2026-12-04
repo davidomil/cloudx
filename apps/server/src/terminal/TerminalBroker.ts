@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import net, { type Socket } from "node:net";
 import path from "node:path";
@@ -6,9 +7,9 @@ import { PluginSessionMissingError } from "@cloudx/plugin-api";
 import type { TerminalProducer, TerminalProducerFactory } from "./TerminalProcess.js";
 import type { TerminalExit } from "./TerminalSupervisor.js";
 import {
-  isTerminalRequest, readTerminalMessages,
+  isTerminalBrokerObservation, isTerminalRequest, readTerminalMessages,
   TERMINAL_REPLAY_BYTES, validateTerminalSocketDirectory,
-  type TerminalRequest
+  type TerminalBrokerObservation, type TerminalRequest
 } from "./TerminalBrokerProtocol.js";
 
 import { TerminalBrokerOutput } from "./TerminalBrokerOutput.js";
@@ -18,21 +19,30 @@ import { TerminalReplayBuffer } from "./TerminalReplayBuffer.js";
 const PAUSE_OUTPUT_BYTES = 256 * 1024;
 const RESUME_OUTPUT_BYTES = 64 * 1024;
 
+interface TerminalAllocation {
+  allocationId: string;
+  revision: number;
+  execution: unknown;
+}
+
 interface OwnedTerminal {
+  allocation: TerminalAllocation;
   process: TerminalProducer;
   screen: TerminalScreen;
   output: TerminalReplayBuffer;
   exit?: TerminalExit;
   termination?: Promise<void>;
-  clients: Map<Socket, { output: TerminalBrokerOutput; dispose: () => void }>;
+  clients: Map<Socket, { attachmentId: string; revision: number; output: TerminalBrokerOutput; dispose: () => void }>;
 }
 
 /** Owns terminal processes independently of web-server connections. */
 export class TerminalBroker {
   private readonly server = net.createServer((socket) => this.connect(socket));
   private readonly terminals = new Map<string, OwnedTerminal>();
-  private readonly starting = new Map<string, Promise<OwnedTerminal>>();
+  private readonly starting = new Map<string, { allocation: TerminalAllocation; started: Promise<OwnedTerminal> }>();
   private readonly clients = new Set<Socket>();
+  private readonly instanceId = randomUUID();
+  private revision = 0;
   private stopping = false;
 
   constructor(
@@ -61,8 +71,9 @@ export class TerminalBroker {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.revision++;
     const closed = new Promise<void>((resolve, reject) => this.server.close((error) => error ? reject(error) : resolve()));
-    await Promise.allSettled(this.starting.values());
+    await Promise.allSettled([...this.starting.values()].map(value => value.started));
     const stopped = await Promise.allSettled([...this.terminals.values()].map((terminal) => terminal.process.terminate()));
     await Promise.all([...this.terminals.values()].map((terminal) => terminal.screen.dispose()));
     for (const client of this.clients) client.destroy();
@@ -70,6 +81,7 @@ export class TerminalBroker {
     const failures = stopped.filter((result): result is PromiseRejectedResult => result.status === "rejected");
     if (failures.length) throw new AggregateError(failures.map((result) => result.reason), "The terminal broker could not confirm all terminals stopped.");
     this.terminals.clear();
+    this.revision++;
   }
 
   private connect(socket: Socket): void {
@@ -82,11 +94,20 @@ export class TerminalBroker {
     socket.on("close", () => {
       this.clients.delete(socket);
       terminal?.clients.get(socket)?.dispose();
-      terminal?.clients.delete(socket);
+      if (terminal?.clients.delete(socket)) this.changed(terminal.allocation);
     });
     socket.setTimeout(10_000, () => { if (!terminal) socket.destroy(); });
     readTerminalMessages(socket, (value) => {
       if (!isTerminalRequest(value)) return socket.destroy();
+      if (value.type === "observe") {
+        if (terminal || opening) return socket.destroy();
+        opening = true;
+        try {
+          output.send({ type: "observation", snapshot: this.observation() });
+          output.end();
+        } catch (error) { this.fail(output, error); }
+        return;
+      }
       if (!terminal) {
         if (opening || (value.type !== "spawn" && value.type !== "attach")) return socket.destroy();
         opening = true;
@@ -100,7 +121,7 @@ export class TerminalBroker {
             if (attached) output.data(data); else live.push(data);
           });
           if (socket.destroyed) { dispose(); return; }
-          owned.clients.set(socket, { output, dispose });
+          owned.clients.set(socket, { attachmentId: randomUUID(), revision: this.changed(owned.allocation), output, dispose });
           output.replay(owned.output.snapshot());
           output.screen(screen);
           socket.setTimeout(0);
@@ -134,7 +155,7 @@ export class TerminalBroker {
   private async open(request: Extract<TerminalRequest, { type: "spawn" | "attach" }>): Promise<OwnedTerminal> {
     if (this.stopping) throw new Error("The terminal broker is stopping.");
     if (request.type === "attach") {
-      const terminal = this.terminals.get(request.sessionId) ?? await this.starting.get(request.sessionId);
+      const terminal = this.terminals.get(request.sessionId) ?? await this.starting.get(request.sessionId)?.started;
       if (!terminal) throw new PluginSessionMissingError("The running terminal is unavailable in the terminal broker. It was not restarted.");
       return terminal;
     }
@@ -142,18 +163,25 @@ export class TerminalBroker {
       throw new Error("A terminal with this session identity already exists.");
     }
     if (this.terminals.size + this.starting.size >= 256) throw new Error("The terminal broker has reached its session limit.");
-    const started = this.spawn(request);
-    this.starting.set(request.sessionId, started);
-    try { return await started; } finally { this.starting.delete(request.sessionId); }
+    const allocation: TerminalAllocation = {
+      allocationId: randomUUID(), revision: ++this.revision, execution: structuredClone(request.options.execution),
+    };
+    const started = this.spawn(request, allocation);
+    this.starting.set(request.sessionId, { allocation, started });
+    try { return await started; } finally {
+      this.starting.delete(request.sessionId);
+      if (!this.terminals.has(request.sessionId)) this.revision++;
+    }
   }
 
-  private async spawn(request: Extract<TerminalRequest, { type: "spawn" }>): Promise<OwnedTerminal> {
+  private async spawn(request: Extract<TerminalRequest, { type: "spawn" }>, allocation: TerminalAllocation): Promise<OwnedTerminal> {
     const screen = new TerminalScreen(request.options.cols, request.options.rows);
     let process: TerminalProducer;
     try { process = await this.factory.spawn(request.command, request.args, request.options); }
     catch (error) { screen.dispose(); throw error; }
-    const terminal: OwnedTerminal = { process, screen, output: new TerminalReplayBuffer(this.replayBytes), clients: new Map() };
+    const terminal: OwnedTerminal = { allocation, process, screen, output: new TerminalReplayBuffer(this.replayBytes), clients: new Map() };
     this.terminals.set(request.sessionId, terminal);
+    this.changed(allocation);
     let pendingBytes = 0;
     let paused = false;
     let exited = false;
@@ -181,6 +209,7 @@ export class TerminalBroker {
       const exit: TerminalExit = this.stopping ? { ...event, reason: "broker-shutdown" } : event;
       const publishExit = () => {
         terminal.exit = exit;
+        this.changed(allocation);
         for (const { output } of terminal.clients.values()) output.send({ type: "exit", event: exit });
       };
       void screen.flush().then(publishExit, publishExit);
@@ -189,18 +218,48 @@ export class TerminalBroker {
   }
 
   private closeTerminal(sessionId: string, terminal: OwnedTerminal): Promise<void> {
+    if (!terminal.termination) this.changed(terminal.allocation);
     terminal.termination ??= terminal.process.terminate().then(async () => {
       await terminal.screen.dispose();
       this.terminals.delete(sessionId);
+      this.revision++;
       for (const { output } of terminal.clients.values()) {
         output.send({ type: "terminated" });
         output.end();
       }
     }).catch((error: unknown) => {
       terminal.termination = undefined;
+      this.changed(terminal.allocation);
       throw error;
     });
     return terminal.termination;
+  }
+
+  private observation(): TerminalBrokerObservation {
+    const allocations = [...new Set([...this.starting.keys(), ...this.terminals.keys()])].sort().map(sessionId => {
+      const terminal = this.terminals.get(sessionId);
+      const allocation = terminal?.allocation ?? this.starting.get(sessionId)!.allocation;
+      return {
+        sessionId, ...allocation,
+        state: !terminal ? "starting" : terminal.termination ? "terminating" : terminal.exit ? "exited" : "open",
+        attachments: terminal ? [...terminal.clients.values()].map(({ attachmentId, revision }) => ({ attachmentId, revision })) : [],
+      };
+    });
+    // An absent original binding is explicit. An invalid original binding is never omitted.
+    if (allocations.some(allocation => allocation.execution === null))
+      throw new Error("The original execution cannot be represented in a broker observation.");
+    const snapshot = {
+      brokerInstanceId: this.instanceId, revision: this.revision, stopping: this.stopping,
+      allocations: allocations.map(allocation => ({ ...allocation,
+        execution: allocation.execution === undefined ? null : allocation.execution,
+      })),
+    };
+    if (!isTerminalBrokerObservation(snapshot)) throw new Error("The broker observation is invalid or exceeds its bounded snapshot budget.");
+    return structuredClone(snapshot);
+  }
+
+  private changed(allocation: TerminalAllocation): number {
+    return allocation.revision = ++this.revision;
   }
 
   private fail(output: TerminalBrokerOutput, error: unknown): void {

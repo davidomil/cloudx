@@ -7,7 +7,7 @@ import { MAX_TERMINAL_SCREEN_BYTES, type TerminalScreenSnapshot } from "./Termin
 import {
   isTerminalResponse, readTerminalMessages, sendTerminalMessage,
   MAX_TERMINAL_INPUT_BYTES, MAX_TERMINAL_MESSAGE_BYTES,
-  TERMINAL_REPLAY_BYTES, validateTerminalSocket, type TerminalRequest, type TerminalResponse
+  TERMINAL_REPLAY_BYTES, validateTerminalSocket, type TerminalBrokerObservation, type TerminalRequest, type TerminalResponse
 } from "./TerminalBrokerProtocol.js";
 import { TerminalReplayBuffer } from "./TerminalReplayBuffer.js";
 
@@ -27,6 +27,34 @@ export class DurableTerminalProcessFactory implements TerminalProcessFactory {
 
   attach(sessionId: string): Promise<TerminalProcess> {
     return this.connect({ type: "attach", sessionId });
+  }
+
+  /** Reads original broker attachment facts without opening or controlling a terminal. */
+  async observe(): Promise<TerminalBrokerObservation> {
+    await validateTerminalSocket(this.socketPath);
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(this.socketPath);
+      let settled = false;
+      const finish = (error?: Error, snapshot?: TerminalBrokerObservation) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        if (error) reject(error); else resolve(snapshot!);
+        socket.destroy();
+      };
+      const deadline = setTimeout(() => finish(new Error("The terminal broker observation timed out.")), 2_000);
+      socket.once("error", error => finish(error));
+      socket.once("close", () => finish(new Error("The terminal broker closed before returning an observation.")));
+      readTerminalMessages(socket, value => {
+        if (!isTerminalResponse(value) || value.type !== "observation")
+          return finish(new Error("The terminal broker returned an invalid observation."));
+        finish(undefined, value.snapshot);
+      });
+      socket.once("connect", () => {
+        try { sendTerminalMessage(socket, { type: "observe" }); }
+        catch (error) { finish(error instanceof Error ? error : new Error("The terminal broker observation request failed.")); }
+      });
+    });
   }
 
   private async connect(request: Extract<TerminalRequest, { type: "spawn" | "attach" }>): Promise<TerminalProcess> {
@@ -159,6 +187,10 @@ class DurableTerminalProcess implements TerminalProcess {
 
   private receive(response: TerminalResponse): void {
     switch (response.type) {
+      case "observation":
+        this.disconnect(new Error("The terminal broker returned an observation on a terminal attachment."));
+        this.socket.destroy();
+        break;
       case "ready":
         if (this.screen && !this.screenComplete) return this.invalidScreen();
         this.opened?.resolve();

@@ -159,11 +159,12 @@ import { hardwareCredentialResolver } from "./hardware/hardwareCredentials.js";
 import { HardwareSshPasswords } from "./hardware/HardwareSshPasswords.js";
 import { hardwareAgentReadiness } from "./hardware/HardwareAgentReadiness.js";
 import { AgentLaunchRecords } from "./agents/AgentLaunchRecords.js";
-import { registerLifecycleAdmission, registerLifecycleControl, type LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
+import { registerLifecycleAdmission, registerLifecycleControl, registerLifecycleAttachments, type LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
 import { TerminalMemoryService } from "./system/TerminalMemoryService.js";
 import { registerTerminalMemoryRoutes } from "./system/TerminalMemoryRoutes.js";
 
 export interface AppServices {
+  terminalProcesses?: DurableTerminalProcessFactory;
   terminalMemory?: TerminalMemoryService;
   hardware?: HardwareService;
   hardwarePasswords?: HardwareSshPasswords;
@@ -470,6 +471,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   if (lifecycle) {
     registerLifecycleAdmission(app, lifecycle);
     registerLifecycleControl(app, lifecycle);
+    registerLifecycleAttachments(app, lifecycle, services.sessions, services.terminalProcesses);
   }
 
   if (services.cooperation && services.cooperationContexts) {
@@ -1550,7 +1552,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     if (session.attachTerminal) {
       const live: string[] = [];
       let attached = false;
-      void session.attachTerminal((data) => {
+      void services.sessions.attachTerminal(tabId, session, (data) => {
         if (attached) sender.sendLive(data); else live.push(data);
       }).then(({ screen, dispose }) => {
         if (disposed) { dispose(); return; }
@@ -1558,14 +1560,17 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
         if (!sender.sendReplay(screen.data, screen) || disposed) return;
         attached = true;
         for (const data of live) sender.sendLive(data);
-      }, (error: unknown) => failSend(error instanceof Error ? error : new Error(String(error))));
+      }).catch((error: unknown) => {
+        request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket attachment failed");
+        failSend(error instanceof Error ? error : new Error(String(error)));
+      });
       return;
     }
     const snapshot = session.snapshot();
     if (!sender.sendReplay(snapshot.recentOutput ?? "") || disposed) {
       return;
     }
-    const registeredDispose = session.onData?.((data) => {
+    const registeredDispose = services.sessions.subscribeTerminalOutput(tabId, session, (data) => {
       sender.sendLive(data);
     });
     if (registeredDispose) {
@@ -1900,7 +1905,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
   sessions.setTriggerRegistry(triggers);
   jiraPolling = new JiraPollingService(jira, pluginData, () => triggers, logger);
   automation = createAutomationService(automationRepository, { agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, pluginData, rulesSkills, fileTransfer }, config, logger);
-  return { humanRequests, hardwareHumanRequests, forgeReports, hardware, hardwarePasswords, hardwareContexts, hardwareMonitor, cooperation, cooperationContexts, cooperationReady, cooperationHost, cooperationFeedback, cooperationNative, cooperationForge, agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, automation, pluginData, installedPlugins, rulesSkills, fileTransfer, notifications, documentation, documentationIngestQueue, documentationEnrichment, jira, jiraPolling, forge, forgeResources, forgeConnections, pluginContributionsReady, disposeRulesSkillsUpdates, disposeAgentUsage, codexStateSources, codexUpdates, codexLaunchCaches, disposeCodexLaunchCaches };
+  return { terminalProcesses: terminalFactory, humanRequests, hardwareHumanRequests, forgeReports, hardware, hardwarePasswords, hardwareContexts, hardwareMonitor, cooperation, cooperationContexts, cooperationReady, cooperationHost, cooperationFeedback, cooperationNative, cooperationForge, agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, automation, pluginData, installedPlugins, rulesSkills, fileTransfer, notifications, documentation, documentationIngestQueue, documentationEnrichment, jira, jiraPolling, forge, forgeResources, forgeConnections, pluginContributionsReady, disposeRulesSkillsUpdates, disposeAgentUsage, codexStateSources, codexUpdates, codexLaunchCaches, disposeCodexLaunchCaches };
 }
 
 function isStreamingHookRequest(request: FastifyRequest<{ Querystring: { stream?: string } }>): boolean {

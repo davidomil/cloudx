@@ -196,14 +196,24 @@ export interface TerminalForgeExecutionOwner {
   tabId: string;
 }
 
-export interface TerminalServiceExecutionOwner {
-  kind: "service";
-  serviceId: "voice-context";
-  lifecycleInstanceId: string;
-  lifecycleGeneration: string;
-  taskId: string;
-  voiceRequestId: string;
-}
+export type TerminalServiceExecutionOwner =
+  | {
+      kind: "service";
+      serviceId: "voice-context";
+      lifecycleInstanceId: string;
+      lifecycleGeneration: string;
+      taskId: string;
+      voiceRequestId: string;
+    }
+  | {
+      kind: "service";
+      serviceId: "voice-planner";
+      lifecycleInstanceId: string;
+      lifecycleGeneration: string;
+      taskId: string;
+      voiceRequestId: string;
+      attemptId: string;
+    };
 
 export type TerminalExecutionOwner = TerminalForgeExecutionOwner | TerminalServiceExecutionOwner;
 
@@ -230,9 +240,9 @@ export interface PreparedTabAgentLaunch extends PreparedAgentLaunchInput {
 }
 
 export interface PreparedServiceAgentLaunch extends PreparedAgentLaunchInput {
-  owner: TerminalServiceExecutionOwner;
+  owner: Extract<TerminalServiceExecutionOwner, { serviceId: "voice-context" }>;
   tabId?: never;
-  prepareExecution: () => Promise<TerminalExecutionBinding & { owner: TerminalServiceExecutionOwner }>;
+  prepareExecution: () => Promise<TerminalExecutionBinding & { owner: Extract<TerminalServiceExecutionOwner, { serviceId: "voice-context" }> }>;
   recordExecutionNotDispatched: (executionId: string) => Promise<void>;
 }
 

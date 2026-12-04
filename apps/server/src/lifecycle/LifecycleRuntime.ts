@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { FastifyInstance } from "fastify";
 import { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
+import type { SessionStore } from "../sessionStore.js";
+import type { DurableTerminalProcessFactory } from "../terminal/DurableTerminalProcess.js";
 
 export interface RuntimeBinding {
   generation: string;
@@ -268,6 +270,34 @@ export function registerLifecycleControl(
   }
 }
 
+/** Original private attachment facts only; artifact, ingress and writer proofs remain separate. */
+export function registerLifecycleAttachments(
+  app: FastifyInstance,
+  runtime: LifecycleRuntime,
+  sessions: SessionStore,
+  terminals?: DurableTerminalProcessFactory,
+): void {
+  app.get("/internal/lifecycle/attachments", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (Object.keys(request.query as object).length)
+      return reply.code(400).send({ error: "Attachment observation takes no options." });
+    if (!terminals) throw unavailable("The original terminal broker observer is unavailable.");
+    await runtime.admit();
+    const identity = runtime.identity();
+    const before = sessions.observeTerminalAttachments();
+    if (before.lifecycle?.ownerInstanceId !== identity.instanceId || before.lifecycle.generation !== identity.generation)
+      throw unavailable("Session attachments do not belong to this lifecycle owner.");
+    let broker;
+    try { broker = await terminals.observe(); }
+    catch (cause) { throw Object.assign(unavailable("The original broker attachment observation failed."), { cause }); }
+    await runtime.admit();
+    const after = sessions.observeTerminalAttachments();
+    if (JSON.stringify(before) !== JSON.stringify(after))
+      throw conflict("Original session attachments changed during observation.");
+    return { runtime: identity, sessions: after, broker };
+  });
+}
+
 /** Requests reach this boundary only through the owner's private listener. */
 export function registerLifecycleAdmission(
   app: FastifyInstance,
@@ -277,6 +307,7 @@ export function registerLifecycleAdmission(
     const pathname = request.url.split("?", 1)[0];
     if (
       pathname === "/internal/lifecycle" ||
+      pathname === "/internal/lifecycle/attachments" ||
       pathname === "/internal/lifecycle/admission" ||
       pathname === "/internal/lifecycle/fence"
     )

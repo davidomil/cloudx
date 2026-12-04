@@ -274,6 +274,12 @@ export class SessionStore {
   private readonly deletingDirectories = new Set<string>();
   private readonly startingDirectories = new Map<string, number>();
   private readonly sessions = new Map<string, PluginSession>();
+  private readonly sessionIdentities = new WeakMap<PluginSession, string>();
+  private readonly terminalAttachments = new Map<string, { tabId: string; session: PluginSession }>();
+  private readonly observationInstanceId = crypto.randomUUID();
+  private observationRevision = 0;
+  private preparingTerminalAttachments = 0;
+  private terminalAttachmentFailure?: { error: unknown };
   private readonly launchOptions = new Map<string, PluginSessionLaunchOptions & { preparingLogin?: true }>();
   private readonly unpublishedTabIds = new Set<string>();
   private readonly preparedTabFailures = new Map<string, Error>();
@@ -1143,6 +1149,97 @@ export class SessionStore {
     return session;
   }
 
+  /** Facts from the original allocations. This is not a writer or activation receipt. */
+  observeTerminalAttachments() {
+    if (this.terminalAttachmentFailure) throw this.terminalAttachmentFailure.error;
+    if (this.preparingTerminalAttachments) throw new Error("Original terminal attachments are still preparing.");
+    if (this.sessions.size > 512 || this.terminalAttachments.size > 2048)
+      throw new Error("Session attachment observation exceeds its metadata budget.");
+    const sessionIdentity = (session: PluginSession) => {
+      const identity = this.sessionIdentities.get(session);
+      if (!identity) throw new Error("The original session allocation is unobservable.");
+      return identity;
+    };
+    const domain = this.lifecycleAdmission?.snapshot();
+    return {
+      instanceId: this.observationInstanceId,
+      revision: this.observationRevision,
+      lifecycle: domain ? { domainId: domain.domainId, ownerInstanceId: domain.ownerInstanceId, generation: domain.generation } : null,
+      sessions: [...this.sessions].map(([tabId, session]) => ({ tabId, sessionId: sessionIdentity(session) })).sort((a, b) => a.tabId.localeCompare(b.tabId)),
+      attachments: [...this.terminalAttachments].map(([attachmentId, { tabId, session }]) => {
+        if (this.sessions.get(tabId) !== session)
+          throw new Error("An attachment retains a replaced original session.");
+        return { attachmentId, tabId, sessionId: sessionIdentity(session) };
+      }).sort((a, b) => a.attachmentId.localeCompare(b.attachmentId)),
+    };
+  }
+
+  attachTerminal(tabId: string, expectedSession: PluginSession, listener: (data: string) => void) {
+    return this.admitAction(undefined, async () => {
+      this.assertOriginalTerminalSession(tabId, expectedSession);
+      if (!expectedSession.attachTerminal) throw new Error("The original session has no terminal attachment.");
+      this.preparingTerminalAttachments++;
+      this.observationRevision++;
+      try {
+        let attachment;
+        try { attachment = await expectedSession.attachTerminal(listener); }
+        catch (error) { this.recordTerminalAttachmentFailure(error); throw error; }
+        const dispose = this.retainTerminalAttachment(tabId, expectedSession, () => attachment.dispose());
+        try { this.assertOriginalTerminalSession(tabId, expectedSession); }
+        catch (error) {
+          try { dispose(); }
+          catch (cleanup) {
+            const failure = new AggregateError([error, cleanup], "Terminal attachment changed and original cleanup failed.");
+            this.recordTerminalAttachmentFailure(failure);
+            throw failure;
+          }
+          throw error;
+        }
+        return { screen: attachment.screen, dispose };
+      } finally {
+        this.preparingTerminalAttachments--;
+        this.observationRevision++;
+      }
+    });
+  }
+
+  subscribeTerminalOutput(tabId: string, expectedSession: PluginSession, listener: (data: string) => void): (() => void) | undefined {
+    this.assertProducerAdmission();
+    this.assertOriginalTerminalSession(tabId, expectedSession);
+    let dispose;
+    try { dispose = expectedSession.onData?.(listener); }
+    catch (error) { this.recordTerminalAttachmentFailure(error); throw error; }
+    return dispose ? this.retainTerminalAttachment(tabId, expectedSession, dispose) : undefined;
+  }
+
+  private assertOriginalTerminalSession(tabId: string, session: PluginSession): void {
+    if (this.disposed || this.sessions.get(tabId) !== session)
+      throw new Error("Terminal attachment requires its original session.");
+  }
+
+  private retainTerminalAttachment(tabId: string, session: PluginSession, release: () => void): () => void {
+    const attachmentId = crypto.randomUUID();
+    this.terminalAttachments.set(attachmentId, { tabId, session });
+    this.observationRevision++;
+    let disposed = false;
+    let failure: { error: unknown } | undefined;
+    return () => {
+      if (failure) throw failure.error;
+      if (disposed) return;
+      disposed = true;
+      try { release(); }
+      catch (error) { failure = { error }; this.recordTerminalAttachmentFailure(error); throw error; }
+      this.terminalAttachments.delete(attachmentId);
+      this.observationRevision++;
+    };
+  }
+
+  private recordTerminalAttachmentFailure(error: unknown): void {
+    const previous = this.terminalAttachmentFailure;
+    this.terminalAttachmentFailure = { error: previous && previous.error !== error && !(error instanceof AggregateError && error.errors.includes(previous.error))
+      ? new AggregateError([previous.error, error], "Original terminal attachment cleanup failed.") : error };
+  }
+
   getContextDirectory(tabId: string): { path: string; dev: string; ino: string } | undefined {
     return this.contextService.directory(this.getTab(tabId).contextPath);
   }
@@ -1739,6 +1836,8 @@ export class SessionStore {
     this.assertCodexConversationAvailable(session.tab.pluginId, agentInput);
     if (agentInput) this.initialInputs.set(tabId, structuredClone(agentInput));
     this.sessions.set(tabId, session);
+    if (!this.sessionIdentities.has(session)) this.sessionIdentities.set(session, crypto.randomUUID());
+    this.observationRevision++;
     const offersRecovery = !session.tab.ownerPluginId && this.plugins.get(session.tab.pluginId).panelKind === "terminal";
     const disposers: Array<() => void> = [];
     const statusDisposer = session.onStatusChange?.((status, statusMessage) => {

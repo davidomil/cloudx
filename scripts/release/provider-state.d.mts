@@ -157,7 +157,7 @@ export interface ServiceQuery {
 }
 export interface ServiceQueryInput {
   leaseId: string;
-  execution: SettlementExecution & { owner: ServiceExecutionOwner };
+  execution: SettlementExecution & { owner: Extract<ServiceExecutionOwner, { serviceId: "voice-context" }> };
   provider: "codex";
   domainId: string;
   runtimeId: string;

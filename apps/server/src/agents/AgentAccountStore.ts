@@ -435,7 +435,8 @@ export class AgentAccountStore {
       validateContextQuery(options?.query);
       const query = Object.freeze({ ...options.query });
       const execution = structuredClone(options.execution);
-      if (validateExecutionIdentity(execution).owner.kind !== "service")
+      const executionOwner = validateExecutionIdentity(execution).owner;
+      if (executionOwner.kind !== "service" || executionOwner.serviceId !== "voice-context")
         throw new AgentAccountError(
           "Conversation context requires its original service request execution.",
           409,

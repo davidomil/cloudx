@@ -1213,6 +1213,11 @@ export class InstallationOwner {
     this.#accountMutations.delete(reservation);
   }
   requireServiceAccountGrant(accountGrant, input, state) {
+    const { owner } = validateExecutionIdentity(input.execution);
+    assert(
+      owner.kind === "service" && owner.serviceId === "voice-context",
+      "A private voice-context service owner is required for a purpose grant.",
+    );
     assert(
       typeof this.serviceAccountAuthority?.assertCurrent === "function",
       "The original account-purpose grant owner is unavailable.",
@@ -1262,6 +1267,7 @@ export class InstallationOwner {
     const runtime = this.serviceRuntime;
     assert(
       owner.kind === "service" &&
+        owner.serviceId === "voice-context" &&
         typeof runtime?.identity === "function" &&
         typeof runtime.admit === "function",
       "The existing lifecycle owner is required for service admission.",

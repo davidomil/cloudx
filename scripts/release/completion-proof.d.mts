@@ -1,11 +1,21 @@
-export interface ServiceExecutionOwner {
-  kind: "service";
-  serviceId: "voice-context";
-  lifecycleInstanceId: string;
-  lifecycleGeneration: string;
-  taskId: string;
-  voiceRequestId: string;
-}
+export type ServiceExecutionOwner =
+  | {
+      kind: "service";
+      serviceId: "voice-context";
+      lifecycleInstanceId: string;
+      lifecycleGeneration: string;
+      taskId: string;
+      voiceRequestId: string;
+    }
+  | {
+      kind: "service";
+      serviceId: "voice-planner";
+      lifecycleInstanceId: string;
+      lifecycleGeneration: string;
+      taskId: string;
+      voiceRequestId: string;
+      attemptId: string;
+    };
 export interface SettlementExecution {
   executionId: string;
   bootId: string;
