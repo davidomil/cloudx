@@ -461,6 +461,40 @@ it("starts the selected original lifecycle without a circular lifecycle endpoint
     /not pending/i,
   );
 });
+it("observes and admits the original selected writer after final successor custody", async () => {
+  const f = initialLifecycleFixture();
+  const ready = await f.launches.launch("update", "lifecycle");
+  const transfer = f.state.handoffs["original-bootstrap"];
+  transfer.stage = "successor-custody";
+  expect((await f.launches.observe(ready.launchRef)).admission).toBe("passive");
+  await expect(f.make("foreign").observe(ready.launchRef)).rejects.toThrow(
+    /original.*unavailable/i,
+  );
+  await expect(f.make().admit(ready.launchRef)).rejects.toThrow(
+    /original.*unavailable/i,
+  );
+  expect((await f.launches.admit(ready.launchRef)).admission).toBe("active");
+  await expect(f.launches.admit(ready.launchRef)).rejects.toThrow(/not pending/i);
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+it.each(["owner", "attempt", "selection"])(
+  "refuses a changed %s during final successor custody before writer admission",
+  async (changed) => {
+    const f = initialLifecycleFixture();
+    const ready = await f.launches.launch("update", "lifecycle");
+    const transfer = f.state.handoffs["original-bootstrap"];
+    transfer.stage = "successor-custody";
+    if (changed === "owner") transfer.ownerHostInstanceId = "foreign";
+    if (changed === "attempt") f.state.operations.update.attempt = "replayed";
+    if (changed === "selection") f.state.active.runtimes.lifecycle.generation++;
+    await expect(f.launches.observe(ready.launchRef)).rejects.toThrow(/selection/i);
+    await expect(f.launches.admit(ready.launchRef)).rejects.toThrow(/selection/i);
+    expect(f.state.operations.update.roleLaunches.lifecycle.admission).toBe(
+      "passive",
+    );
+    expect(Object.keys(f.state.leases)).toHaveLength(1);
+  },
+);
 it("keeps original writer ownership after a compatible web-only selection", async () => {
   const f = initialLifecycleFixture();
   const ready = await f.launches.launch("update", "lifecycle");
@@ -612,6 +646,13 @@ it("commits retained role custody only after original handle delivery and fresh 
   expect((await recipient.observe(ready.launchRef)).hostInstanceId).toBe(
     "next-host",
   );
+  f.state.handoffs["original-bootstrap"].stage = "successor-custody";
+  expect((await recipient.observe(ready.launchRef)).hostInstanceId).toBe(
+    "next-host",
+  );
+  await expect(
+    recipient.acceptCustody(ready.launchRef, transferId),
+  ).rejects.toThrow(/durable bootstrap offer/i);
   await expect(f.launches.observe(ready.launchRef)).rejects.toThrow(
     /original role allocation is unavailable/i,
   );

@@ -152,8 +152,10 @@ export function assertCustodyOffer(state, allocation, transferId, stage) {
         "helper-custody",
         "selection-committed",
         "ownership-committed",
+        "successor-custody",
         "complete",
       ].includes(transfer.stage) &&
+      (transfer.stage !== "successor-custody" || stage === "committed") &&
       transfer.transferId === transferId &&
       transfer.operationId === state.active?.operationId &&
       transfer.attempt === state.operations?.[transfer.operationId]?.attempt &&

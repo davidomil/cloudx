@@ -45,7 +45,7 @@ export class TerminalBroker {
   private revision = 0;
   private stopping = false;
   private admission: "passive" | "open" | "closed";
-  private observationFailure?: unknown;
+  private observationFailure?: { reason: unknown };
   private readonly requests = new Set<string>();
 
   constructor(
@@ -142,6 +142,7 @@ export class TerminalBroker {
         opening = true;
         sessionId = value.sessionId;
         void this.open(value).then(async (owned) => {
+          if (!owned) return this.fail(output, new PluginSessionMissingError("The running terminal is unavailable in the terminal broker. It was not restarted."));
           if (socket.destroyed) return;
           terminal = owned;
           const live: string[] = [];
@@ -200,12 +201,10 @@ export class TerminalBroker {
     });
   }
 
-  private async open(request: Extract<TerminalRequest, { type: "spawn" | "attach" }>): Promise<OwnedTerminal> {
+  private async open(request: Extract<TerminalRequest, { type: "spawn" | "attach" }>): Promise<OwnedTerminal | undefined> {
     if (this.stopping) throw new Error("The terminal broker is stopping.");
     if (request.type === "attach") {
-      const terminal = this.terminals.get(request.sessionId) ?? await this.starting.get(request.sessionId)?.started;
-      if (!terminal) throw new PluginSessionMissingError("The running terminal is unavailable in the terminal broker. It was not restarted.");
-      return terminal;
+      return this.terminals.get(request.sessionId) ?? await this.starting.get(request.sessionId)?.started;
     }
     if (this.terminals.has(request.sessionId) || this.starting.has(request.sessionId)) {
       throw new Error("A terminal with this session identity already exists.");
@@ -284,7 +283,7 @@ export class TerminalBroker {
   }
 
   observation(): TerminalBrokerObservation {
-    if (this.observationFailure) throw this.observationFailure;
+    if (this.observationFailure) throw this.observationFailure.reason;
     const allocations = [...new Set([...this.starting.keys(), ...this.terminals.keys()])].sort().map(sessionId => {
       const terminal = this.terminals.get(sessionId);
       const allocation = terminal?.allocation ?? this.starting.get(sessionId)!.allocation;
@@ -308,9 +307,9 @@ export class TerminalBroker {
   }
 
   private recordObservationFailure(error: unknown): void {
-    if (!this.observationFailure) this.observationFailure = error;
-    else if (this.observationFailure !== error)
-      this.observationFailure = new AggregateError([this.observationFailure, error], "Original broker attachment ownership is unresolved.");
+    if (!this.observationFailure) this.observationFailure = { reason: error };
+    else if (this.observationFailure.reason !== error)
+      this.observationFailure.reason = new AggregateError([this.observationFailure.reason, error], "Original broker attachment ownership is unresolved.");
   }
 
   private changed(allocation: TerminalAllocation): number {

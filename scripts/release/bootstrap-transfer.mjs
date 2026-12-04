@@ -273,25 +273,39 @@ export class BootstrapTransfer {
         nextMutator,
         lockReceipt,
       });
-      const ready = waitForMutatorReady(
+      const exchange = waitForMutatorReady(
         original.invocation.child,
         ref,
         nextMutator,
         original.signal,
         row.deadlineMs,
       );
-      void ready.catch(() => {});
-      await new Promise((resolve, reject) =>
-        original.invocation.child.send(
-          {
-            type: "cloudx-bootstrap-mutator-commit",
-            transfer: ref,
-            mutator: nextMutator,
-          },
-          (error) => (error ? reject(error) : resolve()),
-        ),
-      );
-      await ready;
+      void exchange.ready.catch(() => {});
+      try {
+        await new Promise((resolve, reject) =>
+          original.invocation.child.send(
+            {
+              type: "cloudx-bootstrap-mutator-commit",
+              transfer: ref,
+              mutator: nextMutator,
+            },
+            (error) => (error == null ? resolve() : reject(error)),
+          ),
+        );
+      } catch (failure) {
+        exchange.cancel();
+        try {
+          await exchange.ready;
+        } catch (error) {
+          throw new AggregateError(
+            [failure, error],
+            "Original bootstrap commit send and durable ACK exchange failed.",
+            { cause: failure },
+          );
+        }
+        throw failure;
+      }
+      await exchange.ready;
       await this.manager.assertBootstrapInvocation(original.invocation);
       assert(
         same(
@@ -323,51 +337,72 @@ export class BootstrapTransfer {
 }
 
 function waitForMutatorReady(child, transfer, mutator, signal, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    let timer;
-    const clear = () => {
-      clearTimeout(timer);
-      child.removeListener("message", receive);
-      child.removeListener("disconnect", lost);
-      child.removeListener("exit", lost);
-      child.removeListener("error", failed);
-      signal.removeEventListener("abort", cancelled);
+  let cancel;
+  const ready = new Promise((resolve, reject) => {
+    let timer,
+      settled = false;
+    const finish = (errors = []) => {
+      if (settled) return;
+      settled = true;
+      for (const dispose of [
+        () => clearTimeout(timer),
+        () => child.removeListener("message", receive),
+        () => child.removeListener("disconnect", lost),
+        () => child.removeListener("exit", lost),
+        () => child.removeListener("error", failed),
+        () => signal.removeEventListener("abort", cancelled),
+      ]) {
+        try {
+          dispose();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length > 1)
+        reject(
+          new AggregateError(
+            errors,
+            "Original durable custody ACK and its cleanup failed.",
+            { cause: errors[0] },
+          ),
+        );
+      else if (errors.length) reject(errors[0]);
+      else resolve();
     };
-    const failed = (error) => {
-      clear();
-      reject(error);
-    };
+    cancel = () => finish();
+    const failed = (error) => finish([error]);
     const lost = () =>
       failed(
         new Error("Original helper lost before durable mutator custody ACK."),
       );
-    const cancelled = () =>
-      failed(
-        signal.reason ?? new Error("Original bootstrap custody cancelled."),
-      );
+    const cancelled = () => failed(signal.reason);
     const receive = (message) => {
       if (message?.type !== "cloudx-bootstrap-mutator-ready") return;
       if (!same(message.transfer, transfer) || !same(message.mutator, mutator))
         return failed(
           new Error("Foreign original helper durable custody ACK."),
         );
-      clear();
-      resolve();
+      finish();
     };
-    child.on("message", receive);
-    child.once("disconnect", lost);
-    child.once("exit", lost);
-    child.once("error", failed);
-    signal.addEventListener("abort", cancelled, { once: true });
-    timer = setTimeout(
-      () =>
-        failed(
-          new Error(
-            "Original helper durable custody ACK is unknown after its deadline.",
+    try {
+      child.on("message", receive);
+      child.once("disconnect", lost);
+      child.once("exit", lost);
+      child.once("error", failed);
+      signal.addEventListener("abort", cancelled, { once: true });
+      timer = setTimeout(
+        () =>
+          failed(
+            new Error(
+              "Original helper durable custody ACK is unknown after its deadline.",
+            ),
           ),
-        ),
-      timeoutMs,
-    );
-    if (signal.aborted) cancelled();
+        timeoutMs,
+      );
+      if (signal.aborted) cancelled();
+    } catch (error) {
+      failed(error);
+    }
   });
+  return { ready, cancel };
 }

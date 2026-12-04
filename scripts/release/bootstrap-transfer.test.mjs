@@ -1,4 +1,4 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, getEventListeners } from "node:events";
 import { beforeEach, expect, it, vi } from "vitest";
 const fake = vi.hoisted(() => ({
   spawn: vi.fn(),
@@ -301,6 +301,23 @@ async function fixture() {
   };
 }
 
+function mutatorCommitSend(fixture, send) {
+  const originalSend = fixture.child.send.getMockImplementation();
+  fixture.child.send.mockImplementation((message, ...args) =>
+    message.type === "cloudx-bootstrap-mutator-commit"
+      ? send(message, ...args)
+      : originalSend(message, ...args),
+  );
+}
+
+function expectJoinedMutatorExchange(fixture, { aborted = false } = {}) {
+  expect(fixture.child.listenerCount("message")).toBe(0);
+  expect(getEventListeners(fixture.controller.signal, "abort")).toHaveLength(0);
+  expect(fixture.controller.signal.aborted).toBe(aborted);
+  expect(fake.servers[0].listening).toBe(true);
+  expect(fixture.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+}
+
 it("reserves full roots before spawning the fixed passive helper and moves its original PID outside both stop scopes", async () => {
   const f = await fixture();
   const identity = await f.transfer.start(ref, {
@@ -403,6 +420,191 @@ it("requires actual lock custody ACK and durable helper ACK without closing or r
       target: f.receipt.identity,
     }),
   ).rejects.toThrow("exact original IPC");
+  expectJoinedMutatorExchange(f);
+});
+
+it.each([null, undefined])(
+  "accepts send callback success %s only with the durable ACK",
+  async (success) => {
+    const f = await fixture();
+    await f.transfer.start(ref, {
+      stopScopes: f.stopScopes,
+      signal: f.controller.signal,
+    });
+    mutatorCommitSend(f, (message, done) => {
+      done(success);
+      queueMicrotask(() =>
+        f.child.emit("message", {
+          type: "cloudx-bootstrap-mutator-ready",
+          transfer: message.transfer,
+          mutator: message.mutator,
+        }),
+      );
+      return false;
+    });
+    await f.transfer.delegate(ref);
+    expectJoinedMutatorExchange(f);
+  },
+);
+
+it.each([new Error("original commit send failed"), false, 0, ""])(
+  "joins the durable ACK reader after send callback failure %s",
+  async (reason) => {
+    const f = await fixture();
+    await f.transfer.start(ref, {
+      stopScopes: f.stopScopes,
+      signal: f.controller.signal,
+    });
+    mutatorCommitSend(f, (_message, done) => done(reason));
+    await expect(f.transfer.delegate(ref)).rejects.toBe(reason);
+    expect(f.state.handoffs["original-bootstrap"].stage).toBe("unknown");
+    expectJoinedMutatorExchange(f);
+    await expect(f.transfer.delegate(ref)).rejects.toThrow(/[Oo]riginal helper/);
+    expect(f.owner.delegateBootstrapMutator).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([undefined, null, false, 0, "", new Error("commit dispatch threw")])(
+  "joins the durable ACK reader after synchronous send failure %s",
+  async (reason) => {
+    const f = await fixture();
+    await f.transfer.start(ref, {
+      stopScopes: f.stopScopes,
+      signal: f.controller.signal,
+    });
+    mutatorCommitSend(f, () => {
+      throw reason;
+    });
+    await expect(f.transfer.delegate(ref)).rejects.toBe(reason);
+    expect(f.state.handoffs["original-bootstrap"].stage).toBe("unknown");
+    expectJoinedMutatorExchange(f);
+  },
+);
+
+it("does not restore the ACK reader when a send callback arrives again after rejection", async () => {
+  const f = await fixture();
+  await f.transfer.start(ref, {
+    stopScopes: f.stopScopes,
+    signal: f.controller.signal,
+  });
+  let completeSend;
+  mutatorCommitSend(f, (_message, done) => {
+    completeSend = done;
+  });
+  const pending = f.transfer.delegate(ref);
+  await vi.waitFor(() => expect(completeSend).toBeTypeOf("function"));
+  expect(f.child.listenerCount("message")).toBe(1);
+  const failure = new Error("late original send failure");
+  completeSend(failure);
+  await expect(pending).rejects.toBe(failure);
+  completeSend(null);
+  f.child.emit("message", { type: "cloudx-bootstrap-mutator-ready" });
+  expectJoinedMutatorExchange(f);
+  expect(f.state.handoffs["original-bootstrap"].stage).toBe("unknown");
+});
+
+it.each([undefined, null, false, 0, "", new Error("independent ACK failure")])(
+  "retains independent ACK and checkpoint rejection %s after send failure",
+  async (reason) => {
+    const f = await fixture();
+    await f.transfer.start(ref, {
+      stopScopes: f.stopScopes,
+      signal: f.controller.signal,
+    });
+    const sendFailure = new Error("original commit send failed");
+    mutatorCommitSend(f, (_message, done) => {
+      f.child.emit("error", reason);
+      queueMicrotask(() => done(sendFailure));
+    });
+    f.journal.withTransaction = async () => {
+      throw reason;
+    };
+    const failure = await f.transfer.delegate(ref).catch((error) => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(failure.errors[0]).toBeInstanceOf(AggregateError);
+    expect(failure.errors[0].errors).toEqual([sendFailure, reason]);
+    expect(failure.errors[1]).toBe(reason);
+    expect(failure.cause).toBe(failure.errors[0]);
+    expectJoinedMutatorExchange(f);
+  },
+);
+
+it.each([undefined, null, false, 0, "", new Error("ACK cleanup failed")])(
+  "preserves ACK cleanup rejection %s and still removes the remaining readers",
+  async (reason) => {
+    const f = await fixture();
+    await f.transfer.start(ref, {
+      stopScopes: f.stopScopes,
+      signal: f.controller.signal,
+    });
+    const sendFailure = new Error("original commit send failed");
+    const removeListener = f.child.removeListener;
+    mutatorCommitSend(f, (_message, done) => {
+      vi.spyOn(f.child, "removeListener").mockImplementation(
+        function (event, listener) {
+          const result = removeListener.call(this, event, listener);
+          if (event === "message") throw reason;
+          return result;
+        },
+      );
+      done(sendFailure);
+    });
+    const failure = await f.transfer.delegate(ref).catch((error) => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(failure.errors).toEqual([sendFailure, reason]);
+    expect(failure.cause).toBe(sendFailure);
+    expect(f.state.handoffs["original-bootstrap"].stage).toBe("unknown");
+    expectJoinedMutatorExchange(f);
+  },
+);
+
+it.each([null, false, 0, ""])(
+  "preserves caller cancellation reason %s while joining the durable ACK reader",
+  async (reason) => {
+    const f = await fixture();
+    await f.transfer.start(ref, {
+      stopScopes: f.stopScopes,
+      signal: f.controller.signal,
+    });
+    mutatorCommitSend(f, (_message, done) => {
+      done(null);
+      f.controller.abort(reason);
+    });
+    await expect(f.transfer.delegate(ref)).rejects.toBe(reason);
+    expect(f.state.handoffs["original-bootstrap"].stage).toBe("unknown");
+    expectJoinedMutatorExchange(f, { aborted: true });
+  },
+);
+
+it("retains send, multiple cleanup and checkpoint failures in their original order", async () => {
+  const f = await fixture();
+  await f.transfer.start(ref, {
+    stopScopes: f.stopScopes,
+    signal: f.controller.signal,
+  });
+  const sendFailure = new Error("original commit send failed");
+  const removeListener = f.child.removeListener;
+  mutatorCommitSend(f, (_message, done) => {
+    vi.spyOn(f.child, "removeListener").mockImplementation(
+      function (event, listener) {
+        const result = removeListener.call(this, event, listener);
+        if (event === "message") throw undefined;
+        if (event === "disconnect") throw false;
+        return result;
+      },
+    );
+    done(sendFailure);
+  });
+  f.journal.withTransaction = async () => {
+    throw null;
+  };
+  const failure = await f.transfer.delegate(ref).catch((error) => error);
+  expect(failure).toBeInstanceOf(AggregateError);
+  const exchangeFailure = failure.errors[0];
+  expect(exchangeFailure.errors[0]).toBe(sendFailure);
+  expect(exchangeFailure.errors[1].errors).toEqual([undefined, false]);
+  expect(failure.errors[1]).toBe(null);
+  expectJoinedMutatorExchange(f);
 });
 
 it("refuses reconstructed scope labels before helper dispatch", async () => {

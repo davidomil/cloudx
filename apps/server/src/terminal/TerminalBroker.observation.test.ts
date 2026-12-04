@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import net, { type Socket } from "node:net";
+import { PluginSessionMissingError } from "@cloudx/plugin-api";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DurableTerminalProcessFactory } from "./DurableTerminalProcess.js";
@@ -263,6 +264,54 @@ describe("read-only broker attachment observation", () => {
         cause: { message: "original screen detach failed" },
       });
       expect(() => broker.observation()).toThrow(failure);
+    } finally { attach.mockRestore(); }
+  });
+
+  it("keeps a missing attach local while the original acknowledged terminal stays current", async () => {
+    const { factory, broker, spawn, producer } = fixture();
+    const terminal = await factory.spawn("shell", [], options("tab", execution()));
+    const before = broker.observation();
+    await expect(factory.attach("missing")).rejects.toThrow(/unavailable/);
+    expect(() => broker.observation()).not.toThrow();
+    expect(await factory.observe()).toEqual(before);
+    const { acknowledged: _acknowledged, ...original } = before.allocations[0]!.attachments[0]!;
+    expect(terminal.observeAttachment!()).toEqual(original);
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(producer.terminate).not.toHaveBeenCalled();
+  });
+
+  it("keeps a possibly dispatched producer failure sticky even when it reports a missing session", async () => {
+    const { factory, broker, spawn } = fixture();
+    const failure = new PluginSessionMissingError("producer dispatch is unresolved");
+    spawn.mockRejectedValueOnce(failure);
+    await expect(factory.spawn("shell", [], options("tab", execution()))).rejects.toThrow();
+    expect(() => broker.observation()).toThrow(failure);
+    expect(spawn).toHaveBeenCalledOnce();
+  });
+
+  it.each([undefined, null, false, 0, ""])("retains primitive cleanup rejection %s and subsequent errors in order", async reason => {
+    const originalAttach = TerminalScreen.prototype.attach;
+    const later = new Error("later original cleanup failed");
+    let subscriptions = 0;
+    const attach = vi.spyOn(TerminalScreen.prototype, "attach").mockImplementation(async function (this: TerminalScreen, listener) {
+      const result = await originalAttach.call(this, listener);
+      const subscription = ++subscriptions;
+      return subscription > 1 ? { ...result, dispose() { throw subscription === 2 ? reason : later; } } : result;
+    });
+    try {
+      const { factory, broker } = fixture();
+      const first = await factory.spawn("shell", [], options("tab", execution()));
+      const second = await factory.attach("tab");
+      first.detach!();
+      let refused = false;
+      try { broker.observation(); } catch (error) { refused = true; expect(error).toBe(reason); }
+      expect(refused).toBe(true);
+      second.detach!();
+      try { broker.observation(); throw new Error("observation must refuse"); }
+      catch (error) {
+        if (!(error instanceof AggregateError)) throw error;
+        expect(error.errors).toEqual([reason, later]);
+      }
     } finally { attach.mockRestore(); }
   });
 

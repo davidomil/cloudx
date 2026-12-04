@@ -127,3 +127,49 @@ it("requires a durable exact role offer under the original bootstrap attempt", (
     assertCustodyOffer(state, allocation, "transfer", "offered"),
   ).toThrow(/durable bootstrap offer/i);
 });
+
+it("retains only committed exact role custody offers after final successor delegation", () => {
+  const allocation = { allocationId: "allocation", allocationDigest: "digest" };
+  const offer = {
+    transferId: "transfer",
+    stage: "committed",
+    allocationDigest: "digest",
+    nonce: challenge,
+    fromHostInstanceId: "old",
+    toHostInstanceId: "new",
+  };
+  const transfer = {
+    schema: 1,
+    kind: "original-bootstrap",
+    stage: "successor-custody",
+    transferId: "transfer",
+    operationId: "update",
+    attempt: "attempt",
+    roleCustody: { allocation: offer },
+  };
+  const state = {
+    active: { operationId: "update" },
+    operations: { update: { attempt: "attempt" } },
+    handoffs: { "original-bootstrap": transfer },
+  };
+  expect(assertCustodyOffer(state, allocation, "transfer", "committed")).toBe(
+    offer,
+  );
+  offer.stage = "offered";
+  expect(() =>
+    assertCustodyOffer(state, allocation, "transfer", "offered"),
+  ).toThrow(/durable bootstrap offer/i);
+  offer.stage = "committed";
+  expect(() =>
+    assertCustodyOffer(state, allocation, "foreign-transfer", "committed"),
+  ).toThrow(/durable bootstrap offer/i);
+  offer.allocationDigest = "foreign-allocation";
+  expect(() =>
+    assertCustodyOffer(state, allocation, "transfer", "committed"),
+  ).toThrow(/durable bootstrap offer/i);
+  offer.allocationDigest = "digest";
+  state.operations.update.attempt = "replayed";
+  expect(() =>
+    assertCustodyOffer(state, allocation, "transfer", "committed"),
+  ).toThrow(/durable bootstrap offer/i);
+});

@@ -19,24 +19,31 @@ const sameDirectory = (a, b) =>
 export class OriginalInstaller {
   static async allocate({ root, domains, hostInstanceId }) {
     assert(
+      Array.isArray(domains),
+      "Fresh installation requires exact unused directories and explicit unique domain identities.",
+    );
+    const allocatedDomains = Object.freeze([...domains]);
+    assert(
       path.isAbsolute(root) &&
         path.resolve(root) === root &&
-        (await fs.realpath(path.dirname(root))) === path.dirname(root) &&
-        Array.isArray(domains) &&
-        domains.length > 0 &&
-        domains.length <= 64 &&
-        new Set(domains).size === domains.length &&
-        domains.every(
+        allocatedDomains.length > 0 &&
+        allocatedDomains.length <= 64 &&
+        new Set(allocatedDomains).size === allocatedDomains.length &&
+        allocatedDomains.every(
           (id) =>
             typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(id),
         ),
+      "Fresh installation requires exact unused directories and explicit unique domain identities.",
+    );
+    assert(
+      (await fs.realpath(path.dirname(root))) === path.dirname(root),
       "Fresh installation requires exact unused directories and explicit unique domain identities.",
     );
     const allocationId = randomUUID();
     const record = {
       allocationId,
       root,
-      domains: [...domains],
+      domains: allocatedDomains,
       handles: [],
       custody: null,
       used: false,
@@ -47,7 +54,7 @@ export class OriginalInstaller {
       for (const directory of [
         root,
         path.join(root, "domains"),
-        ...domains.map((id) => path.join(root, "domains", id)),
+        ...allocatedDomains.map((id) => path.join(root, "domains", id)),
       ]) {
         if (directory !== root) await fs.mkdir(directory, { mode: 0o700 });
         const handle = await fs.open(
@@ -68,12 +75,12 @@ export class OriginalInstaller {
       const grant = Object.freeze({
         allocationId,
         root,
-        domains: Object.freeze([...domains]),
+        domains: allocatedDomains,
       });
       allocations.set(grant, record);
       await assertOriginalInstallerGrant(grant, {
         root,
-        domains,
+        domains: allocatedDomains,
         custody: record.custody,
       });
       return Object.freeze({ grant, custody: record.custody });

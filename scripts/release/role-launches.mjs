@@ -1118,9 +1118,12 @@ export function assertRoleSelection(state, allocation, hostInstanceId) {
   assert(
     ownership?.schema === 1 &&
       ownership.kind === "original-bootstrap" &&
-      ["selection-committed", "ownership-committed", "complete"].includes(
-        ownership.stage,
-      ) &&
+      [
+        "selection-committed",
+        "ownership-committed",
+        "successor-custody",
+        "complete",
+      ].includes(ownership.stage) &&
       ownership.attempt ===
         state.operations?.[ownership.operationId]?.attempt &&
       (ownership.ownerHostInstanceId === hostInstanceId || passiveCustodian) &&
@@ -1138,7 +1141,7 @@ export function assertRoleSelection(state, allocation, hostInstanceId) {
 export function assertRoleOwnership(state, allocation, hostInstanceId) {
   assertRoleSelection(state, allocation, hostInstanceId);
   assert(
-    ["ownership-committed", "complete"].includes(
+    ["ownership-committed", "successor-custody", "complete"].includes(
       state.handoffs["original-bootstrap"].stage,
     ) &&
       state.handoffs["original-bootstrap"].ownerHostInstanceId ===

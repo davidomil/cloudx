@@ -42,9 +42,15 @@ export async function startReleaseRole(allocation: RoleAllocation) {
       if (admitting) return Promise.reject(new Error("Original broker admission cannot be replayed."));
       admitting = (async () => {
         await assertOriginal(true);
-        await broker.start();
-        await assertOriginal(true);
-        broker.activateAdmission();
+        try {
+          await broker.start();
+          await assertOriginal(true);
+          broker.activateAdmission();
+        } catch (failure) {
+          try { await broker.stop(); }
+          catch (cleanup) { throw new AggregateError([failure, cleanup], "Broker admission and owned startup cleanup failed.", { cause: failure }); }
+          throw failure;
+        }
         new ProcessShutdownController(() => broker.stop(), process, error => {
           console.error("Broker shutdown failed.", error);
           process.exitCode = 1;

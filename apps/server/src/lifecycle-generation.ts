@@ -41,12 +41,18 @@ export async function startReleaseRole(allocation: RoleAllocation) {
       admitting = (async () => {
         await assertOriginal(true);
         const owner = await startLifecycleServer(loadConfig(), { ...binding, runtime, socketPath: allocation.endpoint });
+        try {
+          await runtime.openAdmission();
+        } catch (failure) {
+          try { await owner.app.close(); }
+          catch (cleanup) { throw new AggregateError([failure, cleanup], "Lifecycle admission and owned app cleanup failed.", { cause: failure }); }
+          throw failure;
+        }
         const shutdown = new ProcessShutdownController(() => owner.app.close(), process, error => {
           console.error("Lifecycle shutdown failed.", error);
           process.exitCode = 1;
         });
         shutdown.start();
-        await runtime.openAdmission();
       })();
       return admitting;
     },

@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+const retainedAllocations = [];
 const fake = vi.hoisted(() => ({
   servers: [],
   namespace: "pid:[owned]",
@@ -139,6 +140,77 @@ it("requires exclusive new installation and domain directory allocations instead
     }),
   ).resolves.toBeUndefined();
 });
+
+it.each(["parent verification", "root creation"])(
+  "allocates only captured domains when the caller changes them during %s",
+  async (boundary) => {
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), "bootstrap-domains-"));
+    const root = path.join(parent, "installation");
+    const domains = ["session"];
+    const realpath = fs.realpath.bind(fs),
+      mkdir = fs.mkdir.bind(fs);
+    if (boundary === "parent verification")
+      vi.spyOn(fs, "realpath").mockImplementation(async (file, ...args) => {
+        const result = await realpath(file, ...args);
+        if (file === parent) domains[0] = "../../escaped-domain";
+        return result;
+      });
+    else
+      vi.spyOn(fs, "mkdir").mockImplementation(async (file, ...args) => {
+        const result = await mkdir(file, ...args);
+        if (file === root) domains[0] = "../../escaped-domain";
+        return result;
+      });
+    const allocated = await OriginalInstaller.allocate({
+      root,
+      domains,
+      hostInstanceId: "original-host",
+    });
+    retainedAllocations.push(allocated);
+    expect(allocated.grant.domains).toEqual(["session"]);
+    expect(await fs.readdir(path.join(root, "domains"))).toEqual(["session"]);
+    await expect(
+      fs.lstat(path.join(parent, "escaped-domain")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    await assertOriginalInstallerGrant(allocated.grant, {
+      root,
+      domains: ["session"],
+      custody: allocated.custody,
+      consume: true,
+    });
+    await expect(
+      assertOriginalInstallerGrant(allocated.grant, {
+        root,
+        domains: ["session"],
+        custody: allocated.custody,
+      }),
+    ).rejects.toThrow("unused original installer");
+  },
+);
+
+it.each([
+  { domains: [] },
+  { domains: ["session", "session"] },
+  { domains: ["../../escaped-domain"] },
+  { domains: ["Session"] },
+  { domains: "session" },
+])(
+  "refuses invalid domain identities before allocating directories: $domains",
+  async ({ domains }) => {
+    const parent = await fs.mkdtemp(
+      path.join(os.tmpdir(), "bootstrap-invalid-domains-"),
+    );
+    const root = path.join(parent, "installation");
+    await expect(
+      OriginalInstaller.allocate({
+        root,
+        domains,
+        hostInstanceId: "original-host",
+      }),
+    ).rejects.toThrow("explicit unique domain identities");
+    expect(await fs.readdir(parent)).toEqual([]);
+  },
+);
 
 it("refuses a moved original installation domain even when an empty replacement has the same name", async () => {
   const f = await installation();
