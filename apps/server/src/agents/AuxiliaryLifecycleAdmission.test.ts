@@ -7,6 +7,16 @@ import { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
 import { runCodexExec } from "../voice/VoicePlanner.js";
 import { createAgentExec } from "./AgentExec.js";
 
+import {
+  AppServerClient,
+  type AppServerTransport,
+} from "../appServer/AppServerClient.js";
+import { TabContextService } from "../context/TabContextService.js";
+import { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
+import { PathPolicy } from "../pathPolicy.js";
+import { PluginRegistry } from "../pluginRegistry.js";
+import { SessionStore } from "../sessionStore.js";
+
 vi.mock("node:child_process", async (original) => ({
   ...(await original<typeof import("node:child_process")>()),
   spawn: vi.fn(() => {
@@ -90,58 +100,101 @@ it("keeps accepted auxiliary work pending when its waiter is cancelled", async (
   );
 });
 
+function contextSessions(f: Awaited<ReturnType<typeof fixture>>) {
+  const sessions = new SessionStore(
+    new PluginRegistry(),
+    new PathPolicy(["/synthetic"]),
+    new TabContextService("/synthetic/context"),
+  );
+  sessions.setLifecycleAdmission(f.sessions, f.workspace);
+  return sessions;
+}
+
 it("refuses composed app-server context before workspace effects or lazy client creation", async () => {
   const f = await fixture();
-  const buildVoiceContext = vi.fn(async () => ({
-    marker: "synthetic context",
-  }));
+  const sessions = contextSessions(f);
   const factory = vi.fn();
-  const provider = new AppServerContextProvider(
-    { buildVoiceContext } as never,
-    factory,
-    { runtime: f.runtime, domains: [f.workspace, f.sessions] },
-  );
+  const provider = new AppServerContextProvider(sessions, factory, {
+    runtime: f.runtime,
+    domains: [f.workspace, f.sessions],
+  });
   f.sessions.close();
   await expect(provider.context()).rejects.toMatchObject({ statusCode: 503 });
-  expect(buildVoiceContext).not.toHaveBeenCalled();
   expect(factory).not.toHaveBeenCalled();
+  expect(spawn).not.toHaveBeenCalled();
   expect(f.workspace.snapshot()).toMatchObject({
     admission: "open",
     pending: 0,
   });
+  await provider.dispose();
+  await sessions.dispose();
 });
 
-it("reserves ordinary auxiliary context across workspace and session awaits", async () => {
+it("reserves a real app-server client and original cleanup across both registered domains", async () => {
   const f = await fixture(),
-    wait = deferred<Record<string, unknown>>();
-  const buildVoiceContext = vi.fn(async () => {
+    wait = deferred<void>(),
+    started = deferred<void>();
+  const sessions = contextSessions(f);
+  let listener: ((message: Record<string, unknown>) => void) | undefined;
+  const transport: AppServerTransport = {
+    send: vi.fn((message) => {
+      if (typeof message.id === "number")
+        listener?.({ id: message.id, result: { data: [] } });
+    }),
+    onMessage: (callback) => {
+      listener = callback;
+    },
+    close: vi.fn(),
+    dispose: vi.fn(async () => {}),
+  };
+  const factory = vi.fn(async (owner) => {
     expect(f.workspace.snapshot().pending).toBeGreaterThan(0);
     expect(f.sessions.snapshot().pending).toBeGreaterThan(0);
-    return wait.promise;
+    started.resolve();
+    await wait.promise;
+    return new AppServerClient(owner, () => transport);
   });
-  const close = vi.fn();
-  const factory = vi.fn(
-    () =>
-      ({
-        readVoiceContext: vi.fn(async () => ({ threads: [] })),
-        close,
-      }) as never,
-  );
-  const provider = new AppServerContextProvider(
-    { buildVoiceContext } as never,
-    factory,
-    { runtime: f.runtime, domains: [f.workspace, f.sessions] },
-  );
+  const provider = new AppServerContextProvider(sessions, factory, {
+    runtime: f.runtime,
+    domains: [f.workspace, f.sessions],
+  });
   const reading = provider.context();
-  await Promise.resolve();
+  await started.promise;
   f.workspace.close();
   f.sessions.close();
-  wait.resolve({ marker: "accepted" });
+  wait.resolve();
   await expect(reading).resolves.toMatchObject({
-    workspace: { marker: "accepted" },
-    appServer: { enabled: true },
+    appServer: { enabled: true, threads: { data: [] } },
   });
   expect(factory).toHaveBeenCalledOnce();
-  provider.dispose();
-  expect(close).toHaveBeenCalledOnce();
+  expect(transport.close).toHaveBeenCalledOnce();
+  expect(transport.dispose).toHaveBeenCalledOnce();
+  await provider.dispose();
+  await sessions.dispose();
+});
+
+it("rejects substituted or foreign runtime domains before real client construction", async () => {
+  const f = await fixture(),
+    foreign = await fixture();
+  const sessions = contextSessions(f),
+    factory = vi.fn();
+  const copy = new LifecycleDomainAdmission(f.sessions.snapshot());
+  expect(
+    () =>
+      new AppServerContextProvider(sessions, factory, {
+        runtime: f.runtime,
+        domains: [f.workspace, copy],
+      }),
+  ).toThrow("exact lifecycle domains");
+  const provider = new AppServerContextProvider(sessions, factory, {
+    runtime: foreign.runtime,
+    domains: [f.workspace, f.sessions],
+  });
+  await expect(provider.context()).rejects.toThrow(
+    "exact instances registered",
+  );
+  expect(factory).not.toHaveBeenCalled();
+  expect(spawn).not.toHaveBeenCalled();
+  await provider.dispose();
+  await sessions.dispose();
 });

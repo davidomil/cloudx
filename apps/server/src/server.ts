@@ -272,7 +272,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   if (lifecycle) {
     services.forge?.setLifecycleAdmission(lifecycle.domain("forge"));
     services.hardware?.setLifecycleAdmission(lifecycle.domain("hardware"));
-    services.sessions.setLifecycleAdmission(lifecycle.domain("sessions"), lifecycle.domain("workspace"));
+    if (suppliedServices) services.sessions.setLifecycleAdmission(lifecycle.domain("sessions"), lifecycle.domain("workspace"));
     if (suppliedServices) for (const plugin of services.plugins.values()) {
       if (plugin instanceof CodexTerminalPlugin) plugin.setLifecycleAdmission(lifecycle.domain("sessions"));
     }
@@ -1752,6 +1752,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
   }, (error, details) => {
     logger?.error({ err: serializeError(error), ...details }, "session background operation failed");
   }, new SessionStateStore(config.dataDir));
+  if (lifecycle) sessions.setLifecycleAdmission(lifecycle.domain("sessions"), lifecycle.domain("workspace"));
   const unbindCacheCleanup = sessions.onTabRemoved(tab => codexLaunchCaches.reclaimClosed(tab.id));
   const disposeCodexLaunchCaches = async () => { unbindCacheCleanup(); await codexLaunchCaches.dispose(); };
   const cooperationHost = new CooperationHost(cooperation, cooperationContexts, sessions,
@@ -1861,7 +1862,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
   voice = new VoiceController(
     sessions,
     new CodexExecVoicePlanner(() => configService.getVoiceModel(), logger, { includeText: config.voiceDebugTranscripts ?? false }, agentExec),
-    new AppServerContextProvider(sessions, config.appServerEnabled ? () => new AppServerClient() : undefined, lifecycle ? { runtime: lifecycle, domains: [lifecycle.domain("workspace"), lifecycle.domain("sessions")] } : undefined),
+    new AppServerContextProvider(sessions, config.appServerEnabled ? owner => new AppServerClient(owner) : undefined, lifecycle ? { runtime: lifecycle, domains: [lifecycle.domain("workspace"), lifecycle.domain("sessions")] } : undefined),
     logger,
     { includeText: config.voiceDebugTranscripts ?? false }
   );

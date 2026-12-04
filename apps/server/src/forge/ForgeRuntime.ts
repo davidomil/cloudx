@@ -103,6 +103,7 @@ export interface ForgeRuntimeDependencies {
     | "executePluginAction"
     | "discardPreparedTab"
     | "getActiveTabId"
+    | "withAppServerContext"
   > & Partial<Pick<SessionStore, "withCodexConversationRetirement" | "referencedCodexConversations" | "reconcileFailedPreparation">>;
   workspaceCommands: Pick<WorkspaceCommandService, "createTab">;
   workspace: Pick<WorkspaceLayoutStore, "state">;
@@ -267,7 +268,7 @@ export class ForgeRuntime {
   private readonly history: ForgeWorkerHistoryStore;
 
   constructor(private readonly dependencies: ForgeRuntimeDependencies) {
-    this.reviewConversations = dependencies.reviewConversations ?? new ForgeReviewConversation(dependencies.dataDir);
+    this.reviewConversations = dependencies.reviewConversations ?? new ForgeReviewConversation(dependencies.dataDir, dependencies.sessions);
     this.executions = new ForgeExecutionRecovery(dependencies.dataDir);
     this.history = new ForgeWorkerHistoryStore(dependencies.dataDir);
   }

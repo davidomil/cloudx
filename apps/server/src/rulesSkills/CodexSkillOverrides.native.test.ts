@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
+import { createAppServerTestClient } from "../appServer/AppServerTestContext.js";
 import { AppServerClient, StdioAppServerTransport } from "../appServer/AppServerClient.js";
 import { CodexStateSources } from "../plugins/CodexStateSources.js";
 import { materializeCodexHomeOverlay, readCodexSkillOverrides, type CodexHomeOverlay, type CodexSkillOverride } from "./CodexHomeOverlay.js";
@@ -26,9 +27,25 @@ it.skipIf(!codex).each(["path", "path then name"])("preserves real native %s ski
   };
   const launch = async (tabId: string, nativeSkillOverrides?: CodexSkillOverride[]) => {
     const overlay = await materializeCodexHomeOverlay({ dataDir, tabId, sources, source: await sources.resolve(), cwd, resolved: template, baseEnv: env, nativeSkillOverrides });
-    const native = spawn(codex!, ["app-server", "--listen", "stdio://"], { cwd, env: { ...env, CODEX_HOME: overlay.codexHome }, stdio: ["pipe", "pipe", "ignore"] });
-    const stopped = new Promise(resolve => native.once("close", resolve));
-    const client = new AppServerClient(new StdioAppServerTransport({ process: native, stop: () => { native.kill("SIGKILL"); } }));
+    const { client, stopped } = await createAppServerTestClient(async (owner) => {
+      const native = spawn(codex!, ["app-server", "--listen", "stdio://"], {
+        cwd,
+        env: { ...env, CODEX_HOME: overlay.codexHome },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const stopped = new Promise((resolve) => native.once("close", resolve));
+      const client = new AppServerClient(
+        owner,
+        () =>
+          new StdioAppServerTransport(owner, {
+            process: native,
+            stop: () => {
+              native.kill("SIGKILL");
+            },
+          }),
+      );
+      return { client, stopped };
+    });
     children.push({ client, stopped });
     await client.initialize();
     return { client, stopped, overlay };
@@ -66,7 +83,7 @@ it.skipIf(!codex).each(["path", "path then name"])("preserves real native %s ski
     const fork = await parent.client.request("thread/fork", { threadId: started.thread.id, cwd, persistExtendedHistory: true }) as { thread: { id: string } };
     expect(fork.thread.id).not.toBe(started.thread.id);
     const inherited = await readCodexSkillOverrides(parent.overlay.codexHome, { cwd, homeDir: home });
-    parent.client.close();
+    await parent.client.dispose();
     await parent.stopped;
     const child = await launch("child", inherited);
     expect(await child.client.request("thread/resume", { threadId: fork.thread.id, cwd })).toMatchObject({ thread: { id: fork.thread.id } });
@@ -76,14 +93,14 @@ it.skipIf(!codex).each(["path", "path then name"])("preserves real native %s ski
     await child.client.request("skills/config/write", { path: selectedPath(child.overlay), enabled: true });
     await expectChoices(child.client, child.overlay, false, true);
     const recoveredChoices = await readCodexSkillOverrides(child.overlay.codexHome, { cwd, homeDir: home });
-    child.client.close();
+    await child.client.dispose();
     await child.stopped;
     const recovered = await launch("child", recoveredChoices);
     expect(await recovered.client.request("thread/resume", { threadId: fork.thread.id, cwd })).toMatchObject({ thread: { id: fork.thread.id } });
     await expectChoices(recovered.client, recovered.overlay, false, true);
     expect(await fs.readFile(path.join(home, "config.toml"), "utf8")).toBe(sharedConfig);
   } finally {
-    for (const child of children) child.client.close();
+    await Promise.all(children.map(child => child.client.dispose()));
     await Promise.all(children.map(child => child.stopped));
     await sources.dispose();
     await fs.rm(root, { recursive: true, force: true });

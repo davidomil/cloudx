@@ -8,6 +8,9 @@ import type { ForgeChangeRequest, ForgeCiAdmissionLease, ForgeRepository, ForgeW
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { PathPolicy } from "../pathPolicy.js";
+import { TabContextService } from "../context/TabContextService.js";
+import { PluginRegistry } from "../pluginRegistry.js";
+import { SessionStore } from "../sessionStore.js";
 import * as FilesystemIdentity from "../filesystemIdentity.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { ForgeRuntime, type ForgeRuntimeDependencies, type ForgeWorkspace } from "./ForgeRuntime.js";
@@ -1219,7 +1222,7 @@ class RetentionFixture {
   service: ForgeWorkflowService;
 
   private constructor(readonly root: string, readonly runtimeDependencies: ForgeRuntimeDependencies,
-    readonly workspace: ForgeWorkspace, readonly worker: ForgeWorker) {
+    readonly workspace: ForgeWorkspace, readonly worker: ForgeWorker, private readonly contextSessions: SessionStore) {
     this.dataDir = runtimeDependencies.dataDir;
     this.manifestPath = path.join(this.dataDir, "forge-workers", "workspaces", `${worker.id}.json`);
     this.store = new ForgeWorkflowStore(new PluginDataStore(this.dataDir));
@@ -1259,13 +1262,14 @@ class RetentionFixture {
     await git(source, ["remote", "add", "origin", origin]);
     await git(source, ["push", "origin", "main"]);
     const headSha = await git(source, ["rev-parse", "HEAD"]);
+    const contextSessions = new SessionStore(new PluginRegistry(), new PathPolicy([root]), new TabContextService(path.join(root, "context")));
     const runtimeDependencies: ForgeRuntimeDependencies = {
       dataDir: path.join(root, "data"), pathPolicy: new PathPolicy([root]),
       isRepositoryTrusted: () => true,
       gitAccess: async () => ({ cloneUrl: "https://github.com/cloudx/test.git", authorization: "Basic fixture-secret" }),
       git: (cwd, args, _signal, environment) => git(cwd, args.map(argument => argument === "https://github.com/cloudx/test.git" &&
         ["fetch", "push", "ls-remote"].includes(args[0]!) ? origin : argument), environment),
-      sessions: { getTab: vi.fn(), getSession: vi.fn(), getContextDirectory: vi.fn(), listTabs: () => [],
+      sessions: { withAppServerContext: contextSessions.withAppServerContext.bind(contextSessions), getTab: vi.fn(), getSession: vi.fn(), getContextDirectory: vi.fn(), listTabs: () => [],
         executePluginAction: vi.fn(), discardPreparedTab: vi.fn(), getActiveTabId: vi.fn() },
       workspaceCommands: { createTab: vi.fn() }, workspace: { state: vi.fn() },
       rulesSkills: { list: vi.fn() },
@@ -1283,7 +1287,7 @@ class RetentionFixture {
       repositoryPath: workspace.repositoryPath, baseBranch: "main", templateId: "worker", status: "completed", headSha,
       attemptId: randomUUID(), ...(retainedWorkspace ? { retainedWorkspace } : {}), autoPost: false,
       startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-    const fixture = new RetentionFixture(root, runtimeDependencies, workspace, worker);
+    const fixture = new RetentionFixture(root, runtimeDependencies, workspace, worker, contextSessions);
     fixtures.push(fixture);
     await fixture.store.write([worker]);
     const prepared = await fixture.reports.prepare(worker.attemptId!, { issue: 178 });
@@ -1352,6 +1356,7 @@ class RetentionFixture {
 
   async dispose(): Promise<void> {
     await this.service.dispose();
+    await this.contextSessions.dispose();
     await fs.rm(this.root, { recursive: true, force: true });
   }
 }

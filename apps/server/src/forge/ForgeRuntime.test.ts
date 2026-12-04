@@ -15,6 +15,9 @@ import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSe
 import type { AgentOwner, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, ForgeChangeRequest, ForgeReviewRevision, ForgeTurnCompletion, ForgeWorker, WorkspaceTab } from "@cloudx/shared";
 
 import { PathPolicy } from "../pathPolicy.js";
+import { TabContextService } from "../context/TabContextService.js";
+import { PluginRegistry } from "../pluginRegistry.js";
+import { SessionStore } from "../sessionStore.js";
 import { JsonStateFile } from "../jsonStateFile.js";
 import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
@@ -49,6 +52,7 @@ let headSha: string;
 let runtime: ForgeRuntime;
 let retainedSnapshotFixture: RetainedSnapshotFixture | undefined;
 let fixtureProofTeardown: (() => Promise<void>) | undefined;
+const appServerSessionStores: SessionStore[] = [];
 const codingModel = { model: "gpt-6-astra", reasoningEffort: "xhigh" as const };
 const expectedRepository = {
   provider: "github" as const,
@@ -77,6 +81,8 @@ async function gitWithEnvironment(cwd: string, args: string[], environment?: Nod
 function dependencies({ trustRepository = true } = {}): ForgeRuntimeDependencies {
   const fixtureRoot = root;
   const fixtureOrigin = origin;
+  const contextSessions = new SessionStore(new PluginRegistry(), new PathPolicy([fixtureRoot]), new TabContextService(path.join(fixtureRoot, "context")));
+  appServerSessionStores.push(contextSessions);
   return {
     isRepositoryTrusted: vi.fn(() => trustRepository),
     gitAccess: vi.fn(async () => ({
@@ -97,6 +103,7 @@ function dependencies({ trustRepository = true } = {}): ForgeRuntimeDependencies
     dataDir: path.join(fixtureRoot, "data"),
     pathPolicy: new PathPolicy([fixtureRoot]),
     sessions: {
+      withAppServerContext: contextSessions.withAppServerContext.bind(contextSessions),
       getTab: vi.fn(),
       getSession: vi.fn(() => ({ attachTerminal: async () => ({ screen: { data: "Saved terminal output", cols: 100, rows: 30 }, dispose() {} }) }) as unknown as ReturnType<ForgeRuntimeDependencies["sessions"]["getSession"]>),
       getContextDirectory: vi.fn(),
@@ -247,6 +254,7 @@ afterEach(async ({ task }) => {
   retainedSnapshotFixture = undefined;
   fixtureProofTeardown = undefined;
   try {
+    for (const sessions of appServerSessionStores.splice(0)) await sessions.dispose();
     await proofTeardown?.();
     if (owned) await owned.close(task.result?.state);
     else await fs.rm(root, { recursive: true, force: true });

@@ -10,6 +10,7 @@ import { expect, it } from "vitest";
 import headless from "@xterm/headless";
 import type { PluginSession } from "@cloudx/plugin-api";
 import type { WorkspaceTab } from "@cloudx/shared";
+import { createAppServerTestClient } from "../appServer/AppServerTestContext.js";
 import { AppServerClient, StdioAppServerTransport } from "../appServer/AppServerClient.js";
 import { NodePtyTerminalProcessFactory } from "../terminal/NodePtyTerminalProcess.js";
 import { CodexConversationRecovery } from "./CodexConversationRecovery.js";
@@ -69,12 +70,24 @@ it.skipIf(!codexBinary)("scopes the native production picker and last selection 
       `base_url = "http://127.0.0.1:${(provider.address() as { port: number }).port}/v1"`, 'wire_api = "responses"', 'requires_openai_auth = false',
       `[projects.${JSON.stringify(project)}]`, 'trust_level = "trusted"', ''
     ].join("\n"));
-    const native = spawn(codexBinary!, ["app-server", "--listen", "stdio://"], {
-      cwd: project, env, stdio: ["pipe", "pipe", "ignore"]
+    const fixture = await createAppServerTestClient(async (owner) => {
+      const native = spawn(codexBinary!, ["app-server", "--listen", "stdio://"], {
+        cwd: project,
+        env,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const stopped = new Promise((resolve) => native.once("close", resolve));
+      const transport = new StdioAppServerTransport(owner, {
+        process: native,
+        stop: () => {
+          native.kill("SIGKILL");
+        },
+      });
+      const client = new AppServerClient(owner, () => transport);
+      return { client, transport, stopped };
     });
-    stopped = new Promise(resolve => native.once("close", resolve));
-    const transport = new StdioAppServerTransport({ process: native, stop: () => { native.kill("SIGKILL"); } });
-    client = new AppServerClient(transport);
+    ({ client, stopped } = fixture);
+    const transport = fixture.transport;
     await client.request("initialize", { clientInfo: { name: "cloudx_workspace_native", version: "1" }, capabilities: { experimentalApi: true } });
     transport.send({ method: "initialized", params: {} });
     const execSession = spawn(codexBinary!, ["exec", "--cd", project, "--color", "never", "Exec-workspace-A"], { cwd: project, env, stdio: ["ignore", "ignore", "pipe"] });
@@ -124,7 +137,7 @@ it.skipIf(!codexBinary)("scopes the native production picker and last selection 
     }));
     const measurements: Array<Record<string, unknown>> = [];
     const requestsAfterSeeding = modelRequests;
-    client.close();
+    await client.dispose();
     client = undefined;
     await stopped;
     const unindexedId = randomUUID();
@@ -228,7 +241,7 @@ print(count)
       await fs.writeFile(path.join(process.env.CLOUDX_RESUME_EVIDENCE_DIR, "native-resume-timings.json"), JSON.stringify({ measurements }, null, 2));
     }
   } finally {
-    client?.close();
+    await client?.dispose();
     await stopped;
     await Promise.all(sessions.map(session => session.terminate?.()));
     screens.forEach(screen => screen.dispose());

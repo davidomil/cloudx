@@ -682,3 +682,135 @@ it("requires its actual workspace dependency and refuses before directory creati
   expect(f.plugin.createSession).not.toHaveBeenCalled();
   expect(f.domain.snapshot()).toMatchObject({ admission: "open", pending: 0 });
 });
+
+it("tracks an AppServer child after its parent returns until original cleanup finishes", async () => {
+  const f = await fixture();
+  const started = deferred(),
+    release = deferred();
+  let child!: Promise<void>;
+  let originalSignal: AbortSignal | undefined;
+  await f.domain.run(async () => {
+    child = f.store.withAppServerContext(undefined, async (owner) => {
+      originalSignal = owner.signal;
+      expect(
+        (f.store as never as { producerActions: Set<unknown> }).producerActions
+          .size,
+      ).toBeGreaterThan(0);
+      started.resolve();
+      await release.promise;
+    });
+  });
+  await started.promise;
+  f.domain.close();
+  let disposed = false;
+  const disposal = f.store.dispose().then(() => {
+    disposed = true;
+  });
+  await Promise.resolve();
+  expect(originalSignal?.aborted).toBe(true);
+  expect(disposed).toBe(false);
+  expect(f.domain.snapshot().pending).toBeGreaterThan(0);
+  release.resolve();
+  await child;
+  await disposal;
+  expect(f.domain.snapshot().pending).toBe(0);
+});
+
+it("rejects an AppServer child before effects for closed admission and original pre-abort", async () => {
+  const f = await fixture();
+  const effect = vi.fn(async () => {});
+  const controller = new AbortController();
+  const reason = new Error("original context cancellation");
+  controller.abort(reason);
+  await expect(
+    f.store.withAppServerContext(controller.signal, effect),
+  ).rejects.toBe(reason);
+  expect(effect).not.toHaveBeenCalled();
+  f.domain.close();
+  await expect(
+    f.store.withAppServerContext(undefined, effect),
+  ).rejects.toMatchObject({ statusCode: 503 });
+  expect(effect).not.toHaveBeenCalled();
+});
+
+it("does not settle a returned AppServer transport before its original cleanup", async () => {
+  const f = await fixture(),
+    release = deferred(),
+    disposing = deferred();
+  const { AppServerClient } = await import("./appServer/AppServerClient.js");
+  let retained!: InstanceType<typeof AppServerClient>;
+  const transport = {
+    send: vi.fn(),
+    onMessage: vi.fn(),
+    close: vi.fn(),
+    dispose: vi.fn(async () => {
+      disposing.resolve();
+      await release.promise;
+    }),
+  };
+  let settled = false;
+  const child = f.store
+    .withAppServerContext(undefined, async (owner) => {
+      retained = new AppServerClient(owner, () => transport);
+      return retained;
+    })
+    .then((value) => {
+      settled = true;
+      return value;
+    });
+  await disposing.promise;
+  f.domain.close();
+  await expect(retained.request("thread/list")).rejects.toThrow();
+  expect(transport.send).not.toHaveBeenCalled();
+  let disposed = false;
+  const disposal = f.store.dispose().then(() => {
+    disposed = true;
+  });
+  await Promise.resolve();
+  expect(settled).toBe(false);
+  expect(disposed).toBe(false);
+  expect(f.domain.snapshot().pending).toBeGreaterThan(0);
+  release.resolve();
+  await child;
+  await disposal;
+  expect(transport.dispose).toHaveBeenCalledOnce();
+  expect(f.domain.snapshot().pending).toBe(0);
+});
+
+it("preserves the original operation and cleanup failure without repeating cleanup", async () => {
+  const f = await fixture();
+  const { AppServerClient } = await import("./appServer/AppServerClient.js");
+  const { PluginSessionLaunchCleanupError } =
+    await import("@cloudx/plugin-api");
+  const original = new Error("original operation failed"),
+    cleanupError = new Error("original cleanup failed");
+  const transport = {
+    send: vi.fn(),
+    onMessage: vi.fn(),
+    close: vi.fn(),
+    dispose: vi.fn(async () => {
+      throw cleanupError;
+    }),
+  };
+  const result = f.store.withAppServerContext(undefined, async (owner) => {
+    const client = new AppServerClient(owner, () => transport);
+    try {
+      throw original;
+    } finally {
+      try {
+        await client.dispose();
+      } catch (error) {
+        throw new PluginSessionLaunchCleanupError(
+          original,
+          error,
+          "Original cleanup failed.",
+        );
+      }
+    }
+  });
+  await expect(result).rejects.toMatchObject({
+    launchError: original,
+    cleanupError,
+  });
+  expect(transport.dispose).toHaveBeenCalledOnce();
+});

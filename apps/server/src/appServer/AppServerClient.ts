@@ -1,7 +1,12 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 
-import { buildToolEnv, resolveAssistantCommand, type ProcessLaunch } from "../terminal/ShellLaunch.js";
+import { AppServerContext } from "../sessionStore.js";
+import {
+  buildToolEnv,
+  resolveAssistantCommand,
+  type ProcessLaunch,
+} from "../terminal/ShellLaunch.js";
 
 const APP_SERVER_STDIO_MAX_LINE_BYTES = 1024 * 1024;
 const APP_SERVER_STDIO_MAX_WRITE_BUFFER_BYTES = 1024 * 1024;
@@ -11,41 +16,88 @@ export interface AppServerTransport {
   onMessage(listener: (message: Record<string, unknown>) => void): void;
   onError?(listener: (error: Error) => void): void;
   close(): void;
+  dispose?(): Promise<void>;
 }
 
 export class StdioAppServerTransport implements AppServerTransport {
   private readonly process: ChildProcessByStdio<Writable, Readable, null>;
-  private readonly messageListeners = new Set<(message: Record<string, unknown>) => void>();
+  private readonly messageListeners = new Set<
+    (message: Record<string, unknown>) => void
+  >();
   private readonly errorListeners = new Set<(error: Error) => void>();
   private stdoutBuffer = "";
   private terminalError: Error | undefined;
   private closed = false;
+  private readonly processClosed: Promise<void>;
 
-  constructor(private readonly owner?: { process: ChildProcessByStdio<Writable, Readable, null>; stop: () => void }) {
-    const launch = buildCodexAppServerLaunch();
-    this.process = owner?.process ?? spawn(launch.command, launch.args, {
-      stdio: ["pipe", "pipe", "ignore"],
-      env: buildToolEnv(process.env)
-    });
-    this.process.stdout.setEncoding("utf8");
-    this.process.stdout.on("data", (chunk: string) => this.handleStdoutChunk(chunk));
-    this.process.stdout.on("error", (error) => this.fail(error));
-    this.process.on("error", (error) => this.fail(error));
-    this.process.stdin.on("error", (error) => this.fail(error));
-    this.process.on("close", (code, signal) => {
-      if (!this.closed) {
-        this.fail(new Error(`codex app-server exited unexpectedly${signal ? ` from ${signal}` : ` with code ${code ?? "unknown"}`}.`));
+  constructor(
+    private readonly owner: AppServerContext,
+    private readonly nativeOwner?: {
+      process: ChildProcessByStdio<Writable, Readable, null>;
+      stop: () => void;
+      reservation?: symbol;
+    },
+  ) {
+    if (nativeOwner?.reservation) {
+      if (!(owner instanceof AppServerContext))
+        throw new Error(
+          "App-server work requires an original SessionStore owner.",
+        );
+    } else assertAppServerOwner(owner);
+    const reservation = nativeOwner?.reservation ?? owner.reserveTransport();
+    try {
+      if (nativeOwner) this.process = nativeOwner.process;
+      else {
+        const launch = buildCodexAppServerLaunch();
+        this.process = spawn(launch.command, launch.args, {
+          stdio: ["pipe", "pipe", "ignore"],
+          env: buildToolEnv(process.env),
+        });
       }
-    });
+      owner.ownTransport(this, reservation);
+      this.processClosed = new Promise((resolve) =>
+        this.process.once("close", () => resolve()),
+      );
+      this.process.stdout.setEncoding("utf8");
+      this.process.stdout.on("data", (chunk: string) =>
+        this.handleStdoutChunk(chunk),
+      );
+      this.process.stdout.on("error", (error) => this.fail(error));
+      this.process.on("error", (error) => this.fail(error));
+      this.process.stdin.on("error", (error) => this.fail(error));
+      this.process.on("close", (code, signal) => {
+        if (!this.closed) {
+          this.fail(
+            new Error(
+              `codex app-server exited unexpectedly${signal ? ` from ${signal}` : ` with code ${code ?? "unknown"}`}.`,
+            ),
+          );
+        }
+      });
+    } catch (error) {
+      owner.cancelTransportReservation(reservation);
+      throw error;
+    }
+  }
+
+  assertOwnedBy(owner: AppServerContext): void {
+    if (!(owner instanceof AppServerContext) || owner !== this.owner)
+      throw new Error(
+        "App-server transport requires its original SessionStore owner.",
+      );
   }
 
   send(message: Record<string, unknown>): void {
+    this.owner.assertActive();
     if (this.closed) {
       throw new Error("codex app-server transport closed.");
     }
     const payload = `${JSON.stringify(message)}\n`;
     const payloadBytes = Buffer.byteLength(payload, "utf8");
-    if (this.process.stdin.writableLength + payloadBytes > APP_SERVER_STDIO_MAX_WRITE_BUFFER_BYTES) {
+    if (
+      this.process.stdin.writableLength + payloadBytes >
+      APP_SERVER_STDIO_MAX_WRITE_BUFFER_BYTES
+    ) {
       const error = new Error("codex app-server stdin buffer limit exceeded.");
       this.fail(error);
       throw error;
@@ -71,8 +123,16 @@ export class StdioAppServerTransport implements AppServerTransport {
     this.closed = true;
     this.messageListeners.clear();
     this.process.stdin.destroy();
-    if (this.owner) this.owner.stop();
+    if (this.nativeOwner) this.nativeOwner.stop();
     else this.process.kill();
+  }
+
+  async dispose(): Promise<void> {
+    try {
+      this.close();
+    } finally {
+      await this.processClosed;
+    }
   }
 
   private handleStdoutChunk(chunk: string): void {
@@ -91,9 +151,14 @@ export class StdioAppServerTransport implements AppServerTransport {
         return;
       }
       this.handleStdoutLine(line);
-      this.stdoutBuffer = this.stdoutBuffer.slice(lineBreak.index + lineBreak.length);
+      this.stdoutBuffer = this.stdoutBuffer.slice(
+        lineBreak.index + lineBreak.length,
+      );
     }
-    if (Buffer.byteLength(this.stdoutBuffer, "utf8") > APP_SERVER_STDIO_MAX_LINE_BYTES) {
+    if (
+      Buffer.byteLength(this.stdoutBuffer, "utf8") >
+      APP_SERVER_STDIO_MAX_LINE_BYTES
+    ) {
       this.fail(new Error("codex app-server stdout line limit exceeded."));
     }
   }
@@ -130,7 +195,9 @@ export class StdioAppServerTransport implements AppServerTransport {
   }
 }
 
-function findFirstLineBreak(value: string): { index: number; length: number } | undefined {
+function findFirstLineBreak(
+  value: string,
+): { index: number; length: number } | undefined {
   const crIndex = value.indexOf("\r");
   const lfIndex = value.indexOf("\n");
   if (crIndex === -1 && lfIndex === -1) {
@@ -142,10 +209,12 @@ function findFirstLineBreak(value: string): { index: number; length: number } | 
   return { index: lfIndex, length: 1 };
 }
 
-export function buildCodexAppServerLaunch(env: NodeJS.ProcessEnv = process.env): ProcessLaunch {
+export function buildCodexAppServerLaunch(
+  env: NodeJS.ProcessEnv = process.env,
+): ProcessLaunch {
   return {
     command: resolveAssistantCommand(env, "codex"),
-    args: ["app-server", "--listen", "stdio://"]
+    args: ["app-server", "--listen", "stdio://"],
   };
 }
 
@@ -154,11 +223,44 @@ export class AppServerClient {
   private initialized = false;
   private initializePromise: Promise<void> | undefined;
   private closed = false;
-  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timeout: ReturnType<typeof setTimeout> }>();
+  private disposePromise?: Promise<void>;
+  private readonly transport: AppServerTransport;
+  private readonly pending = new Map<
+    number,
+    {
+      resolve: (value: unknown) => void;
+      reject: (error: unknown) => void;
+      timeout: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private readonly onAbort = () => this.failTransport(this.owner.signal.reason);
 
-  constructor(private readonly transport: AppServerTransport = new StdioAppServerTransport()) {
+  constructor(
+    private readonly owner: AppServerContext,
+    createTransport?: () => AppServerTransport,
+  ) {
+    assertAppServerOwner(owner);
+    owner.reserveClient();
+    this.transport = createTransport
+      ? createTransport()
+      : new StdioAppServerTransport(owner);
+    if (this.transport instanceof StdioAppServerTransport)
+      this.transport.assertOwnedBy(owner);
+    owner.ownTransport(this.transport);
+    owner.ownClient(this);
     this.transport.onMessage((message) => this.handleMessage(message));
     this.transport.onError?.((error) => this.failTransport(error));
+    if (!this.closed) {
+      if (owner.signal.aborted) this.onAbort();
+      else owner.signal.addEventListener("abort", this.onAbort, { once: true });
+    }
+  }
+
+  assertOwnedBy(owner: AppServerContext): void {
+    if (!(owner instanceof AppServerContext) || owner !== this.owner)
+      throw new Error(
+        "App-server client requires its original SessionStore owner.",
+      );
   }
 
   get isClosed(): boolean {
@@ -166,6 +268,7 @@ export class AppServerClient {
   }
 
   async initialize(): Promise<void> {
+    this.owner.assertActive();
     if (this.initialized) {
       return;
     }
@@ -180,10 +283,11 @@ export class AppServerClient {
       clientInfo: {
         name: "cloudx",
         title: "Cloudx",
-        version: "0.1.0"
+        version: "0.1.0",
       },
-      capabilities: {}
+      capabilities: {},
     });
+    this.owner.assertActive();
     try {
       this.transport.send({ method: "initialized", params: {} });
     } catch (error) {
@@ -200,26 +304,35 @@ export class AppServerClient {
       limit: 10,
       cwd: cwd ? [cwd] : undefined,
       sortKey: "updated_at",
-      sortDirection: "desc"
+      sortDirection: "desc",
     });
     return { threads };
   }
 
   close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    const error = new Error("codex app-server client closed.");
-    for (const pending of this.pending.values()) {
-      clearTimeout(pending.timeout);
-      pending.reject(error);
-    }
-    this.pending.clear();
-    this.transport.close();
+    this.failTransport(new Error("codex app-server client closed."));
   }
 
-  request(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+  dispose(): Promise<void> {
+    this.disposePromise ??= (async () => {
+      try {
+        this.close();
+      } finally {
+        await this.owner.dispose();
+      }
+    })();
+    return this.disposePromise;
+  }
+
+  request(
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<unknown> {
+    try {
+      this.owner.assertActive();
+    } catch (error) {
+      return Promise.reject(error);
+    }
     if (this.closed) {
       return Promise.reject(new Error("codex app-server client closed."));
     }
@@ -242,11 +355,12 @@ export class AppServerClient {
     });
   }
 
-  private failTransport(error: Error): void {
+  private failTransport(error: unknown): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    this.owner.signal.removeEventListener("abort", this.onAbort);
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timeout);
       pending.reject(error);
@@ -276,7 +390,16 @@ export class AppServerClient {
   }
 }
 
-function windowlessSetTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout> {
+function assertAppServerOwner(owner: AppServerContext): void {
+  if (!(owner instanceof AppServerContext))
+    throw new Error("App-server work requires an original SessionStore owner.");
+  owner.assertActive();
+}
+
+function windowlessSetTimeout(
+  callback: () => void,
+  ms: number,
+): ReturnType<typeof setTimeout> {
   return setTimeout(callback, ms);
 }
 
@@ -284,7 +407,9 @@ function normalizeError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-export function parseAppServerMessageLine(line: string): Record<string, unknown> | undefined {
+export function parseAppServerMessageLine(
+  line: string,
+): Record<string, unknown> | undefined {
   try {
     const parsed = JSON.parse(line) as unknown;
     if (!isRecord(parsed)) {

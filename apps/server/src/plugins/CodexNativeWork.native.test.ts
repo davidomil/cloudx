@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
 import type { CodexNativeWork } from "@cloudx/shared";
+import { createAppServerTestClient } from "../appServer/AppServerTestContext.js";
 import { AppServerClient, StdioAppServerTransport } from "../appServer/AppServerClient.js";
 
 const { CodexNativeWorkObservation } = await import(new URL("../../helpers/codex-native-work.mjs", import.meta.url).href);
@@ -24,22 +25,57 @@ function completedResponse(response: ServerResponse) {
 }
 
 async function startNativeClient(root: string, home: string, clients: Array<{ close: () => Promise<void> }>, expectedThreadId?: string, previousError?: CodexNativeWork["lastError"]) {
-  const native = spawn(nativeBinary!, ["app-server", "--listen", "stdio://"], {
-    cwd: root, env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home }, stdio: ["pipe", "pipe", "ignore"]
-  });
-  const exited = new Promise<void>(resolve => native.once("close", () => resolve()));
-  const binding = { tabId: expectedThreadId ? "affected" : randomUUID(), executionId: randomUUID(), receiptPath: path.join(root, "health.json"), ...(expectedThreadId ? { expectedThreadId, recovery: true, previousError } : {}) };
-  const selection = new CodexConversationSelection(binding, () => {});
-  let work: CodexNativeWork | undefined;
-  const observer = new CodexNativeWorkObservation(binding, (value: CodexNativeWork) => { work = value; }, selection);
-  const transport = new StdioAppServerTransport({ process: native, stop: () => { native.kill("SIGKILL"); } });
-  transport.onMessage(message => { selection.fromServer(message); observer.fromServer(message); });
-  const client = new AppServerClient({
-    send(message) { selection.fromClient(message); observer.fromClient(message); transport.send(message); },
-    onMessage: listener => transport.onMessage(listener),
-    onError: listener => transport.onError(listener), close: () => transport.close()
-  });
-  const close = async () => { client.close(); await exited; };
+  const { client, transport, native, exited, work } =
+    await createAppServerTestClient(async (owner) => {
+      const native = spawn(
+        nativeBinary!,
+        ["app-server", "--listen", "stdio://"],
+        {
+          cwd: root,
+          env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home },
+          stdio: ["pipe", "pipe", "ignore"],
+        },
+      );
+      const exited = new Promise<void>((resolve) =>
+        native.once("close", () => resolve()),
+      );
+      const binding = {
+        tabId: expectedThreadId ? "affected" : randomUUID(),
+        executionId: randomUUID(),
+        receiptPath: path.join(root, "health.json"),
+        ...(expectedThreadId
+          ? { expectedThreadId, recovery: true, previousError }
+          : {}),
+      };
+      const selection = new CodexConversationSelection(binding, () => {});
+      let work: CodexNativeWork | undefined;
+      const observer = new CodexNativeWorkObservation(
+        binding,
+        (value: CodexNativeWork) => {
+          work = value;
+        },
+        selection,
+      );
+      const transport = new StdioAppServerTransport(owner, {
+        process: native,
+        stop: () => {
+          native.kill("SIGKILL");
+        },
+      });
+      transport.onMessage((message) => {
+        selection.fromServer(message);
+        observer.fromServer(message);
+      });
+      const send = transport.send.bind(transport);
+      transport.send = (message) => {
+        selection.fromClient(message);
+        observer.fromClient(message);
+        send(message);
+      };
+      const client = new AppServerClient(owner, () => transport);
+      return { client, transport, native, exited, work: () => work };
+    });
+  const close = async () => { await client.dispose(); await exited; };
   clients.push({ close });
   await client.request("initialize", { clientInfo: { name: "cloudx_native_health", version: "1" }, capabilities: { experimentalApi: true } });
   transport.send({ method: "initialized", params: {} });
@@ -47,7 +83,7 @@ async function startNativeClient(root: string, home: string, clients: Array<{ cl
     ...(expectedThreadId ? { threadId: expectedThreadId, excludeTurns: false } : {}), cwd: root,
     model: "cloudx-native", modelProvider: "cloudx-native", approvalPolicy: "never", sandbox: "danger-full-access"
   }) as { thread: { id: string; cwd: string; path: string } };
-  return { native, client, close, thread: reply.thread, work: () => work };
+  return { native, client, close, thread: reply.thread, work };
 }
 
 // Opt-in native protocol integration with an isolated home and credential-free local provider.

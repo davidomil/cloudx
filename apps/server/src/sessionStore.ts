@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 
-import { PluginSessionMissingError, PluginSessionOwnershipError, pluginActionHookId } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionMissingError, PluginSessionOwnershipError, pluginActionHookId } from "@cloudx/plugin-api";
 import type { CloudxAppContext, CreatePluginSessionInput, HookCaller, PluginActionDefinition, PluginSession, PluginSessionLaunchOptions, PluginTabControls, WorkspacePlugin } from "@cloudx/plugin-api";
 import { AGENT_TERMINAL_PLUGIN_ID, isAgentTab, isRecord, listTabLayoutPanes, readAgentSelection, type AgentProviderId, type AgentSwitchRequest } from "@cloudx/shared";
 import type { CodexNativeWork, ConfigValue, DirectoryOwnershipAvailability, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, RecoverTabRequest, TabRecovery } from "@cloudx/shared";
@@ -19,6 +19,7 @@ import type { WorkspaceLayoutStore } from "./workspace/WorkspaceLayoutStore.js";
 import type { SessionStateStore } from "./workspace/SessionStateStore.js";
 import type { HookRegistry } from "./hooks/HookRegistry.js";
 import type { TriggerRegistry } from "./triggers/TriggerRegistry.js";
+import type { AppServerClient, AppServerTransport } from "./appServer/AppServerClient.js";
 import { LifecycleAdmissionClosedError, LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.js";
 
 export interface SessionRuntimeContextResolver {
@@ -43,6 +44,100 @@ export type SessionBackgroundErrorReporter = (error: unknown, details: { operati
 interface ActionAdmission {
   active: boolean;
   signal: AbortSignal;
+  appServer?: AppServerContext;
+}
+
+/** One original SessionStore child. Local admission is not a native writer receipt. */
+export class AppServerContext {
+  private transport?: AppServerTransport;
+  private reservation?: symbol;
+  private creation?: Promise<void>;
+  private created?: () => void;
+  private disposal?: Promise<void>;
+  private accepting = true;
+  private clientReserved = false;
+  private client?: AppServerClient;
+
+  constructor(
+    private readonly sessions: SessionStore,
+    readonly signal: AbortSignal,
+  ) {}
+
+  assertActive(): void {
+    if (!this.accepting)
+      throw new Error("App-server child admission has ended.");
+    this.sessions.assertAppServerContext(this);
+  }
+
+  reserveClient(): void {
+    this.assertActive();
+    if (this.clientReserved)
+      throw new Error("An AppServer child owns one original client.");
+    this.clientReserved = true;
+  }
+
+  ownClient(client: AppServerClient): void {
+    this.sessions.assertAppServerContextOwnership(this);
+    if (!this.clientReserved || this.client)
+      throw new Error(
+        "App-server client must match its original child reservation.",
+      );
+    client.assertOwnedBy(this);
+    this.client = client;
+  }
+
+  reserveTransport(): symbol {
+    this.assertActive();
+    if (this.reservation || this.transport)
+      throw new Error("An AppServer child owns one original transport.");
+    this.reservation = Symbol("AppServer transport");
+    this.creation = new Promise((resolve) => {
+      this.created = resolve;
+    });
+    return this.reservation;
+  }
+
+  ownTransport(transport: AppServerTransport, reservation?: symbol): void {
+    this.sessions.assertAppServerContextOwnership(this);
+    if (this.transport === transport) return;
+    if (this.transport || this.reservation !== reservation)
+      throw new Error(
+        "AppServer transport must match its original child reservation.",
+      );
+    this.transport = transport;
+    this.created?.();
+  }
+
+  cancelTransportReservation(reservation: symbol): void {
+    if (!this.transport && this.reservation === reservation) this.created?.();
+  }
+
+  dispose(): Promise<void> {
+    this.accepting = false;
+    this.disposal ??= (async () => {
+      await this.creation;
+      let failure: { error: unknown } | undefined;
+      try {
+        this.client?.close();
+      } catch (error) {
+        failure = { error };
+      }
+      try {
+        if (this.transport?.dispose) await this.transport.dispose();
+        else if (!this.client) this.transport?.close();
+      } catch (error) {
+        if (failure)
+          throw new PluginSessionLaunchCleanupError(
+            failure.error,
+            error,
+            "App-server close and original cleanup failed.",
+          );
+        throw error;
+      }
+      if (failure) throw failure.error;
+    })();
+    return this.disposal;
+  }
 }
 
 const reportSessionBackgroundError: SessionBackgroundErrorReporter = (error, details) => {
@@ -50,6 +145,7 @@ const reportSessionBackgroundError: SessionBackgroundErrorReporter = (error, det
 };
 
 export class SessionStore {
+  private static readonly appServerContext = new AsyncLocalStorage<AppServerContext>();
   private readonly tabs = new Map<string, WorkspaceTab>();
   private readonly deletingDirectories = new Set<string>();
   private readonly startingDirectories = new Map<string, number>();
@@ -114,6 +210,77 @@ export class SessionStore {
     }
     this.lifecycleAdmission = admission;
     this.workspaceAdmission = workspaceAdmission;
+  }
+
+  withAppServerContext<T>(
+    signal: AbortSignal | undefined,
+    operation: (owner: AppServerContext) => Promise<T>,
+  ): Promise<T> {
+    return this.admitAction(signal, async (admittedSignal) => {
+      const admission = this.actionAdmission.getStore()!;
+      const owner = new AppServerContext(this, admittedSignal);
+      admission.appServer = owner;
+      // Register this child in producerActions before any factory or native effect.
+      await Promise.resolve();
+      return SessionStore.appServerContext.run(owner, async () => {
+        owner.assertActive();
+        let failure: { error: unknown } | undefined;
+        try {
+          return await operation(owner);
+        } catch (error) {
+          failure = { error };
+          throw error;
+        } finally {
+          try {
+            await owner.dispose();
+          } catch (cleanupError) {
+            if (!failure || failure.error === cleanupError) throw cleanupError;
+            if (
+              failure.error instanceof PluginSessionLaunchCleanupError &&
+              failure.error.cleanupErrors.includes(cleanupError)
+            )
+              throw failure.error;
+            throw new PluginSessionLaunchCleanupError(
+              failure.error,
+              cleanupError,
+              "App-server work failed and original cleanup is unresolved.",
+            );
+          }
+        }
+      });
+    });
+  }
+
+  assertAppServerContextOwnership(owner: AppServerContext): void {
+    const admission = this.actionAdmission.getStore();
+    if (
+      !admission?.active ||
+      admission.appServer !== owner ||
+      SessionStore.appServerContext.getStore() !== owner
+    )
+      throw new Error(
+        "App-server work requires its original active SessionStore child.",
+      );
+  }
+
+  assertAppServerContext(owner: AppServerContext): void {
+    this.assertAppServerContextOwnership(owner);
+    owner.signal.throwIfAborted();
+    this.lifecycleAdmission?.assertOpen();
+    this.workspaceAdmission?.assertOpen();
+  }
+
+  assertAppServerDomains(domains: readonly LifecycleDomainAdmission[]): void {
+    const expected = [this.lifecycleAdmission, this.workspaceAdmission].filter(
+      Boolean,
+    );
+    if (
+      domains.length !== expected.length ||
+      domains.some((domain) => !expected.includes(domain))
+    )
+      throw new Error(
+        "App-server context requires this SessionStore's exact lifecycle domains.",
+      );
   }
 
   restore(afterSetup?: Promise<unknown>): Promise<void> {

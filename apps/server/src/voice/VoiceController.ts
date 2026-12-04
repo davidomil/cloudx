@@ -108,7 +108,7 @@ export class VoiceController {
       "voice transcript received"
     );
 
-    const baseContext = this.contextProvider ? await this.contextProvider.context(activeTabId) : await this.sessions.buildVoiceContext(activeTabId);
+    const baseContext = this.contextProvider ? await this.contextProvider.context(activeTabId, trace.signal) : await this.sessions.buildVoiceContext(activeTabId);
     trace.signal?.throwIfAborted();
     const context = attachClientVoiceContext(baseContext, clientContext);
     this.logger?.info(

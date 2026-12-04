@@ -4,6 +4,7 @@ import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSe
 import { isRecord, type CodexReasoningEffort } from "@cloudx/shared";
 
 import { AppServerClient, type AppServerTransport } from "../appServer/AppServerClient.js";
+import type { AppServerContext, SessionStore } from "../sessionStore.js";
 import { OwnedAppServerTransport } from "../appServer/OwnedAppServerTransport.js";
 import { readDirectoryIdentity, sameDirectoryIdentity, isDurableDirectoryIdentity, type DirectoryIdentity } from "../directoryIdentity.js";
 import { openOwnedDirectoryNoFollow, type OwnedDirectoryIdentity } from "../jsonStateFile.js";
@@ -22,6 +23,14 @@ export interface ReviewConversationBinding {
 
 interface ConversationTransport extends AppServerTransport { finish(): Promise<void>; terminate(): Promise<void> }
 
+interface PrepareConversationOptions {
+  purpose: "review" | "batch";
+  binding?: ReviewConversationBinding;
+  model: string;
+  reasoningEffort: CodexReasoningEffort;
+  save: (binding: ReviewConversationBinding | undefined) => Promise<void>;
+}
+
 // Standing context for a preserved review or batch conversation. Codex
 // receives it as an injected item; Claude receives it before the first prompt.
 export function forgeConversationContext(purpose: "review" | "batch", cwd: string): string {
@@ -34,20 +43,20 @@ export function forgeConversationContext(purpose: "review" | "batch", cwd: strin
 export class ForgeReviewConversation {
   constructor(
     private readonly dataDir: string,
-    private readonly createTransport: (launch: PreparedTabAgentLaunch, signal?: AbortSignal) => Promise<ConversationTransport> = (launch, signal) => OwnedAppServerTransport.create(launch, signal),
+    private readonly sessions: Pick<SessionStore, "withAppServerContext">,
+    private readonly createTransport: (owner: AppServerContext, launch: PreparedTabAgentLaunch, signal?: AbortSignal) => Promise<ConversationTransport> = (owner, launch, signal) => OwnedAppServerTransport.create(owner, launch, signal),
   ) {}
 
-  async prepare(
+  prepare(
     launch: PreparedTabAgentLaunch,
-    options: {
-      purpose: "review" | "batch";
-      binding?: ReviewConversationBinding;
-      model: string;
-      reasoningEffort: CodexReasoningEffort;
-      save: (binding: ReviewConversationBinding | undefined) => Promise<void>;
-    },
+    options: PrepareConversationOptions,
     signal?: AbortSignal,
   ): Promise<string> {
+    return this.sessions.withAppServerContext(signal, owner => this.prepareOwned(owner, launch, options));
+  }
+
+  private async prepareOwned(owner: AppServerContext, launch: PreparedTabAgentLaunch, options: PrepareConversationOptions): Promise<string> {
+    const signal = owner.signal;
     const sources = new CodexStateSources(this.dataDir);
     let transport: ConversationTransport | undefined;
     let client: AppServerClient | undefined;
@@ -74,8 +83,9 @@ export class ForgeReviewConversation {
         const origin = await openReviewSessionView(sources, binding.originView, binding.source);
         await origin.close();
       }
-      transport = await this.createTransport(launch, signal);
-      client = new AppServerClient(transport);
+      const appServerTransport = await this.createTransport(owner, launch, signal);
+      transport = appServerTransport;
+      client = new AppServerClient(owner, () => appServerTransport);
       signal?.addEventListener("abort", abort, { once: true });
       signal?.throwIfAborted();
       await client.initialize();

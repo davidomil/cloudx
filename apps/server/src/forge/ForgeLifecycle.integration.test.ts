@@ -975,7 +975,7 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
   it("resumes the retained reviewer at the current head after proved no-dispatch preparation failure", async () => {
     const fixture = await LifecycleFixture.create();
     const originalHead = await fixture.seedReview();
-    const conversations = new ForgeReviewConversation(fixture.dataDir);
+    const conversations = new ForgeReviewConversation(fixture.dataDir, fixture.sessions);
     let preparingTabId!: string;
     const failure = Object.assign(new Error("Fixture preparation failed before process dispatch."), { code: "EIO" });
     vi.spyOn(conversations, "prepare").mockImplementationOnce(async launch => {
@@ -986,7 +986,9 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
       throw failure;
     });
     fixture.runtimeDependencies.reviewConversations = conversations;
-    await fixture.restartWorkflow();
+    await fixture.workflow.dispose();
+    fixture.workflow = new ForgeWorkflowService({ ...fixture.workflowDependencies, runtime: new ForgeRuntime(fixture.runtimeDependencies) });
+    await fixture.workflow.dashboard();
 
     const failed = await fixture.workflow.startReview(repository, 7, false, fixture.placement);
     const checkout = await fs.stat(failed.worktreePath!);
@@ -1018,15 +1020,15 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
   it("holds a failed unpublished reviewer preparation until its exact supervisor confirms termination", async () => {
     const fixture = await LifecycleFixture.create();
     await fixture.seedReview();
-    const conversations = new ForgeReviewConversation(fixture.dataDir);
+    const conversations = new ForgeReviewConversation(fixture.dataDir, fixture.sessions);
     let preparingTabId!: string;
     let transport: OwnedAppServerTransport | undefined;
     let executionDirectory!: string;
     vi.spyOn(conversations, "prepare").mockImplementationOnce(async launch => {
       preparingTabId = launch.tabId;
-      transport = await OwnedAppServerTransport.create({
+      transport = await fixture.sessions.withAppServerContext(undefined, owner => OwnedAppServerTransport.create(owner, {
         ...launch, command: process.execPath, configurationArgs: ["-e", "setInterval(() => {}, 1000)"],
-      });
+      }));
       const ownership = JSON.parse(await fs.readFile(path.join(fixture.dataDir, "forge-workers", "tabs", `${launch.tabId}.json`), "utf8"));
       expect(ownership.execution).toBeUndefined();
       expect(ownership.preparationExecutions).toHaveLength(1);
@@ -1036,7 +1038,9 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
       });
     });
     fixture.runtimeDependencies.reviewConversations = conversations;
-    await fixture.restartWorkflow();
+    await fixture.workflow.dispose();
+    fixture.workflow = new ForgeWorkflowService({ ...fixture.workflowDependencies, runtime: new ForgeRuntime(fixture.runtimeDependencies) });
+    await fixture.workflow.dashboard();
     try {
       const failed = await fixture.workflow.startReview(repository, 7, false, fixture.placement);
       expect(failed).toMatchObject({ status: "cleanup_failed", executionFailures: { cleanup: { recovery: "wait" } } });
