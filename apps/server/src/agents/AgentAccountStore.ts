@@ -101,6 +101,7 @@ interface ConversationContextGate {
   failed?: { error: unknown };
   invalidated?: true;
   login?: AccountLoginAllocation;
+  credentialMutation?: "api-key" | "deletion";
 }
 
 interface AccountLoginAllocation {
@@ -887,8 +888,9 @@ export class AgentAccountStore {
     return path.join(this.root, account.providerId, account.id);
   }
 
-  async create(input: AgentAccountCreateInput): Promise<AgentAccount> {
+  async create(input: AgentAccountCreateInput, signal?: AbortSignal): Promise<AgentAccount> {
     return this.withAccountPersistence(async () => {
+      signal?.throwIfAborted();
       if (!isAgentProviderId(input.providerId))
         throw new AgentAccountError("Choose Codex or Claude.");
       const label = validateAgentAccountLabel(input.label);
@@ -898,41 +900,95 @@ export class AgentAccountStore {
         );
       const apiKey =
         input.kind === "api-key" ? validateApiKey(input.apiKey) : undefined;
-      if (apiKey && input.providerId === "claude") {
-        const launch = claudeAccountLaunch(
-          this.env,
-          this.providerHome("claude"),
-          { ANTHROPIC_API_KEY: apiKey },
-        );
-        await assertClaudeAccountCompatibility(launch.policy);
-      }
-      const account = await this.mutate(async (stored) => {
-        if (stored.accounts.length >= MAX_ACCOUNTS)
-          throw new AgentAccountError(
-            `At most ${MAX_ACCOUNTS} agent accounts can be configured.`,
+      const created: AgentAccount = {
+        id: `${input.providerId}-${randomBytes(6).toString("hex")}`,
+        providerId: input.providerId, label, kind: input.kind,
+        isDefault: false, createdAt: new Date().toISOString(),
+      };
+      const prepare = async () => {
+        if (apiKey && created.providerId === "claude") {
+          const launch = claudeAccountLaunch(this.env, this.providerHome("claude"), { ANTHROPIC_API_KEY: apiKey });
+          await assertClaudeAccountCompatibility(launch.policy);
+          signal?.throwIfAborted();
+        }
+        if (apiKey) {
+          await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
+          signal?.throwIfAborted();
+        }
+        const stored = await this.mutate(async (stored) => {
+          signal?.throwIfAborted();
+          if (stored.accounts.length >= MAX_ACCOUNTS)
+            throw new AgentAccountError(
+              `At most ${MAX_ACCOUNTS} agent accounts can be configured.`,
+            );
+          created.isDefault = !stored.accounts.some(
+            (entry) => entry.providerId === created.providerId,
           );
-        const created: AgentAccount = {
-          id: `${input.providerId}-${randomBytes(6).toString("hex")}`,
-          providerId: input.providerId,
-          label,
-          kind: input.kind,
-          isDefault: !stored.accounts.some(
-            (entry) => entry.providerId === input.providerId,
-          ),
-          createdAt: new Date().toISOString(),
-        };
-        await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
-        return { ...stored, accounts: [...stored.accounts, created] };
-      }).then((stored) =>
-        publicAccount(stored.accounts[stored.accounts.length - 1]!),
-      );
+          if (!apiKey) await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
+          return { ...stored, accounts: [...stored.accounts, created] };
+        });
+        signal?.throwIfAborted();
+        return publicAccount(stored.accounts.find(account => account.id === created.id)!);
+      };
+      if (!apiKey) return prepare();
+      return this.withCredentialMutation(created.id, "api-key", signal, async () => {
+        const account = await prepare();
+        await this.storeApiKey(account, apiKey, signal);
+        signal?.throwIfAborted();
+        const status = await this.readLoginStatus(account, signal, true);
+        signal?.throwIfAborted();
+        const verified = await this.update(account.id, current => ({ ...current, ...status, lastVerifiedAt: new Date().toISOString() }));
+        signal?.throwIfAborted();
+        return verified;
+      });
+    });
+  }
+
+  private withCredentialMutation<T>(
+    accountId: string,
+    kind: "api-key" | "deletion",
+    signal: AbortSignal | undefined,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return this.withAccountPersistence(async () => {
+      signal?.throwIfAborted();
+      if (typeof accountId !== "string" || !AGENT_ACCOUNT_ID_PATTERN.test(accountId))
+        throw new AgentAccountError("Choose the explicit account to change.");
+      const prior = this.contextGates.get(accountId);
+      if (prior?.failed) throw prior.failed.error;
+      if (prior?.login)
+        throw new PluginSessionOwnershipError("The original login allocation must be reconciled before removing its account.");
+      if (prior?.credentialMutation)
+        throw new PluginSessionOwnershipError("The original account credential allocation remains unresolved.");
+      for (const record of this.activeContextGrants.get(accountId) ?? [])
+        record.child.assertExternalConversationContextControl();
+      const reason = new PluginSessionOwnershipError("The original account credential mutation remains unresolved.");
+      const children = this.closeContextGate(accountId, reason);
+      Object.assign(this.contextGates.get(accountId)!, { invalidated: true, credentialMutation: kind });
       try {
-        if (apiKey) await this.storeApiKey(account, apiKey);
+        let failure: { error: unknown } | undefined;
+        try {
+          if (kind === "deletion") await this.serialized(() => this.contextAccount(accountId));
+          if (!this.#installationOwner) throw new PluginSessionOwnershipError("The original installation owner is required before credential mutation.");
+          await this.#installationOwner.fenceAccountCredentialMutation(accountId, kind);
+        } catch (error) { failure = { error }; }
+        const joined = await Promise.allSettled(children.map(child => child.joinConversationContext()));
+        const errors = joined.filter((result): result is PromiseRejectedResult => result.status === "rejected").map(result => result.reason);
+        if (errors.length)
+          throw new PluginSessionLaunchCleanupError(
+            failure ? failure.error : signal?.aborted ? signal.reason : reason,
+            errors.length === 1 ? errors[0] : new AggregateError(errors, "Original account context cleanup failed."),
+            "Original account credential mutation and context cleanup remain unresolved.",
+          );
+        if (failure) throw failure.error;
+        signal?.throwIfAborted();
+        return await operation();
       } catch (error) {
-        await this.delete(account.id).catch(() => undefined);
-        throw error;
+        const failure = signal?.aborted && error !== signal.reason && !(error instanceof PluginSessionLaunchCleanupError && error.launchError === signal.reason)
+          ? new PluginSessionLaunchCleanupError(signal.reason, error, "Original account cancellation and accepted mutation failed.") : error;
+        this.contextGates.get(accountId)!.failed = { error: failure };
+        throw failure;
       }
-      return apiKey ? this.verify(account.id) : account;
     });
   }
 
@@ -948,41 +1004,34 @@ export class AgentAccountStore {
     return publicAccount(stored.accounts.find(entry => entry.id === accountId)!);
   }
 
-  async delete(accountId: string): Promise<void> {
-    return this.withAccountPersistence(async () => {
-      let removed: AgentAccount | undefined;
+  async delete(accountId: string, signal?: AbortSignal): Promise<void> {
+    return this.withCredentialMutation(accountId, "deletion", signal, async () => {
+      const removed = await this.serialized(() => this.contextAccount(accountId));
+      signal?.throwIfAborted();
+      // Imported provider homes remain outside CloudX ownership.
+      if (!removed.imported)
+        await fs.rm(this.home(removed), { recursive: true, force: true });
+      signal?.throwIfAborted();
       await this.mutate(async (current) => {
-        if (this.contextGates.get(accountId)?.login)
-          throw new PluginSessionOwnershipError("The original login allocation must be reconciled before removing its account.");
-        removed = current.accounts.find((entry) => entry.id === accountId);
-        if (!removed)
-          throw new AgentAccountError(
-            "The selected agent account no longer exists.",
-            404,
-          );
-        this.invalidateConversationContext(
-          accountId,
-          new Error(
-            "The original conversation context account is being removed.",
-          ),
-        );
+        signal?.throwIfAborted();
+        const currentAccount = current.accounts.find(entry => entry.id === accountId);
+        if (!currentAccount)
+          throw new PluginSessionOwnershipError("The original account disappeared during owned deletion.");
         const remaining = current.accounts.filter(
           (entry) => entry.id !== accountId,
         );
-        if (removed.isDefault) {
+        if (currentAccount.isDefault) {
           const next = remaining.find(
-            (entry) => entry.providerId === removed!.providerId,
+            (entry) => entry.providerId === currentAccount.providerId,
           );
           if (next) next.isDefault = true;
         }
         return { ...current, accounts: remaining };
       });
+      signal?.throwIfAborted();
       this.contextViews.delete(accountId);
       if (!this.activeContextGrants.has(accountId))
         this.contextGates.delete(accountId);
-      // Imported accounts point at the provider's own home, which CloudX does not own.
-      if (removed && !removed.imported)
-        await fs.rm(this.home(removed), { recursive: true, force: true });
     });
   }
 
@@ -1053,6 +1102,8 @@ export class AgentAccountStore {
           throw new PluginSessionOwnershipError("Login requires an explicit original account and session allocation.");
         if (this.contextGates.get(accountId)?.login)
           throw new PluginSessionOwnershipError("The original login allocation is already retained for this account.");
+        if (this.contextGates.get(accountId)?.credentialMutation)
+          throw new PluginSessionOwnershipError("The original account credential mutation remains unresolved.");
         const children = [...new Set([...(this.activeContextGrants.get(accountId) ?? [])].map(record => record.child))];
         this.invalidateConversationContext(accountId, new Error("The original account login may change credential authority."));
         this.contextGates.get(accountId)!.login = allocation;
@@ -1064,7 +1115,7 @@ export class AgentAccountStore {
         const account = await this.serialized(() => this.loginAccount(accountId));
         signal?.throwIfAborted();
         // This records refusal, never initialization or credential authority.
-        await this.#installationOwner?.fenceAccountLogin(accountId);
+        await this.#installationOwner?.fenceAccountCredentialMutation(accountId, "login");
         signal?.throwIfAborted();
         const command = await this.prepareLogin(account, signal);
         signal?.throwIfAborted();
@@ -1169,25 +1220,25 @@ export class AgentAccountStore {
     return { ...launch, args: ["--settings", settingsPath] };
   }
 
-  private async readLoginStatus(account: AgentAccount, signal?: AbortSignal): Promise<Pick<AgentAccount, "loggedIn" | "authMethod">> {
+  private async readLoginStatus(account: AgentAccount, signal?: AbortSignal, joinClose?: true): Promise<Pick<AgentAccount, "loggedIn" | "authMethod">> {
     const home = this.home(account);
     const command = agentCommand(account.providerId, this.env);
     if (account.providerId === "claude") {
       const launch = await this.claudeAccountCommand(account, this.env, signal);
-      const result = await runAgentCli(agentCommand("claude", launch.env), [...launch.args, "auth", "status", "--json"], { env: launch.env, cwd: home, signal });
+      const result = await runAgentCli(agentCommand("claude", launch.env), [...launch.args, "auth", "status", "--json"], { env: launch.env, cwd: home, signal, joinClose });
       return parseClaudeNativeAccountStatus(result, launch.policy);
     }
-    const result = await runAgentCli(command, ["login", "status"], { env: { ...this.env, CODEX_HOME: home }, cwd: home, signal });
+    const result = await runAgentCli(command, ["login", "status"], { env: { ...this.env, CODEX_HOME: home }, cwd: home, signal, joinClose });
     const summary = `${result.stdout}\n${result.stderr}`.split(/\r?\n/u).map(line => line.trim()).find(line => /logged in/iu.test(line));
     return { loggedIn: result.code === 0, ...(summary ? { authMethod: summary.slice(0, 64) } : {}) };
   }
 
-  private async storeApiKey(account: AgentAccount, apiKey: string): Promise<void> {
-    this.invalidateConversationContext(account.id, new Error("The original account API key is being changed."));
+  private async storeApiKey(account: AgentAccount, apiKey: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const home = this.home(account);
     if (account.providerId === "codex") {
       const result = await runAgentCli(agentCommand("codex", this.env), ["login", "--with-api-key"], {
-        env: { ...this.env, CODEX_HOME: home }, cwd: home, stdin: `${apiKey}\n`
+        env: { ...this.env, CODEX_HOME: home }, cwd: home, stdin: `${apiKey}\n`, signal, joinClose: true,
       });
       if (result.code !== 0) throw new AgentAccountError("Codex rejected the API key login. Check the key and the installed Codex version.", 502);
       return;

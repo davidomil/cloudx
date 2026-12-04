@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 
 import { assertDirectoryIdentity, directoryIdentityFromHandle, type DirectoryIdentity } from "./directoryIdentity.js";
 
@@ -275,7 +276,10 @@ export async function writeTextFileAtomic(rootPath: string, filePath: string, co
     await fsp.writeFile(tempPath, content, { encoding: "utf8", flag: "wx", mode });
     await fsp.rename(tempPath, resolvedFile);
   } catch (error) {
-    await fsp.rm(tempPath, { force: true }).catch(() => undefined);
+    try { await fsp.rm(tempPath, { force: true }); }
+    catch (cleanup) {
+      throw new PluginSessionLaunchCleanupError(error, cleanup, `${label} publication and original temporary-file cleanup failed.`);
+    }
     throw error;
   }
 }

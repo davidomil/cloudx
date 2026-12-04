@@ -27,6 +27,8 @@ export interface AgentCliOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   maxOutputBytes?: number;
+  // Join this original child before returning cancellation or failure. This is not descendant or credential proof.
+  joinClose?: true;
 }
 
 export type AgentCliRunner = (command: string, args: string[], options?: AgentCliOptions) => Promise<AgentCliResult>;
@@ -131,7 +133,7 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
   const maxOutput = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
-      reject(new Error("The provider command was cancelled."));
+      reject(options.joinClose ? options.signal.reason : new Error("The provider command was cancelled."));
       return;
     }
     const child = spawn(command, args, {
@@ -145,18 +147,37 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let settled = false;
+    let closed = false;
+    let terminationRequested = false;
+    let failure: { error: unknown } | undefined;
+    let cleanupFailure: { error: unknown } | undefined;
     const kill = () => {
+      if (options.joinClose) {
+        if (terminationRequested) return;
+        terminationRequested = true;
+        try {
+          if (!child.pid) throw new PluginSessionOwnershipError("The original provider child identity is unavailable for termination.");
+          process.kill(-child.pid, "SIGKILL");
+        } catch (error) { cleanupFailure = { error }; }
+        return;
+      }
       try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
     };
-    const finish = (error: Error | undefined, code: number | null = null) => {
+    const finish = (error: unknown, code: number | null = null) => {
       if (settled) return;
+      if (options.joinClose && !closed) {
+        if (error !== undefined) failure ??= { error };
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
-      if (error) reject(error);
+      if (failure && cleanupFailure) reject(new PluginSessionLaunchCleanupError(failure.error, cleanupFailure.error, "Original provider command and child cleanup failed."));
+      else if (failure) reject(failure.error);
+      else if (error) reject(error);
       else resolve({ code, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
     };
-    const onAbort = () => { kill(); finish(new Error("The provider command was cancelled.")); };
+    const onAbort = () => { kill(); finish(options.joinClose ? options.signal!.reason : new Error("The provider command was cancelled.")); };
     const timer = setTimeout(() => { kill(); finish(new Error(`${command} did not finish within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} seconds.`)); },
       options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     options.signal?.addEventListener("abort", onAbort, { once: true });
@@ -170,10 +191,20 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
       stderrBytes += chunk.length;
       stderr.push(chunk);
     });
-    child.on("error", (error) => finish((error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(`${command} is not installed or not on PATH.`) : error));
-    child.on("close", (code) => finish(undefined, code));
-    child.stdin.on("error", () => undefined);
-    child.stdin.end(options.stdin ?? "");
+    child.on("error", (error) => {
+      if (options.joinClose && failure && error !== failure.error) {
+        if (cleanupFailure)
+          failure = { error: new PluginSessionLaunchCleanupError(failure.error, cleanupFailure.error, "Original provider command and child cleanup failed.") };
+        cleanupFailure = { error };
+      }
+      finish(options.joinClose ? error : (error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(`${command} is not installed or not on PATH.`) : error);
+    });
+    child.on("close", (code) => { closed = true; finish(undefined, code); });
+    child.stdin.on("error", (error) => {
+      if (options.joinClose) { kill(); finish(error); }
+    });
+    if (options.joinClose && options.signal?.aborted) onAbort();
+    child.stdin.end(options.joinClose && terminationRequested ? "" : options.stdin ?? "");
   });
 }
 

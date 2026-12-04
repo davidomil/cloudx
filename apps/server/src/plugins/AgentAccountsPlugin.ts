@@ -53,7 +53,7 @@ export class AgentAccountsPlugin implements WorkspacePlugin {
           required: ["providerId", "label", "kind"],
           additionalProperties: false
         },
-        execute: async (input) => ({ account: await accounts.create(input as unknown as AgentAccountCreateInput) })
+        execute: async (input, context) => ({ account: await accounts.create(input as unknown as AgentAccountCreateInput, context.signal) })
       },
       {
         id: AGENT_ACCOUNT_HOOKS.login, owner, exposures,
@@ -85,7 +85,7 @@ export class AgentAccountsPlugin implements WorkspacePlugin {
         title: "Remove agent account",
         description: "Remove an account and the credentials CloudX stored for it. Imported provider homes are left in place.",
         inputSchema: { type: "object", properties: { accountId: ACCOUNT_ID_SCHEMA }, required: ["accountId"], additionalProperties: false },
-        execute: async (input) => { await accounts.delete(String(input.accountId)); return { deleted: true }; }
+        execute: async (input, context) => { await accounts.delete(String(input.accountId), context.signal); return { deleted: true }; }
       }
     ];
   }

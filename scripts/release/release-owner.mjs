@@ -1039,17 +1039,17 @@ export class InstallationOwner {
       "The original account activation has unresolved permission mutation or reconciliation work.",
     );
   }
-  async fenceAccountLogin(accountId) {
-    assert(typeof accountId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(accountId), "An explicit account is required for the original login fence.");
+  async fenceAccountCredentialMutation(accountId, kind) {
+    assert(typeof accountId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(accountId) && ["login", "api-key", "deletion"].includes(kind), "An explicit account and original credential mutation kind are required.");
     const reference = this.#accountAuthorities.get(accountId);
     if (reference) this.#mutatedAuthorities.add(reference);
     await this.journal.withTransaction((state) => {
       const key = accountAuthorityKey(accountId);
       const prior = state.handoffs[key];
-      assert(!prior?.credentialWriter, "The original login credential writer remains unresolved; another allocation is refused.");
+      assert(!prior?.credentialWriter, `The original ${kind} credential writer remains unresolved; another allocation is refused.`);
       state.handoffs[key] = {
         ...(prior ?? { kind: "conversation-context-authority", status: "blocked" }),
-        credentialWriter: "unresolved-login",
+        credentialWriter: `unresolved-${kind}`,
       };
     });
     const current = this.#accountAuthorities.get(accountId);

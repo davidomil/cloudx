@@ -1,0 +1,348 @@
+import fs from "node:fs/promises";
+import nodeFs from "node:fs";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
+import { AGENT_ACCOUNT_HOOKS } from "@cloudx/shared";
+import { ArtifactStore } from "../../../../scripts/release/artifact-store.mjs";
+import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
+import { InstallationOwner } from "../../../../scripts/release/release-owner.mjs";
+import { createConversationContextFixture } from "../appServer/ConversationContextTestFixture.js";
+import { AgentAccountsPlugin } from "../plugins/AgentAccountsPlugin.js";
+import { JsonStateFile } from "../jsonStateFile.js";
+import { AgentAccountStore } from "./AgentAccountStore.js";
+import { runAgentCli } from "./agentCli.js";
+import { assertClaudeAccountCompatibility } from "./claude/ClaudeAccountPreflight.js";
+
+vi.mock("./agentCli.js", async original => ({ ...await original<typeof import("./agentCli.js")>(), runAgentCli: vi.fn() }));
+vi.mock("./claude/ClaudeManagedExecutable.js", () => ({ pinClaudeExecutable: vi.fn(async () => {}) }));
+vi.mock("./claude/ClaudeNativeSettings.js", async original => ({ ...await original<typeof import("./claude/ClaudeNativeSettings.js")>(), verifyClaudeAccountPolicyVersion: vi.fn(async () => {}) }));
+vi.mock("./claude/ClaudeAccountPreflight.js", () => ({ assertClaudeAccountCompatibility: vi.fn(async () => {}) }));
+beforeEach(() => {
+  vi.mocked(runAgentCli).mockReset().mockImplementation(async (_command, args, options) => ({
+    code: 0, stderr: "", stdout: args.includes("--json") ? JSON.stringify({ loggedIn: true, authMethod: "api_key", apiProvider: "firstParty", configDirectory: options?.cwd, apiKeySource: "ANTHROPIC_API_KEY" }) : "Logged in",
+  }));
+  vi.mocked(assertClaudeAccountCompatibility).mockReset().mockResolvedValue();
+});
+afterEach(() => vi.restoreAllMocks());
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+async function contextFixture() {
+  const read = nodeFs.readFileSync;
+  vi.spyOn(nodeFs, "readFileSync").mockImplementation(((target: nodeFs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (target === `/proc/${process.pid}/stat`) return `1 (controlled) ${Array(30).fill("0").join(" ")}`;
+    if (target === "/proc/sys/kernel/random/boot_id") return "00000000-0000-4000-8000-000000000001";
+    return Reflect.apply(read, nodeFs, [target, ...args]);
+  }) as typeof read);
+  return createConversationContextFixture();
+}
+const keyInput = { providerId: "codex" as const, label: "Explicit key", kind: "api-key" as const, apiKey: "owned-synthetic-key" };
+
+async function fixture() {
+  const fixtures = process.env.CLOUDX_ACCOUNT_CHECKPOINT_FIXTURES;
+  if (!fixtures || !path.isAbsolute(fixtures)) throw Error("Owned credential fixtures required.");
+  const root = await fs.mkdtemp(path.join(fixtures, "credentials-"));
+  const file = path.join(root, "agent-accounts.json");
+  await fs.writeFile(file, JSON.stringify({ version: 1, accounts: [], importedProviders: ["codex", "claude"] }));
+  const accounts = new AgentAccountStore(root, { HOME: root, CLOUDX_ASSISTANT_BIN: "/synthetic/codex" });
+  const journal = new ReleaseJournal(path.join(root, "installation"));
+  const installation = new InstallationOwner({ journal, store: new ArtifactStore({ root: path.join(root, "artifacts") }) });
+  accounts.bindInstallationOwner(installation);
+  const plugin = new AgentAccountsPlugin(accounts, { spawn: vi.fn() });
+  const record = async (id: string) => (await new ReleaseJournal(journal.root).read()).handoffs[`account-authority:${id}`];
+  return { root, file, accounts, installation, journal, plugin, record };
+}
+
+it("C1d fences incomplete key creation before first purpose admission and retains its exact accepted writer", async () => {
+  const f = await fixture();
+  const entered = deferred(), finish = deferred();
+  let id!: string;
+  vi.mocked(runAgentCli).mockImplementationOnce(async (_command, _args, options) => {
+    id = path.basename(options!.cwd!);
+    entered.resolve(); await finish.promise;
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  const creation = f.accounts.create(keyInput);
+  await entered.promise;
+  try {
+    expect(await f.record(id)).toMatchObject({ credentialWriter: "unresolved-api-key" });
+    await expect(f.accounts.delete(id)).rejects.toBeInstanceOf(PluginSessionOwnershipError);
+    expect((await f.accounts.get(id)).id).toBe(id);
+    await expect(fs.stat(f.accounts.home(await f.accounts.get(id)))).resolves.toBeTruthy();
+  } finally { finish.resolve(); await creation; }
+  await expect(f.accounts.closeAccountPersistence()).rejects.toThrow(/credential|mutation|writer/i);
+  expect(runAgentCli).toHaveBeenCalledTimes(2);
+});
+
+it.each(["codex", "claude"] as const)("C1d reserves %s key mutation before owned-home preparation", async providerId => {
+  const f = await fixture();
+  const mkdir = fs.mkdir;
+  let checked = false;
+  vi.spyOn(fs, "mkdir").mockImplementation(async (...args) => {
+    const target = String(args[0]);
+    if (new RegExp(`/agent-accounts/${providerId}/${providerId}-[a-f0-9]+$`).test(target)) {
+      checked = true;
+      expect(await f.record(path.basename(target))).toMatchObject({ credentialWriter: "unresolved-api-key" });
+      expect(await f.accounts.list()).toEqual([]);
+    }
+    return mkdir(...args);
+  });
+  await f.accounts.create({ ...keyInput, providerId });
+  expect(checked).toBe(true);
+});
+
+it.each(["codex", "claude"] as const)("C1d honors %s pre-abort without account, home or credential effects", async providerId => {
+  const f = await fixture();
+  const controller = new AbortController(), reason = { cancelled: "before preparation" };
+  controller.abort(reason);
+  const mkdir = vi.spyOn(fs, "mkdir");
+  await expect(f.accounts.create({ ...keyInput, providerId }, controller.signal)).rejects.toBe(reason);
+  expect(mkdir).not.toHaveBeenCalled();
+  expect(runAgentCli).not.toHaveBeenCalled();
+  expect(assertClaudeAccountCompatibility).not.toHaveBeenCalled();
+  expect(JSON.parse(await fs.readFile(f.file, "utf8")).accounts).toEqual([]);
+});
+
+it("C1d retains prepared home and exact cancellation before key dispatch without rollback deletion", async () => {
+  const f = await fixture(), controller = new AbortController();
+  const reason = new Error("Cancelled after owned-home preparation");
+  const mkdir = fs.mkdir;
+  let prepared!: string;
+  vi.spyOn(fs, "mkdir").mockImplementation(async (...args) => {
+    const result = await mkdir(...args);
+    if (String(args[0]).includes("/agent-accounts/codex/")) { prepared = String(args[0]); controller.abort(reason); }
+    return result;
+  });
+  const remove = vi.spyOn(fs, "rm");
+  await expect(f.accounts.create(keyInput, controller.signal)).rejects.toBe(reason);
+  expect(runAgentCli).not.toHaveBeenCalled();
+  expect(remove).not.toHaveBeenCalled();
+  await expect(fs.stat(prepared)).resolves.toBeTruthy();
+  expect(await f.record(path.basename(prepared))).toMatchObject({ credentialWriter: "unresolved-api-key" });
+  await expect(f.accounts.closeAccountPersistence()).rejects.toBe(reason);
+});
+
+it("C1d joins canceled key dispatch and preserves original primary and cleanup errors without removing the account", async () => {
+  const f = await fixture(), controller = new AbortController();
+  const entered = deferred(), finish = deferred();
+  const reason = new Error("Original key request cancelled"), cleanup = new Error("Original key child cleanup failed");
+  const failure = new PluginSessionLaunchCleanupError(reason, cleanup, "Original key dispatch and cleanup failed.");
+  let id!: string;
+  let dispatched: Parameters<typeof runAgentCli>[2];
+  vi.mocked(runAgentCli).mockImplementationOnce(async (_command, _args, options) => {
+    dispatched = options;
+    id = path.basename(options!.cwd!); entered.resolve(); await finish.promise; throw failure;
+  });
+  const creation = f.accounts.create(keyInput, controller.signal).catch(error => error);
+  await entered.promise; controller.abort(reason);
+  const closing = f.accounts.closeAccountPersistence().catch(error => error);
+  let closed = false; void closing.then(() => { closed = true; });
+  await Promise.resolve(); expect(closed).toBe(false);
+  finish.resolve();
+  expect(await creation).toBe(failure); expect(await closing).toBe(failure);
+  expect(dispatched?.signal).toBe(controller.signal); expect(dispatched?.joinClose).toBe(true);
+  expect(failure.launchError).toBe(reason); expect(failure.cleanupError).toBe(cleanup);
+  expect(JSON.parse(await fs.readFile(f.file, "utf8")).accounts).toContainEqual(expect.objectContaining({ id }));
+  await expect(fs.stat(path.join(f.root, "agent-accounts/codex", id))).resolves.toBeTruthy();
+  expect(await f.record(id)).toMatchObject({ credentialWriter: "unresolved-api-key" });
+  expect(runAgentCli).toHaveBeenCalledOnce();
+});
+
+it("C1d preserves an unknown key-write outcome instead of attempting destructive rollback", async () => {
+  const f = await fixture(), failure = new PluginSessionOwnershipError("Original key child completion is unknown");
+  let id!: string;
+  vi.mocked(runAgentCli).mockImplementationOnce(async (_command, _args, options) => { id = path.basename(options!.cwd!); throw failure; });
+  const remove = vi.spyOn(fs, "rm");
+  await expect(f.accounts.create(keyInput)).rejects.toBe(failure);
+  expect(remove).not.toHaveBeenCalled();
+  expect((await f.accounts.get(id)).id).toBe(id);
+  await expect(f.accounts.delete(id)).rejects.toBe(failure);
+  await expect(fs.stat(path.join(f.root, "agent-accounts/codex", id))).resolves.toBeTruthy();
+  expect(runAgentCli).toHaveBeenCalledOnce();
+});
+
+it("C1d retains Claude key publication and failed temporary-file cleanup as separate original errors", async () => {
+  const f = await fixture(), primary = new Error("Original key publication failed"), cleanup = new Error("Original key temporary cleanup failed");
+  const rename = fs.rename, rm = fs.rm;
+  vi.spyOn(fs, "rename").mockImplementation(async (...args) => {
+    if (String(args[1]).endsWith("/.cloudx-api-key")) throw primary;
+    return rename(...args);
+  });
+  const remove = vi.spyOn(fs, "rm").mockImplementation(async (...args) => {
+    if (String(args[0]).includes("/.cloudx-api-key.")) throw cleanup;
+    return rm(...args);
+  });
+  const failure = await f.accounts.create({ ...keyInput, providerId: "claude" }).catch(error => error);
+  expect(failure).toBeInstanceOf(PluginSessionLaunchCleanupError);
+  expect(failure.launchError).toBe(primary); expect(failure.cleanupError).toBe(cleanup);
+  const [account] = JSON.parse(await fs.readFile(f.file, "utf8")).accounts;
+  await expect(fs.stat(f.accounts.home(account))).resolves.toBeTruthy();
+  await expect(f.accounts.delete(account.id)).rejects.toBe(failure);
+  expect(remove).toHaveBeenCalledOnce(); expect(runAgentCli).not.toHaveBeenCalled();
+});
+
+it("C1d refuses credential effects when its original installation owner is unavailable", async () => {
+  const f = await fixture();
+  const accounts = new AgentAccountStore(f.root, { HOME: f.root });
+  const owned = await accounts.create({ providerId: "codex", kind: "subscription", label: "Owned" });
+  const before = await fs.readFile(f.file, "utf8"), remove = vi.spyOn(fs, "rm");
+  await expect(accounts.create(keyInput)).rejects.toThrow(/installation owner/i);
+  await expect(accounts.delete(owned.id)).rejects.toThrow(/installation owner/i);
+  expect(await fs.readFile(f.file, "utf8")).toBe(before); expect(remove).not.toHaveBeenCalled(); expect(runAgentCli).not.toHaveBeenCalled();
+});
+
+it("C1d rejects a missing deletion account before creating a durable mutation record", async () => {
+  const f = await fixture(), before = await f.journal.read(), remove = vi.spyOn(fs, "rm");
+  await expect(f.accounts.delete("missing-account")).rejects.toMatchObject({ statusCode: 404 });
+  expect(await f.journal.read()).toEqual(before); expect(remove).not.toHaveBeenCalled();
+});
+
+it("C1d canceled deletion joins accepted home work, retains the account and never repeats removal", async () => {
+  const f = await fixture(), controller = new AbortController(), reason = { cancelled: "during owned removal" };
+  const account = await f.accounts.create({ providerId: "codex", kind: "subscription", label: "Owned" });
+  const entered = deferred(), finish = deferred();
+  const remove = vi.spyOn(fs, "rm").mockImplementationOnce(async () => { entered.resolve(); await finish.promise; });
+  const deletion = f.accounts.delete(account.id, controller.signal).catch(error => error);
+  await entered.promise; controller.abort(reason);
+  const closing = f.accounts.closeAccountPersistence().catch(error => error);
+  let closed = false; void closing.then(() => { closed = true; });
+  await Promise.resolve(); expect(closed).toBe(false); finish.resolve();
+  expect(await deletion).toBe(reason); expect(await closing).toBe(reason);
+  expect(JSON.parse(await fs.readFile(f.file, "utf8")).accounts[0].id).toBe(account.id); expect(remove).toHaveBeenCalledOnce();
+});
+
+it.each(["remaining", "removed"])("C1d preserves explicit default selection of the %s account while home removal is pending", async selection => {
+  const f = await fixture();
+  const first = await f.accounts.create({ providerId: "codex", kind: "subscription", label: "First" });
+  const second = await f.accounts.create({ providerId: "codex", kind: "subscription", label: "Second" });
+  const third = await f.accounts.create({ providerId: "codex", kind: "subscription", label: "Third" });
+  const removed = selection === "remaining" ? first : second;
+  const chosen = selection === "remaining" ? third : second;
+  const entered = deferred(), finish = deferred(), rm = fs.rm;
+  vi.spyOn(fs, "rm").mockImplementationOnce(async (...args) => { entered.resolve(); await finish.promise; return rm(...args); });
+  const deletion = f.accounts.delete(removed.id);
+  await entered.promise;
+  await f.accounts.setDefault(chosen.id);
+  finish.resolve(); await deletion;
+  expect((await f.accounts.list()).filter(account => account.isDefault).map(account => account.id)).toEqual([selection === "remaining" ? third.id : first.id]);
+});
+
+it("C1d cancellation during final key binding retains the published original without status dispatch", async () => {
+  const f = await fixture(), controller = new AbortController(), reason = new Error("Cancelled during binding");
+  const write = JsonStateFile.prototype.write;
+  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(this: JsonStateFile, value) {
+    await write.call(this, value); controller.abort(reason);
+  });
+  await expect(f.accounts.create(keyInput, controller.signal)).rejects.toBe(reason);
+  const [account] = JSON.parse(await fs.readFile(f.file, "utf8")).accounts;
+  expect(account).toMatchObject({ kind: "api-key" });
+  expect(runAgentCli).not.toHaveBeenCalled();
+  await expect(fs.stat(f.accounts.home(account))).resolves.toBeTruthy();
+});
+
+it("C1d initial key verification joins the original close and keeps its file checkpoint separate from credential authority", async () => {
+  const f = await fixture();
+  const entered = deferred(), finish = deferred();
+  let dispatched: Parameters<typeof runAgentCli>[2];
+  vi.mocked(runAgentCli).mockImplementationOnce(async () => ({ code: 0, stdout: "", stderr: "" })).mockImplementationOnce(async (_command, _args, options) => {
+    dispatched = options; entered.resolve(); await finish.promise;
+    return { code: 0, stdout: "Logged in", stderr: "" };
+  });
+  const creation = f.accounts.create(keyInput);
+  await entered.promise;
+  const closing = f.accounts.closeAccountPersistence().catch(error => error);
+  let closed = false; void closing.then(() => { closed = true; });
+  await Promise.resolve(); expect(closed).toBe(false); finish.resolve();
+  const created = await creation;
+  expect(created).toMatchObject({ loggedIn: true });
+  expect(dispatched?.joinClose).toBe(true);
+  expect(f.accounts.readAccountDocumentCheckpoint(await closing).accounts).toContainEqual(expect.objectContaining({ id: created.id, loggedIn: true }));
+  expect(await f.record(created.id)).toMatchObject({ credentialWriter: "unresolved-api-key" });
+});
+
+it("C1d passes original hook cancellation to key creation and deletion", async () => {
+  const f = await fixture(), controller = new AbortController();
+  const reason = new Error("Original hook cancelled"); controller.abort(reason);
+  for (const [id, input] of [[AGENT_ACCOUNT_HOOKS.create, keyInput], [AGENT_ACCOUNT_HOOKS.delete, { accountId: "missing" }]] as const)
+    await expect(f.plugin.hooks.find(hook => hook.id === id)!.execute(input, { caller: { kind: "ui" }, signal: controller.signal })).rejects.toBe(reason);
+  expect(runAgentCli).not.toHaveBeenCalled();
+});
+
+it("C1d retains account and home on failed removal and does not repeat the original physical effect", async () => {
+  const f = await fixture();
+  const account = await f.accounts.create({ providerId: "codex", label: "Owned", kind: "subscription" });
+  const failure = new Error("Original owned-home removal failed");
+  const remove = vi.spyOn(fs, "rm").mockRejectedValueOnce(failure);
+  await expect(f.accounts.delete(account.id)).rejects.toBe(failure);
+  expect((await f.accounts.get(account.id)).id).toBe(account.id);
+  await expect(f.accounts.delete(account.id)).rejects.toBe(failure);
+  expect(remove).toHaveBeenCalledOnce();
+  expect(await f.record(account.id)).toMatchObject({ credentialWriter: "unresolved-deletion" });
+  await expect(fs.stat(f.accounts.home(account))).resolves.toBeTruthy();
+  await expect(f.accounts.closeAccountPersistence()).rejects.toBe(failure);
+});
+
+it("C1d deletes imported records without removing their provider home or choosing another provider", async () => {
+  const f = await fixture();
+  const imported = { id: "codex-home", providerId: "codex", label: "Imported", kind: "subscription", imported: true, isDefault: true, createdAt: "synthetic" };
+  const other = { ...imported, id: "claude-other", providerId: "claude", imported: false };
+  await fs.writeFile(f.file, JSON.stringify({ version: 1, accounts: [imported, other], importedProviders: ["codex", "claude"] }));
+  const home = path.join(f.root, ".codex"); await fs.mkdir(home); await fs.writeFile(path.join(home, "auth.json"), "synthetic original");
+  const remove = vi.spyOn(fs, "rm");
+  await f.accounts.delete(imported.id);
+  expect(remove).not.toHaveBeenCalled(); expect(await fs.readFile(path.join(home, "auth.json"), "utf8")).toBe("synthetic original");
+  const { imported: _notImported, ...remaining } = other;
+  expect(await f.accounts.list()).toEqual([remaining]);
+  expect(await f.record(imported.id)).toMatchObject({ credentialWriter: "unresolved-deletion" });
+});
+
+it.each([false, true])("C1d joins the exact active context before owned deletion; join failure=%s", async fail => {
+  const f = await contextFixture();
+  const account = await f.accounts.get(f.accountId), home = f.accounts.home(account);
+  await fs.mkdir(home, { recursive: true }); await fs.writeFile(path.join(home, "owned"), "retain");
+  const entered = deferred(), finish = deferred(), joining = deferred();
+  const failure = new Error("Original private context cleanup failed");
+  let join!: ReturnType<typeof vi.spyOn>;
+  const childWork = f.withGrant(async child => {
+    const original = child.joinConversationContext.bind(child);
+    join = vi.spyOn(child, "joinConversationContext").mockImplementation(async () => {
+      expect((await f.accounts.get(f.accountId)).id).toBe(f.accountId);
+      await f.journal.withTransaction(() => {});
+      joining.resolve(); await finish.promise;
+      if (fail) throw failure;
+      await original();
+    });
+    entered.resolve(); await finish.promise;
+  });
+  await entered.promise;
+  const removal = f.accounts.delete(f.accountId).catch(error => error);
+  try {
+    await Promise.race([joining.promise, removal.then(() => { throw Error("Deletion ended before joining its original child."); })]);
+    await expect(fs.stat(home)).resolves.toBeTruthy();
+  } finally { finish.resolve(); await childWork.catch(() => {}); }
+  const outcome = await removal;
+  expect(join).toHaveBeenCalledOnce();
+  if (fail) {
+    expect(outcome).toBeInstanceOf(PluginSessionLaunchCleanupError);
+    expect(outcome.cleanupError).toBe(failure);
+    expect((await f.accounts.get(f.accountId)).id).toBe(f.accountId);
+    await expect(f.accounts.delete(f.accountId)).rejects.toBe(outcome);
+    expect(join).toHaveBeenCalledOnce(); await expect(fs.stat(home)).resolves.toBeTruthy();
+  } else {
+    expect(outcome).toBeUndefined(); await expect(fs.stat(home)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(f.accounts.get(f.accountId)).rejects.toThrow(/no longer exists/);
+  }
+  expect((await f.journal.read()).handoffs[`account-authority:${f.accountId}`]).toMatchObject({ credentialWriter: "unresolved-deletion" });
+});
+
+it("C1d refuses deletion from its own original context instead of deadlocking its join", async () => {
+  const f = await contextFixture();
+  await f.withGrant(async () => {
+    await expect(f.accounts.delete(f.accountId)).rejects.toThrow(/inside|itself|control/i);
+    expect((await f.accounts.get(f.accountId)).id).toBe(f.accountId);
+  });
+});
