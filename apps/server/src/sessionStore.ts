@@ -1722,7 +1722,7 @@ export class SessionStore {
 
   private createAppContext(pluginId: string, tabId: string): CloudxAppContext {
     return {
-      callHook: <T extends Record<string, unknown> = Record<string, unknown>>(hookId: HookId, input = {}) => this.admitAction(undefined, async (signal) => {
+      callHook: <T extends Record<string, unknown> = Record<string, unknown>>(hookId: HookId, input = {}) => this.admitAction(this.actionAdmission.getStore()?.signal, async (signal) => {
         if (!this.hooks) {
           throw new Error("Hook registry is not available.");
         }
@@ -1732,7 +1732,7 @@ export class SessionStore {
           signal
         }) as Promise<T>;
       }),
-      callTabHook: <T extends Record<string, unknown> = Record<string, unknown>>(targetTabId: string, hookId: HookId, input = {}) => this.admitAction(undefined, async (signal) => {
+      callTabHook: <T extends Record<string, unknown> = Record<string, unknown>>(targetTabId: string, hookId: HookId, input = {}) => this.admitAction(this.actionAdmission.getStore()?.signal, async (signal) => {
         if (!this.hooks) {
           throw new Error("Hook registry is not available.");
         }

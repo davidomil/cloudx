@@ -5,6 +5,7 @@ import path from "node:path";
 
 import type {
   CreatePluginSessionInput,
+  HookDefinition,
   PluginSession,
   WorkspacePlugin,
 } from "@cloudx/plugin-api";
@@ -12,6 +13,7 @@ import type { WorkspaceTab } from "@cloudx/shared";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { TabContextService } from "./context/TabContextService.js";
+import { HookRegistry } from "./hooks/HookRegistry.js";
 import { LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.js";
 import { PathPolicy } from "./pathPolicy.js";
 import { PluginRegistry } from "./pluginRegistry.js";
@@ -151,6 +153,206 @@ async function fixture(bind = true) {
     request: { pluginId: plugin.id, cwd: root },
   };
 }
+
+const hookApis = ["callHook", "callTabHook"] as const;
+const hookBindings = hookApis.flatMap((api) =>
+  [true, false].map((bound) => ({ api, bound })),
+);
+
+async function hookFixture(api: (typeof hookApis)[number], bound = true) {
+  const f = await fixture(bound);
+  const tab = await f.store.createTab(f.request);
+  const app = f.plugin.createSession.mock.calls[0]![0].app!;
+  const session = f.store.getSession(tab.id) as SyntheticSession;
+  const hooks = new HookRegistry();
+  const execute = vi.fn<HookDefinition["execute"]>(async () => ({
+    text: "hook",
+  }));
+  hooks.register({
+    id: "synthetic.wait",
+    owner: { kind: "app" },
+    title: "Synthetic wait",
+    description: "Wait without starting an external process.",
+    exposures: ["plugin"],
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    execute,
+  });
+  f.store.setHookRegistry(hooks);
+  const callNestedHook = () =>
+    api === "callHook"
+      ? app.callHook<{ text: string }>("synthetic.wait")
+      : app.callTabHook<{ text: string }>(tab.id, "synthetic.wait");
+  return { ...f, tab, session, execute, callNestedHook };
+}
+
+it.each(hookBindings)(
+  "$api preserves the outer caller's cancellation reason with bound=$bound",
+  async ({ api, bound }) => {
+    const f = await hookFixture(api, bound);
+    const entered = deferred<AbortSignal>();
+    const release = deferred();
+    const caller = new AbortController();
+    const reason = new Error("Cancel the outer plugin action.");
+    f.execute.mockImplementation(async (_input, context) => {
+      entered.resolve(context.signal!);
+      await release.promise;
+      return { text: "hook" };
+    });
+    f.session.handleAction.mockImplementation(() => f.callNestedHook());
+    const action = f.store.executePluginAction(
+      f.tab.id,
+      "enter_text",
+      { text: "outer" },
+      caller.signal,
+    );
+    const nestedSignal = await entered.promise;
+    try {
+      caller.abort(reason);
+      expect(nestedSignal.aborted).toBe(true);
+      expect(nestedSignal.reason).toBe(reason);
+    } finally {
+      release.resolve();
+      await action;
+    }
+  },
+);
+
+it.each(hookBindings)(
+  "$api prevents a nested dispatch after caller cancellation with bound=$bound",
+  async ({ api, bound }) => {
+    const f = await hookFixture(api, bound);
+    const caller = new AbortController();
+    const reason = new Error("Cancel before the nested hook starts.");
+    const dispatch = vi.fn();
+    f.execute.mockImplementation(async (_input, context) => {
+      context.signal!.throwIfAborted();
+      dispatch();
+      return { text: "hook" };
+    });
+    f.session.handleAction.mockImplementation(async () => {
+      caller.abort(reason);
+      return f.callNestedHook();
+    });
+    await expect(
+      f.store.executePluginAction(
+        f.tab.id,
+        "enter_text",
+        { text: "outer" },
+        caller.signal,
+      ),
+    ).rejects.toBe(reason);
+    expect(dispatch).not.toHaveBeenCalled();
+  },
+);
+
+it.each(hookApis)(
+  "%s holds an unawaited child until settlement after caller cancellation and parent completion",
+  async (api) => {
+    const f = await hookFixture(api);
+    const entered = deferred<AbortSignal>();
+    const parentRelease = deferred();
+    const childRelease = deferred();
+    const caller = new AbortController();
+    const reason = new Error("Cancel the caller, not ownership of the child.");
+    let child!: Promise<Record<string, unknown>>;
+    f.execute.mockImplementation(async (_input, context) => {
+      entered.resolve(context.signal!);
+      await childRelease.promise;
+      return { text: "child settled" };
+    });
+    f.session.handleAction.mockImplementation(async () => {
+      child = f.callNestedHook();
+      await parentRelease.promise;
+      return { text: "parent settled" };
+    });
+    const parent = f.store.executePluginAction(
+      f.tab.id,
+      "enter_text",
+      { text: "outer" },
+      caller.signal,
+    );
+    const nestedSignal = await entered.promise;
+    caller.abort(reason);
+    parentRelease.resolve();
+    await parent;
+    f.domain.close();
+    const drained = vi.fn();
+    const draining = f.domain.drain().then(drained);
+    try {
+      expect(f.domain.snapshot().pending).toBe(1);
+      await Promise.resolve();
+      expect(drained).not.toHaveBeenCalled();
+      expect(nestedSignal.reason).toBe(reason);
+    } finally {
+      childRelease.resolve();
+      await child;
+      await draining;
+    }
+    expect(f.domain.snapshot().pending).toBe(0);
+    expect(drained).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(hookBindings)(
+  "$api supports a standalone retained hook and waits for it during shutdown with bound=$bound",
+  async ({ api, bound }) => {
+    const f = await hookFixture(api, bound);
+    await expect(f.callNestedHook()).resolves.toEqual({ text: "hook" });
+    const entered = deferred<AbortSignal>();
+    const release = deferred();
+    f.execute.mockImplementation(async (_input, context) => {
+      entered.resolve(context.signal!);
+      await release.promise;
+      return { text: "settled" };
+    });
+    const child = f.callNestedHook();
+    const nestedSignal = await entered.promise;
+    const disposed = vi.fn();
+    const disposal = f.store.dispose().then(disposed);
+    try {
+      expect(nestedSignal.aborted).toBe(true);
+      expect(nestedSignal.reason).toEqual(
+        new Error("Session store is disposed."),
+      );
+      await Promise.resolve();
+      expect(disposed).not.toHaveBeenCalled();
+      if (bound) expect(f.domain.snapshot().pending).toBe(1);
+    } finally {
+      release.resolve();
+      await child;
+      await disposal;
+    }
+    expect(disposed).toHaveBeenCalledOnce();
+    expect(f.execute).toHaveBeenCalledTimes(2);
+  },
+);
+
+it.each(hookApis)(
+  "%s refuses standalone and expired-parent calls after admission closes",
+  async (api) => {
+    const f = await hookFixture(api);
+    const later = deferred();
+    let delayed!: Promise<Record<string, unknown>>;
+    f.session.handleAction.mockImplementation(async () => {
+      delayed = later.promise.then(() => f.callNestedHook());
+      return { text: "parent settled" };
+    });
+    await f.store.executePluginAction(f.tab.id, "enter_text", {
+      text: "outer",
+    });
+    f.domain.close();
+    await expect(f.callNestedHook()).rejects.toMatchObject({ statusCode: 503 });
+    const refusal = expect(delayed).rejects.toMatchObject({ statusCode: 503 });
+    later.resolve();
+    await refusal;
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.domain.snapshot().pending).toBe(0);
+  },
+);
 
 it("binds session admission once before restoration or preparation starts", async () => {
   const bound = await fixture();
