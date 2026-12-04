@@ -130,6 +130,55 @@ Account list/get/resolve can persist imported state and are not inherently
 read-only. `SessionStore.snapshot` can reconcile workspace state and is also not
 an unconditional read-only getter. No missing owner is represented as bound.
 
+## S2c decision gate: prepared app-server ownership
+
+S2c implementation is paused at the creation contract. The bound voice context
+has workspace and sessions admission, but its default client has no prepared
+native owner. Adding a guard to that client would not establish process ownership.
+No S2c producer binding is implemented by this decision record.
+
+The actual construction and cleanup graph is:
+
+| Existing class or caller                     | Boundary that must be preserved                                                                                                                                                                                                                                                             |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AppServerClient`                            | Its default constructor argument constructs `StdioAppServerTransport`, which spawns before the client constructor body. Late binding cannot protect that effect. Requests retain local response waiters; the 15-second timeout rejects the waiter without establishing native settlement.   |
+| `OwnedAppServerTransport`                    | `create` accesses the helper, calls `prepareExecution`, prepares a receipt directory, spawns and waits for supervisor readiness. Admission must precede that entire sequence. `finish`, `terminate` and `close` remain owner-controlled cleanup.                                            |
+| `AppServerContextProvider` and `server.ts`   | The real voice factory is synchronous and creates a bare default client. It supplies no prepared launch, native state/account policy, working-directory policy or execution ownership callbacks.                                                                                            |
+| `CodexTerminalPlugin`                        | Its tab preparation supplies the existing `PreparedAgentLaunch`, including the resolved native command, environment and working directory. A voice context has no equivalent tab preparation at its current factory.                                                                        |
+| `ForgeRuntime` and `ForgeReviewConversation` | Forge adds original execution/no-dispatch callbacks to that prepared launch. Conversation preparation validates its source, creates the transport/client, performs RPCs and binding saves, then finishes and terminates through the existing owner. Its standalone ingress remains unbound. |
+| `TerminalSupervisor`                         | The existing helper owns the original descendant protocol. A requested kill, disconnected pipe or local process exit cannot replace that protocol or supply a domain/generation-bound writer receipt.                                                                                       |
+
+These boundaries are in the existing
+[client](../../apps/server/src/appServer/AppServerClient.ts),
+[transport](../../apps/server/src/appServer/OwnedAppServerTransport.ts),
+[voice composition](../../apps/server/src/server.ts),
+[native preparation](../../apps/server/src/plugins/CodexTerminalPlugin.ts) and
+[Forge preparation](../../apps/server/src/forge/ForgeReviewConversation.ts).
+
+A Node 25 source fixture at `6d4efa4` replaces every process launch with an
+in-memory stream fixture. The bound context still invokes the bare default launch.
+After that context returns and both domains close, its retained client still
+accepts a direct RPC and writes to the synthetic transport. Both expected refusal
+assertions fail. This proves the local coverage gap; it does not measure native
+process, remote effect or writer settlement.
+
+The preferred direction is for the existing native/session owner to supply a
+prepared voice transport. Before implementation, decide its native/account state
+policy, working directory, execution ownership and awaited cleanup contract.
+Then define the factory's creation boundary and bind the exact runtime/domain
+instances before any launch effect. Do not invent a voice tab identity or reuse
+an ephemeral receipt as durable ownership. An alternative requires explicit
+approval to defer the optional app-server integration in the bound prototype and
+refuse before launch; it must not silently change behavior or act as a fallback.
+
+Until that decision, preserve the existing producer behavior. Direct client and
+transport admission, successful bound factory composition and standalone Forge
+preparation remain unfinished. Subsequent tests must cover their first effects,
+independent child lifetimes, original cancellation, expired-context refusal and
+cleanup after ingress closes. Returned objects, request timeout and local idleness
+remain insufficient for positive writer fencing. No new manager, persistent or
+public contract, helper protocol or containment backend is selected here.
+
 ## State transitions and races
 
 | Transition                                            | Required behavior                                                                                                       |
