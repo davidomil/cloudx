@@ -114,6 +114,12 @@ async function fixture(extraOptions: AgentAccountStoreOptions = {}) {
       admit: async () => {},
     },
   });
+  store.bindInstallationOwner(release);
+  vi.spyOn(release, "reserveConversationContextMutation").mockResolvedValue(
+    {} as never,
+  );
+  vi.spyOn(release, "verifyConversationContextMutation").mockResolvedValue();
+  vi.spyOn(release, "completeConversationContextMutation").mockResolvedValue();
   return {
     root,
     dataDir,
@@ -260,6 +266,7 @@ it.each([
 it("refuses a purpose permission when genuine credential or native-policy producers are missing", async () => {
   const f = await fixture();
   const unconfigured = new AgentAccountStore(f.dataDir, {});
+  unconfigured.bindInstallationOwner(f.release);
   const view = await unconfigured.conversationContextView(account.id);
   expect(view.blockedReason).toMatch(/B1|credential|native.policy/i);
   await expect(
@@ -312,6 +319,7 @@ it("refuses saved allow data when the original activation and approved-target pr
   const f = await fixture();
   await allow(f.store);
   const reopened = new AgentAccountStore(f.dataDir, {}, f.options);
+  reopened.bindInstallationOwner(f.release);
   await f.sessions.withAppServerContext(undefined, async (child) => {
     await expect(
       reopened.authorizeConversationContext(account.id, child, f.release, {
@@ -338,22 +346,23 @@ it("refuses forged grants without running an external authority assertion", asyn
   expect(f.inspect).not.toHaveBeenCalled();
 });
 
-it("persists revoke as a new current decision without requiring available native authority", async () => {
+it("refuses revoke persistence without original installation authority while retaining older allow", async () => {
   const f = await fixture();
   await allow(f.store);
   const unavailable = new AgentAccountStore(f.dataDir, {});
   const view = await unavailable.conversationContextView(account.id);
-  const revoked = await unavailable.setConversationContextPermission({
-    accountId: account.id,
-    purpose: "conversation-context",
-    decision: "revoke",
-    expectedView: view.viewRevision,
-  });
-  expect(revoked.decision).toBe("revoke");
+  await expect(
+    unavailable.setConversationContextPermission({
+      accountId: account.id,
+      purpose: "conversation-context",
+      decision: "revoke",
+      expectedView: view.viewRevision,
+    }),
+  ).rejects.toThrow(/installation owner/i);
   expect(
     JSON.parse(await fs.readFile(f.file, "utf8")).accounts[0]
       .conversationContextPermission,
-  ).toMatchObject({ decision: "revoke", revision: 2 });
+  ).toMatchObject({ decision: "allow", revision: 1 });
 });
 
 it("rejects malformed persisted purpose metadata without rewriting the account", async () => {
@@ -878,6 +887,7 @@ it("retains revocation persistence and original child cleanup failures without r
       }),
     },
   });
+  reopened.bindInstallationOwner(originalInstallation);
   await f.sessions.withAppServerContext(undefined, async (child) => {
     await expect(
       reopened.authorizeConversationContext(
@@ -972,6 +982,7 @@ it("F1 keeps unresolved credential fencing after the last grant finishes without
       conversationContextAuthority: { inspect: async () => f.authority },
     },
   );
+  accounts.bindInstallationOwner(f.installation);
   const reason = new Error("Original credential transition is unresolved.");
   const arm = vi.spyOn(f.installation, "armConversationContextAuthority");
   const factory = vi.fn(

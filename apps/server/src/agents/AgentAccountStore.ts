@@ -147,6 +147,7 @@ export class AgentAccountStore {
   private readonly contextGates = new Map<string, ConversationContextGate>();
   private readonly contextGrants = new WeakMap<object, ConversationContextGrantRecord>();
   private readonly activeContextGrants = new Map<string, Set<ConversationContextGrantRecord>>();
+  #installationOwner?: InstallationOwner;
 
   constructor(
     readonly dataDir: string,
@@ -155,6 +156,15 @@ export class AgentAccountStore {
   ) {
     this.file = new JsonStateFile(dataDir, ACCOUNTS_FILE, "Agent accounts", 0o600);
     this.root = path.join(dataDir, ACCOUNTS_DIRECTORY);
+  }
+
+  bindInstallationOwner(owner: InstallationOwner): void {
+    if (!(owner instanceof InstallationOwner) || this.#installationOwner)
+      throw new AgentAccountError(
+        "The original installation owner is already bound or unavailable.",
+        409,
+      );
+    this.#installationOwner = owner;
   }
 
   conversationContextView(
@@ -168,6 +178,7 @@ export class AgentAccountStore {
 
   setConversationContextPermission(
     input: ConversationContextPermissionInput,
+    { signal }: { signal?: AbortSignal } = {},
   ): Promise<ConversationContextPermissionView> {
     try {
       validateConversationContextInput(input);
@@ -190,85 +201,129 @@ export class AgentAccountStore {
     );
     const requestGate = this.contextGates.get(input.accountId);
     return this.withAccountPersistence(() => {
-      const persistence = this.serialized(async () => {
-        const account = await this.contextAccount(input.accountId);
-        const authority = await this.contextAuthority(account);
-        const view = this.contextViews.get(account.id)!;
-        if (
-          view.token !== input.expectedView ||
-          view.fingerprint !== contextFingerprint(account, authority)
-        )
+      const persistence = (async () => {
+        const failed = this.contextGates.get(input.accountId)?.failed;
+        if (failed) throw failed.error;
+        const owner = this.#installationOwner;
+        if (!owner)
           throw new AgentAccountError(
-            "Conversation context authority or summary changed. Reload before confirming.",
+            "The original installation owner is unavailable for purpose mutation.",
             409,
           );
-        const gate = this.contextGates.get(account.id);
-        if (input.decision === "revoke" && gate !== requestGate)
-          throw contextGateFailure(gate);
-        if (gate?.failed) throw gate.failed.error;
-        if (input.decision === "allow") {
-          if (
-            gate?.invalidated ||
-            (gate?.reason !== undefined &&
-              account.conversationContextPermission?.decision !== "revoke")
-          )
-            throw gate.reason;
-          requireContextSnapshot(authority, account);
-          assertContextSnapshotCurrent(authority);
-        }
-        const meaning = isContextSnapshot(authority)
-          ? authority.meaning
-          : account.conversationContextPermission?.meaning;
-        if (!meaning)
-          throw new AgentAccountError(
-            isContextSnapshot(authority)
-              ? MISSING_CONTEXT_AUTHORITY
-              : authority.blockedReason,
-            409,
-          );
-        const revision =
-          (account.conversationContextPermission?.revision ?? 0) + 1;
-        if (!Number.isSafeInteger(revision))
+        signal?.throwIfAborted();
+        const original = await this.serialized(() =>
+          this.contextAccount(input.accountId),
+        );
+        const authority = await this.contextAuthority(original, signal);
+        requireContextSnapshot(authority, original);
+        assertContextSnapshotCurrent(authority);
+        const permission: ConversationContextPermission = {
+          purpose: "conversation-context",
+          decision: input.decision,
+          revision: (original.conversationContextPermission?.revision ?? 0) + 1,
+          meaning: { ...authority.meaning },
+        };
+        if (!Number.isSafeInteger(permission.revision))
           throw new AgentAccountError(
             "Conversation context permission revision is exhausted.",
             409,
           );
-        const permission: ConversationContextPermission = {
-          purpose: "conversation-context",
-          decision: input.decision,
-          revision,
-          meaning: { ...meaning },
-        };
-        const stored = await this.readContextAccounts();
-        if (this.contextGates.get(account.id) !== gate)
-          throw contextGateFailure(this.contextGates.get(account.id));
-        stored.accounts = stored.accounts.map((entry) =>
-          entry.id === account.id
-            ? { ...entry, conversationContextPermission: permission }
-            : entry,
+        const reservation = await owner.reserveConversationContextMutation(
+          {
+            purpose: "conversation-context",
+            accountId: original.id,
+            permissionRevision:
+              original.conversationContextPermission?.revision ?? 1,
+            principalId: authority.principalId,
+            credentialRevision: authority.credentialRevision,
+            sourceId: authority.sourceId,
+            sourceRevision: authority.sourceRevision,
+            nativePolicyRevision: authority.nativePolicyRevision,
+            meaning: { ...authority.meaning },
+          },
+          original.conversationContextPermission ?? null,
+          permission,
+          { signal },
         );
-        if (input.decision === "allow") {
-          for (const child of this.closeContextGate(
-            account.id,
-            new Error("Conversation context purpose permission changed."),
-          ))
-            children.add(child);
-        }
-        const mutationGate = this.contextGates.get(account.id);
-        try {
-          await this.persistContextPermission(stored);
-        } catch (error) {
-          this.contextGates.set(account.id, { reason, failed: { error } });
-          throw error;
-        }
-        if (this.contextGates.get(account.id) !== mutationGate)
-          throw contextGateFailure(this.contextGates.get(account.id));
-        if (input.decision === "allow") this.contextGates.delete(account.id);
-        return this.contextView(
-          { ...account, conversationContextPermission: permission },
-          authority,
-        );
-      });
+        return this.serialized(async () => {
+          signal?.throwIfAborted();
+          const account = await this.contextAccount(input.accountId);
+          if (!isDeepStrictEqual(account, original))
+            throw new AgentAccountError(
+              "The original account changed before purpose persistence.",
+              409,
+            );
+          assertContextSnapshotCurrent(authority);
+          const view = this.contextViews.get(account.id)!;
+          if (
+            view.token !== input.expectedView ||
+            view.fingerprint !== contextFingerprint(account, authority)
+          )
+            throw new AgentAccountError(
+              "Conversation context permission authority or summary changed. Reload before confirming.",
+              409,
+            );
+          const gate = this.contextGates.get(account.id);
+          if (input.decision === "revoke" && gate !== requestGate)
+            throw contextGateFailure(gate);
+          if (gate?.failed) throw gate.failed.error;
+          if (input.decision === "allow") {
+            if (
+              gate?.invalidated ||
+              (gate?.reason !== undefined &&
+                account.conversationContextPermission?.decision !== "revoke")
+            )
+              throw gate.reason;
+            requireContextSnapshot(authority, account);
+            assertContextSnapshotCurrent(authority);
+          }
+          await owner.verifyConversationContextMutation(reservation, {
+            signal,
+          });
+          signal?.throwIfAborted();
+          assertContextSnapshotCurrent(authority);
+          const stored = await this.readContextAccounts();
+          if (this.contextGates.get(account.id) !== gate)
+            throw contextGateFailure(this.contextGates.get(account.id));
+          stored.accounts = stored.accounts.map((entry) =>
+            entry.id === account.id
+              ? { ...entry, conversationContextPermission: permission }
+              : entry,
+          );
+          if (input.decision === "allow") {
+            for (const child of this.closeContextGate(
+              account.id,
+              new Error("Conversation context purpose permission changed."),
+            ))
+              children.add(child);
+          }
+          const mutationGate = this.contextGates.get(account.id);
+          try {
+            await this.persistContextPermission(stored);
+            if (this.contextGates.get(account.id) !== mutationGate)
+              throw contextGateFailure(this.contextGates.get(account.id));
+            signal?.throwIfAborted();
+            assertContextSnapshotCurrent(authority);
+            await owner.completeConversationContextMutation(reservation, {
+              signal,
+            });
+          } catch (error) {
+            this.contextGates.set(account.id, {
+              ...this.contextGates.get(account.id),
+              reason,
+              failed: { error },
+            });
+            throw error;
+          }
+          if (this.contextGates.get(account.id) !== mutationGate)
+            throw contextGateFailure(this.contextGates.get(account.id));
+          if (input.decision === "allow") this.contextGates.delete(account.id);
+          return this.contextView(
+            { ...account, conversationContextPermission: permission },
+            authority,
+          );
+        });
+      })();
       return (async () => {
         let failure: { error: unknown } | undefined;
         let result: ConversationContextPermissionView | undefined;
@@ -276,6 +331,11 @@ export class AgentAccountStore {
           result = await persistence;
         } catch (error) {
           failure = { error };
+          if (!this.contextGates.get(input.accountId)?.failed) {
+            for (const child of this.closeContextGate(input.accountId, error))
+              children.add(child);
+            this.contextGates.get(input.accountId)!.failed = { error };
+          }
         }
         const outcomes = await Promise.allSettled(
           [...children].map((child) => child.joinConversationContext()),
@@ -299,7 +359,11 @@ export class AgentAccountStore {
             cleanup,
             "Conversation context permission change and original cleanup are unresolved.",
           );
-          this.contextGates.set(input.accountId, { reason, failed: { error } });
+          this.contextGates.set(input.accountId, {
+            ...this.contextGates.get(input.accountId),
+            reason,
+            failed: { error },
+          });
           throw error;
         }
         if (failure) throw failure.error;
@@ -331,7 +395,8 @@ export class AgentAccountStore {
         );
       if (
         !(child instanceof AppServerContext) ||
-        !(releaseOwner instanceof InstallationOwner)
+        !(releaseOwner instanceof InstallationOwner) ||
+        releaseOwner !== this.#installationOwner
       )
         throw new AgentAccountError(
           "Conversation context requires its original SessionStore child and installation owner.",

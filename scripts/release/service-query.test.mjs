@@ -236,6 +236,12 @@ async function fixture({ arm = true } = {}) {
           kind: "subscription",
           isDefault: true,
           createdAt: "2026-12-04T00:00:00.000Z",
+          conversationContextPermission: {
+            purpose: "conversation-context",
+            decision: "allow",
+            revision: 1,
+            meaning: account.meaning,
+          },
         },
       ],
     }),
@@ -265,15 +271,6 @@ async function fixture({ arm = true } = {}) {
       },
     },
   );
-  const permissionView = await accounts.conversationContextView(
-    account.accountId,
-  );
-  await accounts.setConversationContextPermission({
-    accountId: account.accountId,
-    purpose: "conversation-context",
-    decision: "allow",
-    expectedView: permissionView.viewRevision,
-  });
   const sessions = new SessionStore(
     new PluginRegistry(),
     new PathPolicy([root]),
@@ -304,6 +301,7 @@ async function fixture({ arm = true } = {}) {
     ),
   };
   const approvedTargetSource = {
+    assertCurrentApprovedTarget: () => {},
     readApprovedTargetReceipt: vi.fn(async (ref) =>
       ref === target.approvalReceiptRef
         ? {
@@ -330,6 +328,7 @@ async function fixture({ arm = true } = {}) {
     serviceAccountAuthority,
   };
   const owner = new InstallationOwner(options);
+  accounts.bindInstallationOwner(owner);
   const identity = lifecycle.identity();
   const input = {
     leaseId: `voice-${randomUUID()}`,

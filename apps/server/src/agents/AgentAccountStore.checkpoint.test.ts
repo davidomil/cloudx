@@ -83,6 +83,23 @@ async function fixture() {
     { HOME: home },
     { conversationContextAuthority: { inspect } },
   );
+  const installation = new InstallationOwner({
+    journal: new ReleaseJournal(path.join(root, "installation")),
+    store: new ArtifactStore({ root: path.join(root, "artifacts") }),
+  });
+  store.bindInstallationOwner(installation);
+  vi.spyOn(
+    installation,
+    "reserveConversationContextMutation",
+  ).mockResolvedValue({} as never);
+  vi.spyOn(
+    installation,
+    "verifyConversationContextMutation",
+  ).mockResolvedValue();
+  vi.spyOn(
+    installation,
+    "completeConversationContextMutation",
+  ).mockResolvedValue();
   return { root, data, home, file, store, inspect };
 }
 

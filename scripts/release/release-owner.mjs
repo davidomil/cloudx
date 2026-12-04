@@ -176,6 +176,8 @@ function sameRoleRuntime(state, manifest, role, previous) {
 }
 export class InstallationOwner {
   #accountAuthorities = new Map();
+  #accountMutations = new WeakSet();
+  #mutatedAuthorities = new WeakSet();
   constructor({
     journal,
     store,
@@ -793,6 +795,7 @@ export class InstallationOwner {
     const identity = accountAuthorityIdentity(this.serviceRuntime);
     assert(
       current === reference &&
+        !this.#mutatedAuthorities.has(reference) &&
         same(reference.binding.account, account) &&
         same(reference.binding.successor, identity),
       "The original current-instance account authority is unavailable or stale.",
@@ -890,6 +893,7 @@ export class InstallationOwner {
           assert(
             previous?.kind === "conversation-context-authority" &&
               previous.status === "sealed" &&
+              !previous.mutation &&
               same(checkpoint.binding.predecessor, {
                 activationId: previous.reference.activationId,
                 ...previous.reference.binding.successor,
@@ -965,17 +969,21 @@ export class InstallationOwner {
       throw error;
     }
   }
-  requirePersistedAccountAuthority(state, reference) {
-    this.assertConversationContextAuthority(
-      reference,
-      reference.binding.account,
+  requireAccountActivation(state, reference) {
+    assert(
+      this.#accountAuthorities.get(reference.binding.account.accountId) ===
+        reference &&
+        same(
+          reference.binding.successor,
+          accountAuthorityIdentity(this.serviceRuntime),
+        ),
+      "The original account mutation lifecycle or activation changed.",
     );
     const persisted =
       state.handoffs[accountAuthorityKey(reference.binding.account.accountId)];
     const consumed = state.consumedSettlements[reference.checkpointReceiptRef];
     assert(
       persisted?.kind === "conversation-context-authority" &&
-        persisted.status === "open" &&
         same(persisted.reference, reference) &&
         same(consumed, {
           purpose: "account-authority-activation",
@@ -996,6 +1004,195 @@ export class InstallationOwner {
       same(selected.runtime, target.runtime),
       "The original account authority target is no longer selected.",
     );
+    return persisted;
+  }
+  assertCurrentMutationTarget(reference) {
+    assert(
+      typeof this.approvedTargetSource?.assertCurrentApprovedTarget ===
+        "function",
+      "The original approved-target currentness producer is unavailable.",
+    );
+    const result = this.approvedTargetSource.assertCurrentApprovedTarget(
+      reference.binding.target.approvalReceiptRef,
+      freeze({
+        account: structuredClone(reference.binding.account),
+        target: structuredClone(reference.binding.target),
+      }),
+    );
+    if (result !== undefined)
+      void Promise.resolve(result).catch(() => undefined);
+    assert(
+      result === undefined,
+      "Original approved-target currentness must be synchronous and cannot return an authorization flag.",
+    );
+  }
+  requirePersistedAccountAuthority(state, reference) {
+    this.assertConversationContextAuthority(
+      reference,
+      reference.binding.account,
+    );
+    const persisted = this.requireAccountActivation(state, reference);
+    assert(
+      persisted.status === "open" && !persisted.mutation,
+      "The original account activation has unresolved permission mutation or reconciliation work.",
+    );
+  }
+  async reserveConversationContextMutation(
+    account,
+    previousPermission,
+    permission,
+    { signal } = {},
+  ) {
+    account = structuredClone(account);
+    previousPermission = structuredClone(previousPermission);
+    permission = structuredClone(permission);
+    requireAccountBinding(account);
+    const validPermission = (value) =>
+      exactKeys(value, ["purpose", "decision", "revision", "meaning"]) &&
+      value.purpose === "conversation-context" &&
+      ["allow", "revoke"].includes(value.decision) &&
+      Number.isSafeInteger(value.revision) &&
+      value.revision > 0 &&
+      exactKeys(value.meaning, ["principalId", "sourceId", "dataAccess"]) &&
+      Object.values(value.meaning).every(authorityId) &&
+      value.meaning.dataAccess === "codex-recent-conversations";
+    assert(
+      (previousPermission === null || validPermission(previousPermission)) &&
+        validPermission(permission) &&
+        permission.revision === (previousPermission?.revision ?? 0) + 1 &&
+        account.permissionRevision === (previousPermission?.revision ?? 1) &&
+        same(permission.meaning, account.meaning),
+      "The exact current and next original account purpose permissions are required.",
+    );
+    signal?.throwIfAborted();
+    let reference = this.#accountAuthorities.get(account.accountId);
+    if (!reference) {
+      assert(
+        typeof this.accountAuthorityCheckpointSource
+          ?.currentAccountAuthorityCheckpoint === "function",
+        "Original account initialization/adoption checkpoint producers are unavailable.",
+      );
+      const checkpointRef =
+        await this.accountAuthorityCheckpointSource.currentAccountAuthorityCheckpoint(
+          freeze({
+            account: structuredClone(account),
+            successor: accountAuthorityIdentity(this.serviceRuntime),
+          }),
+        );
+      reference = await this.armConversationContextAuthority(
+        account,
+        checkpointRef,
+      );
+    }
+    assert(
+      same(
+        {
+          ...account,
+          permissionRevision: reference.binding.account.permissionRevision,
+        },
+        reference.binding.account,
+      ),
+      "The original account credential, source or policy changed before purpose mutation.",
+    );
+    assert(
+      typeof this.approvedTargetSource?.readApprovedTargetReceipt ===
+        "function",
+      "The original approved account target producer is unavailable.",
+    );
+    const expected = freeze({
+      account: structuredClone(reference.binding.account),
+      target: structuredClone(reference.binding.target),
+    });
+    const approved = await this.approvedTargetSource.readApprovedTargetReceipt(
+      reference.binding.target.approvalReceiptRef,
+      expected,
+    );
+    assert(
+      exactKeys(approved, ["receiptId", "account", "target"]) &&
+        approved.receiptId === reference.binding.target.approvalReceiptRef &&
+        same(approved.account, expected.account) &&
+        same(approved.target, expected.target),
+      "The original updater has not approved this exact account-purpose target.",
+    );
+    const reservation = freeze({
+      reference,
+      mutation: {
+        id: randomUUID(),
+        account,
+        previousPermission,
+        permission,
+        status: "pending",
+      },
+    });
+    await this.journal.withTransaction(async (state) => {
+      signal?.throwIfAborted();
+      await this.serviceRuntime.admit();
+      const persisted = this.requireAccountActivation(state, reference);
+      this.assertCurrentMutationTarget(reference);
+      assert(
+        (persisted.status === "open" &&
+          !persisted.mutation &&
+          account.permissionRevision ===
+            reference.binding.account.permissionRevision) ||
+          (persisted.status === "mutated" &&
+            persisted.mutation?.status === "persisted" &&
+            same(persisted.mutation.permission, previousPermission)),
+        "The original account has pending, foreign or unreconciled purpose mutation work.",
+      );
+      signal?.throwIfAborted();
+      state.handoffs[accountAuthorityKey(account.accountId)] = {
+        ...persisted,
+        status: "mutating",
+        mutation: structuredClone(reservation.mutation),
+      };
+    });
+    this.#mutatedAuthorities.add(reference);
+    this.#accountMutations.add(reservation);
+    return reservation;
+  }
+  async verifyConversationContextMutation(reservation, { signal } = {}) {
+    await this.journal.withTransaction(async (state) => {
+      signal?.throwIfAborted();
+      await this.serviceRuntime.admit();
+      this.requireConversationContextMutation(state, reservation);
+      signal?.throwIfAborted();
+    });
+  }
+  requireConversationContextMutation(state, reservation) {
+    assert(
+      this.#accountMutations.has(reservation),
+      "The original account mutation reservation is required.",
+    );
+    const persisted = this.requireAccountActivation(
+      state,
+      reservation.reference,
+    );
+    this.assertCurrentMutationTarget(reservation.reference);
+    assert(
+      persisted.status === "mutating" &&
+        same(persisted.mutation, reservation.mutation),
+      "The original pending account mutation is missing, foreign or changed.",
+    );
+    return persisted;
+  }
+  async completeConversationContextMutation(reservation, { signal } = {}) {
+    await this.journal.withTransaction(async (state) => {
+      signal?.throwIfAborted();
+      await this.serviceRuntime.admit();
+      const persisted = this.requireConversationContextMutation(
+        state,
+        reservation,
+      );
+      signal?.throwIfAborted();
+      state.handoffs[
+        accountAuthorityKey(reservation.mutation.account.accountId)
+      ] = {
+        ...persisted,
+        status: "mutated",
+        mutation: { ...persisted.mutation, status: "persisted" },
+      };
+    });
+    this.#accountMutations.delete(reservation);
   }
   requireServiceAccountGrant(accountGrant, input, state) {
     assert(

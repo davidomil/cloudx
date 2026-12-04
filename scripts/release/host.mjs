@@ -63,6 +63,10 @@ export function createReleaseHost({
   executionProfile,
   managerIO,
   allowLocalSources = false,
+  accountStore,
+  serviceRuntime,
+  accountAuthorityCheckpointSource,
+  approvedTargetSource,
 }) {
   const journal = new ReleaseJournal(root);
   const store = new ArtifactStore({
@@ -85,11 +89,21 @@ export function createReleaseHost({
   const owner = new InstallationOwner({
     journal,
     store,
+    serviceRuntime,
+    accountAuthorityCheckpointSource,
+    approvedTargetSource,
+    serviceAccountAuthority: accountStore
+      ? {
+          assertCurrent: (grant, scope) =>
+            accountStore.assertConversationContextServiceGrant(grant, scope),
+        }
+      : undefined,
     preparationAuthority: supervisor,
     settlementAuthority: supervisor,
     validateCandidate: (manifest, context) =>
       validator.validate(manifest, context),
   });
+  accountStore?.bindInstallationOwner(owner);
   return new ReleaseHost({ root, socketPath, journal, owner, catalog });
 }
 

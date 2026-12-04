@@ -113,7 +113,7 @@ it("B1 dedicated purpose route requires the explicit trusted browser origin", as
   }
 });
 
-it("B1 dedicated purpose route confirms the owner view and rejects retargeting and raw authority fields", async () => {
+it("B1 dedicated purpose route rejects retargeting, raw authority fields and missing installation authority", async () => {
   const f = await fixture();
   try {
     const read = await f.app.inject({ method: "GET", url: f.url });
@@ -147,11 +147,11 @@ it("B1 dedicated purpose route confirms the owner view and rejects retargeting a
       headers: { origin: "http://localhost" },
       payload: body,
     });
-    expect(confirmed.statusCode).toBe(200);
-    expect(confirmed.json()).toMatchObject({
-      accountId: "explicit-account",
-      decision: "allow",
-    });
+    expect(confirmed.statusCode).toBe(409);
+    expect(confirmed.json().message).toMatch(/original installation owner/i);
+    expect(
+      JSON.parse(await fs.readFile(f.file, "utf8")).accounts[0],
+    ).not.toHaveProperty("conversationContextPermission");
     const stale = await f.app.inject({
       method: "PUT",
       url: f.url,
@@ -159,7 +159,7 @@ it("B1 dedicated purpose route confirms the owner view and rejects retargeting a
       payload: body,
     });
     expect(stale.statusCode).toBe(409);
-    expect(stale.body).toMatch(/changed|stale|reload/i);
+    expect(stale.body).toMatch(/installation owner/i);
   } finally {
     await f.cleanup();
   }

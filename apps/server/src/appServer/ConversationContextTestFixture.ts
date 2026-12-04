@@ -89,6 +89,24 @@ export async function createConversationContextFixture(
       conversationContextAuthority: { inspect: vi.fn(async () => authority) },
     },
   );
+  await fs.writeFile(
+    path.join(dataDir, "agent-accounts.json"),
+    JSON.stringify({
+      version: 1,
+      importedProviders: [],
+      accounts: [
+        {
+          ...account,
+          conversationContextPermission: {
+            purpose: "conversation-context",
+            decision: "allow",
+            revision: 1,
+            meaning: authority.meaning,
+          },
+        },
+      ],
+    }),
+  );
   const binding = {
     generation: "controlled-generation",
     manifestDigest: "a".repeat(64),
@@ -246,10 +264,12 @@ export async function createConversationContextFixture(
         ),
     },
     accountAuthorityCheckpointSource: {
+      currentAccountAuthorityCheckpoint: async () => checkpoint.receiptId,
       readAccountAuthorityCheckpoint: async (ref) =>
         ref === checkpoint.receiptId ? structuredClone(checkpoint) : undefined,
     },
     approvedTargetSource: {
+      assertCurrentApprovedTarget: () => {},
       readApprovedTargetReceipt: async (ref) =>
         ref === target.approvalReceiptRef
           ? {
@@ -260,6 +280,7 @@ export async function createConversationContextFixture(
           : undefined,
     },
   });
+  accounts.bindInstallationOwner(installation);
   const executions = new WeakMap<
     AppServerContext,
     ServiceQueryInput["execution"]
@@ -308,7 +329,6 @@ export async function createConversationContextFixture(
       expectedView: view.viewRevision,
     });
   };
-  await permission("allow");
   const authorization = {
     accounts,
     installation,

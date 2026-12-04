@@ -71,6 +71,16 @@ export interface RuntimeObservation {
   writerGeneration: number;
   [key: string]: unknown;
 }
+export interface AccountPurposePermission {
+  purpose: "conversation-context";
+  decision: "allow" | "revoke";
+  revision: number;
+  meaning: ConversationContextAccountBinding["meaning"];
+}
+declare const originalAccountMutation: unique symbol;
+export interface AccountMutationReservation {
+  readonly [originalAccountMutation]: true;
+}
 export class InstallationOwner {
   constructor(options: {
     preparationAuthority?: import("./candidate-supervisor.mjs").PreparationAuthority;
@@ -88,6 +98,10 @@ export class InstallationOwner {
     };
     /** Original owners verify adoption/account checkpoints and writer settlement. No production producer is supplied by this contract. */
     accountAuthorityCheckpointSource?: {
+      currentAccountAuthorityCheckpoint?(expected: {
+        account: ConversationContextAccountBinding;
+        successor: { instanceId: string; generation: string };
+      }): Promise<string | undefined>;
       readAccountAuthorityCheckpoint(
         receiptRef: string,
         expected: {
@@ -98,6 +112,13 @@ export class InstallationOwner {
     };
     /** The original updater verifies the exact operator-approved target and closure. */
     approvedTargetSource?: {
+      assertCurrentApprovedTarget?(
+        receiptRef: string,
+        expected: {
+          account: ConversationContextAccountBinding;
+          target: ConversationContextTarget;
+        },
+      ): void;
       readApprovedTargetReceipt(
         receiptRef: string,
         expected: {
@@ -171,6 +192,20 @@ export class InstallationOwner {
     account: ConversationContextAccountBinding,
     checkpointRef?: string,
   ): Promise<ConversationContextAuthorityReference>;
+  reserveConversationContextMutation(
+    account: ConversationContextAccountBinding,
+    previousPermission: AccountPurposePermission | null,
+    permission: AccountPurposePermission,
+    options?: { signal?: AbortSignal },
+  ): Promise<AccountMutationReservation>;
+  verifyConversationContextMutation(
+    reservation: AccountMutationReservation,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
+  completeConversationContextMutation(
+    reservation: AccountMutationReservation,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
   assertConversationContextAuthority(
     reference: ConversationContextAuthorityReference,
     account: ConversationContextAccountBinding,
