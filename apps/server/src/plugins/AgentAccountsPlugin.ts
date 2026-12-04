@@ -134,10 +134,12 @@ class AccountLoginSession extends CodexTerminalSession {
   private loginFailure?: { error: unknown };
   private loginJoined = false;
   private loginEnding = false;
+  private readonly loginSignal: AbortSignal | undefined;
   private readonly loginStatusListeners = new Set<(status: CreatePluginSessionInput["tab"]["status"], message?: string) => void>();
 
   constructor(input: CreatePluginSessionInput, terminal: Parameters<AgentLoginLifetime["bindTerminal"]>[0], private readonly lifetime: AgentLoginLifetime, replayBytes: number, voiceSummary: string) {
     super(input.tab, terminal, input.controls, { closeOnExit: false, replayBytes, voiceKind: "terminal", voiceSummary, restoreInput: () => ({ accountId: input.initialInput?.accountId }) });
+    this.loginSignal = input.signal;
     void lifetime.completion.then(() => {
       this.loginJoined = true;
       for (const listener of this.loginStatusListeners) listener(super.snapshot().status, "Login terminal cleanup joined. Native credential continuity remains unresolved.");
@@ -167,11 +169,11 @@ class AccountLoginSession extends CodexTerminalSession {
     return () => { dispose(); this.loginStatusListeners.delete(listener); };
   }
 
-  cleanupTerminal(): Promise<void> { return super.terminate(); }
+  cleanupTerminal(): Promise<void> { this.loginEnding = true; return super.terminate(); }
   override terminate(): Promise<void> { this.stop(); return this.lifetime.completion; }
   override stop(): void { this.loginEnding = true; this.lifetime.end(); }
   override write(data: string): void {
-    if (this.loginEnding || this.loginJoined || this.hasExited()) throw new PluginSessionOwnershipError("The original account login no longer accepts terminal input.");
+    if (this.loginSignal?.aborted || this.loginEnding || this.loginJoined || this.hasExited()) throw new PluginSessionOwnershipError("The original account login no longer accepts terminal input.");
     super.write(data);
   }
   override handleAction(action: string, input: Record<string, unknown>, context?: PluginActionContext) {

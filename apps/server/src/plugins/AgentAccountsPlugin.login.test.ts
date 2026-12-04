@@ -301,9 +301,19 @@ it.each(["mutating", "mutated"])("preserves the original %s purpose journal reco
   expect((await f.journal.read()).handoffs["account-authority:selected"]).toEqual({ ...previous, credentialWriter: "unresolved-login" });
 });
 
-async function sessionStoreFixture(saved: boolean) {
+async function sessionStoreFixture(saved: boolean, controlledContext = false) {
   const f = await fixture(), plugins = new PluginRegistry(); plugins.register(f.plugin);
-  const store = new SessionStore(plugins, new PathPolicy([f.root]), new TabContextService(path.join(f.root, "contexts")), undefined, undefined, undefined, undefined, saved ? new SessionStateStore(f.root) : undefined);
+  const contexts = new TabContextService(path.join(f.root, "contexts"));
+  if (controlledContext) {
+    vi.spyOn(contexts, "create").mockImplementation(async tab => {
+      const file = path.join(f.root, `context-${tab.id}.md`);
+      await fs.writeFile(file, "Controlled tab-context boundary");
+      return file;
+    });
+    vi.spyOn(contexts, "record").mockResolvedValue(undefined);
+    vi.spyOn(contexts, "delete").mockImplementation(async tab => { if (tab.contextPath) await fs.rm(tab.contextPath, { force: true }); });
+  }
+  const store = new SessionStore(plugins, new PathPolicy([f.root]), contexts, undefined, undefined, undefined, undefined, saved ? new SessionStateStore(f.root) : undefined);
   const tab = await store.createTab({ pluginId: f.plugin.id, cwd: f.root, initialInput: { accountId: f.account.id } });
   const session = await f.plugin.restoreSession({ ...f.input, tab });
   return { ...f, store, tab, session };
@@ -483,4 +493,57 @@ it("joins the original login lifetime before refusing the unresolved native cred
   await session.terminate!();
   expect(await observed).toMatchObject({ message: expect.stringMatching(/original.*login|credential.*unresolved/i) });
   expect(f.terminal.terminate).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("C1C-F1 refuses original input immediately after abort and through pending cleanup, rejected=%s", async rejected => {
+  const f = await fixture(), cancel = new AbortController(), cleanup = deferred();
+  const reason = new Error("original login canceled"), cleanupError = new Error("original cleanup rejected");
+  f.terminal.terminate.mockImplementationOnce(async () => { await cleanup.promise; if (rejected) throw cleanupError; });
+  const session = await f.plugin.createSession({ ...f.input, signal: cancel.signal });
+  cancel.abort(reason);
+  const refused: unknown[] = [];
+  const write = () => { try { session.write!("must not reach original credential writer"); } catch (error) { refused.push(error); } };
+  write();
+  await vi.waitFor(() => expect(f.terminal.terminate).toHaveBeenCalledOnce());
+  write();
+  cleanup.resolve();
+  const completion = await session.terminate!().catch(error => error);
+  if (rejected) {
+    expect(completion).toBeInstanceOf(PluginSessionLaunchCleanupError);
+    expect(completion.launchError).toBe(reason); expect(completion.cleanupErrors).toContain(cleanupError);
+  } else expect(completion).toBe(reason);
+  write();
+  expect(refused).toHaveLength(3);
+  for (const error of refused) expect(error).toBeInstanceOf(PluginSessionOwnershipError);
+  expect(f.terminal.write).not.toHaveBeenCalled();
+  await expect(session.terminate!()).rejects.toBe(completion);
+  expect(await f.plugin.restoreSession(f.input)).toBe(session);
+  expect(f.terminal.terminate).toHaveBeenCalledOnce();
+  expect((await f.journal.read()).handoffs["account-authority:selected"]).toMatchObject({ credentialWriter: "unresolved-login" });
+});
+
+it.each(["restartTab", "restartTabs"] as const)("C1C-F2 retains original failed cleanup and listeners through %s and saved shutdown", async api => {
+  const f = await sessionStoreFixture(true, true), failure = new Error("original restart cleanup rejected");
+  const statuses: string[] = [];
+  f.session.onStatusChange!((status) => { statuses.push(status); });
+  f.terminal.terminate.mockRejectedValueOnce(failure);
+  await expect(api === "restartTab" ? f.store.restartTab(f.tab.id) : f.store.restartTabs(tab => tab.id === f.tab.id)).rejects.toBe(failure);
+  const disposal = await f.store.dispose().catch(error => error);
+  expect(disposal).toBeInstanceOf(AggregateError); expect(disposal.errors).toContain(failure);
+  expect(f.store.getTab(f.tab.id)).toMatchObject({ status: "failed", statusMessage: expect.stringContaining(failure.message) });
+  expect(statuses.at(-1)).toBe("failed");
+  expect(await f.plugin.restoreSession({ ...f.input, tab: f.tab })).toBe(f.session);
+  await expect(f.session.terminate!()).rejects.toBe(failure);
+  expect(f.terminal.terminate).toHaveBeenCalledOnce();
+  expect(f.factory.spawn).toHaveBeenCalledOnce(); expect(f.factory.attach).not.toHaveBeenCalled();
+});
+
+it("C1C-F2 keeps a joined original login instead of replaying it through general restart", async () => {
+  const f = await sessionStoreFixture(true, true);
+  await expect(f.store.restartTab(f.tab.id)).rejects.toThrow(/original login allocation.*restart/i);
+  expect(await f.plugin.restoreSession({ ...f.input, tab: f.tab })).toBe(f.session);
+  expect(f.store.getTab(f.tab.id)).toBeDefined();
+  await f.store.dispose();
+  expect(f.terminal.terminate).toHaveBeenCalledOnce(); expect(f.factory.spawn).toHaveBeenCalledOnce();
+  expect((await f.journal.read()).handoffs["account-authority:selected"]).toMatchObject({ credentialWriter: "unresolved-login" });
 });

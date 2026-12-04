@@ -1557,6 +1557,10 @@ export class SessionStore {
     if (current.ownerPluginId === "forge") throw new Error("Resume the worker through Forge to start a new execution.");
     const plugin = this.plugins.get(current.pluginId);
     const oldSession = this.sessions.get(tabId);
+    if (oldSession?.terminateOnShutdown) {
+      await oldSession.terminate?.();
+      throw new PluginSessionOwnershipError("The original login allocation remains unresolved. General restart cannot replace it.");
+    }
     this.assertCodexConversationAvailable(plugin.id, oldSession?.restoreInput?.() ?? this.initialInputs.get(tabId));
     this.disposeSessionListeners(tabId);
     this.sessions.delete(tabId);
