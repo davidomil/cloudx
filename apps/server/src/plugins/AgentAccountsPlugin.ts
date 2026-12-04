@@ -123,7 +123,10 @@ export class AgentAccountsPlugin implements WorkspacePlugin {
       rows: 30,
       sessionId: input.tab.id
     });
-    terminal.onExit(() => { void this.accounts.verify(account.id).catch(() => undefined); });
+    terminal.onExit(() => {
+      this.accounts.invalidateConversationContext(account.id, new Error("The original managed credential writer outcome is unresolved after login terminal exit."));
+      void this.accounts.verify(account.id).catch(() => undefined);
+    });
     return new CodexTerminalSession(input.tab, terminal, input.controls, {
       closeOnExit: false,
       replayBytes: this.replayBytes,

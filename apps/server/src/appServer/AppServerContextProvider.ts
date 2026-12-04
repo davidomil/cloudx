@@ -6,11 +6,15 @@ import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmis
 import type { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
 import type { AppServerContext, SessionStore } from "../sessionStore.js";
 import type { AppServerClient } from "./AppServerClient.js";
+import type { AgentAccountStore } from "../agents/AgentAccountStore.js";
+import type { InstallationOwner } from "../../../../scripts/release/release-owner.mjs";
+import type { ServiceQueryInput } from "../../../../scripts/release/provider-state.mjs";
 
 export interface VoiceContextProvider {
   context(
     activeTabId?: string,
     signal?: AbortSignal,
+    accountId?: string,
   ): Promise<Record<string, unknown>>;
   dispose?(): void | Promise<void>;
 }
@@ -32,6 +36,14 @@ export class AppServerContextProvider implements VoiceContextProvider {
       runtime: LifecycleRuntime;
       domains: LifecycleDomainAdmission[];
     },
+    private readonly authorization?: {
+      accounts: AgentAccountStore;
+      installation?: InstallationOwner;
+      checkpointRef?: string;
+      serviceExecution?: (
+        owner: AppServerContext,
+      ) => ServiceQueryInput["execution"];
+    },
   ) {
     if (lifecycle) sessions.assertAppServerDomains(lifecycle.domains);
   }
@@ -39,6 +51,7 @@ export class AppServerContextProvider implements VoiceContextProvider {
   context(
     activeTabId?: string,
     signal?: AbortSignal,
+    accountId?: string,
   ): Promise<Record<string, unknown>> {
     if (this.cleanupFailure) return Promise.reject(this.cleanupFailure.error);
     if (this.shutdown.signal.aborted)
@@ -53,16 +66,40 @@ export class AppServerContextProvider implements VoiceContextProvider {
         owner.assertActive();
         if (!this.appServerFactory)
           return { workspace, appServer: { enabled: false } };
+        if (!accountId)
+          throw new Error(
+            "Choose an explicit account for conversation context.",
+          );
+        if (!this.authorization?.installation)
+          throw new Error(
+            "B1/S4/S7: Original account activation, approved-target and clean-transfer owners are unavailable.",
+          );
+        if (!this.authorization.serviceExecution)
+          throw new Error(
+            "B2: Original service execution authority is unavailable.",
+          );
+        const cwd =
+          await this.sessions.conversationContextDirectory(activeTabId);
+        owner.assertActive();
+        const grant =
+          await this.authorization.accounts.authorizeConversationContext(
+            accountId,
+            owner,
+            this.authorization.installation,
+            {
+              checkpointRef: this.authorization.checkpointRef,
+              query: { method: "thread/list", cwd, limit: 10 },
+              execution: this.authorization.serviceExecution(owner),
+            },
+          );
+        owner.bindConversationContext(this.authorization.accounts, grant);
         const client = await this.appServerFactory(owner);
         // A returned foreign client remains its original child's cleanup responsibility.
         client.assertOwnedBy(owner);
         let failure: { error: unknown } | undefined;
         try {
-          const activeTab = activeTabId
-            ? this.sessions.getTab(activeTabId)
-            : undefined;
           try {
-            const appServer = await client.readVoiceContext(activeTab?.cwd);
+            const appServer = await client.readVoiceContext(cwd);
             return { workspace, appServer: { enabled: true, ...appServer } };
           } catch (error) {
             failure = { error };

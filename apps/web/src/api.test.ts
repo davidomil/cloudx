@@ -418,6 +418,22 @@ describe("api client", () => {
     });
   });
 
+  it.each(["transcript", "audio"])("B1 forwards only the explicitly selected context account for %s", async kind => {
+    const response = { accepted: true, plan: { transcript: "run", summary: "", actions: [] }, results: [] };
+    const fetchMock = vi.fn(async () => jsonResponse(response));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("window", { location: { origin: "http://localhost:3001" } });
+    if (kind === "transcript") {
+      await submitTranscript("run", undefined, { contextAccountId: "untrusted-layout-account" }, "selected-account");
+      const [, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({ transcript: "run", clientContext: { contextAccountId: "untrusted-layout-account" }, contextAccountId: "selected-account" });
+    } else {
+      await submitAudio(new Blob(["audio"], { type: "audio/webm" }), undefined, "selected-account");
+      const url = (fetchMock.mock.calls[0] as unknown[])[0] as URL;
+      expect(url.searchParams.get("contextAccountId")).toBe("selected-account");
+    }
+  });
+
   it("rejects malformed successful transcript responses", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ accepted: "yes", plan: { transcript: "open terminal", summary: "", actions: [] }, results: [] })));
 
@@ -559,7 +575,7 @@ describe("api client", () => {
     });
   });
 
-  it("streams microphone chunks until the returned audio session is stopped", async () => {
+  it("B1 streams microphone chunks with the explicitly selected account until the returned audio session is stopped", async () => {
     const stoppedTrack = vi.fn();
     const statuses: string[] = [];
     const transcripts: string[] = [];
@@ -598,13 +614,15 @@ describe("api client", () => {
       "tab-1",
       { activePaneId: "pane-2" },
       (status) => statuses.push(status.status),
-      (transcript) => transcripts.push(transcript.text)
+      (transcript) => transcripts.push(transcript.text),
+      "selected-account",
     );
 
     expect(recorders[0]?.timeslice).toBe(750);
     expect(recorders[0]?.mimeType).toBe("audio/webm;codecs=opus");
     expect(recorders[0]?.audioBitsPerSecond).toBe(96_000);
     expect(new URL(String(sockets[0]!.url)).searchParams.get("filename")).toBe("voice.webm");
+    expect(new URL(String(sockets[0]!.url)).searchParams.get("contextAccountId")).toBe("selected-account");
     expect(JSON.parse(sockets[0]!.sent[0] as string)).toEqual({
       type: "start",
       clientContext: {

@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { afterEach, expect, it, vi } from "vitest";
 import { AppServerContextProvider } from "../appServer/AppServerContextProvider.js";
+import { createConversationContextFixture } from "../appServer/ConversationContextTestFixture.js";
 import { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
 import { runCodexExec } from "../voice/VoicePlanner.js";
 import { createAgentExec } from "./AgentExec.js";
@@ -11,11 +12,7 @@ import {
   AppServerClient,
   type AppServerTransport,
 } from "../appServer/AppServerClient.js";
-import { TabContextService } from "../context/TabContextService.js";
 import { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
-import { PathPolicy } from "../pathPolicy.js";
-import { PluginRegistry } from "../pluginRegistry.js";
-import { SessionStore } from "../sessionStore.js";
 
 vi.mock("node:child_process", async (original) => ({
   ...(await original<typeof import("node:child_process")>()),
@@ -101,25 +98,31 @@ it("keeps accepted auxiliary work pending when its waiter is cancelled", async (
 });
 
 function contextSessions(f: Awaited<ReturnType<typeof fixture>>) {
-  const sessions = new SessionStore(
-    new PluginRegistry(),
-    new PathPolicy(["/synthetic"]),
-    new TabContextService("/synthetic/context"),
-  );
-  sessions.setLifecycleAdmission(f.sessions, f.workspace);
-  return sessions;
+  return createConversationContextFixture({
+    runtime: f.runtime,
+    sessionsDomain: f.sessions,
+    workspaceDomain: f.workspace,
+  });
 }
 
 it("refuses composed app-server context before workspace effects or lazy client creation", async () => {
   const f = await fixture();
-  const sessions = contextSessions(f);
+  const context = await contextSessions(f),
+    sessions = context.sessions;
   const factory = vi.fn();
-  const provider = new AppServerContextProvider(sessions, factory, {
-    runtime: f.runtime,
-    domains: [f.workspace, f.sessions],
-  });
+  const provider = new AppServerContextProvider(
+    sessions,
+    factory,
+    {
+      runtime: f.runtime,
+      domains: [f.workspace, f.sessions],
+    },
+    context.authorization,
+  );
   f.sessions.close();
-  await expect(provider.context()).rejects.toMatchObject({ statusCode: 503 });
+  await expect(
+    provider.context(undefined, undefined, context.accountId),
+  ).rejects.toMatchObject({ statusCode: 503 });
   expect(factory).not.toHaveBeenCalled();
   expect(spawn).not.toHaveBeenCalled();
   expect(f.workspace.snapshot()).toMatchObject({
@@ -134,7 +137,8 @@ it("reserves a real app-server client and original cleanup across both registere
   const f = await fixture(),
     wait = deferred<void>(),
     started = deferred<void>();
-  const sessions = contextSessions(f);
+  const context = await contextSessions(f),
+    sessions = context.sessions;
   let listener: ((message: Record<string, unknown>) => void) | undefined;
   const transport: AppServerTransport = {
     send: vi.fn((message) => {
@@ -154,11 +158,16 @@ it("reserves a real app-server client and original cleanup across both registere
     await wait.promise;
     return new AppServerClient(owner, () => transport);
   });
-  const provider = new AppServerContextProvider(sessions, factory, {
-    runtime: f.runtime,
-    domains: [f.workspace, f.sessions],
-  });
-  const reading = provider.context();
+  const provider = new AppServerContextProvider(
+    sessions,
+    factory,
+    {
+      runtime: f.runtime,
+      domains: [f.workspace, f.sessions],
+    },
+    context.authorization,
+  );
+  const reading = provider.context(undefined, undefined, context.accountId);
   await started.promise;
   f.workspace.close();
   f.sessions.close();
@@ -176,23 +185,34 @@ it("reserves a real app-server client and original cleanup across both registere
 it("rejects substituted or foreign runtime domains before real client construction", async () => {
   const f = await fixture(),
     foreign = await fixture();
-  const sessions = contextSessions(f),
+  const context = await contextSessions(f),
+    sessions = context.sessions,
     factory = vi.fn();
   const copy = new LifecycleDomainAdmission(f.sessions.snapshot());
   expect(
     () =>
-      new AppServerContextProvider(sessions, factory, {
-        runtime: f.runtime,
-        domains: [f.workspace, copy],
-      }),
+      new AppServerContextProvider(
+        sessions,
+        factory,
+        {
+          runtime: f.runtime,
+          domains: [f.workspace, copy],
+        },
+        context.authorization,
+      ),
   ).toThrow("exact lifecycle domains");
-  const provider = new AppServerContextProvider(sessions, factory, {
-    runtime: foreign.runtime,
-    domains: [f.workspace, f.sessions],
-  });
-  await expect(provider.context()).rejects.toThrow(
-    "exact instances registered",
+  const provider = new AppServerContextProvider(
+    sessions,
+    factory,
+    {
+      runtime: foreign.runtime,
+      domains: [f.workspace, f.sessions],
+    },
+    context.authorization,
   );
+  await expect(
+    provider.context(undefined, undefined, context.accountId),
+  ).rejects.toThrow("exact instances registered");
   expect(factory).not.toHaveBeenCalled();
   expect(spawn).not.toHaveBeenCalled();
   await provider.dispose();

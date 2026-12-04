@@ -210,6 +210,18 @@ export function admitServiceQuery(
   state: ProviderJournalState,
   input: ServiceQueryInput,
 ): ServiceQueryAdmission;
+/** Installation selection is not account permission or approved-target authority. */
+export function resolveServiceQueryTarget(
+  state: ProviderJournalState,
+  input: Pick<
+    ServiceQueryInput,
+    | "provider"
+    | "domainId"
+    | "runtimeId"
+    | "policyDigest"
+    | "configurationDigest"
+  >,
+): { runtime: ProviderRuntime; roots: StateDomainInput["roots"] };
 export function recordServiceQueryDispatch(
   state: ProviderJournalState,
   input: { scope: ServiceQueryScope },

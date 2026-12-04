@@ -53,6 +53,37 @@ export type AgentAccountKind = "subscription" | "api-key";
 export const AGENT_ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const AGENT_ACCOUNT_LABEL_MAX_LENGTH = 80;
 
+export interface ConversationContextPermissionMeaning {
+  principalId: string;
+  sourceId: string;
+  dataAccess: "codex-recent-conversations";
+}
+
+export interface ConversationContextPermission {
+  purpose: "conversation-context";
+  revision: number;
+  decision: "allow" | "revoke";
+  meaning: ConversationContextPermissionMeaning;
+}
+
+export interface ConversationContextPermissionInput {
+  accountId: string;
+  purpose: "conversation-context";
+  decision: "allow" | "revoke";
+  expectedView: string;
+}
+
+export interface ConversationContextPermissionView {
+  accountId: string;
+  providerId: AgentProviderId;
+  accountLabel: string;
+  purpose: "conversation-context";
+  summary: string[];
+  decision: "unset" | "allow" | "revoke";
+  viewRevision: string;
+  blockedReason?: string;
+}
+
 export interface AgentAccount {
   id: string;
   providerId: AgentProviderId;

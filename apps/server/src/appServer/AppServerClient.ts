@@ -88,7 +88,7 @@ export class StdioAppServerTransport implements AppServerTransport {
   }
 
   send(message: Record<string, unknown>): void {
-    this.owner.assertActive();
+    this.owner.assertRequest(message.method, message.params);
     if (this.closed) {
       throw new Error("codex app-server transport closed.");
     }
@@ -288,6 +288,7 @@ export class AppServerClient {
     });
     this.owner.assertActive();
     try {
+      this.owner.assertRequest("initialized", {});
       this.transport.send({ method: "initialized", params: {} });
     } catch (error) {
       const normalized = normalizeError(error);
@@ -321,7 +322,7 @@ export class AppServerClient {
     params: Record<string, unknown> = {},
   ): Promise<unknown> {
     try {
-      this.owner.assertActive();
+      this.owner.assertRequest(method, params);
     } catch (error) {
       return Promise.reject(error);
     }

@@ -15,7 +15,54 @@ import type {
   ServiceQueryAdmission,
   ServiceQueryScope,
   ServiceQueryLaunchReceipt,
+  ProviderRuntime,
 } from "./provider-state.mjs";
+export interface ConversationContextAccountBinding {
+  purpose: "conversation-context";
+  accountId: string;
+  permissionRevision: number;
+  principalId: string;
+  credentialRevision: string;
+  sourceId: string;
+  sourceRevision: string;
+  nativePolicyRevision: string;
+  meaning: {
+    principalId: string;
+    sourceId: string;
+    dataAccess: "codex-recent-conversations";
+  };
+}
+export interface ConversationContextTarget {
+  approvalReceiptRef: string;
+  domainId: string;
+  runtime: ProviderRuntime;
+  policyDigest: string;
+  configurationDigest: string;
+}
+export interface ConversationContextAuthorityBinding {
+  account: ConversationContextAccountBinding;
+  successor: { instanceId: string; generation: string };
+  permissionCheckpointId: string;
+  predecessor: {
+    activationId: string;
+    instanceId: string;
+    generation: string;
+  } | null;
+  target: ConversationContextTarget;
+}
+export interface ConversationContextAuthorityReference {
+  activationId: string;
+  checkpointReceiptRef: string;
+  binding: ConversationContextAuthorityBinding;
+}
+export interface AccountAuthorityCheckpoint {
+  receiptId: string;
+  binding: ConversationContextAuthorityBinding;
+  proof: {
+    kind: "initialization" | "clean-transfer" | "reconciled-transfer";
+    receiptRef: string;
+  };
+}
 export interface RuntimeObservation {
   generation: number;
   manifestDigest: string;
@@ -38,6 +85,40 @@ export class InstallationOwner {
         receiptRef: string,
         expected: ServiceQueryScope,
       ): Promise<ServiceQueryLaunchReceipt | undefined>;
+    };
+    /** Original owners verify adoption/account checkpoints and writer settlement. No production producer is supplied by this contract. */
+    accountAuthorityCheckpointSource?: {
+      readAccountAuthorityCheckpoint(
+        receiptRef: string,
+        expected: {
+          account: ConversationContextAccountBinding;
+          successor: { instanceId: string; generation: string };
+        },
+      ): Promise<AccountAuthorityCheckpoint | undefined>;
+    };
+    /** The original updater verifies the exact operator-approved target and closure. */
+    approvedTargetSource?: {
+      readApprovedTargetReceipt(
+        receiptRef: string,
+        expected: {
+          account: ConversationContextAccountBinding;
+          target: ConversationContextTarget;
+        },
+      ): Promise<
+        | {
+            receiptId: string;
+            account: ConversationContextAccountBinding;
+            target: ConversationContextTarget;
+          }
+        | undefined
+      >;
+    };
+    serviceAccountAuthority?: {
+      /** Synchronous original AccountStore check; the caller owns the account gate. */
+      assertCurrent(
+        grant: unknown,
+        inputOrScope: ServiceQueryInput | ServiceQueryScope,
+      ): void;
     };
     journal: ReleaseJournal;
     store: ArtifactStore;
@@ -86,13 +167,22 @@ export class InstallationOwner {
   }>;
   acquireLease(lease: DependencyLease): Promise<DependencyLease>;
   releaseLease(request: { leaseId: string; receiptRef: string }): Promise<void>;
+  armConversationContextAuthority(
+    account: ConversationContextAccountBinding,
+    checkpointRef?: string,
+  ): Promise<ConversationContextAuthorityReference>;
+  assertConversationContextAuthority(
+    reference: ConversationContextAuthorityReference,
+    account: ConversationContextAccountBinding,
+  ): void;
   acceptServiceQuery(
     input: ServiceQueryInput,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; accountGrant?: unknown },
   ): Promise<ServiceQueryAdmission>;
   dispatchServiceQuery(input: {
     scope: ServiceQueryScope;
     signal?: AbortSignal;
+    accountGrant?: unknown;
   }): Promise<void>;
   recordServiceQueryLaunch(input: {
     scope: ServiceQueryScope;

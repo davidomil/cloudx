@@ -15,6 +15,7 @@ import type {
   ApplyWorkspaceLayoutTemplateRequest,
   AutomationDynamicOptionSource,
   AutomationPortOption,
+  ConversationContextPermissionInput,
   CloudxConfigValues,
   RulesSkillsStore,
   CreateTabRequest,
@@ -1052,6 +1053,23 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     }
   });
 
+  app.get<{ Params: { accountId: string } }>("/api/agent-accounts/:accountId/conversation-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!services.agentAccounts) return reply.code(503).send({ error: "The original account owner is unavailable." });
+    return services.agentAccounts.conversationContextView(request.params.accountId);
+  });
+
+  app.put<{ Params: { accountId: string }; Body: ConversationContextPermissionInput }>("/api/agent-accounts/:accountId/conversation-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!request.headers.origin || !trustedOrigins.has(request.headers.origin))
+      return reply.code(403).send({ error: "Change account purpose permission from a trusted CloudX browser origin." });
+    if (!services.agentAccounts) return reply.code(503).send({ error: "The original account owner is unavailable." });
+    const body = optionalRequestBody(request.body);
+    if (body.accountId !== request.params.accountId)
+      return reply.code(400).send({ error: "The reviewed account must match the selected account." });
+    return services.agentAccounts.setConversationContextPermission(body as unknown as ConversationContextPermissionInput);
+  });
+
   app.delete<{ Params: { tabId: string } }>("/api/tabs/:tabId", async (request) => {
     await services.sessions.closeTab(request.params.tabId);
     return { ok: true, activeTabId: services.sessions.getActiveTabId() };
@@ -1098,7 +1116,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     });
   });
 
-  app.post<{ Body: { transcript: string; activeTabId?: string; clientContext?: Record<string, unknown> } }>("/api/voice/transcript", async (request) => {
+  app.post<{ Body: { transcript: string; activeTabId?: string; contextAccountId?: string; clientContext?: Record<string, unknown> } }>("/api/voice/transcript", async (request) => {
     assertAiControlEnabled(services.config!);
     assertVoiceCommandsEnabled(services.config!);
     const body = voiceTranscriptBody(request.body);
@@ -1115,7 +1133,8 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     );
     const result = await services.voice.handleTranscript(body.transcript, body.activeTabId, body.clientContext, {
       voiceRequestId,
-      source: "manual"
+      source: "manual",
+      contextAccountId: body.contextAccountId,
     });
     request.log.info(
       {
@@ -1131,10 +1150,11 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     return result;
   });
 
-  app.post<{ Querystring: { activeTabId?: string; filename?: string }; Body: Buffer }>("/api/voice/audio", async (request) => {
+  app.post<{ Querystring: { activeTabId?: string; filename?: string; contextAccountId?: string }; Body: Buffer }>("/api/voice/audio", async (request) => {
     assertAiControlEnabled(services.config!);
     assertVoiceCommandsEnabled(services.config!);
     assertMicrophoneEnabled(services.config!);
+    const contextAccountId = conversationContextAccountId(request.query.contextAccountId);
     const voiceRequestId = randomUUID();
     request.log.info(
       {
@@ -1160,13 +1180,14 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       "voice audio upload transcribed"
     );
     assertSpeechDetected(transcript.text);
-    return services.voice.handleTranscript(transcript.text, request.query.activeTabId, undefined, { voiceRequestId, source: "audio-upload" });
+    return services.voice.handleTranscript(transcript.text, request.query.activeTabId, undefined, { voiceRequestId, source: "audio-upload", contextAccountId });
   });
 
-  app.get<{ Querystring: { activeTabId?: string; filename?: string } }>("/ws/voice/audio", { websocket: true }, (socket, request) => {
+  app.get<{ Querystring: { activeTabId?: string; filename?: string; contextAccountId?: string } }>("/ws/voice/audio", { websocket: true }, (socket, request) => {
     const ws = socket as WebSocket;
     const chunks = new AudioChunkQueue();
     const filename = request.query.filename ?? "voice.webm";
+    const contextAccountId = conversationContextAccountId(request.query.contextAccountId);
     const voiceRequestId = randomUUID();
     let finished = false;
     let clientClosed = false;
@@ -1276,7 +1297,8 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
         send({ type: "status", status: "thinking", message: "AI is thinking and controlling Cloudx." });
         const result = await services.voice.handleTranscript(transcript.text, request.query.activeTabId, clientContext, {
           voiceRequestId,
-          source: "audio-websocket"
+          source: "audio-websocket",
+          contextAccountId,
         });
         finished = true;
         request.log.info(
@@ -1638,7 +1660,10 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
   });
   const cooperationNative = new NativeAgentFeedbackPort({ contexts: cooperationContexts });
   let documentationEnrichment: DocumentationEnrichmentService | undefined;
-  const agentAccounts = new AgentAccountStore(config.dataDir);
+  const codexSettings = new CodexSettingsService(codexStateSources);
+  const agentAccounts = new AgentAccountStore(config.dataDir, process.env, {
+    conversationContextAuthority: { inspect: (account, signal) => codexSettings.inspectConversationContext(account, signal) },
+  });
   const agentExec = createAgentExec(agentAccounts, (model, prompt, options) => runCodexExec(model, prompt, options, sessionAdmission), process.env, sessionAdmission);
   const claudeSettings = new ClaudeSettingsService(config.dataDir, () => agentAccounts.providerHome("claude"));
   const usageLedger = new AgentUsageLedger(config.dataDir);
@@ -1682,7 +1707,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
   };
   plugins.register(new AgentAccountsPlugin(agentAccounts, terminalFactory, config.terminalReplayBytes));
   plugins.register(new ClaudeSettingsPlugin(claudeSettings));
-  plugins.register(new CodexSettingsPlugin(new CodexSettingsService(codexStateSources), codexUpdates, new CodexConfigRepairService(codexStateSources), new CodexStorageService(codexStateSources)));
+  plugins.register(new CodexSettingsPlugin(codexSettings, codexUpdates, new CodexConfigRepairService(codexStateSources), new CodexStorageService(codexStateSources)));
   plugins.register(new StandardTerminalPlugin(terminalFactory, config.terminalReplayBytes));
   plugins.register(new FileBrowserPlugin(pathPolicy));
   plugins.register(new LocalWebPlugin());
@@ -1862,7 +1887,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
   voice = new VoiceController(
     sessions,
     new CodexExecVoicePlanner(() => configService.getVoiceModel(), logger, { includeText: config.voiceDebugTranscripts ?? false }, agentExec),
-    new AppServerContextProvider(sessions, config.appServerEnabled ? owner => new AppServerClient(owner) : undefined, lifecycle ? { runtime: lifecycle, domains: [lifecycle.domain("workspace"), lifecycle.domain("sessions")] } : undefined),
+    new AppServerContextProvider(sessions, config.appServerEnabled ? owner => new AppServerClient(owner) : undefined, lifecycle ? { runtime: lifecycle, domains: [lifecycle.domain("workspace"), lifecycle.domain("sessions")] } : undefined, { accounts: agentAccounts }),
     logger,
     { includeText: config.voiceDebugTranscripts ?? false }
   );
@@ -2264,11 +2289,19 @@ function updateLayoutTemplateBody(body: unknown): UpdateWorkspaceLayoutTemplateR
   };
 }
 
-function voiceTranscriptBody(body: unknown): { transcript: string; activeTabId?: string; clientContext?: Record<string, unknown> } {
+function conversationContextAccountId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !AGENT_ACCOUNT_ID_PATTERN.test(value))
+    throwBadRequest("Choose an explicit conversation context account.");
+  return value;
+}
+
+function voiceTranscriptBody(body: unknown): { transcript: string; activeTabId?: string; contextAccountId?: string; clientContext?: Record<string, unknown> } {
   const payload = optionalRequestBody(body);
   return {
     transcript: requiredNonEmptyBodyString(payload.transcript, "transcript"),
     activeTabId: optionalBodyString(payload.activeTabId, "activeTabId"),
+    contextAccountId: conversationContextAccountId(payload.contextAccountId),
     clientContext: optionalBodyRecord(payload.clientContext, "clientContext")
   };
 }

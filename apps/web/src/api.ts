@@ -738,21 +738,22 @@ export async function callHook<T extends Record<string, unknown> = Record<string
 
 export type VoiceClientContext = Record<string, unknown>;
 
-export async function submitTranscript(transcript: string, activeTabId?: string, clientContext?: VoiceClientContext): Promise<VoiceExecutionResult> {
+export async function submitTranscript(transcript: string, activeTabId?: string, clientContext?: VoiceClientContext, contextAccountId?: string): Promise<VoiceExecutionResult> {
   return parseVoiceExecutionResult(
     await fetchJson<unknown>("/api/voice/transcript", {
       method: "POST",
-      body: JSON.stringify({ transcript, activeTabId, clientContext })
+      body: JSON.stringify({ transcript, activeTabId, clientContext, contextAccountId })
     })
   );
 }
 
-export async function submitAudio(audio: Blob, activeTabId?: string): Promise<VoiceExecutionResult> {
+export async function submitAudio(audio: Blob, activeTabId?: string, contextAccountId?: string): Promise<VoiceExecutionResult> {
   const url = new URL("/api/voice/audio", window.location.origin);
   if (activeTabId) {
     url.searchParams.set("activeTabId", activeTabId);
   }
   url.searchParams.set("filename", "voice.webm");
+  if (contextAccountId !== undefined) url.searchParams.set("contextAccountId", contextAccountId);
   const response = await fetch(url, {
     method: "POST",
     headers: {
@@ -786,7 +787,8 @@ export async function startAudioStream(
   activeTabId?: string,
   clientContext?: VoiceClientContext,
   onStatus?: (status: VoiceAudioStatus) => void,
-  onTranscript?: (transcript: VoiceAudioTranscript) => void
+  onTranscript?: (transcript: VoiceAudioTranscript) => void,
+  contextAccountId?: string,
 ): Promise<VoiceAudioStreamSession> {
   let recorder: MediaRecorder;
   try {
@@ -801,6 +803,7 @@ export async function startAudioStream(
     url.searchParams.set("activeTabId", activeTabId);
   }
   url.searchParams.set("filename", audioFilenameForMimeType(recorder.mimeType));
+  if (contextAccountId !== undefined) url.searchParams.set("contextAccountId", contextAccountId);
   const socket = createVoiceAudioWebSocket(url, stream);
 
   return new Promise((resolveSession, rejectSession) => {

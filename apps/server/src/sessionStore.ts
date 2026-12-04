@@ -20,6 +20,7 @@ import type { SessionStateStore } from "./workspace/SessionStateStore.js";
 import type { HookRegistry } from "./hooks/HookRegistry.js";
 import type { TriggerRegistry } from "./triggers/TriggerRegistry.js";
 import type { AppServerClient, AppServerTransport } from "./appServer/AppServerClient.js";
+import type { AgentAccountStore, ConversationContextGrant } from "./agents/AgentAccountStore.js";
 import { LifecycleAdmissionClosedError, LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.js";
 
 export interface SessionRuntimeContextResolver {
@@ -57,16 +58,123 @@ export class AppServerContext {
   private accepting = true;
   private clientReserved = false;
   private client?: AppServerClient;
+  private readonly contextAbort = new AbortController();
+  private contextAccess?: {
+    accounts: AgentAccountStore;
+    grant: ConversationContextGrant;
+    onAbort: () => void;
+  };
+  readonly signal: AbortSignal;
 
   constructor(
     private readonly sessions: SessionStore,
-    readonly signal: AbortSignal,
-  ) {}
+    signal: AbortSignal,
+    private readonly completion: () => Promise<unknown>,
+  ) {
+    this.signal = AbortSignal.any([signal, this.contextAbort.signal]);
+  }
 
   assertActive(): void {
     if (!this.accepting)
       throw new Error("App-server child admission has ended.");
     this.sessions.assertAppServerContext(this);
+    this.signal.throwIfAborted();
+    if (this.contextAccess)
+      this.contextAccess.accounts.assertConversationContextGrant(
+        this.contextAccess.grant,
+        this,
+      );
+  }
+
+  bindConversationContext(
+    accounts: AgentAccountStore,
+    grant: ConversationContextGrant,
+  ): void {
+    this.assertActive();
+    if (
+      this.contextAccess ||
+      this.clientReserved ||
+      this.reservation ||
+      this.transport
+    )
+      throw new Error(
+        "Conversation context permission must bind before original child effects.",
+      );
+    accounts.assertConversationContextGrant(grant, this);
+    const onAbort = () => this.closeConversationContext(grant.signal.reason);
+    this.contextAccess = { accounts, grant, onAbort };
+    grant.signal.addEventListener("abort", onAbort, { once: true });
+    this.assertActive();
+  }
+
+  assertConversationContextOwnership(): void {
+    this.sessions.assertAppServerContextOwnership(this);
+  }
+
+  closeConversationContext(reason: unknown): void {
+    this.contextAbort.abort(reason);
+  }
+
+  assertExternalConversationContextControl(): void {
+    this.sessions.assertExternalAppServerContextControl(this);
+  }
+
+  async joinConversationContext(): Promise<void> {
+    this.assertExternalConversationContextControl();
+    const [cleanup, work] = await Promise.allSettled([
+      this.dispose(),
+      this.completion(),
+    ]);
+    if (
+      work.status === "rejected" &&
+      (!this.signal.aborted || work.reason !== this.signal.reason)
+    ) {
+      const expectedCancellation =
+        this.signal.aborted &&
+        work.reason instanceof PluginSessionLaunchCleanupError &&
+        work.reason.launchError === this.signal.reason &&
+        cleanup.status === "rejected" &&
+        work.reason.cleanupErrors.includes(cleanup.reason);
+      if (!expectedCancellation) throw work.reason;
+    }
+    if (cleanup.status === "rejected") throw cleanup.reason;
+  }
+
+  finishConversationContext(): void {
+    this.sessions.assertAppServerContextOwnership(this);
+    if (this.contextAccess) {
+      const { accounts, grant, onAbort } = this.contextAccess;
+      accounts.finishConversationContextGrant(grant, this);
+      grant.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  assertRequest(method: unknown, params: unknown): void {
+    this.assertActive();
+    if (!this.contextAccess) return;
+    const { query } = this.contextAccess.grant;
+    const allowed =
+      method === "initialize"
+        ? JSON.stringify(params) ===
+          JSON.stringify({
+            clientInfo: { name: "cloudx", title: "Cloudx", version: "0.1.0" },
+            capabilities: {},
+          })
+        : method === "initialized"
+          ? isRecord(params) && Object.keys(params).length === 0
+          : method === "thread/list" &&
+            isRecord(params) &&
+            Object.keys(params).length === 4 &&
+            params.limit === query.limit &&
+            Array.isArray(params.cwd) &&
+            params.cwd.length === 1 &&
+            params.cwd[0] === query.cwd &&
+            params.sortKey === "updated_at" &&
+            params.sortDirection === "desc";
+    if (!allowed)
+      throw new Error(
+        "Conversation context permission allows only its exact recent-conversation query and initialization protocol.",
+      );
   }
 
   reserveClient(): void {
@@ -216,9 +324,14 @@ export class SessionStore {
     signal: AbortSignal | undefined,
     operation: (owner: AppServerContext) => Promise<T>,
   ): Promise<T> {
-    return this.admitAction(signal, async (admittedSignal) => {
+    let completion!: Promise<T>;
+    completion = this.admitAction(signal, async (admittedSignal) => {
       const admission = this.actionAdmission.getStore()!;
-      const owner = new AppServerContext(this, admittedSignal);
+      const owner = new AppServerContext(
+        this,
+        admittedSignal,
+        () => completion,
+      );
       admission.appServer = owner;
       // Register this child in producerActions before any factory or native effect.
       await Promise.resolve();
@@ -233,6 +346,7 @@ export class SessionStore {
         } finally {
           try {
             await owner.dispose();
+            owner.finishConversationContext();
           } catch (cleanupError) {
             if (!failure || failure.error === cleanupError) throw cleanupError;
             if (
@@ -249,6 +363,24 @@ export class SessionStore {
         }
       });
     });
+    return completion;
+  }
+
+  assertExternalAppServerContextControl(owner: AppServerContext): void {
+    if (SessionStore.appServerContext.getStore() === owner)
+      throw new Error(
+        "Conversation context permission control must run outside its original child.",
+      );
+  }
+
+  async conversationContextDirectory(activeTabId?: string): Promise<string> {
+    this.assertProducerAdmission();
+    const cwd = activeTabId
+      ? this.getTab(activeTabId).cwd
+      : this.pathPolicy.defaultDirectoryExpression();
+    return this.pathPolicy.resolve(
+      await fs.realpath(await this.pathPolicy.ensureDirectory(cwd, false)),
+    );
   }
 
   assertAppServerContextOwnership(owner: AppServerContext): void {

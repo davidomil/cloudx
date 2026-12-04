@@ -18,6 +18,7 @@ import { LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.j
 import { PathPolicy } from "./pathPolicy.js";
 import { PluginRegistry } from "./pluginRegistry.js";
 import { SessionStore } from "./sessionStore.js";
+import { AgentAccountStore } from "./agents/AgentAccountStore.js";
 import { WorkspaceLayoutStore } from "./workspace/WorkspaceLayoutStore.js";
 import { SessionStateStore } from "./workspace/SessionStateStore.js";
 
@@ -813,4 +814,41 @@ it("preserves the original operation and cleanup failure without repeating clean
     cleanupError,
   });
   expect(transport.dispose).toHaveBeenCalledOnce();
+});
+
+it("B1 refuses a copied conversation grant before client factory effects", async () => {
+  const f = await fixture();
+  const accounts = new AgentAccountStore(f.root, {});
+  const effect = vi.fn();
+  await f.store.withAppServerContext(undefined, async (owner) => {
+    expect(() => {
+      owner.bindConversationContext(accounts, {} as never);
+      effect();
+    }).toThrow("original account grant");
+  });
+  expect(effect).not.toHaveBeenCalled();
+});
+
+it("B1 closes the original child signal with the exact account revocation reason", async () => {
+  const f = await fixture();
+  const reason = { revocation: "original-account" };
+  await f.store.withAppServerContext(undefined, async (owner) => {
+    const signal = owner.signal;
+    owner.closeConversationContext(reason);
+    expect(owner.signal).toBe(signal);
+    expect(signal.reason).toBe(reason);
+    expect(() => owner.assertActive()).toThrow();
+  });
+});
+
+it("B1 preserves an undefined original work rejection when no cancellation occurred", async () => {
+  const f = await fixture();
+  let child!: import("./sessionStore.js").AppServerContext;
+  const original = f.store.withAppServerContext(undefined, async (owner) => {
+    child = owner;
+    throw undefined;
+  });
+  await expect(original).rejects.toBeUndefined();
+  expect(child.signal.aborted).toBe(false);
+  await expect(child.joinConversationContext()).rejects.toBeUndefined();
 });

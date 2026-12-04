@@ -3,9 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { create } from "tar";
 import { afterEach, expect, it, vi } from "vitest";
 import { LifecycleRuntime } from "../../apps/server/src/lifecycle/LifecycleRuntime.ts";
+import { AgentAccountStore } from "../../apps/server/src/agents/AgentAccountStore.ts";
+import { SessionStore } from "../../apps/server/src/sessionStore.ts";
+import { PluginRegistry } from "../../apps/server/src/pluginRegistry.ts";
+import { PathPolicy } from "../../apps/server/src/pathPolicy.ts";
+import { TabContextService } from "../../apps/server/src/context/TabContextService.ts";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { ReleaseJournal, dependencyRoots } from "./journal.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
@@ -19,9 +25,22 @@ import {
 } from "./provider-state.mjs";
 
 const roots = [];
+const children = [];
 const digest = (value) =>
   `sha256:${createHash("sha256").update(value).digest("hex")}`;
+const authorityIdentity = (runtime) => {
+  const { instanceId, generation } = runtime.identity();
+  return { instanceId, generation };
+};
 afterEach(async () => {
+  const failures = [];
+  for (const finish of children.splice(0).reverse()) {
+    try {
+      await finish();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
   for (const root of roots.splice(0)) {
     async function writable(directory) {
       await fs.chmod(directory, 0o700);
@@ -29,12 +48,26 @@ afterEach(async () => {
         if (entry.isDirectory())
           await writable(path.join(directory, entry.name));
     }
-    await writable(root);
-    await fs.rm(root, { recursive: true, force: true });
+    try {
+      await writable(root);
+    } catch (error) {
+      failures.push(error);
+    }
+    try {
+      await fs.rm(root, { recursive: true, force: true });
+    } catch (error) {
+      failures.push(error);
+    }
   }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length)
+    throw new AggregateError(
+      failures,
+      "Original child finalization or fixture file cleanup failed.",
+    );
 });
 
-async function fixture() {
+async function fixture({ arm = true } = {}) {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), "cloudx-service-query-"),
   );
@@ -173,12 +206,128 @@ async function fixture() {
       return receipt;
     }),
   };
+  const account = {
+    purpose: "conversation-context",
+    accountId: "explicit-account",
+    permissionRevision: 1,
+    principalId: "original-principal",
+    credentialRevision: "credential-1",
+    sourceId: "explicit-source",
+    sourceRevision: "source-1",
+    nativePolicyRevision: "native-policy-1",
+    meaning: {
+      principalId: "original-principal",
+      sourceId: "explicit-source",
+      dataAccess: "codex-recent-conversations",
+    },
+  };
+  const dataDir = path.join(root, "account-data");
+  await fs.mkdir(dataDir);
+  await fs.writeFile(
+    path.join(dataDir, "agent-accounts.json"),
+    JSON.stringify({
+      version: 1,
+      importedProviders: [],
+      accounts: [
+        {
+          id: account.accountId,
+          providerId: "codex",
+          label: "Controlled explicit account",
+          kind: "subscription",
+          isDefault: true,
+          createdAt: "2026-12-04T00:00:00.000Z",
+        },
+      ],
+    }),
+  );
+  const credentialOwner = new AbortController();
+  const accounts = new AgentAccountStore(
+    dataDir,
+    {},
+    {
+      conversationContextAuthority: {
+        async inspect() {
+          return {
+            accountId: account.accountId,
+            principalId: account.principalId,
+            credentialRevision: account.credentialRevision,
+            sourceId: account.sourceId,
+            sourceRevision: account.sourceRevision,
+            nativePolicyRevision: account.nativePolicyRevision,
+            meaning: structuredClone(account.meaning),
+            summary: [
+              "Read recent conversation metadata from the controlled original source.",
+            ],
+            signal: credentialOwner.signal,
+            assertCurrent: () => credentialOwner.signal.throwIfAborted(),
+          };
+        },
+      },
+    },
+  );
+  const permissionView = await accounts.conversationContextView(
+    account.accountId,
+  );
+  await accounts.setConversationContextPermission({
+    accountId: account.accountId,
+    purpose: "conversation-context",
+    decision: "allow",
+    expectedView: permissionView.viewRevision,
+  });
+  const sessions = new SessionStore(
+    new PluginRegistry(),
+    new PathPolicy([root]),
+    new TabContextService(path.join(root, "context")),
+  );
+  const target = {
+    approvalReceiptRef: "controlled-original-target",
+    domainId: "source-domain",
+    runtime,
+    policyDigest,
+    configurationDigest,
+  };
+  const checkpoint = {
+    receiptId: "controlled-initial-checkpoint",
+    binding: {
+      account: structuredClone(account),
+      successor: authorityIdentity(lifecycle),
+      permissionCheckpointId: "controlled-permission-checkpoint",
+      predecessor: null,
+      target,
+    },
+    proof: { kind: "initialization", receiptRef: "controlled-adoption" },
+  };
+  // These producers exercise the source contract. They grant no production authority.
+  const accountAuthorityCheckpointSource = {
+    readAccountAuthorityCheckpoint: vi.fn(async (ref) =>
+      ref === checkpoint.receiptId ? structuredClone(checkpoint) : undefined,
+    ),
+  };
+  const approvedTargetSource = {
+    readApprovedTargetReceipt: vi.fn(async (ref) =>
+      ref === target.approvalReceiptRef
+        ? {
+            receiptId: ref,
+            account: structuredClone(account),
+            target: structuredClone(target),
+          }
+        : undefined,
+    ),
+  };
+  const serviceAccountAuthority = {
+    assertCurrent: vi.fn((grant, scope) =>
+      accounts.assertConversationContextServiceGrant(grant, scope),
+    ),
+  };
   const options = {
     journal,
     store,
     serviceRuntime: lifecycle,
     serviceLaunchAuthority,
     settlementAuthority,
+    accountAuthorityCheckpointSource,
+    approvedTargetSource,
+    serviceAccountAuthority,
   };
   const owner = new InstallationOwner(options);
   const identity = lifecycle.identity();
@@ -206,6 +355,60 @@ async function fixture() {
     configurationDigest,
     query: { method: "thread/list", cwd: await fs.realpath(root), limit: 10 },
   };
+  let authorityReference;
+  let accountGrant;
+  if (arm) {
+    let release, ready, failed;
+    const lifetime = new Promise((resolve) => {
+      release = resolve;
+    });
+    const granted = new Promise((resolve, reject) => {
+      ready = resolve;
+      failed = reject;
+    });
+    const originalChild = sessions.withAppServerContext(
+      undefined,
+      async (child) => {
+        const grant = await accounts.authorizeConversationContext(
+          account.accountId,
+          child,
+          owner,
+          {
+            query: input.query,
+            execution: input.execution,
+            checkpointRef: checkpoint.receiptId,
+          },
+        );
+        let bound = false;
+        try {
+          child.bindConversationContext(accounts, grant);
+          bound = true;
+          ready({ grant, enter: AsyncLocalStorage.snapshot() });
+          await lifetime;
+        } finally {
+          if (!bound) accounts.finishConversationContextGrant(grant, child);
+        }
+      },
+    );
+    void originalChild.catch(failed);
+    children.push(async () => {
+      release();
+      try {
+        await originalChild;
+      } finally {
+        await sessions.dispose();
+      }
+    });
+    const { grant, enter } = await granted;
+    accountGrant = grant;
+    authorityReference = accountGrant.authorization;
+    for (const method of ["acceptServiceQuery", "dispatchServiceQuery"]) {
+      const original = owner[method].bind(owner);
+      vi.spyOn(owner, method).mockImplementation((...args) =>
+        enter(() => original(...args)),
+      );
+    }
+  } else children.push(() => sessions.dispose());
   function launchReceipt(scope, ref = `launch-${randomUUID()}`) {
     receipts.set(ref, {
       receiptId: ref,
@@ -256,6 +459,22 @@ async function fixture() {
     restart,
     serviceLaunchAuthority,
     settlementAuthority,
+    account,
+    target,
+    checkpoint,
+    authorityReference,
+    accountGrant,
+    accountAuthorityCheckpointSource,
+    approvedTargetSource,
+    serviceAccountAuthority,
+    ownerOptions: options,
+    accounts,
+    sessions,
+    revoke: () =>
+      accounts.invalidateConversationContext(
+        account.accountId,
+        new Error("The original controlled account grant was revoked."),
+      ),
     expire: () => {
       selection = {
         web: binding,
@@ -267,7 +486,9 @@ async function fixture() {
 
 it("accepts one service intent and protects its complete installed closure in the real journal", async () => {
   const f = await fixture();
-  const accepted = await f.owner.acceptServiceQuery(f.input);
+  const accepted = await f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
+  });
   const state = await new ReleaseJournal(f.journal.root).read();
   expect(state.leases[f.input.leaseId]).toMatchObject({
     kind: "pending",
@@ -282,6 +503,468 @@ it("accepts one service intent and protects its complete installed closure in th
     accountId: f.input.accountId,
     query: f.input.query,
   });
+});
+
+it("consumes a controlled original initialization checkpoint before arming account authority", async () => {
+  const f = await fixture({ arm: false });
+  const reference = await f.owner.armConversationContextAuthority(
+    f.account,
+    f.checkpoint.receiptId,
+  );
+  const state = await new ReleaseJournal(f.journal.root).read();
+  expect(state.handoffs[`account-authority:${f.account.accountId}`]).toEqual({
+    kind: "conversation-context-authority",
+    status: "open",
+    reference,
+  });
+  expect(state.consumedSettlements[f.checkpoint.receiptId]).toEqual({
+    purpose: "account-authority-activation",
+    activationId: reference.activationId,
+    binding: reference.binding,
+  });
+  expect(() =>
+    f.owner.assertConversationContextAuthority(reference, f.account),
+  ).not.toThrow();
+  expect(() =>
+    f.owner.assertConversationContextAuthority(
+      structuredClone(reference),
+      f.account,
+    ),
+  ).toThrow();
+  expect(() =>
+    f.restart().assertConversationContextAuthority(reference, f.account),
+  ).toThrow();
+  expect(await f.owner.armConversationContextAuthority(f.account)).toBe(
+    reference,
+  );
+  expect(
+    f.accountAuthorityCheckpointSource.readAccountAuthorityCheckpoint,
+  ).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  "missing checkpoint producer",
+  "missing target producer",
+  "missing checkpoint",
+  "foreign account",
+  "foreign successor",
+  "missing original adoption",
+  "foreign target approval",
+  "incomplete closure",
+])(
+  "refuses %s without arming or changing original service ownership",
+  async (difference) => {
+    const f = await fixture({ arm: false });
+    if (difference === "missing checkpoint producer")
+      f.owner.accountAuthorityCheckpointSource = undefined;
+    if (difference === "missing target producer")
+      f.owner.approvedTargetSource = undefined;
+    if (difference === "foreign account")
+      f.checkpoint.binding.account.accountId = "foreign-account";
+    if (difference === "foreign successor")
+      f.checkpoint.binding.successor.instanceId = randomUUID();
+    if (difference === "missing original adoption")
+      f.checkpoint.proof = { kind: "initialization" };
+    if (difference === "foreign target approval")
+      f.approvedTargetSource.readApprovedTargetReceipt.mockResolvedValue({
+        receiptId: f.target.approvalReceiptRef,
+        account: f.account,
+        target: { ...f.target, domainId: "foreign-domain" },
+      });
+    if (difference === "incomplete closure")
+      f.checkpoint.binding.target.runtime.components.pop();
+    const before = await f.journal.read();
+    await expect(
+      f.owner.armConversationContextAuthority(
+        f.account,
+        difference === "missing checkpoint"
+          ? undefined
+          : f.checkpoint.receiptId,
+      ),
+    ).rejects.toThrow();
+    const state = await new ReleaseJournal(f.journal.root).read();
+    expect(state.revision).toBe(before.revision);
+    expect(Object.keys(state.handoffs)).toEqual([]);
+    expect(state.consumedSettlements[f.checkpoint.receiptId]).toBeUndefined();
+    expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual({});
+    expect(state.leases[f.input.leaseId]).toBeUndefined();
+  },
+);
+
+it("keeps an open activation fenced after reconstruction despite retained older allow/checkpoint data", async () => {
+  const f = await fixture();
+  const before = await f.journal.read();
+  const restarted = f.restart();
+  await expect(
+    restarted.armConversationContextAuthority(
+      f.account,
+      f.checkpoint.receiptId,
+    ),
+  ).rejects.toThrow();
+  const state = await f.journal.read();
+  expect(state.revision).toBe(before.revision);
+  expect(state.handoffs[`account-authority:${f.account.accountId}`]).toEqual(
+    before.handoffs[`account-authority:${f.account.accountId}`],
+  );
+  await expect(
+    restarted.acceptServiceQuery(f.input, { accountGrant: f.accountGrant }),
+  ).rejects.toThrow();
+  expect((await f.journal.read()).leases[f.input.leaseId]).toBeUndefined();
+});
+
+it.each(["same target", "exact approved target"])(
+  "consumes a controlled sealed predecessor for %s without another purpose decision",
+  async (selection) => {
+    const f = await fixture();
+    const successor = new LifecycleRuntime({
+      generation: "fixture-generation",
+      manifestDigest: "a".repeat(64),
+      readSelection: () => ({
+        web: {
+          generation: "fixture-generation",
+          manifestDigest: "a".repeat(64),
+        },
+        lifecycle: {
+          generation: "fixture-generation",
+          manifestDigest: "a".repeat(64),
+        },
+      }),
+      settle: async () => {},
+    });
+    await successor.openAdmission();
+    if (selection === "exact approved target") {
+      f.target.runtime = { ...f.runtime, id: "next-exact-runtime" };
+      f.target.approvalReceiptRef = "controlled-next-target";
+      await f.journal.withTransaction((state) => {
+        registerCoexistenceApproval(state, {
+          id: "controlled-next-writers",
+          provider: "codex",
+          runtimes: [f.runtime, f.target.runtime],
+          configurationDigest: f.input.configurationDigest,
+          accountPolicyDigest: f.input.policyDigest,
+          resumePairs: [],
+          evidenceDigest: digest("controlled future updater approval"),
+        });
+        admitDomainWriters(state, {
+          domainId: f.input.domainId,
+          approvalId: "controlled-next-writers",
+        });
+        setProviderDefault(state, {
+          provider: "codex",
+          domainId: f.input.domainId,
+          runtimeId: f.target.runtime.id,
+        });
+      });
+    }
+    f.checkpoint.receiptId = "controlled-clean-transfer";
+    f.checkpoint.proof = {
+      kind: "clean-transfer",
+      receiptRef: "controlled-original-writer-settlement",
+    };
+    f.checkpoint.binding.successor = authorityIdentity(successor);
+    f.checkpoint.binding.predecessor = {
+      activationId: f.authorityReference.activationId,
+      ...f.authorityReference.binding.successor,
+    };
+    const next = new InstallationOwner({
+      ...f.ownerOptions,
+      serviceRuntime: successor,
+    });
+    await expect(
+      next.armConversationContextAuthority(f.account, f.checkpoint.receiptId),
+    ).rejects.toThrow("open");
+    // Only controlled future S4/S7 producer data seals this predecessor. No production seal producer exists.
+    await f.journal.withTransaction((state) => {
+      state.handoffs[`account-authority:${f.account.accountId}`].status =
+        "sealed";
+    });
+    const reference = await next.armConversationContextAuthority(
+      f.account,
+      f.checkpoint.receiptId,
+    );
+    expect(reference.binding.account).toEqual(
+      f.authorityReference.binding.account,
+    );
+    expect(reference.binding.successor).toEqual(authorityIdentity(successor));
+    expect(reference.binding.target).toEqual(f.target);
+    expect(reference.activationId).not.toBe(f.authorityReference.activationId);
+    expect(() =>
+      next.assertConversationContextAuthority(f.authorityReference, f.account),
+    ).toThrow();
+    expect(await next.armConversationContextAuthority(f.account)).toBe(
+      reference,
+    );
+    const state = await f.journal.read();
+    expect(state.consumedSettlements[f.checkpoint.receiptId].activationId).toBe(
+      reference.activationId,
+    );
+    expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual({});
+    expect(state.leases[f.input.leaseId]).toBeUndefined();
+  },
+);
+
+it.each(["missing activation", "torn consumption"])(
+  "invalidates private authority when original persisted state has %s",
+  async (difference) => {
+    const f = await fixture();
+    await f.journal.withTransaction((state) => {
+      if (difference === "missing activation")
+        delete state.handoffs[`account-authority:${f.account.accountId}`];
+      else
+        state.consumedSettlements[f.checkpoint.receiptId].activationId =
+          "foreign-activation";
+    });
+    await expect(
+      f.owner.acceptServiceQuery(f.input, { accountGrant: f.accountGrant }),
+    ).rejects.toThrow("missing, torn");
+    expect(() =>
+      f.owner.assertConversationContextAuthority(
+        f.authorityReference,
+        f.account,
+      ),
+    ).toThrow();
+    expect((await f.journal.read()).leases[f.input.leaseId]).toBeUndefined();
+  },
+);
+
+it.each(["missing", "foreign activation", "changed binding"])(
+  "refuses transfer from a sealed predecessor with %s original checkpoint consumption",
+  async (difference) => {
+    const f = await fixture();
+    const successor = new LifecycleRuntime({
+      generation: "fixture-generation",
+      manifestDigest: "a".repeat(64),
+      readSelection: () => ({
+        web: {
+          generation: "fixture-generation",
+          manifestDigest: "a".repeat(64),
+        },
+        lifecycle: {
+          generation: "fixture-generation",
+          manifestDigest: "a".repeat(64),
+        },
+      }),
+      settle: async () => {},
+    });
+    await successor.openAdmission();
+    f.checkpoint.receiptId = "controlled-successor-checkpoint";
+    f.checkpoint.proof = {
+      kind: "clean-transfer",
+      receiptRef: "controlled-original-writer-settlement",
+    };
+    f.checkpoint.binding.successor = authorityIdentity(successor);
+    f.checkpoint.binding.predecessor = {
+      activationId: f.authorityReference.activationId,
+      ...f.authorityReference.binding.successor,
+    };
+    // Controlled future S4/S7 producer data seals the predecessor; its original consumption must still match.
+    await f.journal.withTransaction((state) => {
+      state.handoffs[`account-authority:${f.account.accountId}`].status =
+        "sealed";
+      const originalRef = f.authorityReference.checkpointReceiptRef;
+      if (difference === "missing")
+        delete state.consumedSettlements[originalRef];
+      else if (difference === "foreign activation")
+        state.consumedSettlements[originalRef].activationId =
+          "foreign-activation";
+      else
+        state.consumedSettlements[
+          originalRef
+        ].binding.account.credentialRevision = "foreign-credential";
+    });
+    const before = await f.journal.read();
+    const next = new InstallationOwner({
+      ...f.ownerOptions,
+      serviceRuntime: successor,
+    });
+    await expect(
+      next.armConversationContextAuthority(f.account, f.checkpoint.receiptId),
+    ).rejects.toThrow("predecessor checkpoint");
+    const state = await new ReleaseJournal(f.journal.root).read();
+    expect(state.revision).toBe(before.revision);
+    expect(state.handoffs[`account-authority:${f.account.accountId}`]).toEqual(
+      before.handoffs[`account-authority:${f.account.accountId}`],
+    );
+    expect(state.consumedSettlements[f.checkpoint.receiptId]).toBeUndefined();
+    expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual({});
+    expect(state.leases[f.input.leaseId]).toBeUndefined();
+  },
+);
+
+it.each(["before-commit", "after-commit"])(
+  "does not issue authority after %s activation persistence failure",
+  async (timing) => {
+    const f = await fixture({ arm: false });
+    const transaction = f.journal.withTransaction.bind(f.journal);
+    const failure = new Error(`${timing} activation failure`);
+    vi.spyOn(f.journal, "withTransaction").mockImplementationOnce(
+      async (change) => {
+        if (timing === "before-commit")
+          return transaction(async (state) => {
+            await change(state);
+            throw failure;
+          });
+        await transaction(change);
+        throw failure;
+      },
+    );
+    await expect(
+      f.owner.armConversationContextAuthority(
+        f.account,
+        f.checkpoint.receiptId,
+      ),
+    ).rejects.toBe(failure);
+    await expect(
+      f.owner.acceptServiceQuery(f.input, { accountGrant: f.accountGrant }),
+    ).rejects.toThrow();
+    const state = await f.journal.read();
+    expect(state.leases[f.input.leaseId]).toBeUndefined();
+    expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual({});
+    expect(
+      Boolean(state.handoffs[`account-authority:${f.account.accountId}`]),
+    ).toBe(timing === "after-commit");
+  },
+);
+
+it("refuses a revoked original grant before admission and preserves accepted ownership after revoke", async () => {
+  const f = await fixture();
+  const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
+  });
+  const before = await f.journal.read();
+  f.revoke();
+  await expect(
+    f.owner.dispatchServiceQuery({ scope, accountGrant: f.accountGrant }),
+  ).rejects.toThrow("original controlled account grant");
+  await expect(
+    f.owner.acceptServiceQuery(f.input, { accountGrant: f.accountGrant }),
+  ).rejects.toThrow("original controlled account grant");
+  const state = await f.journal.read();
+  expect(state.revision).toBe(before.revision);
+  expect(state.leases[scope.resourceId]).toEqual(
+    before.leases[scope.resourceId],
+  );
+  expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual(
+    before.domains[f.input.domainId].runtimeExecutionCounts,
+  );
+  const receiptRef = f.settlement(scope, undefined, "not-dispatched");
+  await f.owner.completeServiceQuery({ scope, receiptRef });
+  expect(
+    await f.restart().reconcileServiceQuery({ scope, receiptRef }),
+  ).toEqual({ status: "released", receiptRef });
+});
+
+it.each([
+  "missing",
+  "copied",
+  "authorization flag",
+  "async validator",
+  "rejected async validator",
+])("refuses a %s account grant before service effects", async (difference) => {
+  const f = await fixture();
+  const before = await f.journal.read();
+  let accountGrant = f.accountGrant;
+  if (difference === "missing") accountGrant = undefined;
+  if (difference === "copied") accountGrant = { ...f.accountGrant };
+  if (difference === "authorization flag")
+    f.serviceAccountAuthority.assertCurrent.mockImplementation(() => true);
+  if (difference === "async validator")
+    f.serviceAccountAuthority.assertCurrent.mockImplementation(async () => {});
+  if (difference === "rejected async validator")
+    f.serviceAccountAuthority.assertCurrent.mockImplementation(() =>
+      Promise.reject(new Error("Original rejected async grant validation.")),
+    );
+  const inspect = vi.spyOn(f.store, "has");
+  const admission = f.owner.acceptServiceQuery(f.input, { accountGrant });
+  if (difference === "rejected async validator")
+    await expect(admission).rejects.toThrow("must be synchronous");
+  else await expect(admission).rejects.toThrow();
+  const state = await f.journal.read();
+  expect(state.revision).toBe(before.revision);
+  expect(state.leases[f.input.leaseId]).toBeUndefined();
+  expect(inspect).not.toHaveBeenCalled();
+});
+
+it("retains the open activation when a changed account revision lacks a new original checkpoint producer", async () => {
+  const f = await fixture();
+  const before = await f.journal.read();
+  await expect(
+    f.owner.armConversationContextAuthority(
+      { ...f.account, permissionRevision: 2 },
+      f.checkpoint.receiptId,
+    ),
+  ).rejects.toThrow("stale");
+  expect(() =>
+    f.owner.assertConversationContextAuthority(f.authorityReference, f.account),
+  ).toThrow();
+  const state = await f.journal.read();
+  expect(state.revision).toBe(before.revision);
+  expect(state.handoffs[`account-authority:${f.account.accountId}`]).toEqual(
+    before.handoffs[`account-authority:${f.account.accountId}`],
+  );
+  expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual({});
+});
+
+it("rechecks the original account grant after dependency inspection before accepting effects", async () => {
+  const f = await fixture();
+  const before = await f.journal.read();
+  const inspect = f.store.has.bind(f.store);
+  vi.spyOn(f.store, "has").mockImplementationOnce(async (component) => {
+    f.revoke();
+    return inspect(component);
+  });
+  await expect(
+    f.owner.acceptServiceQuery(f.input, { accountGrant: f.accountGrant }),
+  ).rejects.toThrow("original controlled account grant");
+  const state = await f.journal.read();
+  expect(state.revision).toBe(before.revision);
+  expect(state.leases[f.input.leaseId]).toBeUndefined();
+  expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual({});
+});
+
+it("retains an accepted lease when its account target is no longer the selected runtime", async () => {
+  const f = await fixture();
+  const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
+  });
+  await f.journal.withTransaction((state) => {
+    const replacement = { ...f.runtime, id: "different-selected-runtime" };
+    registerCoexistenceApproval(state, {
+      id: "controlled-selection-change",
+      provider: "codex",
+      runtimes: [f.runtime, replacement],
+      configurationDigest: f.input.configurationDigest,
+      accountPolicyDigest: f.input.policyDigest,
+      resumePairs: [],
+      evidenceDigest: digest("controlled changed selection"),
+    });
+    admitDomainWriters(state, {
+      domainId: f.input.domainId,
+      approvalId: "controlled-selection-change",
+    });
+    setProviderDefault(state, {
+      provider: "codex",
+      domainId: f.input.domainId,
+      runtimeId: replacement.id,
+    });
+  });
+  const before = await f.journal.read();
+  await expect(
+    f.owner.dispatchServiceQuery({ scope, accountGrant: f.accountGrant }),
+  ).rejects.toThrow("selected provider runtime");
+  const state = await f.journal.read();
+  expect(state.revision).toBe(before.revision);
+  expect(state.leases[scope.resourceId]).toEqual(
+    before.leases[scope.resourceId],
+  );
+  expect(state.domains[f.input.domainId].runtimeExecutionCounts).toEqual(
+    before.domains[f.input.domainId].runtimeExecutionCounts,
+  );
+  const receiptRef = f.settlement(scope, undefined, "not-dispatched");
+  await f.owner.completeServiceQuery({ scope, receiptRef });
+  expect(
+    await f.restart().reconcileServiceQuery({ scope, receiptRef }),
+  ).toEqual({ status: "released", receiptRef });
 });
 
 it.each([
@@ -314,7 +997,10 @@ it.each([
     const before = (await f.journal.read()).revision;
     const inspection = vi.spyOn(f.store, "has");
     await expect(
-      f.owner.acceptServiceQuery(input, { signal }),
+      f.owner.acceptServiceQuery(input, {
+        signal,
+        accountGrant: f.accountGrant,
+      }),
     ).rejects.toThrow();
     expect(inspection).not.toHaveBeenCalled();
     const state = await f.journal.read();
@@ -331,9 +1017,9 @@ it("rolls back acceptance when a transitive artifact is missing and never substi
     f.store.componentPath(node.digest),
     path.join(f.root, "held-node"),
   );
-  await expect(f.owner.acceptServiceQuery(f.input)).rejects.toThrow(
-    "dependency",
-  );
+  await expect(
+    f.owner.acceptServiceQuery(f.input, { accountGrant: f.accountGrant }),
+  ).rejects.toThrow("dependency");
   const state = await f.journal.read();
   expect(state.leases[f.input.leaseId]).toBeUndefined();
   expect(state.domains["source-domain"].runtimeExecutionCounts).toEqual({});
@@ -341,12 +1027,14 @@ it("rolls back acceptance when a transitive artifact is missing and never substi
 
 it("records dispatch before accepting only the original launch proof, then releases and reconciles exactly once", async () => {
   const f = await fixture();
-  const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input);
+  const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
+  });
   const launch = f.launchReceipt(scope);
   await expect(
     f.owner.recordServiceQueryLaunch({ scope, receiptRef: launch }),
   ).rejects.toThrow();
-  await f.owner.dispatchServiceQuery({ scope });
+  await f.owner.dispatchServiceQuery({ accountGrant: f.accountGrant, scope });
   await f.owner.recordServiceQueryLaunch({ scope, receiptRef: launch });
   expect((await f.journal.read()).leases[scope.resourceId].kind).toBe("live");
   const receiptRef = f.settlement(scope);
@@ -375,7 +1063,9 @@ it.each(["before admission", "during the second admission"])(
   "preserves accepted ownership when dispatch is cancelled %s",
   async (timing) => {
     const f = await fixture();
-    const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input);
+    const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input, {
+      accountGrant: f.accountGrant,
+    });
     const before = await f.journal.read();
     const accepted = structuredClone(before.leases[scope.resourceId]);
     const counts = structuredClone(
@@ -407,6 +1097,7 @@ it.each(["before admission", "during the second admission"])(
     try {
       if (timing === "before admission") caller.abort(reason);
       const pending = f.owner.dispatchServiceQuery({
+        accountGrant: f.accountGrant,
         scope,
         signal: caller.signal,
       });
@@ -447,12 +1138,19 @@ it("holds an interrupted original execution through caller cancellation, shutdow
   const f = await fixture();
   const caller = new AbortController();
   const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
     signal: caller.signal,
   });
-  await f.owner.dispatchServiceQuery({ scope, signal: caller.signal });
+  await f.owner.dispatchServiceQuery({
+    accountGrant: f.accountGrant,
+    scope,
+    signal: caller.signal,
+  });
   caller.abort(new Error("Original caller stopped waiting."));
   f.expire();
-  await expect(f.owner.dispatchServiceQuery({ scope })).rejects.toThrow();
+  await expect(
+    f.owner.dispatchServiceQuery({ accountGrant: f.accountGrant, scope }),
+  ).rejects.toThrow();
   await expect(f.lifecycle.fence()).rejects.toThrow("settlement authority");
   await f.owner.quarantineServiceQuery({
     scope,
@@ -491,8 +1189,10 @@ it("requires service admission and completion instead of the generic lease path"
       consumer: { execution: f.input.execution },
     }),
   ).rejects.toThrow("service");
-  const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input);
-  await f.owner.dispatchServiceQuery({ scope });
+  const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
+  });
+  await f.owner.dispatchServiceQuery({ accountGrant: f.accountGrant, scope });
   await f.owner.recordServiceQueryLaunch({
     scope,
     receiptRef: f.launchReceipt(scope),
@@ -537,8 +1237,10 @@ it("cannot retarget a generic pending lease to a service owner during dependency
 
 it("keeps unknown dispatch and missing writer receipts protected across restart without reissuing work", async () => {
   const f = await fixture();
-  const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input);
-  await f.owner.dispatchServiceQuery({ scope });
+  const { launchScope: scope } = await f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
+  });
+  await f.owner.dispatchServiceQuery({ accountGrant: f.accountGrant, scope });
   await f.owner.quarantineServiceQuery({
     scope,
     reason: "Pipe closed; requested kill is not settlement.",
@@ -567,7 +1269,9 @@ it("freezes accepted selection before awaiting the lifecycle owner", async () =>
     });
     await admit();
   });
-  const accepted = f.owner.acceptServiceQuery(f.input);
+  const accepted = f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
+  });
   await vi.waitFor(() => expect(resume).toBeTypeOf("function"));
   f.input.accountId = "substituted-account";
   f.input.execution.owner.taskId = randomUUID();
@@ -590,6 +1294,7 @@ it.each(["caller-abort", "owner-expiry"])(
       return inspect(component);
     });
     const acceptance = f.owner.acceptServiceQuery(f.input, {
+      accountGrant: f.accountGrant,
       signal: controller.signal,
     });
     if (reason === "caller-abort")
@@ -609,7 +1314,9 @@ it("serializes installed dependency inspection and collection with service inten
     });
     return inspect(component);
   });
-  const acceptance = f.owner.acceptServiceQuery(f.input);
+  const acceptance = f.owner.acceptServiceQuery(f.input, {
+    accountGrant: f.accountGrant,
+  });
   await vi.waitFor(() => expect(resume).toBeTypeOf("function"));
   const collect = vi.spyOn(f.store, "collect");
   const collection = f.owner.collect();
@@ -634,9 +1341,14 @@ for (const boundary of [
       const f = await fixture();
       let scope;
       if (boundary !== "accept")
-        ({ launchScope: scope } = await f.owner.acceptServiceQuery(f.input));
+        ({ launchScope: scope } = await f.owner.acceptServiceQuery(f.input, {
+          accountGrant: f.accountGrant,
+        }));
       if (["launch", "quarantine", "settlement"].includes(boundary))
-        await f.owner.dispatchServiceQuery({ scope });
+        await f.owner.dispatchServiceQuery({
+          accountGrant: f.accountGrant,
+          scope,
+        });
       if (boundary === "settlement")
         await f.owner.recordServiceQueryLaunch({
           scope,
@@ -665,8 +1377,10 @@ for (const boundary of [
       const receiptRef =
         boundary === "settlement" ? f.settlement(scope) : undefined;
       const perform = {
-        accept: () => f.owner.acceptServiceQuery(f.input),
-        dispatch: () => f.owner.dispatchServiceQuery({ scope }),
+        accept: () =>
+          f.owner.acceptServiceQuery(f.input, { accountGrant: f.accountGrant }),
+        dispatch: () =>
+          f.owner.dispatchServiceQuery({ accountGrant: f.accountGrant, scope }),
         launch: () =>
           f.owner.recordServiceQueryLaunch({
             scope,

@@ -1008,6 +1008,32 @@ function requireOpenServiceDomain(state, domainId) {
   );
 }
 
+/** Resolves installation policy only; it does not grant account authority. */
+export function resolveServiceQueryTarget(state, input) {
+  const domain = domainFor(state, input.domainId);
+  const runtime = approvedRuntime(state, domain, input.runtimeId);
+  assert(
+    domain.provider === input.provider &&
+      input.policyDigest === domain.accountPolicyDigest &&
+      input.configurationDigest === domain.configurationDigest,
+    "Service query account policy and configuration must match the approved domain.",
+  );
+  const selection = own(state.providerDefaults, input.provider);
+  const selectedLease = own(state.leases, `provider-default:${input.provider}`);
+  assert(
+    selection?.domainId === domain.id &&
+      selection.runtimeId === runtime.id &&
+      selectedLease?.kind === "prepared" &&
+      same(selectedLease.components, runtime.components) &&
+      selectedLease.consumer?.type === "provider-default" &&
+      selectedLease.consumer.provider === input.provider &&
+      selectedLease.consumer.domainId === domain.id &&
+      selectedLease.consumer.runtimeId === runtime.id,
+    "Service query must explicitly match the approved selected provider runtime and dependency lease.",
+  );
+  return { runtime, roots: copy(domain.roots) };
+}
+
 /** The caller supplies authorized account/source references; hashes are not grants. */
 export function admitServiceQuery(state, input) {
   assert(
@@ -1037,27 +1063,8 @@ export function admitServiceQuery(state, input) {
     execution.owner.kind === "service",
     "A genuine service owner is required.",
   );
+  const { runtime, roots } = resolveServiceQueryTarget(state, input);
   const domain = domainFor(state, input.domainId);
-  const runtime = approvedRuntime(state, domain, input.runtimeId);
-  assert(
-    domain.provider === input.provider &&
-      input.policyDigest === domain.accountPolicyDigest &&
-      input.configurationDigest === domain.configurationDigest,
-    "Service query account policy and configuration must match the approved domain.",
-  );
-  const selection = own(state.providerDefaults, input.provider);
-  const selectedLease = own(state.leases, `provider-default:${input.provider}`);
-  assert(
-    selection?.domainId === domain.id &&
-      selection.runtimeId === runtime.id &&
-      selectedLease?.kind === "prepared" &&
-      same(selectedLease.components, runtime.components) &&
-      selectedLease.consumer?.type === "provider-default" &&
-      selectedLease.consumer.provider === input.provider &&
-      selectedLease.consumer.domainId === domain.id &&
-      selectedLease.consumer.runtimeId === runtime.id,
-    "Service query must explicitly match the approved selected provider runtime and dependency lease.",
-  );
   assert(
     Number.isSafeInteger(state.revision) && state.revision >= 0,
     "An exact service admission revision is required.",
@@ -1105,7 +1112,7 @@ export function admitServiceQuery(state, input) {
       query: copy(input.query),
     },
     runtime: copy(runtime),
-    roots: copy(domain.roots),
+    roots,
     execution,
     admissionRevision: state.revision,
   };

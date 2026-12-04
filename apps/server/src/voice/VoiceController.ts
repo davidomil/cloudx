@@ -5,6 +5,7 @@ import type { VoicePlanner } from "./VoicePlanner.js";
 
 export interface VoiceRequestOptions extends VoiceTrace {
   signal?: AbortSignal;
+  contextAccountId?: string;
 }
 import type { VoiceContextProvider } from "../appServer/AppServerContextProvider.js";
 import {
@@ -108,7 +109,7 @@ export class VoiceController {
       "voice transcript received"
     );
 
-    const baseContext = this.contextProvider ? await this.contextProvider.context(activeTabId, trace.signal) : await this.sessions.buildVoiceContext(activeTabId);
+    const baseContext = this.contextProvider ? await this.contextProvider.context(activeTabId, trace.signal, trace.contextAccountId) : await this.sessions.buildVoiceContext(activeTabId);
     trace.signal?.throwIfAborted();
     const context = attachClientVoiceContext(baseContext, clientContext);
     this.logger?.info(

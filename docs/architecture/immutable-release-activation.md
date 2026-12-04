@@ -148,3 +148,50 @@ Signed approval, reproducible component packing and verified missing-artifact in
 - Validate Node 22.23.1, actual systemd groups, executable identities and browser/WebSocket behavior on an approved isolated target. Reboot tests require a separately authorized disposable target. No deployment, service change or reboot occurred in this continuation.
 - Measure disposable small and large supported native histories with constant artifact/fixture budgets. Report peak bytes/inodes, path reads/writes, time and memory. Synthetic registry tests do not satisfy this requirement.
 - Complete termination, storage exhaustion, unavailable/corrupt artifact, failed readiness, skipped-release and supported rollback experiments. Keep the issue unfinished until these gates pass.
+
+## Account-purpose permission and current service grants (B1 source contract)
+
+`AgentAccountStore` owns one current conversation-context decision per account in
+its existing account file. The dedicated account-settings route shows an
+owner-issued summary and accepts only an explicit account, fixed purpose,
+allow/revoke decision and stale-view token. It requires a trusted browser origin
+for mutations. Generic hooks cannot issue this permission. This is the existing
+single-host settings trust boundary; it does not establish human presence or
+multi-user identity.
+
+The durable purpose decision does not select a runtime or bind a lifecycle
+instance. Current grants are private objects issued by the original account
+owner. They bind the original SessionStore child, request signal, credential
+principal/revision, source/native policy, exact fixed query and the original
+installation owner's current approved target. Missing, copied, stale or foreign
+authority refuses before protected factory, constructor and send effects. The
+fixed query is Codex `thread/list` for the canonical authorized workspace, limit
+10, plus its necessary initialization protocol. Genuine Forge/tab operations
+retain their separate original-child path.
+
+Account admission precedes bounded journal admission. The existing installation
+journal consumes the original checkpoint once and records an open activation
+before the account owner can issue a grant. An open, missing or torn activation
+cannot be treated as a clean restart. A controlled sealed predecessor can test
+same-target and approved-target continuity without changing durable purpose
+permission. These tests do not produce a clean writer handoff. Production
+initialization/adoption, sealing, reconciliation and approved-target producers
+remain required under S4/S7; this slice supplies their source contract only.
+
+Revocation closes the account gate and aborts original children before awaited
+persistence. Purpose writes sync the existing account file and its directory.
+The owner joins the original child callback and cleanup and retains distinct persistence,
+cancellation and cleanup failures. Accepted service intent and dependency leases
+remain protected until their original genuine settlement; revocation is not
+non-dispatch or writer-release proof. Failed revocation plus a crash cannot reuse
+an older allow through an open activation. No cross-file atomicity is assumed,
+and account/journal locks do not span native or remote work.
+
+Production policy inspection uses the unchanged source owner without launching a
+CLI. It explicitly refuses missing genuine managed credential/OAuth rotation and
+native project/admin/routing authority. Login status, source labels, settings
+hashes and local drain do not fill these gaps. The server supplies no invented
+activation, target, credential or service-execution producer. No native service
+is enabled by this source change. B1 production receipts and real consent, B2
+launch/effect/writer/remote composition, S1 and remaining S2-S8 acceptance, and
+production lifecycle adoption/cutover/deployment remain open.

@@ -12,6 +12,7 @@ import {
   admitDomainWriters,
   setProviderDefault,
   admitServiceQuery,
+  resolveServiceQueryTarget,
   recordServiceQueryDispatch,
   verifyServiceQueryLaunch,
   recordServiceQueryLaunch,
@@ -236,6 +237,16 @@ it("accepts one explicit service intent and its entire dependency lease without 
     domainId: f.input.domainId,
     runtimeId: f.input.runtimeId,
   });
+});
+
+it("resolves the current complete service target without granting account authority or admitting an intent", () => {
+  const f = fixture();
+  const before = structuredClone(f.state);
+  expect(resolveServiceQueryTarget(f.state, f.input)).toEqual({
+    runtime: f.runtime,
+    roots: f.state.domains[f.input.domainId].roots,
+  });
+  expect(f.state).toEqual(before);
 });
 
 it("does not let the service owner enter a conversation-producing admission path", async () => {

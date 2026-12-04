@@ -25,6 +25,7 @@ import { preparationScope } from "./candidate-supervisor.mjs";
 import { isProcessIdentity, processIdentity } from "./process-identity.mjs";
 import {
   admitServiceQuery,
+  resolveServiceQueryTarget,
   recordServiceQueryDispatch,
   verifyServiceQueryLaunch,
   recordServiceQueryLaunch,
@@ -38,6 +39,98 @@ const validId = (value) =>
   /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value) &&
   !["__proto__", "constructor", "prototype"].includes(value);
 const generation = (state) => state.active?.generation ?? 0;
+const same = (left, right) => canonicalJson(left) === canonicalJson(right);
+const exactKeys = (value, keys) =>
+  value !== null &&
+  typeof value === "object" &&
+  Object.getPrototypeOf(value) === Object.prototype &&
+  Object.keys(value).sort().join() === [...keys].sort().join();
+const authorityId = (value) =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  value.length <= 512 &&
+  !value.includes("\0");
+const accountAuthorityKey = (accountId) => `account-authority:${accountId}`;
+function freeze(value) {
+  if (value && typeof value === "object") {
+    for (const item of Object.values(value)) freeze(item);
+    Object.freeze(value);
+  }
+  return value;
+}
+function accountAuthorityIdentity(runtime) {
+  const identity = runtime?.identity();
+  assert(
+    validId(identity?.instanceId) && authorityId(identity?.generation),
+    "An original lifecycle instance and generation are required for account authority.",
+  );
+  return { instanceId: identity.instanceId, generation: identity.generation };
+}
+function requireAccountBinding(account) {
+  assert(
+    exactKeys(account, [
+      "purpose",
+      "accountId",
+      "permissionRevision",
+      "principalId",
+      "credentialRevision",
+      "sourceId",
+      "sourceRevision",
+      "nativePolicyRevision",
+      "meaning",
+    ]) &&
+      account.purpose === "conversation-context" &&
+      validId(account.accountId) &&
+      Number.isSafeInteger(account.permissionRevision) &&
+      account.permissionRevision > 0 &&
+      [
+        account.principalId,
+        account.credentialRevision,
+        account.sourceId,
+        account.sourceRevision,
+        account.nativePolicyRevision,
+      ].every(authorityId) &&
+      exactKeys(account.meaning, ["principalId", "sourceId", "dataAccess"]) &&
+      account.meaning.principalId === account.principalId &&
+      account.meaning.sourceId === account.sourceId &&
+      account.meaning.dataAccess === "codex-recent-conversations",
+    "The exact original account-purpose permission and credential/source/native-policy revisions are required.",
+  );
+}
+function requireAuthorityBinding(binding, expected) {
+  assert(
+    exactKeys(binding, [
+      "account",
+      "successor",
+      "permissionCheckpointId",
+      "predecessor",
+      "target",
+    ]) &&
+      same(binding.account, expected.account) &&
+      same(binding.successor, expected.successor) &&
+      authorityId(binding.permissionCheckpointId) &&
+      (binding.predecessor === null ||
+        (exactKeys(binding.predecessor, [
+          "activationId",
+          "instanceId",
+          "generation",
+        ]) &&
+          Object.values(binding.predecessor).every(authorityId))) &&
+      exactKeys(binding.target, [
+        "approvalReceiptRef",
+        "domainId",
+        "runtime",
+        "policyDigest",
+        "configurationDigest",
+      ]) &&
+      authorityId(binding.target.approvalReceiptRef) &&
+      validId(binding.target.domainId) &&
+      digestPattern.test(binding.target.policyDigest) &&
+      digestPattern.test(binding.target.configurationDigest) &&
+      Buffer.byteLength(canonicalJson(binding)) <= 16384,
+    "The original checkpoint must confirm exact account, lifecycle, permission checkpoint and target authority.",
+  );
+}
 const runtimeRoles = ["web", "lifecycle", "broker", "host"];
 const fencedRoles = ["lifecycle", "broker", "host"];
 function operationFor(state, id) {
@@ -82,6 +175,7 @@ function sameRoleRuntime(state, manifest, role, previous) {
   );
 }
 export class InstallationOwner {
+  #accountAuthorities = new Map();
   constructor({
     journal,
     store,
@@ -91,6 +185,9 @@ export class InstallationOwner {
     preparationAuthority,
     serviceRuntime,
     serviceLaunchAuthority,
+    accountAuthorityCheckpointSource,
+    approvedTargetSource,
+    serviceAccountAuthority,
   }) {
     this.journal = journal;
     this.store = store;
@@ -100,6 +197,9 @@ export class InstallationOwner {
     this.preparationAuthority = preparationAuthority;
     this.serviceRuntime = serviceRuntime;
     this.serviceLaunchAuthority = serviceLaunchAuthority;
+    this.accountAuthorityCheckpointSource = accountAuthorityCheckpointSource;
+    this.approvedTargetSource = approvedTargetSource;
+    this.serviceAccountAuthority = serviceAccountAuthority;
   }
   async prepare({
     operationId,
@@ -687,6 +787,261 @@ export class InstallationOwner {
       delete state.leases[leaseId];
     });
   }
+  assertConversationContextAuthority(reference, account) {
+    requireAccountBinding(account);
+    const current = this.#accountAuthorities.get(account.accountId);
+    const identity = accountAuthorityIdentity(this.serviceRuntime);
+    assert(
+      current === reference &&
+        same(reference.binding.account, account) &&
+        same(reference.binding.successor, identity),
+      "The original current-instance account authority is unavailable or stale.",
+    );
+  }
+  async armConversationContextAuthority(account, checkpointRef) {
+    account = structuredClone(account);
+    requireAccountBinding(account);
+    const current = this.#accountAuthorities.get(account.accountId);
+    try {
+      assert(
+        typeof this.serviceRuntime?.identity === "function" &&
+          typeof this.serviceRuntime.admit === "function",
+        "The existing lifecycle owner is required for account authority.",
+      );
+      await this.serviceRuntime.admit();
+      const successor = accountAuthorityIdentity(this.serviceRuntime);
+      if (current) {
+        assert(
+          checkpointRef === undefined ||
+            checkpointRef === current.checkpointReceiptRef,
+          "A current account activation cannot consume another checkpoint or replay a transfer.",
+        );
+        this.assertConversationContextAuthority(current, account);
+        await this.journal.withTransaction(async (state) => {
+          await this.serviceRuntime.admit();
+          this.requirePersistedAccountAuthority(state, current);
+        });
+        return current;
+      }
+      assert(
+        authorityId(checkpointRef) &&
+          typeof this.accountAuthorityCheckpointSource
+            ?.readAccountAuthorityCheckpoint === "function" &&
+          typeof this.approvedTargetSource?.readApprovedTargetReceipt ===
+            "function",
+        "Original account checkpoint/adoption and approved-target producers are unavailable.",
+      );
+      const expected = freeze({
+        account,
+        successor: structuredClone(successor),
+      });
+      const checkpoint = structuredClone(
+        await this.accountAuthorityCheckpointSource.readAccountAuthorityCheckpoint(
+          checkpointRef,
+          expected,
+        ),
+      );
+      assert(
+        exactKeys(checkpoint, ["receiptId", "binding", "proof"]) &&
+          checkpoint.receiptId === checkpointRef &&
+          exactKeys(checkpoint.proof, ["kind", "receiptRef"]) &&
+          ["initialization", "clean-transfer", "reconciled-transfer"].includes(
+            checkpoint.proof.kind,
+          ) &&
+          authorityId(checkpoint.proof.receiptRef),
+        "An original adoption or clean/reconciled writer/account checkpoint is required.",
+      );
+      requireAuthorityBinding(checkpoint.binding, expected);
+      const { target } = checkpoint.binding;
+      const approved = structuredClone(
+        await this.approvedTargetSource.readApprovedTargetReceipt(
+          target.approvalReceiptRef,
+          freeze({
+            account: structuredClone(account),
+            target: structuredClone(target),
+          }),
+        ),
+      );
+      assert(
+        exactKeys(approved, ["receiptId", "account", "target"]) &&
+          approved.receiptId === target.approvalReceiptRef &&
+          same(approved.account, account) &&
+          same(approved.target, target),
+        "The original updater has not approved this exact account-purpose target.",
+      );
+      const reference = freeze({
+        activationId: randomUUID(),
+        checkpointReceiptRef: checkpointRef,
+        binding: checkpoint.binding,
+      });
+      await this.journal.withTransaction(async (state) => {
+        await this.serviceRuntime.admit();
+        assert(
+          same(accountAuthorityIdentity(this.serviceRuntime), successor),
+          "Account authority lifecycle changed before activation.",
+        );
+        const previous = state.handoffs[accountAuthorityKey(account.accountId)];
+        if (checkpoint.binding.predecessor === null) {
+          assert(
+            !previous && checkpoint.proof.kind === "initialization",
+            "Initial account activation requires original initialization/adoption authority.",
+          );
+        } else {
+          assert(
+            previous?.kind === "conversation-context-authority" &&
+              previous.status === "sealed" &&
+              same(checkpoint.binding.predecessor, {
+                activationId: previous.reference.activationId,
+                ...previous.reference.binding.successor,
+              }) &&
+              checkpoint.proof.kind !== "initialization" &&
+              previous.reference.binding.account.accountId ===
+                account.accountId &&
+              previous.reference.binding.account.permissionRevision <=
+                account.permissionRevision &&
+              same(previous.reference.binding.account.meaning, account.meaning),
+            "The original predecessor account authority is open, foreign or unsealed; transfer is refused.",
+          );
+          const originalRef = previous.reference.checkpointReceiptRef;
+          assert(
+            authorityId(originalRef) &&
+              Object.hasOwn(state.consumedSettlements, originalRef) &&
+              same(state.consumedSettlements[originalRef], {
+                purpose: "account-authority-activation",
+                activationId: previous.reference.activationId,
+                binding: previous.reference.binding,
+              }),
+            "The original predecessor checkpoint consumption is missing, foreign or torn; transfer is refused.",
+          );
+        }
+        assert(
+          !Object.hasOwn(state.consumedSettlements, checkpointRef),
+          "The original account authority checkpoint was already consumed.",
+        );
+        const selected = resolveServiceQueryTarget(state, {
+          provider: "codex",
+          domainId: target.domainId,
+          runtimeId: target.runtime?.id,
+          policyDigest: target.policyDigest,
+          configurationDigest: target.configurationDigest,
+        });
+        assert(
+          same(selected.runtime, target.runtime),
+          "Approved account target differs from the exact complete selected runtime.",
+        );
+        const operation = findPreparedManifest(
+          state,
+          target.runtime.manifestDigest,
+        );
+        for (const digest of target.runtime.components) {
+          const component = operation.manifest.components.find(
+            (item) => item.digest === digest,
+          );
+          assert(
+            component && (await this.store.has(component)),
+            "Approved account target dependency is unavailable.",
+          );
+        }
+        await this.serviceRuntime.admit();
+        assert(
+          same(accountAuthorityIdentity(this.serviceRuntime), successor),
+          "Account authority lifecycle changed before activation.",
+        );
+        state.consumedSettlements[checkpointRef] = {
+          purpose: "account-authority-activation",
+          activationId: reference.activationId,
+          binding: structuredClone(reference.binding),
+        };
+        state.handoffs[accountAuthorityKey(account.accountId)] = {
+          kind: "conversation-context-authority",
+          status: "open",
+          reference: structuredClone(reference),
+        };
+      });
+      this.#accountAuthorities.set(account.accountId, reference);
+      return reference;
+    } catch (error) {
+      this.#accountAuthorities.delete(account.accountId);
+      throw error;
+    }
+  }
+  requirePersistedAccountAuthority(state, reference) {
+    this.assertConversationContextAuthority(
+      reference,
+      reference.binding.account,
+    );
+    const persisted =
+      state.handoffs[accountAuthorityKey(reference.binding.account.accountId)];
+    const consumed = state.consumedSettlements[reference.checkpointReceiptRef];
+    assert(
+      persisted?.kind === "conversation-context-authority" &&
+        persisted.status === "open" &&
+        same(persisted.reference, reference) &&
+        same(consumed, {
+          purpose: "account-authority-activation",
+          activationId: reference.activationId,
+          binding: reference.binding,
+        }),
+      "The original durable account activation is missing, torn or no longer current.",
+    );
+    const { target } = reference.binding;
+    const selected = resolveServiceQueryTarget(state, {
+      provider: "codex",
+      domainId: target.domainId,
+      runtimeId: target.runtime.id,
+      policyDigest: target.policyDigest,
+      configurationDigest: target.configurationDigest,
+    });
+    assert(
+      same(selected.runtime, target.runtime),
+      "The original account authority target is no longer selected.",
+    );
+  }
+  requireServiceAccountGrant(accountGrant, input, state) {
+    assert(
+      typeof this.serviceAccountAuthority?.assertCurrent === "function",
+      "The original account-purpose grant owner is unavailable.",
+    );
+    const result = this.serviceAccountAuthority.assertCurrent(
+      accountGrant,
+      input,
+    );
+    if (result !== undefined)
+      void Promise.resolve(result).catch(() => undefined);
+    assert(
+      result === undefined,
+      "The original account grant check must be synchronous and cannot return an authorization flag.",
+    );
+    const reference = this.#accountAuthorities.get(input.accountId);
+    assert(
+      reference,
+      "The original account activation has not been durably armed.",
+    );
+    this.assertConversationContextAuthority(
+      reference,
+      reference.binding.account,
+    );
+    const { account, target } = reference.binding;
+    assert(
+      input.provider === "codex" &&
+        input.accountId === account.accountId &&
+        input.sourceId === account.sourceId &&
+        input.domainId === target.domainId &&
+        (input.runtimeId ?? input.runtime?.id) === target.runtime.id &&
+        input.policyDigest === target.policyDigest &&
+        input.configurationDigest === target.configurationDigest &&
+        (!input.runtime || same(input.runtime, target.runtime)),
+      "The current account grant does not authorize this exact service target and source.",
+    );
+    if (state) {
+      try {
+        this.requirePersistedAccountAuthority(state, reference);
+      } catch (error) {
+        this.#accountAuthorities.delete(account.accountId);
+        throw error;
+      }
+    }
+  }
   async requireServiceAdmission(execution) {
     const { owner } = validateExecutionIdentity(execution);
     const runtime = this.serviceRuntime;
@@ -704,13 +1059,15 @@ export class InstallationOwner {
     );
     await runtime.admit();
   }
-  async acceptServiceQuery(input, { signal } = {}) {
+  async acceptServiceQuery(input, { signal, accountGrant } = {}) {
     signal?.throwIfAborted();
     input = structuredClone(input);
+    this.requireServiceAccountGrant(accountGrant, input);
     await this.requireServiceAdmission(input.execution);
     return this.journal.withTransaction(async (state) => {
       signal?.throwIfAborted();
       await this.requireServiceAdmission(input.execution);
+      this.requireServiceAccountGrant(accountGrant, input, state);
       const admission = admitServiceQuery(state, input);
       const { runtime } = admission.launchScope;
       const operation = findPreparedManifest(state, runtime.manifestDigest);
@@ -725,17 +1082,20 @@ export class InstallationOwner {
       }
       await this.requireServiceAdmission(input.execution);
       signal?.throwIfAborted();
+      this.requireServiceAccountGrant(accountGrant, input, state);
       return admission;
     });
   }
-  async dispatchServiceQuery({ scope, signal }) {
+  async dispatchServiceQuery({ scope, signal, accountGrant }) {
     signal?.throwIfAborted();
     scope = structuredClone(scope);
+    this.requireServiceAccountGrant(accountGrant, scope);
     await this.requireServiceAdmission(scope.execution);
     return this.journal.withTransaction(async (state) => {
       signal?.throwIfAborted();
       await this.requireServiceAdmission(scope.execution);
       signal?.throwIfAborted();
+      this.requireServiceAccountGrant(accountGrant, scope, state);
       recordServiceQueryDispatch(state, { scope });
     });
   }

@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
+import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   AGENT_ACCOUNT_ID_PATTERN,
@@ -14,10 +16,19 @@ import {
   type AgentAccountKind,
   type AgentAccountCreateInput,
   type AgentAccountsState,
-  type AgentProviderId
+  type AgentProviderId,
+  type ConversationContextPermission,
+  type ConversationContextPermissionInput,
+  type ConversationContextPermissionMeaning,
+  type ConversationContextPermissionView
 } from "@cloudx/shared";
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 
+import { InstallationOwner, type ConversationContextAccountBinding, type ConversationContextAuthorityReference } from "../../../../scripts/release/release-owner.mjs";
+import type { ServiceQuery, ServiceQueryInput, ServiceQueryScope } from "../../../../scripts/release/provider-state.mjs";
+import { validateExecutionIdentity } from "../../../../scripts/release/completion-proof.mjs";
 import { JsonStateFile, writeTextFileAtomic } from "../jsonStateFile.js";
+import { AppServerContext } from "../sessionStore.js";
 import { resolveCodexHome } from "../rulesSkills/CodexHomeOverlay.js";
 import { buildToolEnv, type EnforcedEnv } from "../terminal/ShellLaunch.js";
 import { agentCommand, claudeAccountLaunch, readAgentProviderStatus, runAgentCli } from "./agentCli.js";
@@ -31,10 +42,65 @@ const API_KEY_FILE = ".cloudx-api-key";
 const MAX_API_KEY_LENGTH = 512;
 const MAX_ACCOUNTS = 64;
 const MAX_CREDENTIALS_BYTES = 1024 * 1024;
+const MISSING_CONTEXT_AUTHORITY = "B1 conversation context requires original credential/principal and native-policy authority producers.";
+
+export interface ConversationContextAuthoritySnapshot {
+  readonly accountId: string;
+  readonly principalId: string;
+  readonly credentialRevision: string;
+  readonly sourceId: string;
+  readonly sourceRevision: string;
+  readonly nativePolicyRevision: string;
+  readonly meaning: ConversationContextPermissionMeaning;
+  readonly summary: string[];
+  readonly signal: AbortSignal;
+  assertCurrent(): void;
+}
+
+export interface ConversationContextAuthority {
+  inspect(
+    account: AgentAccount,
+    signal?: AbortSignal,
+  ): Promise<
+    | ConversationContextAuthoritySnapshot
+    | { summary: string[]; blockedReason: string }
+  >;
+}
+
+export interface ConversationContextGrant {
+  readonly signal: AbortSignal;
+  readonly query: Readonly<ServiceQuery>;
+  readonly authorization: ConversationContextAuthorityReference;
+}
+
+export interface AgentAccountStoreOptions {
+  conversationContextAuthority?: ConversationContextAuthority;
+  purposeFs?: Pick<typeof fs, "open">;
+}
+
+interface ConversationContextGrantRecord {
+  child: AppServerContext;
+  snapshot: ConversationContextAuthoritySnapshot;
+  binding: ConversationContextAccountBinding;
+  releaseOwner: InstallationOwner;
+  controller: AbortController;
+  grant: ConversationContextGrant;
+  execution: ServiceQueryInput["execution"];
+}
+
+interface ConversationContextGate {
+  reason?: unknown;
+  failed?: { error: unknown };
+  invalidated?: true;
+}
+
+interface StoredAgentAccount extends AgentAccount {
+  conversationContextPermission?: ConversationContextPermission;
+}
 
 interface StoredAccounts {
   version: 1;
-  accounts: AgentAccount[];
+  accounts: StoredAgentAccount[];
   // Providers whose own home was already offered as an account. A user who
   // removes the imported account does not get it back on the next read.
   importedProviders: AgentProviderId[];
@@ -63,13 +129,517 @@ export class AgentAccountStore {
   private readonly file: JsonStateFile;
   private readonly root: string;
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly contextViews = new Map<string, { token: string; fingerprint: string }>();
+  private readonly contextGates = new Map<string, ConversationContextGate>();
+  private readonly contextGrants = new WeakMap<object, ConversationContextGrantRecord>();
+  private readonly activeContextGrants = new Map<string, Set<ConversationContextGrantRecord>>();
 
   constructor(
     readonly dataDir: string,
-    private readonly env: NodeJS.ProcessEnv = process.env
+    private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly options: AgentAccountStoreOptions = {}
   ) {
     this.file = new JsonStateFile(dataDir, ACCOUNTS_FILE, "Agent accounts", 0o600);
     this.root = path.join(dataDir, ACCOUNTS_DIRECTORY);
+  }
+
+  conversationContextView(
+    accountId: string,
+  ): Promise<ConversationContextPermissionView> {
+    return this.serialized(async () => {
+      const account = await this.contextAccount(accountId);
+      return this.contextView(account, await this.contextAuthority(account));
+    });
+  }
+
+  setConversationContextPermission(
+    input: ConversationContextPermissionInput,
+  ): Promise<ConversationContextPermissionView> {
+    try {
+      validateConversationContextInput(input);
+      if (this.contextViews.get(input.accountId)?.token !== input.expectedView)
+        throw new AgentAccountError(
+          "Conversation context permission view is stale. Reload before confirming.",
+          409,
+        );
+      for (const record of this.activeContextGrants.get(input.accountId) ?? [])
+        record.child.assertExternalConversationContextControl();
+      input = { ...input };
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const reason = new Error("Conversation context permission was revoked.");
+    const children = new Set(
+      input.decision === "revoke"
+        ? this.closeContextGate(input.accountId, reason)
+        : [],
+    );
+    const requestGate = this.contextGates.get(input.accountId);
+    const persistence = this.serialized(async () => {
+      const account = await this.contextAccount(input.accountId);
+      const authority = await this.contextAuthority(account);
+      const view = this.contextViews.get(account.id)!;
+      if (
+        view.token !== input.expectedView ||
+        view.fingerprint !== contextFingerprint(account, authority)
+      )
+        throw new AgentAccountError(
+          "Conversation context authority or summary changed. Reload before confirming.",
+          409,
+        );
+      const gate = this.contextGates.get(account.id);
+      if (input.decision === "revoke" && gate !== requestGate)
+        throw contextGateFailure(gate);
+      if (gate?.failed) throw gate.failed.error;
+      if (input.decision === "allow") {
+        if (
+          gate?.invalidated ||
+          (gate?.reason !== undefined &&
+            account.conversationContextPermission?.decision !== "revoke")
+        )
+          throw gate.reason;
+        requireContextSnapshot(authority, account);
+        assertContextSnapshotCurrent(authority);
+      }
+      const meaning = isContextSnapshot(authority)
+        ? authority.meaning
+        : account.conversationContextPermission?.meaning;
+      if (!meaning)
+        throw new AgentAccountError(
+          isContextSnapshot(authority)
+            ? MISSING_CONTEXT_AUTHORITY
+            : authority.blockedReason,
+          409,
+        );
+      const revision =
+        (account.conversationContextPermission?.revision ?? 0) + 1;
+      if (!Number.isSafeInteger(revision))
+        throw new AgentAccountError(
+          "Conversation context permission revision is exhausted.",
+          409,
+        );
+      const permission: ConversationContextPermission = {
+        purpose: "conversation-context",
+        decision: input.decision,
+        revision,
+        meaning: { ...meaning },
+      };
+      const stored = await this.readContextAccounts();
+      if (this.contextGates.get(account.id) !== gate)
+        throw contextGateFailure(this.contextGates.get(account.id));
+      stored.accounts = stored.accounts.map((entry) =>
+        entry.id === account.id
+          ? { ...entry, conversationContextPermission: permission }
+          : entry,
+      );
+      if (input.decision === "allow") {
+        for (const child of this.closeContextGate(
+          account.id,
+          new Error("Conversation context purpose permission changed."),
+        ))
+          children.add(child);
+      }
+      const mutationGate = this.contextGates.get(account.id);
+      try {
+        await this.persistContextPermission(stored);
+      } catch (error) {
+        this.contextGates.set(account.id, { reason, failed: { error } });
+        throw error;
+      }
+      if (this.contextGates.get(account.id) !== mutationGate)
+        throw contextGateFailure(this.contextGates.get(account.id));
+      if (input.decision === "allow") this.contextGates.delete(account.id);
+      return this.contextView(
+        { ...account, conversationContextPermission: permission },
+        authority,
+      );
+    });
+    return (async () => {
+      let failure: { error: unknown } | undefined;
+      let result: ConversationContextPermissionView | undefined;
+      try {
+        result = await persistence;
+      } catch (error) {
+        failure = { error };
+      }
+      const outcomes = await Promise.allSettled(
+        [...children].map((child) => child.joinConversationContext()),
+      );
+      const cleanupErrors = outcomes
+        .filter(
+          (outcome): outcome is PromiseRejectedResult =>
+            outcome.status === "rejected",
+        )
+        .map((outcome) => outcome.reason);
+      if (cleanupErrors.length) {
+        const cleanup =
+          cleanupErrors.length === 1
+            ? cleanupErrors[0]
+            : new AggregateError(
+                cleanupErrors,
+                "Original conversation context children failed to clean up.",
+              );
+        const error = new PluginSessionLaunchCleanupError(
+          failure ? failure.error : reason,
+          cleanup,
+          "Conversation context permission change and original cleanup are unresolved.",
+        );
+        this.contextGates.set(input.accountId, { reason, failed: { error } });
+        throw error;
+      }
+      if (failure) throw failure.error;
+      return result!;
+    })();
+  }
+
+  authorizeConversationContext(
+    accountId: string | undefined,
+    child: AppServerContext,
+    releaseOwner: InstallationOwner,
+    options: {
+      query: ServiceQuery;
+      execution: ServiceQueryInput["execution"];
+      checkpointRef?: string;
+    },
+  ): Promise<ConversationContextGrant> {
+    try {
+      options = structuredClone(options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.serialized(async () => {
+      if (!accountId)
+        throw new AgentAccountError(
+          "Choose an explicit account for conversation context.",
+          409,
+        );
+      if (
+        !(child instanceof AppServerContext) ||
+        !(releaseOwner instanceof InstallationOwner)
+      )
+        throw new AgentAccountError(
+          "Conversation context requires its original SessionStore child and installation owner.",
+          409,
+        );
+      child.assertActive();
+      if (
+        !isRecord(options) ||
+        Object.keys(options).some(
+          (key) => !["query", "execution", "checkpointRef"].includes(key),
+        )
+      )
+        throw new AgentAccountError(
+          "Invalid original conversation context request.",
+        );
+      validateContextQuery(options?.query);
+      const query = Object.freeze({ ...options.query });
+      const execution = structuredClone(options.execution);
+      if (validateExecutionIdentity(execution).owner.kind !== "service")
+        throw new AgentAccountError(
+          "Conversation context requires its original service request execution.",
+          409,
+        );
+      const checkpointRef = options.checkpointRef;
+      const account = await this.contextAccount(accountId);
+      const gate = this.contextGates.get(accountId);
+      if (gate) throw contextGateFailure(gate);
+      const permission = account.conversationContextPermission;
+      if (permission?.decision !== "allow")
+        throw new AgentAccountError(
+          "The selected account has no conversation context purpose permission.",
+          409,
+        );
+      const snapshot = await this.contextAuthority(account, child.signal);
+      requireContextSnapshot(snapshot, account);
+      assertContextSnapshotCurrent(snapshot);
+      if (!isDeepStrictEqual(permission.meaning, snapshot.meaning))
+        throw new AgentAccountError(
+          "Conversation context permission meaning changed. Review the account purpose again.",
+          409,
+        );
+      const binding: ConversationContextAccountBinding = {
+        purpose: "conversation-context",
+        accountId,
+        permissionRevision: permission.revision,
+        principalId: snapshot.principalId,
+        credentialRevision: snapshot.credentialRevision,
+        sourceId: snapshot.sourceId,
+        sourceRevision: snapshot.sourceRevision,
+        nativePolicyRevision: snapshot.nativePolicyRevision,
+        meaning: { ...snapshot.meaning },
+      };
+      const authorization = await releaseOwner.armConversationContextAuthority(
+        binding,
+        checkpointRef,
+      );
+      if (
+        execution.owner.lifecycleInstanceId !==
+          authorization.binding.successor.instanceId ||
+        execution.owner.lifecycleGeneration !==
+          authorization.binding.successor.generation
+      )
+        throw new AgentAccountError(
+          "Conversation context execution belongs to another lifecycle owner.",
+          409,
+        );
+      child.assertActive();
+      assertContextSnapshotCurrent(snapshot);
+      if (this.contextGates.has(accountId))
+        throw contextGateFailure(this.contextGates.get(accountId));
+      releaseOwner.assertConversationContextAuthority(authorization, binding);
+      const controller = new AbortController();
+      const grant: ConversationContextGrant = Object.freeze({
+        signal: AbortSignal.any([
+          child.signal,
+          snapshot.signal,
+          controller.signal,
+        ]),
+        query,
+        authorization,
+      });
+      const record = {
+        child,
+        snapshot,
+        binding,
+        releaseOwner,
+        controller,
+        grant,
+        execution,
+      };
+      this.contextGrants.set(grant, record);
+      const active =
+        this.activeContextGrants.get(accountId) ??
+        new Set<ConversationContextGrantRecord>();
+      active.add(record);
+      this.activeContextGrants.set(accountId, active);
+      return grant;
+    });
+  }
+
+  assertConversationContextGrant(
+    grant: unknown,
+    child: AppServerContext,
+  ): void {
+    const record =
+      typeof grant === "object" && grant !== null
+        ? this.contextGrants.get(grant)
+        : undefined;
+    if (!record || record.child !== child)
+      throw new AgentAccountError(
+        "Conversation context requires its original account grant and child.",
+        409,
+      );
+    child.assertConversationContextOwnership();
+    record.grant.signal.throwIfAborted();
+    const gate = this.contextGates.get(record.binding.accountId);
+    if (gate) throw contextGateFailure(gate);
+    assertContextSnapshotCurrent(record.snapshot);
+    record.releaseOwner.assertConversationContextAuthority(
+      record.grant.authorization,
+      record.binding,
+    );
+  }
+
+  assertConversationContextServiceGrant(
+    grant: unknown,
+    input: ServiceQueryInput | ServiceQueryScope,
+  ): void {
+    const record =
+      typeof grant === "object" && grant !== null
+        ? this.contextGrants.get(grant)
+        : undefined;
+    if (!record)
+      throw new AgentAccountError(
+        "Conversation context requires its original account grant and child.",
+        409,
+      );
+    this.assertConversationContextGrant(grant, record.child);
+    const target = record.grant.authorization.binding.target;
+    if (
+      input.provider !== "codex" ||
+      input.accountId !== record.binding.accountId ||
+      input.sourceId !== record.binding.sourceId ||
+      input.domainId !== target.domainId ||
+      input.policyDigest !== target.policyDigest ||
+      input.configurationDigest !== target.configurationDigest ||
+      !isDeepStrictEqual(input.query, record.grant.query) ||
+      !isDeepStrictEqual(input.execution, record.execution) ||
+      ("runtimeId" in input
+        ? input.runtimeId !== target.runtime.id
+        : !isDeepStrictEqual(input.runtime, target.runtime))
+    )
+      throw new AgentAccountError(
+        "Conversation context service request differs from its original account, child, query or approved target.",
+        409,
+      );
+  }
+
+  finishConversationContextGrant(
+    grant: ConversationContextGrant,
+    child: AppServerContext,
+  ): void {
+    const record = this.contextGrants.get(grant);
+    if (!record || record.child !== child)
+      throw new AgentAccountError(
+        "Conversation context requires its original account grant and child.",
+        409,
+      );
+    this.contextGrants.delete(grant);
+    const active = this.activeContextGrants.get(record.binding.accountId);
+    active?.delete(record);
+    if (!active?.size) {
+      this.activeContextGrants.delete(record.binding.accountId);
+      if (!this.contextViews.has(record.binding.accountId))
+        this.contextGates.delete(record.binding.accountId);
+    }
+  }
+
+  invalidateConversationContext(accountId: string, reason: unknown): void {
+    this.closeContextGate(accountId, reason);
+    this.contextGates.get(accountId)!.invalidated = true;
+  }
+
+  private closeContextGate(
+    accountId: string,
+    reason: unknown,
+  ): AppServerContext[] {
+    const prior = this.contextGates.get(accountId);
+    this.contextGates.set(accountId, {
+      reason,
+      ...(prior?.failed ? { failed: prior.failed } : {}),
+      ...(prior?.invalidated ? { invalidated: true } : {}),
+    });
+    const children: AppServerContext[] = [];
+    for (const record of this.activeContextGrants.get(accountId) ?? []) {
+      record.controller.abort(reason);
+      record.child.closeConversationContext(reason);
+      children.push(record.child);
+    }
+    return [...new Set(children)];
+  }
+
+  private async contextAccount(accountId: string): Promise<StoredAgentAccount> {
+    if (
+      typeof accountId !== "string" ||
+      !AGENT_ACCOUNT_ID_PATTERN.test(accountId)
+    )
+      throw new AgentAccountError(
+        "Choose an explicit account for conversation context.",
+      );
+    const account = (await this.readContextAccounts()).accounts.find(
+      (entry) => entry.id === accountId,
+    );
+    if (!account)
+      throw new AgentAccountError(
+        "The selected agent account no longer exists. Choose another account.",
+        404,
+      );
+    return account;
+  }
+
+  private async readContextAccounts(): Promise<StoredAccounts> {
+    const stored = parseStoredAccounts(await this.file.read<unknown>());
+    if (stored.accounts.length > MAX_ACCOUNTS)
+      throw new AgentAccountError(
+        "Conversation context account count exceeds its limit.",
+      );
+    return stored;
+  }
+
+  private async contextAuthority(account: AgentAccount, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (
+      account.providerId !== "codex" ||
+      !this.options.conversationContextAuthority
+    )
+      return {
+        summary: [
+          "Read recent Codex conversation metadata from the selected account's authorized source.",
+        ],
+        blockedReason: MISSING_CONTEXT_AUTHORITY,
+      };
+    const authority = await this.options.conversationContextAuthority.inspect(
+      account,
+      signal,
+    );
+    signal?.throwIfAborted();
+    validateContextAuthority(authority, account);
+    return authority;
+  }
+
+  private contextView(
+    account: StoredAgentAccount,
+    authority:
+      | ConversationContextAuthoritySnapshot
+      | { summary: string[]; blockedReason: string },
+  ): ConversationContextPermissionView {
+    if (isContextSnapshot(authority)) {
+      authority.signal.throwIfAborted();
+      assertContextSnapshotCurrent(authority);
+    }
+    const token = randomBytes(32).toString("hex");
+    this.contextViews.set(account.id, {
+      token,
+      fingerprint: contextFingerprint(account, authority),
+    });
+    return {
+      accountId: account.id,
+      providerId: account.providerId,
+      accountLabel: account.label,
+      purpose: "conversation-context",
+      summary: [...authority.summary],
+      decision: account.conversationContextPermission?.decision ?? "unset",
+      viewRevision: token,
+      ...(!isContextSnapshot(authority)
+        ? { blockedReason: authority.blockedReason }
+        : this.contextGates.get(account.id)?.failed ||
+            this.contextGates.get(account.id)?.invalidated
+          ? {
+              blockedReason:
+                "Original conversation context credential, permission or cleanup work remains unresolved.",
+            }
+          : {}),
+    };
+  }
+
+  private async persistContextPermission(
+    stored: StoredAccounts,
+  ): Promise<void> {
+    await this.file.write(stored);
+    const originalFs = this.options.purposeFs ?? fs;
+    for (const [target, flags] of [
+      [this.file.filePath, constants.O_RDONLY | constants.O_NOFOLLOW],
+      [
+        this.file.rootPath,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      ],
+    ] as const) {
+      const handle = await originalFs.open(target, flags);
+      let failure: { error: unknown } | undefined;
+      try {
+        await handle.sync();
+      } catch (error) {
+        failure = { error };
+      }
+      try {
+        await handle.close();
+      } catch (cleanup) {
+        if (failure)
+          throw new PluginSessionLaunchCleanupError(
+            failure.error,
+            cleanup,
+            "Conversation context permission persistence and original file cleanup failed.",
+          );
+        throw cleanup;
+      }
+      if (failure) throw failure.error;
+    }
+  }
+
+  private serialized<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(operation);
+    this.queue = run.catch(() => undefined);
+    return run;
   }
 
   async state(): Promise<AgentAccountsState> {
@@ -81,7 +651,7 @@ export class AgentAccountStore {
   }
 
   async list(): Promise<AgentAccount[]> {
-    return (await this.mutate(async stored => stored)).accounts;
+    return (await this.mutate(async stored => stored)).accounts.map(publicAccount);
   }
 
   async get(accountId: string): Promise<AgentAccount> {
@@ -141,7 +711,7 @@ export class AgentAccountStore {
       };
       await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
       return { ...stored, accounts: [...stored.accounts, created] };
-    }).then(stored => stored.accounts[stored.accounts.length - 1]!);
+    }).then(stored => publicAccount(stored.accounts[stored.accounts.length - 1]!));
     try {
       if (apiKey) await this.storeApiKey(account, apiKey);
     } catch (error) {
@@ -160,7 +730,7 @@ export class AgentAccountStore {
         accounts: current.accounts.map(entry => entry.providerId === target.providerId ? { ...entry, isDefault: entry.id === accountId } : entry)
       };
     });
-    return stored.accounts.find(entry => entry.id === accountId)!;
+    return publicAccount(stored.accounts.find(entry => entry.id === accountId)!);
   }
 
   async delete(accountId: string): Promise<void> {
@@ -168,6 +738,7 @@ export class AgentAccountStore {
     await this.mutate(async current => {
       removed = current.accounts.find(entry => entry.id === accountId);
       if (!removed) throw new AgentAccountError("The selected agent account no longer exists.", 404);
+      this.invalidateConversationContext(accountId, new Error("The original conversation context account is being removed."));
       const remaining = current.accounts.filter(entry => entry.id !== accountId);
       if (removed.isDefault) {
         const next = remaining.find(entry => entry.providerId === removed!.providerId);
@@ -175,6 +746,8 @@ export class AgentAccountStore {
       }
       return { ...current, accounts: remaining };
     });
+    this.contextViews.delete(accountId);
+    if (!this.activeContextGrants.has(accountId)) this.contextGates.delete(accountId);
     // Imported accounts point at the provider's own home, which CloudX does not own.
     if (removed && !removed.imported) await fs.rm(this.home(removed), { recursive: true, force: true });
   }
@@ -189,6 +762,7 @@ export class AgentAccountStore {
   async loginCommand(accountId: string): Promise<AgentLoginCommand> {
     const account = await this.get(accountId);
     if (account.kind !== "subscription") throw new AgentAccountError("API key accounts do not use an interactive login. Remove the account and add the new key instead.");
+    this.invalidateConversationContext(accountId, new Error("The original account login may change credential authority."));
     const home = this.home(account);
     await fs.mkdir(home, { recursive: true, mode: 0o700 });
     const command = agentCommand(account.providerId, this.env);
@@ -240,6 +814,7 @@ export class AgentAccountStore {
   }
 
   private async storeApiKey(account: AgentAccount, apiKey: string): Promise<void> {
+    this.invalidateConversationContext(account.id, new Error("The original account API key is being changed."));
     const home = this.home(account);
     if (account.providerId === "codex") {
       const result = await runAgentCli(agentCommand("codex", this.env), ["login", "--with-api-key"], {
@@ -265,18 +840,16 @@ export class AgentAccountStore {
       if (!current.accounts.some(entry => entry.id === accountId)) throw new AgentAccountError("The selected agent account no longer exists.", 404);
       return { ...current, accounts: current.accounts.map(entry => entry.id === accountId ? change(entry) : entry) };
     });
-    return stored.accounts.find(entry => entry.id === accountId)!;
+    return publicAccount(stored.accounts.find(entry => entry.id === accountId)!);
   }
 
   private mutate(change: (stored: StoredAccounts) => Promise<StoredAccounts>): Promise<StoredAccounts> {
-    const run = this.queue.then(async () => {
+    return this.serialized(async () => {
       const current = await this.readWithImports();
       const next = await change(current.stored);
       if (current.changed || next !== current.stored) await this.file.write(next);
       return next;
     });
-    this.queue = run.catch(() => undefined);
-    return run;
   }
 
   private async readWithImports(): Promise<{ stored: StoredAccounts; changed: boolean }> {
@@ -353,7 +926,7 @@ function parseStoredAccounts(value: unknown): StoredAccounts {
   return { version: 1, accounts, importedProviders: value.importedProviders.filter(isAgentProviderId) };
 }
 
-function parseStoredAccount(value: unknown): AgentAccount {
+function parseStoredAccount(value: unknown): StoredAgentAccount {
   if (!isRecord(value) || typeof value.id !== "string" || !AGENT_ACCOUNT_ID_PATTERN.test(value.id) || !isAgentProviderId(value.providerId) ||
       typeof value.label !== "string" || (value.kind !== "subscription" && value.kind !== "api-key") ||
       typeof value.isDefault !== "boolean" || typeof value.createdAt !== "string")
@@ -368,6 +941,229 @@ function parseStoredAccount(value: unknown): AgentAccount {
     ...(value.imported === true ? { imported: true } : {}),
     ...(typeof value.lastVerifiedAt === "string" ? { lastVerifiedAt: value.lastVerifiedAt } : {}),
     ...(typeof value.loggedIn === "boolean" ? { loggedIn: value.loggedIn } : {}),
-    ...(typeof value.authMethod === "string" ? { authMethod: value.authMethod } : {})
+    ...(typeof value.authMethod === "string" ? { authMethod: value.authMethod } : {}),
+    ...(value.conversationContextPermission !== undefined ? { conversationContextPermission: parseContextPermission(value.conversationContextPermission) } : {})
   };
+}
+
+function contextGateFailure(gate: ConversationContextGate | undefined): unknown {
+  return gate?.failed ? gate.failed.error : gate?.reason;
+}
+
+function exactContextKeys(
+  value: unknown,
+  keys: string[],
+): value is Record<string, unknown> {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === keys.length &&
+    Object.keys(value).every((key) => keys.includes(key))
+  );
+}
+
+function contextReference(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    !/[\u0000-\u001f\u007f]/u.test(value)
+  );
+}
+
+function contextMeaning(
+  value: unknown,
+): value is ConversationContextPermissionMeaning {
+  return (
+    exactContextKeys(value, ["principalId", "sourceId", "dataAccess"]) &&
+    contextReference(value.principalId) &&
+    contextReference(value.sourceId) &&
+    value.dataAccess === "codex-recent-conversations"
+  );
+}
+
+function parseContextPermission(value: unknown): ConversationContextPermission {
+  if (
+    !exactContextKeys(value, ["purpose", "revision", "decision", "meaning"]) ||
+    value.purpose !== "conversation-context" ||
+    !Number.isSafeInteger(value.revision) ||
+    (value.revision as number) < 1 ||
+    (value.decision !== "allow" && value.decision !== "revoke") ||
+    !contextMeaning(value.meaning)
+  )
+    throw new AgentAccountError(
+      "Agent account contains invalid conversation context purpose permission.",
+    );
+  return {
+    purpose: "conversation-context",
+    revision: value.revision as number,
+    decision: value.decision,
+    meaning: { ...value.meaning },
+  };
+}
+
+function validateConversationContextInput(
+  value: unknown,
+): asserts value is ConversationContextPermissionInput {
+  if (
+    !exactContextKeys(value, [
+      "accountId",
+      "purpose",
+      "decision",
+      "expectedView",
+    ]) ||
+    typeof value.accountId !== "string" ||
+    !AGENT_ACCOUNT_ID_PATTERN.test(value.accountId) ||
+    value.purpose !== "conversation-context" ||
+    (value.decision !== "allow" && value.decision !== "revoke") ||
+    typeof value.expectedView !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(value.expectedView)
+  )
+    throw new AgentAccountError(
+      "Invalid conversation context permission input.",
+    );
+}
+
+function isContextSnapshot(
+  value:
+    | ConversationContextAuthoritySnapshot
+    | { summary: string[]; blockedReason: string },
+): value is ConversationContextAuthoritySnapshot {
+  return "assertCurrent" in value;
+}
+
+function validateContextAuthority(
+  value: unknown,
+  account: AgentAccount,
+): asserts value is
+  | ConversationContextAuthoritySnapshot
+  | { summary: string[]; blockedReason: string } {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.summary) ||
+    value.summary.length < 1 ||
+    value.summary.length > 8 ||
+    !value.summary.every(
+      (line) =>
+        typeof line === "string" &&
+        line.length > 0 &&
+        line.length <= 512 &&
+        !/[\u0000-\u001f\u007f]/u.test(line),
+    )
+  )
+    throw new AgentAccountError(
+      "Invalid original conversation context authority summary.",
+    );
+  if (
+    exactContextKeys(value, ["summary", "blockedReason"]) &&
+    typeof value.blockedReason === "string" &&
+    value.blockedReason.length > 0 &&
+    value.blockedReason.length <= 1024
+  )
+    return;
+  if (
+    !exactContextKeys(value, [
+      "accountId",
+      "principalId",
+      "credentialRevision",
+      "sourceId",
+      "sourceRevision",
+      "nativePolicyRevision",
+      "meaning",
+      "summary",
+      "signal",
+      "assertCurrent",
+    ]) ||
+    value.accountId !== account.id ||
+    ![
+      value.principalId,
+      value.credentialRevision,
+      value.sourceId,
+      value.sourceRevision,
+      value.nativePolicyRevision,
+    ].every(contextReference) ||
+    !contextMeaning(value.meaning) ||
+    value.meaning.principalId !== value.principalId ||
+    value.meaning.sourceId !== value.sourceId ||
+    !(value.signal instanceof AbortSignal) ||
+    typeof value.assertCurrent !== "function"
+  )
+    throw new AgentAccountError(
+      "Invalid original conversation context credential, source or native-policy authority.",
+    );
+}
+
+function requireContextSnapshot(
+  value:
+    | ConversationContextAuthoritySnapshot
+    | { summary: string[]; blockedReason: string },
+  account: AgentAccount,
+): asserts value is ConversationContextAuthoritySnapshot {
+  if (!isContextSnapshot(value))
+    throw new AgentAccountError(value.blockedReason, 409);
+  validateContextAuthority(value, account);
+  value.signal.throwIfAborted();
+}
+
+function assertContextSnapshotCurrent(
+  snapshot: ConversationContextAuthoritySnapshot,
+): void {
+  snapshot.signal.throwIfAborted();
+  const current: unknown = snapshot.assertCurrent();
+  if (current !== undefined) {
+    if (current instanceof Promise) void current.catch(() => undefined);
+    throw new AgentAccountError(
+      "Original conversation context currentness must complete synchronously without a decision flag.",
+      409,
+    );
+  }
+}
+
+function contextFingerprint(
+  account: StoredAgentAccount,
+  authority:
+    | ConversationContextAuthoritySnapshot
+    | { summary: string[]; blockedReason: string },
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        accountId: account.id,
+        providerId: account.providerId,
+        label: account.label,
+        permission: account.conversationContextPermission ?? null,
+        summary: authority.summary,
+        authority: isContextSnapshot(authority)
+          ? [
+              authority.principalId,
+              authority.credentialRevision,
+              authority.sourceId,
+              authority.sourceRevision,
+              authority.nativePolicyRevision,
+              authority.meaning,
+            ]
+          : authority.blockedReason,
+      }),
+    )
+    .digest("hex");
+}
+
+function validateContextQuery(value: unknown): asserts value is ServiceQuery {
+  if (
+    !exactContextKeys(value, ["method", "cwd", "limit"]) ||
+    value.method !== "thread/list" ||
+    value.limit !== 10 ||
+    typeof value.cwd !== "string" ||
+    value.cwd.length > 4096 ||
+    value.cwd.includes("\0") ||
+    !path.isAbsolute(value.cwd) ||
+    path.resolve(value.cwd) !== value.cwd
+  )
+    throw new AgentAccountError(
+      "Conversation context requires its exact bounded original query.",
+    );
+}
+
+function publicAccount(account: StoredAgentAccount): AgentAccount {
+  const { conversationContextPermission: _permission, ...record } = account;
+  return record;
 }
