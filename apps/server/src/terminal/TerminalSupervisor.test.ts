@@ -2,11 +2,17 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { IPty } from "node-pty";
+import type { TerminalExecutionBinding } from "@cloudx/plugin-api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TerminalSupervisor } from "./TerminalSupervisor.js";
 
 const directories: string[] = [];
+const serviceOwner = {
+  kind: "service" as const, serviceId: "voice-context" as const,
+  lifecycleInstanceId: "11111111-1111-4111-8111-111111111111", lifecycleGeneration: "lifecycle-7",
+  taskId: "22222222-2222-4222-8222-222222222222", voiceRequestId: "33333333-3333-4333-8333-333333333333"
+};
 
 afterEach(async () => {
   vi.useRealTimers();
@@ -15,6 +21,62 @@ afterEach(async () => {
 });
 
 describe("TerminalSupervisor ownership receipts", () => {
+  it.each([
+    { ...serviceOwner, lifecycleGeneration: "" },
+    { ...serviceOwner, lifecycleGeneration: "a".repeat(129) },
+    { ...serviceOwner, lifecycleGeneration: "not a generation" },
+    { ...serviceOwner, lifecycleInstanceId: "not-a-uuid" },
+    { ...serviceOwner, taskId: "not-a-uuid" },
+    { ...serviceOwner, voiceRequestId: "not-a-uuid" },
+    { ...serviceOwner, serviceId: "other" },
+    { ...serviceOwner, tabId: "fake-tab" }
+  ])("rejects an invalid service binding before observing its process: %j", owner => {
+    const onExit = vi.fn();
+    expect(() => new TerminalSupervisor({ pid: process.pid, onExit, kill: vi.fn() }, "/unopened", {
+      owner, executionId: "execution", bootId: "boot", pidNamespace: "pid:[1]", directory: "/unopened"
+    } as TerminalExecutionBinding)).toThrow("Terminal execution owner is invalid");
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
+  it("accepts original service receipts without a tab or Forge owner", async () => {
+    const fixture = await supervisorFixture(true, serviceOwner);
+    await fixture.receipt("ready", fixture.identity);
+    await fixture.supervisor.ready();
+    await fixture.receipt("complete", { ...fixture.identity, exitCode: 0 });
+    fixture.exit();
+    await expect(fixture.supervisor.terminate()).resolves.toBeUndefined();
+    expect(await fs.readdir(fixture.directory)).toEqual(["complete.json", "ready.json"]);
+  });
+
+  it.each([
+    undefined, { ...serviceOwner, serviceId: "other-service" },
+    { ...serviceOwner, lifecycleGeneration: "lifecycle-6" },
+    { ...serviceOwner, lifecycleInstanceId: "44444444-4444-4444-8444-444444444444" },
+    { ...serviceOwner, taskId: "44444444-4444-4444-8444-444444444444" },
+    { ...serviceOwner, voiceRequestId: "44444444-4444-4444-8444-444444444444" },
+    { ...serviceOwner, tabId: "invented-tab" },
+    { workerId: "worker", attemptId: "attempt", tabId: "tab" }
+  ])("rejects missing, foreign or expired service ownership: %j", async owner => {
+    const fixture = await supervisorFixture(true, serviceOwner);
+    await fixture.receipt("ready", { ...fixture.identity, owner });
+    await expect(fixture.supervisor.ready()).rejects.toThrow("invalid ownership receipt");
+    await fixture.receipt("ready", fixture.identity);
+    await fixture.receipt("complete", { ...fixture.identity, owner, exitCode: 0 });
+    fixture.exit();
+    await expect(fixture.supervisor.terminate()).rejects.toThrow("without confirming its descendants stopped");
+    expect(await fs.readdir(fixture.directory)).toEqual(["complete.json", "ready.json"]);
+  });
+
+  it("pins service ownership independently of a caller mutating its binding", async () => {
+    const owner = { ...serviceOwner };
+    const fixture = await supervisorFixture(true, owner);
+    owner.lifecycleGeneration = "lifecycle-8";
+    await fixture.receipt("ready", { ...fixture.identity, owner });
+    await expect(fixture.supervisor.ready()).rejects.toThrow("invalid ownership receipt");
+    fixture.exit();
+    await fixture.supervisor.completion;
+  });
+
   it("retains execution-bound evidence after a command exits before startup is observed", async () => {
     const fixture = await supervisorFixture(true);
     await fixture.receipt("ready", fixture.identity);
@@ -286,7 +348,7 @@ describe("TerminalSupervisor ownership receipts", () => {
   });
 });
 
-async function supervisorFixture(durable = false) {
+async function supervisorFixture(durable = false, owner: TerminalExecutionBinding["owner"] = { workerId: "worker", attemptId: "attempt", tabId: "tab" }) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-receipt-test-"));
   directories.push(directory);
   let exit!: () => void;
@@ -295,7 +357,7 @@ async function supervisorFixture(durable = false) {
     onExit: (listener: () => void) => { exit = listener; return { dispose() {} }; },
     kill: vi.fn()
   };
-  const execution = { owner: { workerId: "worker", attemptId: "attempt", tabId: "tab" }, executionId: "test-execution", bootId: "test-boot", pidNamespace: "pid:[test-namespace]", directory };
+  const execution = { owner, executionId: "test-execution", bootId: "test-boot", pidNamespace: "pid:[test-namespace]", directory };
   const stat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
   const identity = {
     executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner,

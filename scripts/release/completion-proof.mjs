@@ -20,7 +20,16 @@ export function validateExecutionIdentity(execution) {
       ? ["kind", "workerId", "attemptId", "tabId"]
       : owner?.kind === "installation"
         ? ["kind", "hostInstanceId", "operationId", "attemptId"]
-        : [];
+        : owner?.kind === "service"
+          ? [
+              "kind",
+              "serviceId",
+              "lifecycleInstanceId",
+              "lifecycleGeneration",
+              "taskId",
+              "voiceRequestId",
+            ]
+          : [];
   assert(
     record(execution) &&
       uuid(execution.executionId) &&
@@ -34,7 +43,15 @@ export function validateExecutionIdentity(execution) {
       Object.keys(owner).sort().join() === [...ownerKeys].sort().join() &&
       ownerKeys.every((key) => identifier(owner[key])) &&
       (owner.kind !== "installation" ||
-        (uuid(owner.hostInstanceId) && uuid(owner.attemptId))),
+        (uuid(owner.hostInstanceId) && uuid(owner.attemptId))) &&
+      (owner.kind !== "service" ||
+        (owner.serviceId === "voice-context" &&
+          uuid(owner.lifecycleInstanceId) &&
+          uuid(owner.taskId) &&
+          uuid(owner.voiceRequestId) &&
+          /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(
+            owner.lifecycleGeneration,
+          ))),
     "A complete exact execution binding is required for settlement.",
   );
   assert(
@@ -105,11 +122,28 @@ export async function verifySettlement(authority, expected, receiptRef) {
         proof.writerLeaseReleased === true,
       "The authority has not confirmed writer admission, settled effects and lease release.",
     );
+  const serviceExecution =
+    requested.purpose === "execution" &&
+    requested.execution.owner.kind === "service";
+  if (serviceExecution)
+    assert(
+      proof.admissionClosed === true &&
+        proof.effectsSettled === true &&
+        proof.writerLeaseReleased === true,
+      "The authority has not confirmed service effects and writer lease release.",
+    );
   const result = freeze({
     receiptId: proof.receiptId,
     scope: requested,
     outcome: proof.outcome,
     ...(requested.purpose === "writer-handoff"
+      ? {
+          admissionClosed: true,
+          effectsSettled: true,
+          writerLeaseReleased: true,
+        }
+      : {}),
+    ...(serviceExecution
       ? {
           admissionClosed: true,
           effectsSettled: true,

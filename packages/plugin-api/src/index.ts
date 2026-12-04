@@ -180,7 +180,7 @@ export type PluginRuleContribution = Omit<CloudxRule, "scope"> & {
 export interface PluginSessionLaunchOptions {
   prepareLaunch?: (tabId: string) => Promise<void>;
   authorizeProjectTrust?: () => Promise<string>;
-  prepareAgentSession?: (launch: PreparedAgentLaunch) => Promise<string>;
+  prepareAgentSession?: (launch: PreparedTabAgentLaunch) => Promise<string>;
   prepareExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
   recordExecutionNotDispatched?: (tabId: string, executionId: string) => Promise<void>;
   prepareTerminalExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
@@ -188,23 +188,53 @@ export interface PluginSessionLaunchOptions {
   ownerPluginId?: PluginId;
 }
 
+export interface TerminalForgeExecutionOwner {
+  workerId: string;
+  attemptId: string;
+  tabId: string;
+}
+
+export interface TerminalServiceExecutionOwner {
+  kind: "service";
+  serviceId: "voice-context";
+  lifecycleInstanceId: string;
+  lifecycleGeneration: string;
+  taskId: string;
+  voiceRequestId: string;
+}
+
+export type TerminalExecutionOwner = TerminalForgeExecutionOwner | TerminalServiceExecutionOwner;
+
 export interface TerminalExecutionBinding {
-  owner?: { workerId: string; attemptId: string; tabId: string };
+  owner?: TerminalExecutionOwner;
   executionId: string;
   directory: string;
   bootId: string;
   pidNamespace: string;
 }
 
-export interface PreparedAgentLaunch {
+interface PreparedAgentLaunchInput {
   prepareExecution?: () => Promise<TerminalExecutionBinding>;
   recordExecutionNotDispatched?: (executionId: string) => Promise<void>;
-  tabId: string;
   cwd: string;
   command: string;
   configurationArgs: string[];
   env: Record<string, string | undefined>;
 }
+
+export interface PreparedTabAgentLaunch extends PreparedAgentLaunchInput {
+  tabId: string;
+  owner?: never;
+}
+
+export interface PreparedServiceAgentLaunch extends PreparedAgentLaunchInput {
+  owner: TerminalServiceExecutionOwner;
+  tabId?: never;
+  prepareExecution: () => Promise<TerminalExecutionBinding & { owner: TerminalServiceExecutionOwner }>;
+  recordExecutionNotDispatched: (executionId: string) => Promise<void>;
+}
+
+export type PreparedAgentLaunch = PreparedTabAgentLaunch | PreparedServiceAgentLaunch;
 
 export class PluginSessionNotStartedError extends Error {
   constructor(cause: unknown) {

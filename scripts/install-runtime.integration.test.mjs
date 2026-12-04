@@ -82,7 +82,7 @@ it.skipIf(process.platform !== "linux").each([false, true])("keeps compatible br
   const beforeBrokerStop = vi.fn();
   const migration = migrationAdapter(installation, beforeBrokerStop);
   const result = prepareRuntimeUpdate({ ...migration, interruptionConfirmed: true,
-    targetRuntime: { brokerProtocol: 2, supervisorContract: "execution-json-v2", persistentSessions: true } });
+    targetRuntime: { brokerProtocol: 2, supervisorContract: "execution-json-v3", persistentSessions: true } });
   expect(result.plan.stopServices).toEqual(migrateWeb ? ["cloudx.service"] : []);
   expect(migration.actions).toEqual(migrateWeb ? ["cloudx.service"] : []);
   expect(beforeBrokerStop).not.toHaveBeenCalled();
@@ -143,7 +143,7 @@ it.skipIf(process.platform !== "linux")("migrates abb7269 runtime receipts befor
       supervisor: { ...receipt.supervisor, contract: "execution-json-v1" } }));
   }
   const targetRuntime = inspectTargetRuntime(fileURLToPath(new URL("..", import.meta.url)));
-  expect(targetRuntime).toEqual({ brokerProtocol: 2, supervisorContract: "execution-json-v2", persistentSessions: true });
+  expect(targetRuntime).toEqual({ brokerProtocol: 2, supervisorContract: "execution-json-v3", persistentSessions: true });
   const migration = { ...migrationAdapter(installation, () => {}), targetRuntime };
   const plan = inspectRuntimeUpdate(migration);
   expect(plan.requiresInterruption).toBe(true);

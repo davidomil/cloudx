@@ -330,3 +330,110 @@ it("binds preparation proof to the exact release attempt and manifest", async ()
     }),
   ).toThrow("does not match");
 });
+
+function serviceScope() {
+  const expected = scope();
+  expected.execution.owner = {
+    kind: "service",
+    serviceId: "voice-context",
+    lifecycleInstanceId: "33333333-3333-4333-8333-333333333333",
+    lifecycleGeneration: "generation-7",
+    taskId: "44444444-4444-4444-8444-444444444444",
+    voiceRequestId: "55555555-5555-4555-8555-555555555555",
+  };
+  return expected;
+}
+
+it("accepts a genuine service execution without a tab, conversation or worker identity", () => {
+  const expected = serviceScope();
+  expect(validateExecutionIdentity(expected.execution)).toEqual(
+    expected.execution,
+  );
+});
+
+it.each([
+  ["service", "serviceId", "another-service"],
+  ["instance", "lifecycleInstanceId", "instance"],
+  ["generation", "lifecycleGeneration", "x".repeat(129)],
+  ["generation type", "lifecycleGeneration", ["generation-7"]],
+  ["task", "taskId", "task"],
+  ["request", "voiceRequestId", "request"],
+  ["extra tab", "tabId", "tab-1"],
+])(
+  "rejects an invalid service %s before consulting an authority",
+  async (_name, key, value) => {
+    const expected = serviceScope();
+    expected.execution.owner[key] = value;
+    const trusted = authority({
+      receiptId: "receipt-1",
+      scope: expected,
+      outcome: "completed",
+    });
+    await expect(
+      verifySettlement(trusted, expected, "receipt-1"),
+    ).rejects.toThrow("exact execution binding");
+    expect(trusted.verifySettlement).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["completed", "not-dispatched", "tree-fenced"])(
+  "requires original service effects and writer release for %s settlement",
+  async (outcome) => {
+    const expected = serviceScope();
+    const receipt = {
+      receiptId: "service-settled",
+      scope: expected,
+      outcome,
+      admissionClosed: true,
+      effectsSettled: true,
+      writerLeaseReleased: true,
+    };
+    for (const field of [
+      "admissionClosed",
+      "effectsSettled",
+      "writerLeaseReleased",
+    ]) {
+      await expect(
+        verifySettlement(
+          authority({ ...receipt, [field]: false }),
+          expected,
+          receipt.receiptId,
+        ),
+      ).rejects.toThrow("service effects");
+    }
+    expect(
+      await verifySettlement(authority(receipt), expected, receipt.receiptId),
+    ).toEqual(receipt);
+  },
+);
+
+it("does not replace a service owner or generation in verified settlement", async () => {
+  const expected = serviceScope();
+  const proof = await verifySettlement(
+    authority({
+      receiptId: "service-settled",
+      scope: expected,
+      outcome: "completed",
+      admissionClosed: true,
+      effectsSettled: true,
+      writerLeaseReleased: true,
+    }),
+    expected,
+    "service-settled",
+  );
+  for (const key of [
+    "lifecycleInstanceId",
+    "lifecycleGeneration",
+    "taskId",
+    "voiceRequestId",
+  ]) {
+    const other = structuredClone(expected);
+    other.execution.owner[key] =
+      key === "lifecycleGeneration"
+        ? "generation-8"
+        : "66666666-6666-4666-8666-666666666666";
+    expect(() => requireVerifiedSettlement(proof, other)).toThrow(
+      "does not match",
+    );
+  }
+});

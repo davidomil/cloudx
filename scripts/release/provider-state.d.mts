@@ -1,4 +1,5 @@
 import type {
+  ServiceExecutionOwner,
   SettlementExecution,
   SettlementReceipt,
 } from "./completion-proof.mjs";
@@ -148,6 +149,92 @@ export interface ProviderLaunchReceipt {
   processReceiptDigest: string;
   identityReceiptDigest: string;
 }
+export interface ServiceQuery {
+  method: "thread/list";
+  /** Already canonicalized and authorized by the existing request owner. */
+  cwd: string;
+  limit: 10;
+}
+export interface ServiceQueryInput {
+  leaseId: string;
+  execution: SettlementExecution & { owner: ServiceExecutionOwner };
+  provider: "codex";
+  domainId: string;
+  runtimeId: string;
+  /** Explicit authorized references; the policy digest is not an account grant. */
+  accountId: string;
+  sourceId: string;
+  policyDigest: string;
+  configurationDigest: string;
+  query: ServiceQuery;
+}
+export interface ServiceQueryScope {
+  kind: "service-query";
+  resourceId: string;
+  revision: number;
+  execution: ServiceQueryInput["execution"];
+  provider: "codex";
+  domainId: string;
+  accountId: string;
+  sourceId: string;
+  policyDigest: string;
+  configurationDigest: string;
+  query: ServiceQuery;
+  roots: StateDomainInput["roots"];
+  runtime: ProviderRuntime;
+}
+export interface ServiceQueryAdmission {
+  leaseId: string;
+  launchScope: ServiceQueryScope;
+}
+export interface ServiceQueryLaunchReceipt {
+  receiptId: string;
+  outcome: "started";
+  scope: ServiceQueryScope;
+  processReceiptDigest: string;
+  identityReceiptDigest: string;
+}
+export interface VerifiedServiceQueryLaunch extends Omit<
+  ServiceQueryLaunchReceipt,
+  "outcome"
+> {
+  readonly __verifiedServiceQueryLaunch: unique symbol;
+}
+export interface ServiceQueryLaunchAuthority {
+  readLaunchReceipt(
+    receiptRef: string,
+    expected: ServiceQueryScope,
+  ): Promise<ServiceQueryLaunchReceipt | undefined>;
+}
+export function admitServiceQuery(
+  state: ProviderJournalState,
+  input: ServiceQueryInput,
+): ServiceQueryAdmission;
+export function recordServiceQueryDispatch(
+  state: ProviderJournalState,
+  input: { scope: ServiceQueryScope },
+): void;
+export function verifyServiceQueryLaunch(
+  authority: ServiceQueryLaunchAuthority | undefined,
+  expected: ServiceQueryScope,
+  receiptRef: string,
+): Promise<VerifiedServiceQueryLaunch>;
+export function recordServiceQueryLaunch(
+  state: ProviderJournalState,
+  input: { scope: ServiceQueryScope; proof: VerifiedServiceQueryLaunch },
+): void;
+export function quarantineServiceQuery(
+  state: ProviderJournalState,
+  input: { scope: ServiceQueryScope; reason: string },
+): void;
+export function completeServiceQuery(
+  state: ProviderJournalState,
+  input: { scope: ServiceQueryScope; proof: SettlementReceipt },
+): void;
+export function reconcileServiceQuery(
+  state: ProviderJournalState,
+  input: { scope: ServiceQueryScope; receiptRef: string },
+): { status: "released"; receiptRef: string };
 export interface VerifiedProviderLaunch extends Omit<
   ProviderLaunchReceipt,
   "outcome"

@@ -10,7 +10,7 @@ const state = { LoadState: "loaded", ActiveState: "active", MainPID: "123", Invo
 function fixture(role = "broker") {
   const receipt = { version: 1, role, pid: 123, invocationId: "1".repeat(32), started: "456", bootId: "boot", brokerProtocol: 2,
     ...(role === "broker" ? { attachmentExitBeforeReady: true } : {}),
-    supervisor: { pinned: true, contract: "execution-json-v2", sourceSha256: "a".repeat(64) } };
+    supervisor: { pinned: true, contract: "execution-json-v3", sourceSha256: "a".repeat(64) } };
   const files = {
     [`/data/terminal-runtime/${role}.json`]: JSON.stringify(receipt),
     "/proc/123/stat": `123 (a name) ${["S", ...Array(18).fill("0"), "456"].join(" ")}`,
@@ -33,6 +33,7 @@ it.each([
   ["old boot", { bootId: "old" }],
   ["previous invocation", { invocationId: "2".repeat(32) }],
   ["wrong wire protocol", { brokerProtocol: 1 }],
+  ["previous service-owner helper contract", { supervisor: { pinned: true, contract: "execution-json-v2", sourceSha256: "a".repeat(64) } }],
   ["old helper with the current wire protocol", { supervisor: { pinned: true, contract: "execution-json-v1", sourceSha256: "a".repeat(64) } }],
   ["mutable helper", { supervisor: { pinned: false } }],
 ])("rejects %s before any mutations", (_reason, change) => {
@@ -172,7 +173,7 @@ it.each(["/", "/user/external.scope", "/user/cloudx-terminal.service-other", "/u
   },
 );
 
-const currentRuntime = { brokerProtocol: 2, supervisorContract: "execution-json-v2", persistentSessions: true };
+const currentRuntime = { brokerProtocol: 2, supervisorContract: "execution-json-v3", persistentSessions: true };
 
 function plannedRuntime() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloudx-runtime-plan-")); roots.push(root);

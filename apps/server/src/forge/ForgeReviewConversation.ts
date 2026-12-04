@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionOwnershipError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionOwnershipError, type PreparedTabAgentLaunch } from "@cloudx/plugin-api";
 import { isRecord, type CodexReasoningEffort } from "@cloudx/shared";
 
 import { AppServerClient, type AppServerTransport } from "../appServer/AppServerClient.js";
@@ -34,11 +34,11 @@ export function forgeConversationContext(purpose: "review" | "batch", cwd: strin
 export class ForgeReviewConversation {
   constructor(
     private readonly dataDir: string,
-    private readonly createTransport: (launch: PreparedAgentLaunch, signal?: AbortSignal) => Promise<ConversationTransport> = (launch, signal) => OwnedAppServerTransport.create(launch, signal),
+    private readonly createTransport: (launch: PreparedTabAgentLaunch, signal?: AbortSignal) => Promise<ConversationTransport> = (launch, signal) => OwnedAppServerTransport.create(launch, signal),
   ) {}
 
   async prepare(
-    launch: PreparedAgentLaunch,
+    launch: PreparedTabAgentLaunch,
     options: {
       purpose: "review" | "batch";
       binding?: ReviewConversationBinding;

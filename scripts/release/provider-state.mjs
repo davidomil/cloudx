@@ -2,6 +2,7 @@ import path from "node:path";
 import { findPreparedManifest } from "./journal.mjs";
 import {
   consumeSettlement,
+  requireVerifiedSettlement,
   validateExecutionIdentity,
 } from "./completion-proof.mjs";
 import {
@@ -30,6 +31,13 @@ const conversationKey = (providerId, conversationId) => {
   return `${providerId}:${conversationId}`;
 };
 const verifiedLaunches = new WeakSet();
+const verifiedServiceLaunches = new WeakSet();
+const record = (value) =>
+  value !== null &&
+  typeof value === "object" &&
+  Object.getPrototypeOf(value) === Object.prototype;
+const exactKeys = (value, keys) =>
+  record(value) && Object.keys(value).sort().join() === [...keys].sort().join();
 
 function freeze(value) {
   if (value && typeof value === "object") {
@@ -70,7 +78,10 @@ export async function verifyConversationLaunch(
     "A bounded native launch receipt reference is required.",
   );
   const scope = copy(expected);
-  validateExecutionIdentity(scope.execution);
+  assert(
+    validateExecutionIdentity(scope.execution).owner.kind !== "service",
+    "A service query cannot use conversation launch authority.",
+  );
   const receipt = await authority.readLaunchReceipt(
     receiptRef,
     freeze(copy(scope)),
@@ -690,6 +701,10 @@ export function admitConversationLaunch(state, input) {
   const domain = domainFor(state, route.domainId);
   const execution = validateExecutionIdentity(input.execution);
   assert(
+    execution.owner.kind !== "service",
+    "A service query cannot create a conversation binding.",
+  );
+  assert(
     execution.executionId === input.executionId &&
       Number.isSafeInteger(state.revision) &&
       state.revision >= 0,
@@ -806,6 +821,443 @@ export function completeConversationExecution(state, input) {
   changeCount(domain.runtimeExecutionCounts, lease.consumer.runtimeId, -1);
   if (binding) binding.executionLeaseId = null;
   delete state.leases[input.leaseId];
+}
+
+function requireServiceQuery(query) {
+  assert(
+    exactKeys(query, ["method", "cwd", "limit"]) &&
+      query.method === "thread/list" &&
+      query.limit === 10 &&
+      typeof query.cwd === "string" &&
+      query.cwd.length <= 4096 &&
+      !query.cwd.includes("\0") &&
+      path.isAbsolute(query.cwd) &&
+      path.resolve(query.cwd) === query.cwd,
+    "An exact bounded service query and owner-validated canonical cwd are required.",
+  );
+}
+
+function requireServiceScope(scope) {
+  assert(
+    exactKeys(scope, [
+      "kind",
+      "resourceId",
+      "revision",
+      "execution",
+      "provider",
+      "domainId",
+      "accountId",
+      "sourceId",
+      "policyDigest",
+      "configurationDigest",
+      "query",
+      "roots",
+      "runtime",
+    ]) &&
+      scope.kind === "service-query" &&
+      identifier(scope.resourceId) &&
+      Number.isSafeInteger(scope.revision) &&
+      scope.revision >= 0 &&
+      scope.provider === "codex" &&
+      identifier(scope.domainId) &&
+      identifier(scope.accountId) &&
+      identifier(scope.sourceId) &&
+      typeof scope.policyDigest === "string" &&
+      digestPattern.test(scope.policyDigest) &&
+      typeof scope.configurationDigest === "string" &&
+      digestPattern.test(scope.configurationDigest),
+    "A complete exact service query scope is required.",
+  );
+  requireServiceQuery(scope.query);
+  const execution = validateExecutionIdentity(scope.execution);
+  const runtime = scope.runtime;
+  assert(
+    execution.owner.kind === "service" &&
+      exactKeys(runtime, [
+        "id",
+        "provider",
+        "manifestDigest",
+        "entryComponentIds",
+        "components",
+      ]) &&
+      identifier(runtime.id) &&
+      runtime.provider === scope.provider &&
+      typeof runtime.manifestDigest === "string" &&
+      digestPattern.test(runtime.manifestDigest) &&
+      Array.isArray(runtime.entryComponentIds) &&
+      runtime.entryComponentIds.length > 0 &&
+      runtime.entryComponentIds.length <= 256 &&
+      runtime.entryComponentIds.every(identifier) &&
+      Array.isArray(runtime.components) &&
+      runtime.components.length > 0 &&
+      runtime.components.length <= 1024 &&
+      runtime.components.every(
+        (value) => typeof value === "string" && digestPattern.test(value),
+      ) &&
+      Array.isArray(scope.roots) &&
+      scope.roots.length > 0 &&
+      scope.roots.length <= 32 &&
+      scope.roots.every(
+        (root) =>
+          exactKeys(root, ["purpose", "path"]) &&
+          identifier(root.purpose) &&
+          typeof root.path === "string" &&
+          !root.path.includes("\0") &&
+          path.isAbsolute(root.path) &&
+          path.resolve(root.path) === root.path,
+      ),
+    "Service query runtime, source roots and genuine service execution are required.",
+  );
+  assert(
+    Buffer.byteLength(canonicalJson(scope)) <= 16384,
+    "Service query scope exceeds its metadata budget.",
+  );
+}
+
+function serviceScope(lease) {
+  const { consumer } = lease;
+  return {
+    kind: "service-query",
+    resourceId: lease.id,
+    revision: lease.admissionRevision,
+    execution: copy(lease.execution),
+    provider: consumer.provider,
+    domainId: consumer.domainId,
+    accountId: consumer.accountId,
+    sourceId: consumer.sourceId,
+    policyDigest: consumer.policyDigest,
+    configurationDigest: consumer.configurationDigest,
+    query: copy(consumer.query),
+    roots: copy(lease.roots),
+    runtime: copy(lease.runtime),
+  };
+}
+
+function serviceSettlementScope(scope) {
+  return {
+    purpose: "execution",
+    resourceId: scope.resourceId,
+    revision: scope.revision,
+    execution: copy(scope.execution),
+  };
+}
+
+function serviceLeaseFor(state, scope) {
+  requireServiceScope(scope);
+  const lease = own(state.leases, scope.resourceId);
+  assert(
+    lease &&
+      ["pending", "live"].includes(lease.kind) &&
+      lease.consumer?.type === "service-query" &&
+      same(serviceScope(lease), scope),
+    "The exact service query owner, intent and admission revision are required.",
+  );
+  const stage =
+    lease.stage === "quarantined" ? lease.quarantinedFrom : lease.stage;
+  assert(
+    ["accepted", "dispatched", "live"].includes(stage) &&
+      lease.kind === (stage === "live" ? "live" : "pending") &&
+      same(
+        runtimeDefinition(state, lease.runtime).components,
+        lease.components,
+      ),
+    "Service query execution stage or complete dependency lease is inconsistent.",
+  );
+  return lease;
+}
+
+function serviceTaskReused(scope, input) {
+  return (
+    scope?.execution?.executionId === input.execution.executionId ||
+    scope?.execution?.owner?.taskId === input.execution.owner.taskId ||
+    scope?.execution?.owner?.voiceRequestId ===
+      input.execution.owner.voiceRequestId ||
+    scope?.resourceId === input.leaseId
+  );
+}
+
+function retainedServiceScope(entry) {
+  if (entry?.kind === "service-query-settlement") {
+    requireServiceScope(entry.serviceQueryScope);
+    assert(
+      exactKeys(entry, ["kind", "scope", "serviceQueryScope"]) &&
+        same(entry.scope, serviceSettlementScope(entry.serviceQueryScope)),
+      "The original consumed service settlement record is inconsistent.",
+    );
+    return entry.serviceQueryScope;
+  }
+  if (entry?.purpose === "service-query-launch") {
+    requireServiceScope(entry.scope);
+    assert(
+      exactKeys(entry, ["purpose", "scope"]),
+      "The original consumed service launch record is inconsistent.",
+    );
+    return entry.scope;
+  }
+}
+
+function requireOpenServiceDomain(state, domainId) {
+  assert(
+    !Object.values(state.leases).some(
+      (lease) =>
+        lease.consumer?.type === "service-query" &&
+        lease.consumer.domainId === domainId &&
+        lease.stage === "quarantined",
+    ),
+    "The service query domain has a quarantined original execution.",
+  );
+}
+
+/** The caller supplies authorized account/source references; hashes are not grants. */
+export function admitServiceQuery(state, input) {
+  assert(
+    exactKeys(input, [
+      "leaseId",
+      "execution",
+      "provider",
+      "domainId",
+      "runtimeId",
+      "accountId",
+      "sourceId",
+      "policyDigest",
+      "configurationDigest",
+      "query",
+    ]) &&
+      identifier(input.leaseId) &&
+      input.provider === "codex" &&
+      identifier(input.domainId) &&
+      identifier(input.runtimeId) &&
+      identifier(input.accountId) &&
+      identifier(input.sourceId),
+    "Explicit authorized service account, source, domain and selected runtime are required.",
+  );
+  requireServiceQuery(input.query);
+  const execution = validateExecutionIdentity(input.execution);
+  assert(
+    execution.owner.kind === "service",
+    "A genuine service owner is required.",
+  );
+  const domain = domainFor(state, input.domainId);
+  const runtime = approvedRuntime(state, domain, input.runtimeId);
+  assert(
+    domain.provider === input.provider &&
+      input.policyDigest === domain.accountPolicyDigest &&
+      input.configurationDigest === domain.configurationDigest,
+    "Service query account policy and configuration must match the approved domain.",
+  );
+  const selection = own(state.providerDefaults, input.provider);
+  const selectedLease = own(state.leases, `provider-default:${input.provider}`);
+  assert(
+    selection?.domainId === domain.id &&
+      selection.runtimeId === runtime.id &&
+      selectedLease?.kind === "prepared" &&
+      same(selectedLease.components, runtime.components) &&
+      selectedLease.consumer?.type === "provider-default" &&
+      selectedLease.consumer.provider === input.provider &&
+      selectedLease.consumer.domainId === domain.id &&
+      selectedLease.consumer.runtimeId === runtime.id,
+    "Service query must explicitly match the approved selected provider runtime and dependency lease.",
+  );
+  assert(
+    Number.isSafeInteger(state.revision) && state.revision >= 0,
+    "An exact service admission revision is required.",
+  );
+  assert(
+    !own(state.leases, input.leaseId),
+    "Service query lease is already owned.",
+  );
+  requireOpenServiceDomain(state, domain.id);
+  for (const lease of Object.values(state.leases)) {
+    assert(
+      lease.execution?.executionId !== execution.executionId,
+      "Service query execution is already owned.",
+    );
+    if (lease.consumer?.type !== "service-query") continue;
+    assert(
+      !serviceTaskReused(serviceScope(lease), input),
+      "Service query task is already owned.",
+    );
+  }
+  for (const entry of Object.values(state.consumedSettlements)) {
+    const retained = retainedServiceScope(entry);
+    if (retained)
+      assert(
+        !serviceTaskReused(retained, input),
+        "Service query task, execution or lease was already settled; replay is forbidden.",
+      );
+  }
+  const counts = copy(domain.runtimeExecutionCounts);
+  changeCount(counts, runtime.id, 1);
+  const lease = {
+    id: input.leaseId,
+    kind: "pending",
+    stage: "accepted",
+    components: [...runtime.components],
+    consumer: {
+      type: "service-query",
+      provider: input.provider,
+      domainId: domain.id,
+      runtimeId: runtime.id,
+      accountId: input.accountId,
+      sourceId: input.sourceId,
+      policyDigest: input.policyDigest,
+      configurationDigest: input.configurationDigest,
+      query: copy(input.query),
+    },
+    runtime: copy(runtime),
+    roots: copy(domain.roots),
+    execution,
+    admissionRevision: state.revision,
+  };
+  const scope = serviceScope(lease);
+  requireServiceScope(scope);
+  state.leases[lease.id] = lease;
+  domain.runtimeExecutionCounts = counts;
+  return { leaseId: lease.id, launchScope: scope };
+}
+
+export function recordServiceQueryDispatch(state, { scope }) {
+  const lease = serviceLeaseFor(state, scope);
+  assert(
+    lease.stage === "accepted" &&
+      Number.isSafeInteger(state.revision) &&
+      state.revision >= scope.revision,
+    "Service query dispatch requires its original accepted intent.",
+  );
+  requireOpenServiceDomain(state, lease.consumer.domainId);
+  lease.stage = "dispatched";
+  lease.dispatchRevision = state.revision;
+}
+
+export async function verifyServiceQueryLaunch(
+  authority,
+  expected,
+  receiptRef,
+) {
+  assert(
+    typeof authority?.readLaunchReceipt === "function",
+    "A trusted native service launch receipt authority is required.",
+  );
+  requireServiceScope(expected);
+  assert(
+    identifier(receiptRef),
+    "A bounded service launch receipt reference is required.",
+  );
+  const scope = copy(expected);
+  const receipt = await authority.readLaunchReceipt(
+    receiptRef,
+    freeze(copy(scope)),
+  );
+  assert(
+    exactKeys(receipt, [
+      "receiptId",
+      "outcome",
+      "scope",
+      "processReceiptDigest",
+      "identityReceiptDigest",
+    ]) &&
+      receipt.receiptId === receiptRef &&
+      receipt.outcome === "started" &&
+      same(receipt.scope, scope) &&
+      typeof receipt.processReceiptDigest === "string" &&
+      digestPattern.test(receipt.processReceiptDigest) &&
+      typeof receipt.identityReceiptDigest === "string" &&
+      digestPattern.test(receipt.identityReceiptDigest),
+    "Native service launch authority did not confirm the exact admitted execution, source, query, domain and runtime.",
+  );
+  const proof = freeze({
+    receiptId: receipt.receiptId,
+    scope,
+    processReceiptDigest: receipt.processReceiptDigest,
+    identityReceiptDigest: receipt.identityReceiptDigest,
+  });
+  verifiedServiceLaunches.add(proof);
+  return proof;
+}
+
+export function recordServiceQueryLaunch(state, { scope, proof }) {
+  const lease = serviceLeaseFor(state, scope);
+  const stage =
+    lease.stage === "quarantined" ? lease.quarantinedFrom : lease.stage;
+  assert(
+    stage === "dispatched",
+    "Service query launch requires its original dispatch intent.",
+  );
+  assert(
+    verifiedServiceLaunches.has(proof) && same(proof.scope, scope),
+    "A verified original service launch proof for this exact admission is required.",
+  );
+  assert(
+    !own(state.consumedSettlements, proof.receiptId),
+    "Native service launch receipt has already been consumed.",
+  );
+  lease.kind = "live";
+  if (lease.stage === "quarantined") lease.quarantinedFrom = "live";
+  else lease.stage = "live";
+  lease.processReceiptDigest = proof.processReceiptDigest;
+  lease.identityReceiptDigest = proof.identityReceiptDigest;
+  state.consumedSettlements[proof.receiptId] = {
+    purpose: "service-query-launch",
+    scope: copy(scope),
+  };
+}
+
+export function quarantineServiceQuery(state, { scope, reason }) {
+  const lease = serviceLeaseFor(state, scope);
+  assert(
+    typeof reason === "string" &&
+      reason.trim().length > 0 &&
+      reason.length <= 1024,
+    "A bounded service quarantine reason is required.",
+  );
+  if (lease.stage === "quarantined") return;
+  lease.quarantinedFrom = lease.stage;
+  lease.stage = "quarantined";
+  lease.quarantineReason = reason;
+}
+
+export function completeServiceQuery(state, { scope, proof }) {
+  const lease = serviceLeaseFor(state, scope);
+  const stage =
+    lease.stage === "quarantined" ? lease.quarantinedFrom : lease.stage;
+  const expected = serviceSettlementScope(scope);
+  requireVerifiedSettlement(proof, expected);
+  assert(
+    stage !== "accepted" || proof.outcome === "not-dispatched",
+    "An accepted service requires original not-dispatched proof.",
+  );
+  assert(
+    stage !== "live" || proof.outcome !== "not-dispatched",
+    "A started service cannot settle as not-dispatched.",
+  );
+  const domain = domainFor(state, lease.consumer.domainId);
+  const counts = copy(domain.runtimeExecutionCounts);
+  changeCount(counts, lease.runtime.id, -1);
+  consumeSettlement(state, proof, expected);
+  state.consumedSettlements[proof.receiptId] = {
+    kind: "service-query-settlement",
+    scope: expected,
+    serviceQueryScope: copy(scope),
+  };
+  domain.runtimeExecutionCounts = counts;
+  delete state.leases[lease.id];
+}
+
+export function reconcileServiceQuery(state, { scope, receiptRef }) {
+  requireServiceScope(scope);
+  assert(
+    !own(state.leases, scope.resourceId),
+    "Original service query dependency lease is still held.",
+  );
+  const entry = own(state.consumedSettlements, receiptRef);
+  assert(
+    identifier(receiptRef) &&
+      entry?.kind === "service-query-settlement" &&
+      same(entry.scope, serviceSettlementScope(scope)) &&
+      same(entry.serviceQueryScope, scope),
+    "The exact original consumed service settlement is unavailable; outcome remains unknown.",
+  );
+  return { status: "released", receiptRef };
 }
 
 export function prepareDormantRebind(state, input) {

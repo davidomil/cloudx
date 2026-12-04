@@ -162,21 +162,25 @@ accepts a direct RPC and writes to the synthetic transport. Both expected refusa
 assertions fail. This proves the local coverage gap; it does not measure native
 process, remote effect or writer settlement.
 
-The proposed service-owned, request-scoped creation contract is now specified in
+The service-owned, request-scoped contract and its source seam are specified in
 [Prepared native voice-context tasks](prepared-native-voice-tasks.md). It requires
 an explicitly authorized account/domain/runtime/settings selection and original
-execution/settlement ownership through the existing session/native owner. This
-is a design proposal for review, not an implementation grant. Enabled context
-must remain functional when its required authority exists; silently disabling it
+execution/settlement ownership through the existing session/native owner. The
+parent approved a single ReleaseJournal service-intent/lease record; per-window
+settings and a second session task store are excluded. Production voice/client
+integration and original writer authority remain pending. Enabled context must
+remain functional when its required authority exists; silently disabling it
 or retaining an unowned global process is not the proposed solution.
 
-Until that decision, preserve the existing producer behavior. Direct client and
-transport admission, successful bound factory composition and standalone Forge
+The service owner/helper/journal source seam does not replace the existing
+producer behavior. Direct client and transport admission, successful bound
+factory composition and standalone Forge
 preparation remain unfinished. Subsequent tests must cover their first effects,
 independent child lifetimes, original cancellation, expired-context refusal and
 cleanup after ingress closes. Returned objects, request timeout and local idleness
-remain insufficient for positive writer fencing. No new manager, persistent or
-public contract, helper protocol or containment backend is selected here.
+remain insufficient for positive writer fencing. This cohort extends the
+original helper's strict v3 and existing release execution/proof records. It adds
+no second task store, manager or containment backend.
 
 ## State transitions and races
 

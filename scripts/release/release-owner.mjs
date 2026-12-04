@@ -23,6 +23,15 @@ import {
 } from "./completion-proof.mjs";
 import { preparationScope } from "./candidate-supervisor.mjs";
 import { isProcessIdentity, processIdentity } from "./process-identity.mjs";
+import {
+  admitServiceQuery,
+  recordServiceQueryDispatch,
+  verifyServiceQueryLaunch,
+  recordServiceQueryLaunch,
+  quarantineServiceQuery,
+  completeServiceQuery,
+  reconcileServiceQuery,
+} from "./provider-state.mjs";
 
 const validId = (value) =>
   typeof value === "string" &&
@@ -80,6 +89,8 @@ export class InstallationOwner {
     observeCandidate,
     settlementAuthority,
     preparationAuthority,
+    serviceRuntime,
+    serviceLaunchAuthority,
   }) {
     this.journal = journal;
     this.store = store;
@@ -87,6 +98,8 @@ export class InstallationOwner {
     this.observeCandidate = observeCandidate;
     this.settlementAuthority = settlementAuthority;
     this.preparationAuthority = preparationAuthority;
+    this.serviceRuntime = serviceRuntime;
+    this.serviceLaunchAuthority = serviceLaunchAuthority;
   }
   async prepare({
     operationId,
@@ -580,6 +593,13 @@ export class InstallationOwner {
     });
   }
   async acquireLease(lease) {
+    lease = structuredClone(lease);
+    assert(
+      lease.consumer?.type !== "service-query" &&
+        lease.execution?.owner?.kind !== "service" &&
+        lease.consumer?.execution?.owner?.kind !== "service",
+      "Use service query admission for a service-owned dependency lease.",
+    );
     assert(
       validId(lease.id) &&
         ["live", "resume", "pending"].includes(lease.kind) &&
@@ -643,6 +663,12 @@ export class InstallationOwner {
       const lease = state.leases[leaseId];
       assert(lease, "Unknown dependency lease.");
       assert(
+        lease.consumer?.type !== "service-query" &&
+          lease.execution?.owner?.kind !== "service" &&
+          lease.consumer?.execution?.owner?.kind !== "service",
+        "Use exact service query settlement for a service-owned dependency lease.",
+      );
+      assert(
         lease.kind === "live",
         "Resume binding leases must change through a binding transaction.",
       );
@@ -660,6 +686,94 @@ export class InstallationOwner {
       consumeSettlement(state, proof, scope);
       delete state.leases[leaseId];
     });
+  }
+  async requireServiceAdmission(execution) {
+    const { owner } = validateExecutionIdentity(execution);
+    const runtime = this.serviceRuntime;
+    assert(
+      owner.kind === "service" &&
+        typeof runtime?.identity === "function" &&
+        typeof runtime.admit === "function",
+      "The existing lifecycle owner is required for service admission.",
+    );
+    const identity = runtime.identity();
+    assert(
+      owner.lifecycleInstanceId === identity.instanceId &&
+        owner.lifecycleGeneration === identity.generation,
+      "Service execution must belong to this lifecycle owner and generation.",
+    );
+    await runtime.admit();
+  }
+  async acceptServiceQuery(input, { signal } = {}) {
+    signal?.throwIfAborted();
+    input = structuredClone(input);
+    await this.requireServiceAdmission(input.execution);
+    return this.journal.withTransaction(async (state) => {
+      signal?.throwIfAborted();
+      await this.requireServiceAdmission(input.execution);
+      const admission = admitServiceQuery(state, input);
+      const { runtime } = admission.launchScope;
+      const operation = findPreparedManifest(state, runtime.manifestDigest);
+      for (const digest of runtime.components) {
+        const component = operation.manifest.components.find(
+          (c) => c.digest === digest,
+        );
+        assert(
+          component && (await this.store.has(component)),
+          "Service query dependency is unavailable.",
+        );
+      }
+      await this.requireServiceAdmission(input.execution);
+      signal?.throwIfAborted();
+      return admission;
+    });
+  }
+  async dispatchServiceQuery({ scope, signal }) {
+    signal?.throwIfAborted();
+    scope = structuredClone(scope);
+    await this.requireServiceAdmission(scope.execution);
+    return this.journal.withTransaction(async (state) => {
+      signal?.throwIfAborted();
+      await this.requireServiceAdmission(scope.execution);
+      recordServiceQueryDispatch(state, { scope });
+    });
+  }
+  async recordServiceQueryLaunch({ scope, receiptRef }) {
+    scope = structuredClone(scope);
+    return this.journal.withTransaction(async (state) => {
+      const proof = await verifyServiceQueryLaunch(
+        this.serviceLaunchAuthority,
+        scope,
+        receiptRef,
+      );
+      recordServiceQueryLaunch(state, { scope, proof });
+    });
+  }
+  async quarantineServiceQuery(input) {
+    input = structuredClone(input);
+    return this.journal.withTransaction((state) =>
+      quarantineServiceQuery(state, input),
+    );
+  }
+  async completeServiceQuery({ scope, receiptRef }) {
+    scope = structuredClone(scope);
+    return this.journal.withTransaction(async (state) => {
+      const proof = await verifySettlement(
+        this.settlementAuthority,
+        {
+          purpose: "execution",
+          resourceId: scope.resourceId,
+          revision: scope.revision,
+          execution: scope.execution,
+        },
+        receiptRef,
+      );
+      completeServiceQuery(state, { scope, proof });
+    });
+  }
+  async reconcileServiceQuery(input) {
+    input = structuredClone(input);
+    return reconcileServiceQuery(await this.journal.read(), input);
   }
   async collect() {
     return this.journal.withTransaction((state) =>

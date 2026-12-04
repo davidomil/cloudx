@@ -1,3 +1,11 @@
+export interface ServiceExecutionOwner {
+  kind: "service";
+  serviceId: "voice-context";
+  lifecycleInstanceId: string;
+  lifecycleGeneration: string;
+  taskId: string;
+  voiceRequestId: string;
+}
 export interface SettlementExecution {
   executionId: string;
   bootId: string;
@@ -9,7 +17,8 @@ export interface SettlementExecution {
         hostInstanceId: string;
         operationId: string;
         attemptId: string;
-      };
+      }
+    | ServiceExecutionOwner;
 }
 export interface SettlementScope {
   purpose: "execution" | "preparation" | "writer-handoff";

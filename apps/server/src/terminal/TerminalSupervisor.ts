@@ -20,12 +20,17 @@ export class TerminalSupervisor {
   private termination: Promise<void> | undefined;
   private watcher: FSWatcher | undefined;
   private observationError: Error | undefined;
+  private readonly execution: TerminalExecutionBinding | undefined;
 
   constructor(
     private readonly process: Pick<IPty, "pid" | "onExit" | "kill">,
     private readonly directory: string,
-    private readonly execution?: TerminalExecutionBinding
+    execution?: TerminalExecutionBinding
   ) {
+    if (execution?.owner !== undefined && !isExecutionOwner(execution.owner)) throw new Error("Terminal execution owner is invalid");
+    this.execution = execution && Object.freeze({
+      ...execution, ...(execution.owner ? { owner: Object.freeze({ ...execution.owner }) } : {})
+    });
     this.started = processStarted(process.pid);
     this.completion = new Promise((resolve) => {
       process.onExit(() => {
@@ -204,8 +209,21 @@ export class TerminalSupervisor {
 }
 
 function sameExecutionOwner(value: unknown, owner: NonNullable<TerminalExecutionBinding["owner"]>): boolean {
-  const actual = value as Partial<typeof owner> | undefined;
-  return actual?.workerId === owner.workerId && actual?.attemptId === owner.attemptId && actual?.tabId === owner.tabId;
+  return isExecutionOwner(value) && Object.entries(owner).every(([key, part]) => (value as unknown as Record<string, unknown>)[key] === part);
+}
+
+function isExecutionOwner(value: unknown): value is NonNullable<TerminalExecutionBinding["owner"]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const owner = value as Record<string, unknown>;
+  const fields = "kind" in owner
+    ? ["kind", "serviceId", "lifecycleInstanceId", "lifecycleGeneration", "taskId", "voiceRequestId"]
+    : ["workerId", "attemptId", "tabId"];
+  if (Object.keys(owner).length !== fields.length || !fields.every(key => Object.hasOwn(owner, key))) return false;
+  if (!("kind" in owner)) return fields.every(key => typeof owner[key] === "string" && owner[key] !== "");
+  return owner.kind === "service" && owner.serviceId === "voice-context"
+    && typeof owner.lifecycleGeneration === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u.test(owner.lifecycleGeneration)
+    && ["lifecycleInstanceId", "taskId", "voiceRequestId"].every(key =>
+      typeof owner[key] === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(owner[key]));
 }
 
 function isCompletionReceipt(value: Record<string, unknown> | undefined, pid: number): value is Record<string, unknown> & TerminalExit {

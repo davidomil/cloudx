@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionPreconditionError, type PreparedAgentLaunch } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionNotStartedError, PluginSessionPreconditionError, type PreparedTabAgentLaunch } from "@cloudx/plugin-api";
 
 import {
   AGENT_TERMINAL_PLUGIN_ID,
@@ -1180,7 +1180,7 @@ export class ForgeRuntime {
       registration = pending.then(() => undefined, () => undefined);
       return pending;
     };
-    const claimConversationTab = async (launch: PreparedAgentLaunch) => {
+    const claimConversationTab = async (launch: PreparedTabAgentLaunch) => {
       try {
         if (launch.cwd !== owned.worktreePath) throw new Error("Worker conversation checkout ownership does not match.");
         await claimTab(launch.tabId);
@@ -1189,7 +1189,7 @@ export class ForgeRuntime {
     };
     // Claude keeps its conversation in its own session store. CloudX fixes the
     // session id on the first launch and resumes that id afterwards.
-    const prepareClaudeSession = async (launch: PreparedAgentLaunch) => {
+    const prepareClaudeSession = async (launch: PreparedTabAgentLaunch) => {
       await claimConversationTab(launch);
       if (!owned.claudeConversation) {
         owned.claudeConversation = { key: conversationKey!, sessionId: randomUUID() };
@@ -1199,7 +1199,7 @@ export class ForgeRuntime {
         throw new PluginSessionNotStartedError(new Error("The preserved Claude conversation belongs to a different worker role."));
       return owned.claudeConversation.sessionId;
     };
-    const prepareAgentSession = conversationKey && providerId === "claude" ? prepareClaudeSession : conversationKey ? async (launch: PreparedAgentLaunch) => {
+    const prepareAgentSession = conversationKey && providerId === "claude" ? prepareClaudeSession : conversationKey ? async (launch: PreparedTabAgentLaunch) => {
       await claimConversationTab(launch);
       return this.reviewConversations.prepare({ ...launch, prepareExecution: () => prepareExecution(launch.tabId), recordExecutionNotDispatched: executionId => recordExecutionNotDispatched(launch.tabId, executionId) }, {
         purpose: conversationKey === "batchConversation" ? "batch" : "review",

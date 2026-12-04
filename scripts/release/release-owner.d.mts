@@ -10,6 +10,12 @@ import type {
   ReleaseOperation,
 } from "./journal.mjs";
 import type { ArtifactStore } from "./artifact-store.mjs";
+import type {
+  ServiceQueryInput,
+  ServiceQueryAdmission,
+  ServiceQueryScope,
+  ServiceQueryLaunchReceipt,
+} from "./provider-state.mjs";
 export interface RuntimeObservation {
   generation: number;
   manifestDigest: string;
@@ -22,6 +28,17 @@ export class InstallationOwner {
   constructor(options: {
     preparationAuthority?: import("./candidate-supervisor.mjs").PreparationAuthority;
     settlementAuthority?: SettlementAuthority;
+    /** The existing lifecycle owner; does not create another admission authority. */
+    serviceRuntime?: {
+      identity(): { instanceId: string; generation: string };
+      admit(): Promise<void>;
+    };
+    serviceLaunchAuthority?: {
+      readLaunchReceipt(
+        receiptRef: string,
+        expected: ServiceQueryScope,
+      ): Promise<ServiceQueryLaunchReceipt | undefined>;
+    };
     journal: ReleaseJournal;
     store: ArtifactStore;
     validateCandidate?: (
@@ -69,5 +86,29 @@ export class InstallationOwner {
   }>;
   acquireLease(lease: DependencyLease): Promise<DependencyLease>;
   releaseLease(request: { leaseId: string; receiptRef: string }): Promise<void>;
+  acceptServiceQuery(
+    input: ServiceQueryInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<ServiceQueryAdmission>;
+  dispatchServiceQuery(input: {
+    scope: ServiceQueryScope;
+    signal?: AbortSignal;
+  }): Promise<void>;
+  recordServiceQueryLaunch(input: {
+    scope: ServiceQueryScope;
+    receiptRef: string;
+  }): Promise<void>;
+  quarantineServiceQuery(input: {
+    scope: ServiceQueryScope;
+    reason: string;
+  }): Promise<void>;
+  completeServiceQuery(input: {
+    scope: ServiceQueryScope;
+    receiptRef: string;
+  }): Promise<void>;
+  reconcileServiceQuery(input: {
+    scope: ServiceQueryScope;
+    receiptRef: string;
+  }): Promise<{ status: "released"; receiptRef: string }>;
   collect(): Promise<string[]>;
 }
