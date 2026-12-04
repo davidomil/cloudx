@@ -1128,8 +1128,11 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     const selection = plannerAccountSelection(value);
     signal?.throwIfAborted();
     if (!services.agentAccounts) throw Object.assign(new Error("The original account owner is unavailable."), { statusCode: 503 });
-    await services.agentAccounts.resolvePlannerSelection(selection, services.config!.getVoiceModel(), signal);
+    const model = services.config!.getVoiceModel();
+    await services.agentAccounts.resolvePlannerSelection(selection, model, signal);
     signal?.throwIfAborted();
+    if (services.config!.getVoiceModel() !== model)
+      throw Object.assign(new Error("The planner model changed. Confirm a current account choice again."), { statusCode: 409 });
     return selection;
   };
 

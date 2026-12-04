@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { AgentAccountStore } from "./agents/AgentAccountStore.js";
 import type { IncomingMessage } from "node:http";
 import { EventEmitter } from "node:events";
 import os from "node:os";
@@ -438,4 +439,185 @@ describe("original ordinary voice request routes", () => {
       await f.close();
     }
   });
+});
+
+function deferred<T>(){let resolve!:(value:T)=>void;const promise=new Promise<T>(done=>resolve=done);return{promise,resolve};}
+for(const drift of [false,true])it('desired: upload admission rechecks actual current model after account await; drift='+drift,async()=>{
+ const f=await fixture(),entered=deferred<void>(),read=deferred<any>();
+ const originalStore=Object.assign(Object.create(AgentAccountStore.prototype),{
+   contextGates:new Map(),
+   readPlannerAccounts:async(model:string)=>{
+     expect(model).toBe(view.model);entered.resolve();
+     return read.promise;
+   }
+ });
+ f.resolvePlannerSelection.mockImplementation((selection,model,signal)=>AgentAccountStore.prototype.resolvePlannerSelection.call(originalStore,selection,model,signal));
+ const pending=f.app.inject({method:'POST',url:'/api/voice/audio?'+new URLSearchParams(choice),headers:{'content-type':'audio/webm'},payload:Buffer.from('audio')});
+ try{
+   const resultPromise=Promise.resolve(pending);await entered.promise;
+   if(drift)f.changeModel();
+   read.resolve({view,accounts:[{id:choice.plannerAccountId,providerId:'codex',label:'A',kind:'subscription',createdAt:'now',updatedAt:'now'}]});
+   const result=await resultPromise;
+   console.log(JSON.stringify({productionRoute:true,originalAccountResolver:true,modelChangedDuringAwait:drift,status:result.statusCode,asrCalls:f.transcribe.mock.calls.length,voiceCalls:f.handleTranscript.mock.calls.length,realProviderOrNative:0}));
+   if(drift){expect(f.transcribe,'changed model must reject before ASR').not.toHaveBeenCalled();expect(result.statusCode).toBeGreaterThanOrEqual(400);}
+   else{expect(result.statusCode).toBe(200);expect(f.transcribe).toHaveBeenCalledOnce();}
+ }finally{read.resolve({view,accounts:[]});await f.close();}
+});
+
+function plannerAccountSnapshot() {
+  return {
+    view,
+    accounts: [{
+      id: choice.plannerAccountId,
+      providerId: "codex" as const,
+      label: "A",
+      kind: "subscription" as const,
+      createdAt: "now",
+      updatedAt: "now",
+    }],
+  };
+}
+
+function holdOriginalAccountRead(f: Awaited<ReturnType<typeof fixture>>) {
+  const entered = deferred<void>();
+  const read = deferred<ReturnType<typeof plannerAccountSnapshot>>();
+  const originalStore = Object.assign(Object.create(AgentAccountStore.prototype), {
+    contextGates: new Map(),
+    readPlannerAccounts: async (model: string) => {
+      expect(model).toBe(view.model);
+      entered.resolve();
+      return read.promise;
+    },
+  });
+  f.resolvePlannerSelection.mockImplementation((selection, model, signal) =>
+    AgentAccountStore.prototype.resolvePlannerSelection.call(originalStore, selection, model, signal),
+  );
+  return { entered: entered.promise, release: () => read.resolve(plannerAccountSnapshot()) };
+}
+
+it.each([false, true])(
+  "rechecks the original model before WebSocket upgrade; drift=%s",
+  async (drift) => {
+    const f = await fixture();
+    const accountRead = holdOriginalAccountRead(f);
+    let socket: Awaited<ReturnType<typeof f.connect>> | undefined;
+    try {
+      await f.app.ready();
+      const pending = f.connect(`/ws/voice/audio?${query}`).then(
+        (value) => ({ socket: value, error: undefined }),
+        (error: unknown) => ({ socket: undefined, error }),
+      );
+      await accountRead.entered;
+      expect(f.app.websocketServer.clients.size).toBe(0);
+      expect(f.transcribeStream).not.toHaveBeenCalled();
+      if (drift) f.changeModel();
+      accountRead.release();
+      const result = await pending;
+      socket = result.socket;
+      if (drift) {
+        expect(socket).toBeUndefined();
+        expect(result.error).toBeInstanceOf(AggregateError);
+        if (!(result.error instanceof AggregateError))
+          throw new Error("Changed-model WebSocket admission did not return its original failure.");
+        expect(result.error.errors).toEqual(expect.arrayContaining([
+          expect.objectContaining({ statusCode: 409 }),
+        ]));
+        expect(f.app.websocketServer.clients.size).toBe(0);
+        expect(f.transcribeStream).not.toHaveBeenCalled();
+        expect(f.handleTranscript).not.toHaveBeenCalled();
+      } else {
+        if (!socket) throw result.error;
+        const admittedSocket = socket;
+        const completed = new Promise<void>((resolve) => admittedSocket.on("message", (data) => {
+          if (JSON.parse(String(data)).type === "result") resolve();
+        }));
+        admittedSocket.send(JSON.stringify({ type: "start" }));
+        admittedSocket.send(Buffer.alloc(256, 1));
+        admittedSocket.send(JSON.stringify({ type: "end" }));
+        await completed;
+        expect(f.transcribeStream).toHaveBeenCalledOnce();
+        expect(f.handleTranscript).toHaveBeenCalledOnce();
+      }
+      expect(f.resolvePlannerSelection).toHaveBeenCalledExactlyOnceWith(choice, view.model, expect.any(AbortSignal));
+    } finally {
+      accountRead.release();
+      socket?.terminate();
+      await f.close();
+    }
+  },
+);
+
+it.each(["manual", "upload"])(
+  "keeps canceled %s work before dispatch while the original account read waits",
+  async (kind) => {
+    const f = await fixture();
+    const accountRead = holdOriginalAccountRead(f);
+    let abortRequest!: () => void;
+    f.app.addHook("onRequest", async (request) => {
+      abortRequest = () => request.raw.emit("aborted");
+    });
+    try {
+      const pending = f.app.inject(kind === "manual" ? {
+        method: "POST",
+        url: "/api/voice/transcript",
+        payload: { transcript: "run", ...choice },
+      } : {
+        method: "POST",
+        url: `/api/voice/audio?${query}`,
+        headers: { "content-type": "audio/webm" },
+        payload: Buffer.from("audio"),
+      });
+      const resultPromise = Promise.resolve(pending);
+      await accountRead.entered;
+      const signal = f.resolvePlannerSelection.mock.calls[0]![2]!;
+      expect(signal.aborted).toBe(false);
+      abortRequest();
+      expect(signal.aborted).toBe(true);
+      accountRead.release();
+      const response = await resultPromise;
+      expect(response.statusCode).toBeGreaterThanOrEqual(400);
+      expect(f.resolvePlannerSelection).toHaveBeenCalledOnce();
+      expect(f.transcribe).not.toHaveBeenCalled();
+      expect(f.handleTranscript).not.toHaveBeenCalled();
+    } finally {
+      accountRead.release();
+      await f.close();
+    }
+  },
+);
+
+it("keeps a canceled WebSocket before upgrade while the original account read waits", async () => {
+  const f = await fixture();
+  const accountRead = holdOriginalAccountRead(f);
+  let abortRequest!: () => void;
+  f.app.addHook("onRequest", async (request) => {
+    abortRequest = () => request.raw.emit("aborted");
+  });
+  let socket: Awaited<ReturnType<typeof f.connect>> | undefined;
+  try {
+    await f.app.ready();
+    const pending = f.connect(`/ws/voice/audio?${query}`).then(
+      (value) => ({ socket: value, error: undefined }),
+      (error: unknown) => ({ socket: undefined, error }),
+    );
+    await accountRead.entered;
+    const signal = f.resolvePlannerSelection.mock.calls[0]![2]!;
+    expect(signal.aborted).toBe(false);
+    expect(f.app.websocketServer.clients.size).toBe(0);
+    abortRequest();
+    expect(signal.aborted).toBe(true);
+    accountRead.release();
+    const result = await pending;
+    socket = result.socket;
+    expect(socket).toBeUndefined();
+    expect(result.error).toBeInstanceOf(AggregateError);
+    expect(f.app.websocketServer.clients.size).toBe(0);
+    expect(f.resolvePlannerSelection).toHaveBeenCalledOnce();
+    expect(f.transcribeStream).not.toHaveBeenCalled();
+    expect(f.handleTranscript).not.toHaveBeenCalled();
+  } finally {
+    accountRead.release();
+    socket?.terminate();
+    await f.close();
+  }
 });

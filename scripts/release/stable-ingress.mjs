@@ -236,13 +236,16 @@ export class StableIngress {
     let accepted;
     try {
       accepted = await this.#admit(request, "http");
-      let upstreamComplete = false,
+      let uploadFinished = false,
+        upstreamComplete = false,
         responseFinished = false,
         closed = false;
       const settle = () => {
         if (
           closed ||
           !request.complete ||
+          request.aborted ||
+          !uploadFinished ||
           !upstreamComplete ||
           !responseFinished
         )
@@ -266,27 +269,50 @@ export class StableIngress {
             publicHeaders(response.rawHeaders),
           );
           response.once("end", () => {
-            upstreamComplete = response.complete;
+            upstreamComplete = response.complete && !response.aborted;
             settle();
           });
-          response.on("error", () => reply.destroy());
+          response.on("error", () => {
+            closed = true;
+            reply.destroy();
+          });
+          response.once("aborted", () => {
+            closed = true;
+            reply.destroy();
+          });
           response.pipe(reply);
         },
       );
+      upstream.once("finish", () => {
+        uploadFinished = upstream.writableFinished;
+        settle();
+      });
+      upstream.once("close", () => {
+        if (!upstream.writableFinished) closed = true;
+      });
       reply.once("finish", () => {
         responseFinished = true;
         settle();
       });
       upstream.on("error", () => {
+        closed = true;
         if (!reply.headersSent) {
           reply.writeHead(502);
           reply.end();
         } else reply.destroy();
       });
-      request.once("aborted", () => upstream.destroy());
-      request.on("error", () => upstream.destroy());
+      const abandon = () => {
+        closed = true;
+        upstream.destroy();
+      };
+      request.once("aborted", abandon);
+      request.on("error", abandon);
+      request.once("close", () => {
+        if (!request.complete) abandon();
+      });
+      reply.on("error", abandon);
       reply.once("close", () => {
-        if (!reply.writableFinished) upstream.destroy();
+        if (!reply.writableFinished) abandon();
       });
       request.pipe(upstream);
     } catch {

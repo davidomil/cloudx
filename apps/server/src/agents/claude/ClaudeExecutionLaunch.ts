@@ -21,40 +21,41 @@ export async function prepareClaudeExecutionLaunch(accounts: AgentAccountStore, 
   resolved?: ResolvedPersonalityTemplate;
   preparedPlanner?: PreparedPlannerExecution;
 }) {
-  if (input.preparedPlanner) {
-    AgentAccountStore.assertPreparedPlannerExecution(input.preparedPlanner);
+  const preparedPlanner = input.preparedPlanner;
+  if (preparedPlanner) {
+    AgentAccountStore.assertPreparedPlannerExecution(preparedPlanner);
     if (input.resolved || input.claudeLaunchMode)
       throw new Error("The reserved voice-plan operation does not authorize personality or launch-mode overrides.");
-    input = { ...input, signal: input.preparedPlanner.signal };
-    await input.preparedPlanner.dispatch();
-    input.preparedPlanner.assertCurrent();
+    input = { ...input, signal: preparedPlanner.signal };
+    await preparedPlanner.dispatch();
+    preparedPlanner.assertCurrent();
   }
-  const baseEnv = input.preparedPlanner?.environment ?? input.baseEnv ?? process.env;
+  const baseEnv = preparedPlanner?.environment ?? input.baseEnv ?? process.env;
   const executionId = randomUUID();
   const tabId = `exec-${executionId}`;
-  const providerHome = input.preparedPlanner?.providerHome ?? accounts.providerHome("claude");
+  const providerHome = preparedPlanner?.providerHome ?? accounts.providerHome("claude");
   const current = await new ClaudeSettingsService(accounts.dataDir, () => providerHome, baseEnv).read();
-  input.preparedPlanner?.assertCurrent();
+  preparedPlanner?.assertCurrent();
   const selection = resolveClaudeLaunchMode(input.claudeLaunchMode, current.launchMode);
-  const account = input.preparedPlanner?.account ?? await accounts.resolve("claude");
-  input.preparedPlanner?.assertCurrent();
+  const account = preparedPlanner?.account ?? await accounts.resolve("claude");
+  preparedPlanner?.assertCurrent();
   if (account.providerId !== "claude") throw new Error("The prepared planner account belongs to another provider.");
   const configDir = claudeOverlayPath(accounts.dataDir, tabId);
-  const launch = claudeAccountLaunch(buildToolEnv(baseEnv), configDir, input.preparedPlanner?.accountEnvironment ?? await accounts.launchEnv(account));
-  if (input.preparedPlanner) launch.env.CLOUDX_CLAUDE_BIN = input.preparedPlanner.command;
+  const launch = claudeAccountLaunch(buildToolEnv(baseEnv), configDir, preparedPlanner?.accountEnvironment ?? await accounts.launchEnv(account));
+  if (preparedPlanner) launch.env.CLOUDX_CLAUDE_BIN = preparedPlanner.command;
   await pinClaudeExecutable(launch.env, input.cwd);
-  input.preparedPlanner?.assertCurrent();
+  preparedPlanner?.assertCurrent();
   const command = agentCommand("claude", launch.env);
-  if (input.preparedPlanner && command !== input.preparedPlanner.command)
+  if (preparedPlanner && command !== preparedPlanner.command)
     throw new Error("The original approved planner executable changed during preparation.");
   const provider = await readAgentProviderStatus("claude", launch.env);
-  input.preparedPlanner?.assertCurrent();
+  preparedPlanner?.assertCurrent();
   await fs.mkdir(path.dirname(configDir), { recursive: true, mode: 0o700 });
-  input.preparedPlanner?.assertCurrent();
+  preparedPlanner?.assertCurrent();
   await fs.mkdir(configDir, { mode: 0o700 });
-  input.preparedPlanner?.assertCurrent();
+  preparedPlanner?.assertCurrent();
   const owner = await fs.lstat(configDir);
-  input.preparedPlanner?.assertCurrent();
+  preparedPlanner?.assertCurrent();
   const dispose = async () => {
     const current = await fs.lstat(configDir).catch(error => { if (error.code !== "ENOENT") throw error; });
     if (!current) return;
@@ -63,15 +64,15 @@ export async function prepareClaudeExecutionLaunch(accounts: AgentAccountStore, 
   };
   try {
     const overlay = await materializeClaudeHomeOverlay({
-      dataDir: accounts.dataDir, tabId, executionId, accountHome: input.preparedPlanner?.accountHome ?? accounts.home(account), providerHome,
-      cwd: input.cwd, userStatePath: input.preparedPlanner ? input.preparedPlanner.userStatePath : claudeUserStatePath(baseEnv), resolved: input.resolved,
+      dataDir: accounts.dataDir, tabId, executionId, accountHome: preparedPlanner?.accountHome ?? accounts.home(account), providerHome,
+      cwd: input.cwd, userStatePath: preparedPlanner ? preparedPlanner.userStatePath : claudeUserStatePath(baseEnv), resolved: input.resolved,
       trustProject: current.autoTrustWorkspace, allowedSkills: current.skills.filter(skill => skill.allowed).map(skill => skill.name),
       launchEnv: launch.env, accountPolicy: launch.policy, launchMode: selection.mode, nativeVersion: provider.version, trackPreferences: false,
       conversationPolicy: { accountId: account.id }
     });
-    input.preparedPlanner?.assertCurrent();
+    preparedPlanner?.assertCurrent();
     await verifyClaudeNativeAccount({ command, cwd: input.cwd, env: launch.env, settingsPath: overlay.settingsPath, configurationArgs: overlay.configurationArgs, signal: input.signal }, launch.policy);
-    input.preparedPlanner?.assertCurrent();
+    preparedPlanner?.assertCurrent();
     const args = ["--settings", overlay.settingsPath, "--append-system-prompt-file", overlay.instructionsPath, ...overlay.configurationArgs];
     await new AgentLaunchRecords(accounts.dataDir).record({
       providerId: "claude", tabId, executionId, command, version: provider.version, accountId: account.id,
@@ -80,7 +81,7 @@ export async function prepareClaudeExecutionLaunch(accounts: AgentAccountStore, 
       skillSelections: current.skills.map(skill => ({ name: skill.name, source: skill.origin, selected: skill.allowed, available: skill.available })),
       claudeLaunchPolicy: overlay.launchPolicy, claudeLaunchModeSource: selection.source
     });
-    input.preparedPlanner?.assertCurrent();
+    preparedPlanner?.assertCurrent();
     return { env: launch.env, args, executionId, launchPolicy: overlay.launchPolicy, accountId: account.id, configDir, tabId, modeSource: selection.source, dispose };
   } catch (error) {
     try { await dispose(); }

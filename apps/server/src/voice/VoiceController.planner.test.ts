@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest";
+import type { VoiceActionPlan } from "@cloudx/shared";
 import { VoiceController } from "./VoiceController.js";
 import type { PlannerRequest } from "../agents/PlannerExecution.js";
+import type { VoicePlannerInput } from "./VoicePlanner.js";
 const choice = {
   plannerAccountId: "codex-a",
   plannerAccountRevision: "a".repeat(64),
@@ -24,7 +26,7 @@ function fixture() {
   const context = vi.fn(async () => ({}));
   const executeVoiceAction = vi.fn(async () => ({}));
   const plan = vi.fn(
-    async (input: { transcript: string; plannerRequest?: PlannerRequest }) => ({
+    async (input: VoicePlannerInput): Promise<VoiceActionPlan> => ({
       transcript: input.transcript,
       summary: "",
       actions: [],
@@ -74,10 +76,12 @@ it("owns the exact active allocation, keeps private choice separate, and rejects
   const f = fixture();
   let captured: PlannerRequest | undefined;
   f.plan.mockImplementation(async (input) => {
-    captured = input.plannerRequest!;
-    f.owner().assertPlannerRequest(captured, captured.execution);
+    const request = input.plannerRequest;
+    if (!request) throw new Error("The planner did not receive its original request.");
+    captured = request;
+    f.owner().assertPlannerRequest(request, request.execution);
     expect(() =>
-      f.owner().assertPlannerRequest({ ...captured }, captured.execution),
+      f.owner().assertPlannerRequest({ ...request }, request.execution),
     ).toThrow(/exact original/);
     return { transcript: input.transcript, summary: "", actions: [] };
   });
@@ -87,11 +91,13 @@ it("owns the exact active allocation, keeps private choice separate, and rejects
     contextAccountId: "private-account",
     voiceRequestId: requestId,
   });
-  expect(captured!.execution.owner.voiceRequestId).toBe(requestId);
-  expect(captured!.selection).toEqual(choice);
+  if (!captured) throw new Error("The planner did not capture its original request.");
+  const request = captured;
+  expect(request.execution.owner.voiceRequestId).toBe(requestId);
+  expect(request.selection).toEqual(choice);
   expect((f.context.mock.calls[0] as unknown[])[2]).toBe("private-account");
   expect(() =>
-    f.voice.assertPlannerRequest(captured, captured!.execution),
+    f.voice.assertPlannerRequest(request, request.execution),
   ).toThrow(/exact original/);
   await f.voice.dispose();
 });
