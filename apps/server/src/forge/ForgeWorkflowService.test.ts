@@ -8763,6 +8763,272 @@ describe("Forge issue auto review", () => {
     return { ...f, service: new ForgeWorkflowService(f.deps) };
   }
 
+  async function savedCiRebaseRecovery(proof: "prepared" | "completed" = "prepared") {
+    const f = await savedPreparedRecovery();
+    const workers = f.stored();
+    const issue = workers.find(worker => worker.id === f.issue.id)!;
+    issue.status = "paused";
+    issue.pendingContinuation!.ciRepair = true;
+    issue.pendingContinuation!.previousError = "Inspect the original CI failure.";
+    issue.ciRepair = { phase: "blocked", manual: true, attempts: 2, attemptedHeads: ["e".repeat(40), issue.headSha!],
+      diagnostic: failedCi(f, { state: "blocked", reason: "Retain the inspected failure." }), diagnosticStatus: "current" };
+    if (proof === "completed") {
+      delete issue.rebaseRecovery!.launch;
+      const attemptId = randomUUID();
+      issue.completion = { attemptId, deadlineAt: new Date(Date.now() - 1000).toISOString(),
+        turn: { workerId: issue.id, attemptId, threadId: "prior-thread", turnId: "prior-turn", executionId: "prior-execution", status: "completed" } };
+      f.runtime.readTurnCompletion.mockImplementation(async (workerId, currentAttempt) => currentAttempt === attemptId
+        ? issue.completion!.turn : { workerId, attemptId: currentAttempt, threadId: "new-thread", turnId: "new-turn", status: "running" });
+    }
+    await f.deps.store.write(workers);
+    f.reports.remove.mockClear();
+    return { ...f, saved: structuredClone(issue) };
+  }
+
+  it.each((["prepared", "completed"] as const).flatMap(proof => [false, true].map(restart => ({ proof, restart }))))
+  ("resumes saved recovery after failed cleanup with $proof dispatch proof (restart: $restart)", async ({ proof, restart }) => {
+    const f = await savedCiRebaseRecovery(proof);
+    const recover = f.runtime.recover.getMockImplementation()!;
+    const preparations = f.reports.prepare.mock.calls.length;
+    f.runtime.recover.mockRejectedValue(new Error("Owned resources are unavailable."));
+    expect(await f.service.resume(f.issue.id, placement)).toMatchObject({ status: "cleanup_failed",
+      rebaseRecovery: f.saved.rebaseRecovery, pendingContinuation: f.saved.pendingContinuation, ciRepair: f.saved.ciRepair });
+    expect(f.runtime.prepareIssueRebase).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+
+    f.runtime.recover.mockImplementation(recover);
+    const service = restart ? new ForgeWorkflowService(f.deps) : f.service;
+    const running = await service.resume(f.issue.id, placement);
+    expect(running).toMatchObject({ status: "running", ciRepair: f.saved.ciRepair,
+      rebaseRecovery: { targetHeadSha: f.saved.rebaseRecovery!.targetHeadSha, launch: { state: "dispatched" } } });
+    expect(running.pendingContinuation).toBeUndefined();
+    expect(f.reports.prepare).toHaveBeenCalledTimes(preparations + 1);
+    expect(f.reports.prepare).toHaveBeenLastCalledWith(running.attemptId, expect.objectContaining({
+      manualContinuation: { message: f.saved.pendingContinuation!.message, previousError: f.saved.pendingContinuation!.previousError },
+      rebaseRecovery: expect.objectContaining({ phase: "resolving" }),
+    }));
+    expect(f.reports.prepare.mock.calls.at(-1)![1]).not.toHaveProperty("ciRepair");
+    expect(f.runtime.prepareIssueRebase).toHaveBeenCalledOnce();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    await expect(service.resume(f.issue.id, placement)).rejects.toThrow(/waiting to resume/);
+    const restarted = new ForgeWorkflowService(f.deps);
+    await restarted.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.reports.prepare).toHaveBeenCalledTimes(preparations + 1);
+    expect(f.currentIssue().ciRepair).toEqual(f.saved.ciRepair);
+  });
+
+  it.each(["unavailable", "changed ownership"] as const)("keeps saved recovery cleanup fenced while resources have %s", async failure => {
+    const f = await savedCiRebaseRecovery();
+    f.runtime.recover.mockRejectedValue(new Error("Owned resources are unavailable."));
+    await f.service.resume(f.issue.id, placement);
+    const failed = f.currentIssue();
+    if (failure === "changed ownership") f.runtime.recover.mockResolvedValue({ tabIds: [],
+      workspace: { id: failed.id, branch: failed.branch!, worktreePath: "/other/work", repositoryPath: "/other/work" } });
+    const service = new ForgeWorkflowService(f.deps);
+    const held = await service.resume(f.issue.id, placement);
+    expect(held).toMatchObject({ status: "cleanup_failed", worktreePath: f.saved.worktreePath,
+      rebaseRecovery: f.saved.rebaseRecovery, pendingContinuation: f.saved.pendingContinuation, ciRepair: f.saved.ciRepair });
+    expect(held.error).toMatch(failure === "unavailable" ? /resources are unavailable/ : /workspace identity differs/);
+    expect(f.runtime.prepareIssueRebase).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps saved recovery cleanup fenced when a prior dispatch has no matching native receipt", async () => {
+    const f = await savedCiRebaseRecovery();
+    const recover = f.runtime.recover.getMockImplementation()!;
+    f.runtime.recover.mockImplementationOnce(recover).mockRejectedValue(new Error("Owned resources are unavailable."));
+    f.runtime.launch.mockRejectedValueOnce(new Error("Lost launch acknowledgement."));
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    await f.service.resume(f.issue.id, placement);
+    const failed = f.currentIssue();
+    expect(failed).toMatchObject({ status: "cleanup_failed", ciRepair: f.saved.ciRepair,
+      pendingContinuation: { ...f.saved.pendingContinuation, deliveryAttemptId: failed.attemptId },
+      rebaseRecovery: { launch: { state: "dispatching", attemptId: failed.attemptId } } });
+    f.runtime.recover.mockImplementation(recover);
+    const service = new ForgeWorkflowService(f.deps);
+    await expect(service.resume(f.issue.id, placement)).rejects.toThrow(/uncertain/);
+    expect(f.currentIssue()).toMatchObject({ ciRepair: f.saved.ciRepair,
+      pendingContinuation: failed.pendingContinuation, rebaseRecovery: failed.rebaseRecovery });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+  });
+
+  it.each(["prepared", "completed"] as const)("resumes saved conflict recovery before pending CI admission with %s dispatch proof", async proof => {
+    const f = await savedCiRebaseRecovery(proof);
+    const running = await f.service.resume(f.issue.id, placement);
+    expect(running).toMatchObject({ status: "running", ciRepair: f.saved.ciRepair,
+      rebaseRecovery: { targetHeadSha: f.saved.rebaseRecovery!.targetHeadSha, launch: { state: "dispatched" } } });
+    const context = f.reports.prepare.mock.calls.at(-1)![1];
+    expect(context).toMatchObject({ manualContinuation: { message: f.saved.pendingContinuation!.message,
+      previousError: f.saved.pendingContinuation!.previousError }, rebaseRecovery: { phase: "resolving" } });
+    expect(context).not.toHaveProperty("ciRepair");
+    expect(f.runtime.launch.mock.calls.at(-1)![0].prompt).not.toContain("CI repair attempt");
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    expect(f.provider.merge).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    await expect(f.service.resume(f.issue.id, placement)).rejects.toThrow(/waiting to resume/);
+    const restarted = new ForgeWorkflowService(f.deps);
+    await restarted.poll(); await restarted.poll();
+    await expect(restarted.resume(f.issue.id, placement)).rejects.toThrow(/waiting to resume/);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.currentIssue().ciRepair).toEqual(f.saved.ciRepair);
+  });
+
+  it("resumes the original zero-attempt CI checkpoint without reprocessing its prior completion report", async () => {
+    const f = await savedCiRebaseRecovery("completed");
+    const workers = f.stored();
+    const issue = workers.find(worker => worker.id === f.issue.id)!;
+    issue.ciRepair!.attempts = 0;
+    issue.ciRepair!.attemptedHeads = [];
+    delete issue.ciRepair!.manual;
+    issue.completion!.continuationRequired = "Preserve the prior implementation handoff.";
+    issue.completion!.report = { kind: "issue", title: "Original work", body: "Old report", discussionReplies: [], resolvedDiscussionIds: [] };
+    await f.deps.store.write(workers);
+    const running = await f.service.resume(issue.id, placement);
+    expect(running).toMatchObject({ status: "running", ciRepair: issue.ciRepair, rebaseRecovery: { launch: { state: "dispatched" } } });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+    expect(f.runtime.completeIssueRebase).not.toHaveBeenCalled();
+    expect(f.runtime.publishBranch).toHaveBeenCalledTimes(1);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing", "running", "identity", "delivery", "dispatching", "dispatched"] as const)("fences %s dispatch evidence before saved recovery with a pending CI repair", async evidence => {
+    const f = await savedCiRebaseRecovery("completed");
+    const workers = f.stored();
+    const issue = workers.find(worker => worker.id === f.issue.id)!;
+    if (evidence === "missing") f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    if (evidence === "running") f.runtime.readTurnCompletion.mockResolvedValue({ ...issue.completion!.turn!, status: "running" });
+    if (evidence === "identity") f.runtime.readTurnCompletion.mockResolvedValue({ ...issue.completion!.turn!, executionId: "other" });
+    if (evidence === "delivery") issue.pendingContinuation!.deliveryAttemptId = randomUUID();
+    if (evidence === "dispatching" || evidence === "dispatched") {
+      issue.attemptId = issue.completion!.attemptId;
+      issue.rebaseRecovery!.launch = { repository: issue.repository, changeNumber: issue.changeNumber!, state: evidence, attemptId: issue.attemptId };
+      f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    }
+    await f.deps.store.write(workers);
+    await expect(f.service.resume(f.issue.id, placement)).rejects.toThrow(/uncertain|undispatched/);
+    expect(f.currentIssue().pendingContinuation).toEqual(issue.pendingContinuation);
+    expect(f.currentIssue().ciRepair).toEqual(f.saved.ciRepair);
+    expect(f.runtime.prepareIssueRebase).not.toHaveBeenCalled();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+  });
+
+  it("keeps ordinary manual CI refusal when no saved recovery exists", async () => {
+    const f = await savedCiRebaseRecovery();
+    const workers = f.stored();
+    workers.find(worker => worker.id === f.issue.id)!.rebaseRecovery = undefined;
+    await f.deps.store.write(workers);
+    await expect(f.service.resume(f.issue.id, placement)).rejects.toThrow(/Manual CI repair requires/);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.currentIssue().ciRepair).toEqual(f.saved.ciRepair);
+  });
+
+  it.each(["repository", "head", "checkpoint", "ownership", "publication", "human request"] as const)("keeps %s fenced before resuming saved recovery ahead of CI", async mismatch => {
+    const f = await savedCiRebaseRecovery();
+    const workers = f.stored();
+    const issue = workers.find(worker => worker.id === f.issue.id)!;
+    if (mismatch === "repository") {
+      const settings = f.deps.settings();
+      f.deps.settings = () => ({ ...settings, repository: { ...settings.repository, projectPath: "other/repo" } });
+    }
+    if (mismatch === "head") f.change.headSha = "d".repeat(40);
+    if (mismatch === "checkpoint") issue.rebaseRecovery!.originalHeadSha = "d".repeat(40);
+    if (mismatch === "ownership") f.runtime.recover.mockResolvedValue({ tabIds: [],
+      workspace: { id: issue.id, worktreePath: "/other/work", repositoryPath: "/other/work", branch: issue.branch! } });
+    if (mismatch === "publication") issue.publicationState = "uncertain";
+    if (mismatch === "human request") issue.pendingContinuation!.humanRequests = [{ requestId: randomUUID(), scopeKey: "scope", submissionId: randomUUID() }];
+    await f.deps.store.write(workers);
+    const result = await f.service.resume(issue.id, placement).catch(error => ({ error: String(error) }));
+    const reasons = { repository: /configured repository changed/, head: /published branch changed/,
+      checkpoint: /checkpoint no longer matches/, ownership: /workspace identity differs/,
+      publication: /pending publication or merge/, "human request": /human continuation launch outcome/ };
+    expect(result.error).toMatch(reasons[mismatch]);
+    expect(f.currentIssue().pendingContinuation).toEqual(issue.pendingContinuation);
+    expect(f.currentIssue().ciRepair).toEqual(f.saved.ciRepair);
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+    expect(f.provider.getCiFailure).not.toHaveBeenCalled();
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
+  it.each(["pause", "stop"] as const)("honors %s during saved recovery ahead of CI and retains the continuation", async action => {
+    const f = await savedCiRebaseRecovery();
+    const preparing = deferred<void>();
+    const prepared = deferred<{ targetHeadSha: string; originalHeadSha: string }>();
+    f.runtime.prepareIssueRebase.mockImplementation(async () => { preparing.resolve(); return prepared.promise; });
+    const resuming = f.service.resume(f.issue.id, placement);
+    await preparing.promise;
+    const stopping = f.service[action](f.issue.id);
+    prepared.resolve({ targetHeadSha: f.saved.rebaseRecovery!.targetHeadSha, originalHeadSha: f.saved.rebaseRecovery!.originalHeadSha });
+    await Promise.all([resuming, stopping]);
+    expect(f.currentIssue()).toMatchObject({ status: action === "pause" ? "paused" : "stopped",
+      ciRepair: f.saved.ciRepair, pendingContinuation: f.saved.pendingContinuation, rebaseRecovery: f.saved.rebaseRecovery });
+    await new ForgeWorkflowService(f.deps).poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("holds an unknown saved recovery launch with pending CI until its exact receipt is found", async () => {
+    const f = await savedCiRebaseRecovery();
+    f.runtime.launch.mockRejectedValueOnce(new Error("Lost acknowledgement"));
+    f.runtime.readTurnCompletion.mockResolvedValue(undefined);
+    await f.service.resume(f.issue.id, placement);
+    const failed = f.currentIssue();
+    expect(failed).toMatchObject({ status: "failed", ciRepair: f.saved.ciRepair,
+      pendingContinuation: { ...f.saved.pendingContinuation, deliveryAttemptId: failed.attemptId },
+      rebaseRecovery: { launch: { state: "dispatching", attemptId: failed.attemptId } } });
+    const restarted = new ForgeWorkflowService(f.deps);
+    await restarted.poll();
+    await expect(restarted.resume(f.issue.id, placement)).rejects.toThrow(/uncertain/);
+    f.runtime.readTurnCompletion.mockResolvedValue({ workerId: failed.id, attemptId: failed.attemptId!, threadId: "thread", turnId: "turn", status: "running" });
+    await restarted.resume(f.issue.id, placement);
+    expect(f.currentIssue()).toMatchObject({ status: "running", ciRepair: f.saved.ciRepair, attemptId: failed.attemptId });
+    expect(f.runtime.launch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([false, true])("publishes resumed recovery with its original lease and waits for new-head Forge review and fresh CI (sync: %s)", async sync => {
+    const f = await savedCiRebaseRecovery();
+    await f.service.resume(f.issue.id, placement);
+    if (sync) await f.service.setAutoReview(f.issue.id, false, placement);
+    f.codingReport({ handoff: { headSha: "c".repeat(40), status: "ready", retainedPaths: [], details: "Affected tests pass." },
+      rebase: { outcome: "resolved", validation: "passed", details: "Resolved the saved target." } });
+    f.runtime.publishBranch.mockImplementation(async () => {
+      f.change.headSha = "c".repeat(40);
+      f.change.hasConflicts = false;
+      f.change.checks = undefined;
+      f.change.mergeable = true;
+      return f.change.headSha;
+    });
+    await f.service.poll();
+    expect(f.runtime.publishBranch).toHaveBeenLastCalledWith(expect.objectContaining({ id: f.issue.id }), expect.any(AbortSignal),
+      "c".repeat(40), { purpose: "rebase", expectedRemoteHeadSha: f.saved.headSha });
+    expect(f.currentIssue()).toMatchObject({ headSha: "c".repeat(40), ciRepair: f.saved.ciRepair,
+      rebaseRecovery: { phase: "reviewing" } });
+    if (sync) {
+      await f.service.syncAndReview(f.issue.id, placement);
+      expect(f.currentIssue().rebaseRecovery).toMatchObject({ phase: "reviewing", headSha: f.change.headSha });
+    }
+    expect(f.currentReview()).toMatchObject({ status: "running", headSha: "c".repeat(40) });
+    expect(f.provider.merge).not.toHaveBeenCalled();
+    f.report({ kind: "review", headSha: f.change.headSha, event: "approve", body: "Resolved head reviewed.", comments: [] });
+    f.advanceTime(5_000); await f.service.poll();
+    expect(f.currentIssue().error).toContain("fresh passing CI");
+    expect(f.provider.merge).not.toHaveBeenCalled();
+    f.change.checks = { state: "pending", url: `${f.change.url}/checks` };
+    f.advanceTime(5_000); await f.service.poll();
+    expect(f.provider.merge).not.toHaveBeenCalled();
+    f.change.checks.state = "passed";
+    f.advanceTime(5_000); await f.service.poll();
+    expect(f.provider.merge).toHaveBeenCalledExactlyOnceWith(f.change.number, "c".repeat(40), f.change.targetHeadSha);
+  });
+
   it.each([false, true])("automatically recovers a positively undispatched checkpoint after restart (auto review: %s)", async automatic => {
     const f = await savedPreparedRecovery();
     if (!automatic) {
@@ -9107,7 +9373,7 @@ describe("Forge issue auto review", () => {
     f.report({ kind: "review", headSha: f.change.headSha, event: "request_changes", body: "Cover the resolved rename", comments: [{ body: "Add the renamed-file regression" }] });
     await f.poll();
     expect(f.currentIssue()).toMatchObject({ status: "running", autoReview: { phase: "implementing" } });
-    expect(f.currentIssue().rebaseRecovery).toBeUndefined();
+    expect(f.currentIssue().rebaseRecovery).toMatchObject({ phase: "reviewing", headSha: "c".repeat(40) });
     expect(f.runtime.prepareIssueRebase).toHaveBeenCalledOnce();
     f.runtime.preparePublication.mockResolvedValue({ headSha: "d".repeat(40), retainedPaths: [] });
     f.runtime.publishBranch.mockImplementation(async () => { f.change.headSha = "d".repeat(40); return f.change.headSha; });
@@ -9240,8 +9506,18 @@ describe("Forge issue auto review", () => {
     expect(f.runtime.launch).toHaveBeenCalledTimes(3);
     expect(f.provider.merge).not.toHaveBeenCalled();
     await f.service.markReview(f.deps.settings().repository, 7, f.change.headSha, "approve", "Inspected the resolved commit");
+    expect(await f.service.resume(f.issue.id, placement)).toMatchObject({ status: "failed",
+      rebaseRecovery: { phase: "reviewing" }, error: expect.stringContaining("Review the rewritten commit") });
+    await f.service.startReview(f.deps.settings().repository, 7, true, placement);
+    f.report({ kind: "review", headSha: f.change.headSha, event: "approve", body: "Resolved commit reviewed.", comments: [] });
+    await f.poll();
+    f.reports.read.mockResolvedValue(undefined);
     await f.service.resume(f.issue.id, placement);
     f.codingReport(); await f.poll();
+    expect(f.provider.merge).not.toHaveBeenCalled();
+    expect(f.currentIssue().error).toContain("fresh posted Forge approval and full passing hosted CI");
+    f.change.checks = { state: "passed", url: `${f.change.url}/checks` };
+    await f.service.resume(f.issue.id, placement);
     expect(f.provider.merge).toHaveBeenCalledExactlyOnceWith(7, "c".repeat(40), f.change.targetHeadSha);
   });
 
@@ -9346,7 +9622,7 @@ describe("Forge issue auto review", () => {
     f.runtime.prepareIssueRebase.mockResolvedValue({ targetHeadSha, originalHeadSha: f.change.headSha });
     if (mode === "poll") await f.poll();
     else await f.service.resume(f.issue.id, placement);
-    expect(f.runtime.prepareIssueRebase).toHaveBeenLastCalledWith(expect.objectContaining({ id: f.issue.id }), completedRecovery.headSha, "main", expect.any(AbortSignal));
+    expect(f.runtime.prepareIssueRebase).toHaveBeenLastCalledWith(expect.objectContaining({ id: f.issue.id }), completedRecovery.headSha, "main", expect.any(AbortSignal), undefined);
     expect(f.runtime.prepareIssueRebase).toHaveBeenCalledTimes(2);
     expect(f.currentIssue()).toMatchObject({ status: "running", rebaseRecovery: {
       phase: "resolving", targetHeadSha, expectedHeadSha: completedRecovery.headSha, originalHeadSha: completedRecovery.headSha,

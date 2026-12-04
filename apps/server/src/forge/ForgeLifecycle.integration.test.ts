@@ -1977,6 +1977,23 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     fixture.provider.changes.get(7)!.mergeable = true;
     fixture.advanceTime(5_001);
     await fixture.workflow.poll();
+    expect(fixture.provider.merges).toEqual([]);
+    expect(await fixture.worker(started.id)).toMatchObject({
+      error: expect.stringContaining("fresh passing CI"),
+      autoReview: { ciWait: { headSha: resolution.headSha, targetHeadSha: targetHead } },
+    });
+    expect(await git(fixture.origin, "rev-parse", "main")).toBe(targetHead);
+    const change = fixture.provider.changes.get(7)!;
+    change.checks = { state: "pending", url: "https://github.com/fixture/cloudx/actions/runs/rebased-head" };
+    expect(await fixture.provider.getChangeRequest(7)).toMatchObject({
+      headSha: resolution.headSha, targetHeadSha: targetHead, checks: { state: "pending" },
+    });
+    fixture.advanceTime(5_001);
+    await fixture.workflow.poll();
+    expect(fixture.provider.merges).toEqual([]);
+    change.checks.state = "passed";
+    fixture.advanceTime(5_001);
+    await fixture.workflow.poll();
     expect(fixture.provider.merges).toEqual([resolution.headSha]);
     expect(await git(fixture.origin, "rev-parse", "main")).toBe(resolution.headSha);
     expect(fixture.provider.issue.state).toBe("closed");

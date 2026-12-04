@@ -139,6 +139,66 @@ async function conflictingPublishedIssue() {
 }
 
 describe("Conflict recovery admission across GitHub and the owned Git checkout", () => {
+  async function savedCiRecovery(prepared = true) {
+    const f = await conflictingPublishedIssue();
+    const checkpoint = prepared ? await f.runtime.prepareIssueRebase(f.workspace, f.publishedHead, "main")
+      : { originalHeadSha: f.originalHead, targetHeadSha: f.targetHead };
+    f.worker.status = "paused";
+    f.worker.pendingContinuation = { id: randomUUID(), message: "Keep the saved CI investigation and resolve the branch first.", ciRepair: true };
+    f.worker.ciRepair!.manual = true;
+    f.worker.rebaseRecovery = { ...checkpoint, expectedHeadSha: f.publishedHead, branch: f.workspace.branch,
+      baseBranch: "main", phase: "resolving", launch: { repository, changeNumber: 316, state: "prepared" } };
+    await f.store.write([f.worker]);
+    return f;
+  }
+
+  it("resumes the saved Git checkpoint before pending CI repair while retaining original refs and dirty work", async () => {
+    const f = await savedCiRecovery();
+    const running = await f.service.resume(f.worker.id, placement);
+    expect(running).toMatchObject({ status: "running", ciRepair: f.worker.ciRepair,
+      rebaseRecovery: { originalHeadSha: f.originalHead, targetHeadSha: f.targetHead, launch: { state: "dispatched" } } });
+    expect(f.launch).toHaveBeenCalledOnce();
+    const context = JSON.parse(await fs.readFile(path.join(f.dataDir, "forge-reports", `${running.attemptId}.context.json`), "utf8"));
+    expect(context.manualContinuation.message).toBe(f.worker.pendingContinuation!.message);
+    expect(context.ciRepair).toBeUndefined();
+    expect(f.launch.mock.calls[0]![0].prompt).not.toContain("CI repair attempt");
+    expect(await git(f.workspace.worktreePath, ["rev-parse", `refs/cloudx/before-rebase/${f.originalHead}`])).toBe(f.originalHead);
+    expect(await git(f.workspace.worktreePath, ["rev-parse", `refs/cloudx/rebase-targets/${f.targetHead}`])).toBe(f.targetHead);
+    expect(await git(f.workspace.worktreePath, ["rev-parse", "HEAD"])).toBe(f.originalHead);
+    expect(await git(f.origin, ["rev-parse", f.workspace.branch])).toBe(f.publishedHead);
+    expect(await git(f.workspace.worktreePath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])).toBe(f.dirtyStatus);
+    expect(f.gitCommands.filter(args => args[0] === "fetch")).toHaveLength(2);
+    await Promise.all([f.service.poll(), f.service.poll()]);
+    await expect(f.service.resume(f.worker.id, placement)).rejects.toThrow(/waiting to resume/);
+    expect(f.launch).toHaveBeenCalledOnce();
+  });
+
+  it.each((["original", "target"] as const).flatMap(ref => ["changed", "missing"].map(state => ({ ref, state }))))("fences a $state saved $ref Git ref before pending CI recovery", async ({ ref, state }) => {
+    const f = await savedCiRecovery();
+    const name = ref === "original" ? `refs/cloudx/before-rebase/${f.originalHead}` : `refs/cloudx/rebase-targets/${f.targetHead}`;
+    await git(f.workspace.worktreePath, state === "changed" ? ["update-ref", name, f.metadataBase] : ["update-ref", "-d", name]);
+    const resumed = await f.service.resume(f.worker.id, placement);
+    expect(resumed).toMatchObject({ status: "failed", ciRepair: f.worker.ciRepair,
+      pendingContinuation: f.worker.pendingContinuation, rebaseRecovery: f.worker.rebaseRecovery,
+      error: expect.any(String) });
+    expect(f.launch).not.toHaveBeenCalled();
+    if (state === "changed") expect(await git(f.workspace.worktreePath, ["rev-parse", name])).toBe(f.metadataBase);
+    else await expect(git(f.workspace.worktreePath, ["show-ref", "--verify", name])).rejects.toMatchObject({ code: 128 });
+    expect(await git(f.workspace.worktreePath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])).toBe(f.dirtyStatus);
+  });
+
+  it("does not recreate a missing owned checkpoint to resume a saved CI recovery", async () => {
+    const f = await savedCiRecovery(false);
+    const commands = f.gitCommands.length;
+    const resumed = await f.service.resume(f.worker.id, placement);
+    expect(resumed).toMatchObject({ status: "failed", ciRepair: f.worker.ciRepair,
+      pendingContinuation: f.worker.pendingContinuation, rebaseRecovery: f.worker.rebaseRecovery,
+      error: expect.stringContaining("existing owned recovery checkpoint") });
+    expect(f.launch).not.toHaveBeenCalled();
+    expect(f.gitCommands.slice(commands).some(args => ["fetch", "update-ref", "push", "rebase"].includes(args[0]!))).toBe(false);
+    expect(await git(f.workspace.worktreePath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])).toBe(f.dirtyStatus);
+  });
+
   it("continues once on the exact target ref when PR base metadata is old, preserving unpublished and dirty work", async () => {
     const f = await conflictingPublishedIssue();
     const message = "Continue the original issue and preserve the prior resolution decisions.";

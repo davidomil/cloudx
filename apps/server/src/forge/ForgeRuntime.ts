@@ -2216,6 +2216,7 @@ export class ForgeRuntime {
     expectedHeadSha: string,
     baseBranch: string,
     signal?: AbortSignal,
+    saved?: { originalHeadSha: string; targetHeadSha: string },
   ): Promise<{ targetHeadSha: string; originalHeadSha: string }> {
     return this.serialize(workspace.id, "prepareIssueRebase", signal, async () => {
       signal?.throwIfAborted();
@@ -2228,6 +2229,9 @@ export class ForgeRuntime {
       await this.assertCheckout(owned);
       await this.runGit(owned.worktreePath, ["check-ref-format", "--branch", baseBranch], signal);
       const previous = owned.issueRebase;
+      if (saved && (!previous || previous.expectedHeadSha !== expectedHeadSha || previous.baseBranch !== baseBranch ||
+          previous.originalHeadSha !== saved.originalHeadSha || previous.targetHeadSha !== saved.targetHeadSha))
+        throw new Error("The saved rebase does not match the existing owned recovery checkpoint. Inspect the retained work before resuming.");
       if (previous?.expectedHeadSha === expectedHeadSha && previous.baseBranch === baseBranch) {
         await this.verifyRebaseRecovery(owned, previous, signal);
         return { targetHeadSha: previous.targetHeadSha, originalHeadSha: previous.originalHeadSha };
@@ -2304,6 +2308,13 @@ export class ForgeRuntime {
   }
 
   private async verifyRebaseRecovery(owned: OwnedWorkspace, rebase: OwnedIssueRebase, signal?: AbortSignal): Promise<void> {
+    for (const [ref, headSha] of [
+      [`refs/cloudx/before-rebase/${rebase.originalHeadSha}`, rebase.originalHeadSha],
+      [`refs/cloudx/rebase-targets/${rebase.targetHeadSha}`, rebase.targetHeadSha],
+    ]) {
+      const saved = (await this.runGit(owned.worktreePath, ["rev-parse", "--verify", `${ref}^{commit}`], signal)).trim();
+      if (saved !== headSha) throw new Error("The saved rebase recovery ref changed. Inspect the retained checkpoint before resuming.");
+    }
     const directory = path.join(owned.worktreePath, ".git", "rebase-merge");
     const running = await optionalIdentity(directory);
     if (!running) {

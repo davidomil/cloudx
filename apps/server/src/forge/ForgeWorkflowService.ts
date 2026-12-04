@@ -214,6 +214,7 @@ interface Runtime {
     expectedHeadSha: string,
     baseBranch: string,
     signal?: AbortSignal,
+    saved?: { originalHeadSha: string; targetHeadSha: string },
   ): Promise<{ targetHeadSha: string; originalHeadSha: string }>;
   completeIssueRebase(
     workspace: { id: string; repositoryPath: string; worktreePath: string; branch: string },
@@ -1121,6 +1122,8 @@ export class ForgeWorkflowService {
           throw new Error("The previous merge outcome is still uncertain. Resume will check it again without repeating the merge; any recovery message is retained.");
       }
       if (issue.mergeQueue?.phase === "blocked" && issue.mergeQueue.outcome !== "merged") issue.mergeQueue = undefined;
+      if (issue.rebaseRecovery?.phase === "resolving" && issue.pendingContinuation?.ciRepair)
+        return this.resumeSavedRebaseRecovery(issue, placement);
       if (issue.pendingContinuation) return this.continueWorkerTurn(issue, issue.pendingContinuation.message, placement);
       if (issue.autoReview) issue.autoReview.placement = placement;
       if (issue.autoReview?.enabled && issue.autoReview.phase !== "implementing" && !issue.pendingPublication)
@@ -1611,7 +1614,7 @@ export class ForgeWorkflowService {
         controller.signal.throwIfAborted();
         worker.headSha = change.headSha;
         this.observeMergeConflict(worker, change);
-        worker.rebaseRecovery = undefined;
+        if (worker.rebaseRecovery?.headSha !== change.headSha) worker.rebaseRecovery = undefined;
         worker.feedbackDigest = undefined;
         worker.autoReview = { enabled: true, phase: "reviewing", placement };
         for (const review of reviews) {
@@ -1810,11 +1813,8 @@ export class ForgeWorkflowService {
       const parent = worker.issueWorkerId ? this.requireWorker(worker.issueWorkerId) : undefined;
       const issue = parent ? await this.providerFor(parent).getIssue(parent.number) : undefined;
       if (worker.kind === "issue" && worker.rebaseRecovery?.phase === "reviewing") {
-        if (!this.workers.some(candidate => candidate.kind === "review" && candidate.number === worker.changeNumber &&
-          sameRepository(candidate.repository, worker.repository) && candidate.draft?.headSha === worker.headSha &&
-          candidate.draft?.status === "posted" && candidate.draft.publication && candidate.draft.event !== "comment"))
+        if (!this.hasPublishedHeadReview(worker, change))
           throw new Error("Review the rewritten commit and publish that review before resuming this issue. The previous commit's approval cannot merge the rebase.");
-        worker.rebaseRecovery = undefined;
       }
       if (worker.completedRewrite?.phase === "reviewing" && !this.hasPublishedHeadReview(worker))
         throw new Error("Run and publish a fresh Forge review of this exact rewritten commit before resuming. Approval of the previous head cannot authorize this work.");
@@ -1885,9 +1885,6 @@ export class ForgeWorkflowService {
         body,
         comments: [],
       });
-      for (const worker of this.workers)
-        if (worker.kind === "issue" && worker.changeNumber === number && sameRepository(worker.repository, repository) &&
-          worker.headSha === headSha && worker.rebaseRecovery?.phase === "reviewing") worker.rebaseRecovery = undefined;
       await this.persist();
     });
   }
@@ -3137,7 +3134,7 @@ export class ForgeWorkflowService {
       throw new Error("Merging requires a published issue request and commit.");
     const signal = this.operations.get(worker.id)?.signal;
     signal?.throwIfAborted();
-    if (worker.completedRewrite) {
+    if (worker.completedRewrite || worker.rebaseRecovery?.phase === "reviewing") {
       const current = await provider.getChangeRequest(worker.changeNumber);
       signal?.throwIfAborted();
       requirePublicationRequest(worker, current);
@@ -3234,7 +3231,7 @@ export class ForgeWorkflowService {
       throw new Error(`Finish the existing review and reconcile any uncertain submission before ${operation}. Then Resume the issue worker.`);
   }
   private requiresFreshCi(worker: ForgeWorker): boolean {
-    return worker.ciRepair?.phase === "reviewing" || Boolean(worker.completedRewrite);
+    return worker.ciRepair?.phase === "reviewing" || worker.rebaseRecovery?.phase === "reviewing" || Boolean(worker.completedRewrite);
   }
   private hasPublishedHeadReview(worker: ForgeWorker, change?: ForgeChangeRequest, approval = false): boolean {
     return this.workers.some(review => review.kind === "review" && review.number === worker.changeNumber &&
@@ -3569,6 +3566,44 @@ export class ForgeWorkflowService {
     await this.reconcileContinuationDelivery(worker);
     return turn.status === "running";
   }
+  private async resumeSavedRebaseRecovery(worker: ForgeWorker, placement: ForgePlacement): Promise<ForgeWorker> {
+    this.requireUnretiredRewrite(worker);
+    this.requireRecoveryPublication(worker);
+    this.requireIdleReviewers(worker);
+    if (worker.kind !== "issue" || !["paused", "stopped", "failed", "cleanup_failed", "awaiting_review", "awaiting_merge"].includes(worker.status))
+      throw new Error("Only an idle published issue worker can resume saved conflict recovery.");
+    const launch = worker.rebaseRecovery!.launch;
+    if (worker.pendingContinuation?.deliveryAttemptId || worker.ciRepair?.phase !== "blocked" ||
+        launch && (launch.state !== "prepared" || launch.attemptId))
+      throw new Error("The saved conflict recovery launch outcome is uncertain. Confirm its native receipt before dispatching another turn.");
+    if (launch && worker.completion?.turn?.status === "running")
+      throw new Error("The prior native turn is still running. The saved conflict recovery remains undispatched.");
+    const controller = new AbortController();
+    this.operations.set(worker.id, controller);
+    if (!launch) {
+      const completion = worker.completion;
+      const previous = completion?.turn;
+      if (!completion || !isForgeTurnCompletion(previous) || previous.workerId !== worker.id || previous.attemptId !== completion.attemptId ||
+          previous.status !== "completed" || worker.attemptId && worker.attemptId !== previous.attemptId)
+        throw new Error("Saved conflict recovery requires a positively undispatched checkpoint or the matching completed prior native turn.");
+      const turn = await this.waitForWorkerIO(worker, "Verifying prior conflict recovery dispatch", () =>
+        this.deps.runtime.readTurnCompletion(worker.id, previous.attemptId));
+      if (!isForgeTurnCompletion(turn) || turn.workerId !== worker.id || turn.attemptId !== previous.attemptId ||
+          turn.threadId !== previous.threadId || turn.turnId !== previous.turnId || turn.executionId !== previous.executionId || turn.status !== "completed")
+        throw new Error("The prior native turn identity or completion is uncertain. The saved conflict recovery remains undispatched.");
+    }
+    controller.signal.throwIfAborted();
+    const recoveringResources = worker.status === "cleanup_failed";
+    if (recoveringResources) {
+      try { await this.recoverResources(worker); }
+      catch (error) { await this.cleanupFailed(worker, error); return structuredClone(worker); }
+    }
+    try {
+      if (!recoveringResources) await this.recoverResources(worker);
+      await this.startRebaseRecovery(worker, placement, { resumePinnedTarget: true });
+    } catch (error) { await this.fail(worker, error, { retryProvider: false }); }
+    return structuredClone(worker);
+  }
   private async startRebaseRecovery(worker: ForgeWorker, placement: ForgePlacement, options: {
     localConflict?: true;
     modelCapacityRecovery?: "automatic" | "manual" | "continuation";
@@ -3603,8 +3638,9 @@ export class ForgeWorkflowService {
     if (item.number !== worker.number || item.state !== "open")
       throw new Error("Conflict recovery requires the original issue to remain open.");
     signal?.throwIfAborted();
-    await this.quiesce(worker, { retainReport: Boolean(modelCapacityRecovery) });
-    const prepared = await this.waitForWorkerIO(worker, "Preparing conflict recovery", () => this.deps.runtime.prepareIssueRebase(workerWorkspace(worker), worker.headSha!, worker.baseBranch, signal));
+    await this.quiesce(worker, { retainReport: Boolean(modelCapacityRecovery || worker.pendingContinuation?.ciRepair) });
+    const prepared = await this.waitForWorkerIO(worker, "Preparing conflict recovery", () => this.deps.runtime.prepareIssueRebase(
+      workerWorkspace(worker), worker.headSha!, worker.baseBranch, signal, saved?.phase === "resolving" ? saved : undefined));
     signal?.throwIfAborted();
     if (saved?.phase === "reviewing" && saved.headSha === worker.headSha && saved.targetHeadSha === prepared.targetHeadSha)
       throw new Error("This commit was already rebased onto the reported target. Inspect the provider's unchanged conflict status, then Resume; the work is retained.");
@@ -4190,9 +4226,11 @@ export class ForgeWorkflowService {
     };
     worker.executionSettings = executionSettings;
     if (!modelCapacityRecovery) worker.modelCapacityRecovery = undefined;
-    const manualCiRepair = worker.ciRepair?.manual && worker.ciRepair.phase === "blocked" && worker.pendingContinuation?.ciRepair
+    const resolvingRebase = worker.rebaseRecovery?.phase === "resolving";
+    const manualCiRepair = !resolvingRebase && worker.ciRepair?.manual && worker.ciRepair.phase === "blocked" && worker.pendingContinuation?.ciRepair
       ? worker.ciRepair : undefined;
-    const ciRepair = worker.ciRepair?.phase === "launching" || modelCapacityRecovery && worker.ciRepair?.phase === "repairing" ? worker.ciRepair : manualCiRepair;
+    const ciRepair = !resolvingRebase && (worker.ciRepair?.phase === "launching" || modelCapacityRecovery && worker.ciRepair?.phase === "repairing")
+      ? worker.ciRepair : manualCiRepair;
     if (worker.pendingContinuation) {
       const { message, previousError } = worker.pendingContinuation;
       context = { ...context, manualContinuation: { message, ...(previousError ? { previousError } : {}) } };
