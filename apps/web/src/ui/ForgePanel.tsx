@@ -169,7 +169,9 @@ export function ForgePanel({ callHook, tab, windowId, paneId, onOpenSettings, wo
   const repository = repositoryReady ? dashboard?.repository : undefined;
   const workers = dashboard?.workers ?? [];
   const workerIds = new Set(workers.map(worker => worker.id));
-  const workerRequests = requestState.requests.filter(request => request.owner.kind === "forge" && workerIds.has(request.owner.id));
+  const workerRequests = requestState.requests.filter(request => request.owner.kind === "forge" && workerIds.has(request.owner.id) ||
+    request.owner.kind === "hardware" && request.scope.tabId && request.scope.attemptId && workers.some(worker =>
+      worker.tabId === request.scope.tabId && worker.attemptId === request.scope.attemptId));
   const waitingRequests = workerRequests.filter(requestNeedsAttention);
   const usage = useAgentUsage(callHook, showUsage && active && workers.length ? { forgeWorkerIds: workers.map(worker => worker.id) } : undefined, USAGE_REFRESH_MS);
   const terminalWorker = workers.find(worker => worker.id === terminalWorkerId);

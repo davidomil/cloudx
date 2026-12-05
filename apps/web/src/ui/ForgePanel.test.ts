@@ -279,6 +279,28 @@ describe("ForgePanel", () => {
     expect(button(card, "Stop").disabled).toBe(false);
   });
 
+  it("shows Hardware recovery requests only for the exact worker tab and current attempt", async () => {
+    const request: HumanRequest = {
+      id: "hardware-current", revision: 1, owner: { kind: "hardware", id: "reservation:original", label: "Hardware recovery" }, kind: "approval",
+      title: "Review GPU effects for this attempt", question: "Acknowledge only the original GPU operation?", reason: "The original outcome is unknown.", questions: [],
+      scope: { key: "hardware-scope", tabId: worker.tabId, executionId: "current-execution", attemptId: "current-attempt", issueNumbers: [], action: "Acknowledge the original operation and named waiting work." },
+      status: "waiting", delivery: { state: "pending" }, transitions: [], createdAt: "2026-11-27", updatedAt: "2026-11-27",
+    };
+    const excluded = [
+      { tabId: "different-tab", attemptId: "current-attempt" },
+      { tabId: worker.tabId, attemptId: "previous-attempt" },
+      { tabId: worker.tabId, attemptId: undefined },
+      { tabId: undefined, attemptId: "current-attempt" },
+    ].map((scope, index) => ({ ...request, id: `unrelated-${index}`, title: `Unrelated recovery ${index}`, scope: { ...request.scope, ...scope } }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ requests: [request, ...excluded] }))));
+    const panel = await renderPanel(fixture({ workers: [{ ...worker, attemptId: "current-attempt" }] }));
+    expect(panel.querySelector(".forge-request-notice")?.textContent).toContain("1 request");
+    await click(panel, "View requests");
+    expect(panel.querySelectorAll(".human-request")).toHaveLength(1);
+    expect(panel.textContent).toContain("Review GPU effects for this attempt");
+    expect(panel.textContent).not.toContain("Unrelated recovery");
+  });
+
   it("opens the exact worker tab requested by a Hardware owner link", async () => {
     const second = { ...worker, id: "work-2", tabId: "other-worker", title: "Different worker" };
     const panel = await renderPanel(fixture({ workers: [second, worker] }), { workerTabs: [workerTab], ownerRequest: { tabId: workerTab.id, requestId: "hardware-request-1" } });

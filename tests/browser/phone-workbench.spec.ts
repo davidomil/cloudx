@@ -12,6 +12,7 @@ import type {
   WorkspaceStateResponse,
   WorkspaceTab,
 } from "../../packages/shared/src/index.js";
+import { expectTerminalToFit } from "./fixtures/terminal-geometry";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const evidenceDirectory = path.join(
@@ -26,6 +27,7 @@ const terminalOutput = [
   "Phone workbench simulation",
   "Ready for terminal input > ",
 ];
+const hardwareUnavailable = "Phone fixture hardware service is unavailable.";
 
 test.beforeAll(async () => {
   cacheDirectory = await mkdtemp(path.join(os.tmpdir(), "cloudx-phone-vite-"));
@@ -231,6 +233,11 @@ async function openWorkbench(
       return route.fulfill({ json: { notifications: [] } });
     if (pathname === "/api/health")
       return route.fulfill({ json: { status: "ok" } });
+    if (pathname === "/api/hardware/state")
+      return route.fulfill({
+        status: 503,
+        json: { message: hardwareUnavailable },
+      });
     if (pathname === "/api/hooks/agent-usage.read")
       return route.fulfill({ json: { result: { usage } } });
     if (pathname.endsWith("/terminal-capabilities"))
@@ -358,6 +365,16 @@ async function expectUsableTerminal(page: Page) {
   const panel = page.locator(".terminal-panel:visible");
   for (const line of terminalOutput)
     await expect(panel.locator(".xterm-rows")).toContainText(line.trimEnd());
+  if (
+    await panel.evaluate((panel) =>
+      Boolean(panel.closest(".codex-terminal-view")),
+    )
+  ) {
+    await expect(
+      page.getByLabel("Workflow hardware recovery").getByRole("alert"),
+    ).toContainText(hardwareUnavailable);
+  }
+  await expectTerminalToFit(panel);
   const geometry = await page.evaluate((output) => {
     const terminal = (window as unknown as { phoneTerminals: Terminal[] })
       .phoneTerminals[0];

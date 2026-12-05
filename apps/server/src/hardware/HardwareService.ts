@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { HardwareAccessContext, HardwareConnection, HardwareTypeProvider } from "@cloudx/plugin-api";
-import { DEFAULT_SSH_ONLINE_CHECK_INTERVAL_MS, hardwareId, hardwareInteger, hardwareRecord, hardwareText, isRecord, parseHardwareConnectionObservation, parseHardwareItem, parseHardwareOwner, validateHardwareJson, validateHardwareStatusValue, type BashScript, type CapabilityTag, type HardwareConnectionObservation, type HardwareConnectionResult, type HardwareEndpointInspection, type HardwareFilter, type HardwareItem, type HardwareMutationResult, type HardwareOwner, type HardwareReservation, type HardwareReservationRecord, type HardwareRetentionSettings, type HardwareStateView, type HardwareSummary, type JsonObject, type OperationReceipt, type PhysicalResource, type ProviderOutcome, type ReservationRef, type SshConfig, type StatusDefinition, type StatusObservation } from "@cloudx/shared";
+import { DEFAULT_SSH_ONLINE_CHECK_INTERVAL_MS, hardwareId, hardwareInteger, hardwareRecord, hardwareText, isRecord, parseHardwareConnectionObservation, parseHardwareJobPolicy, parseHardwareItem, parseHardwareOwner, validateHardwareJson, validateHardwareStatusValue, type BashScript, type CapabilityTag, type HardwareConnectionObservation, type HardwareConnectionResult, type HardwareEndpointInspection, type HardwareFilter, type HardwareItem, type HardwareJobEvidence, type HardwareRecovery, type HardwareMutationResult, type HardwareOwner, type HardwareReservation, type HardwareReservationRecord, type HardwareRetentionSettings, type HardwareStateView, type HardwareSummary, type JsonObject, type OperationReceipt, type PhysicalResource, type ProviderOutcome, type ReservationRef, type SshConfig, type StatusDefinition, type StatusObservation } from "@cloudx/shared";
 import type { PathPolicy } from "../pathPolicy.js";
 import { HardwareError, hardwareInput, requireHardware } from "./HardwareError.js";
 import { HardwareScriptRunner, type HardwareScriptResult } from "./HardwareScriptRunner.js";
-import { emptyHardwareState, HardwareStore, type HardwareStoredState, type StoredHardwareReceipt } from "./HardwareStore.js";
+import { emptyHardwareState, HardwareStore, type HardwareStoredState, type StoredHardwareReceipt, type StoredHardwareJob } from "./HardwareStore.js";
 import { HardwareCapacity } from "./HardwareCapacity.js";
 
 export interface HardwareRegistry {
@@ -73,6 +73,7 @@ export class HardwareService {
   private scheduler?: ReturnType<typeof setInterval>;
   private readonly retention: HardwareRetentionSettings;
   private readonly capacity = new HardwareCapacity();
+  private readonly recoveryRuns = new Set<string>();
   private readonly replayedRequests = new WeakSet<HardwareStoredState>();
 
   constructor(private readonly options: HardwareServiceOptions) {
@@ -93,7 +94,7 @@ export class HardwareService {
         claim.lastOwnerObservation = observation; claim.lastOwnerObservedAt = now();
         const linkedRuns = [claim.preparationRunId, claim.releaseRunId, ...claim.activeOperationIds].filter((id): id is string => Boolean(id));
         const ownerOnlyHold = claim.state === "recovery_required" && claim.recoveryCause === "owner";
-        const uncertainEffects = claim.state !== "active" && !ownerOnlyHold || Boolean(claim.activeOperationIds.length) || Boolean(claim.accessState && claim.accessState !== "closed") || linkedRuns.some(id => !next.receipts.some(record => record.receipt.runId === id)) || next.receipts.some(record => record.receipt.reservation && sameRef(record.receipt.reservation, claim) && record.receipt.state === "unknown");
+        const uncertainEffects = claim.state !== "active" && !ownerOnlyHold || Boolean(claim.activeOperationIds.length) || Boolean(claim.accessState && claim.accessState !== "closed") || linkedRuns.some(id => !next.receipts.some(record => record.receipt.runId === id)) || next.receipts.some(record => record.receipt.reservation && sameRef(record.receipt.reservation, claim) && record.receipt.state === "unknown" && !record.receipt.reconciliation && !record.receipt.resolution);
         if (uncertainEffects || observation !== "active") {
           claim.state = "recovery_required"; claim.recoveryReason = "Startup could not prove the exact owner and all prior effects are settled.";
           if (uncertainEffects) { claim.recoveryCause = claim.recoveryCause === "owner" ? "restart" : claim.recoveryCause ?? "restart"; claim.accessState = "unknown"; }
@@ -101,6 +102,13 @@ export class HardwareService {
           claim.revision++;
         }
         claim.activeOperationIds = [];
+        if (claim.acquiredItem.typeId === "hardware.ssh" && claim.state === "recovery_required" && !claim.recovery) {
+          const original = [...next.receipts].reverse().find(record => record.receipt.reservation && sameRef(record.receipt.reservation, claim) && (record.receipt.state === "unknown" || record.action === "hardware.access.open"));
+          if (original) this.waitForRecovery(next, claim, original.receipt.runId, claim.recoveryReason!);
+        }
+        if (claim.acquiredItem.typeId === "hardware.ssh" && claim.recovery && claim.recovery.phase !== "decision" && claim.state === "recovery_required") {
+          claim.recovery.phase = "waiting"; claim.recovery.nextCheckAt = now(); claim.recovery.updatedAt = now();
+        }
       }
       for (const hold of next.checkHolds) { hold.state = "recovery_required"; hold.recoveryReason = "CloudX restarted before this checking process was confirmed ended."; hold.revision++; }
       next.revision++;
@@ -161,6 +169,9 @@ export class HardwareService {
       const endpoint = inventory.endpoints.get(item.id)!;
       return { ...this.summary(state, item, inventory), access: endpoint.provider ? endpoint.provider.describeAccess(endpoint.config) : { summary: "Provider unavailable", details: {} }, aliases: state.items.filter(alias => alias.physicalResourceId === item.physicalResourceId), revision: state.revision };
     }
+    if (action === "hardware.recovery.retry") return this.retryRecovery(input, owner);
+    if (action === "hardware.recovery.retryPreparation") return this.retryPreparation(input, owner);
+    if (action === "hardware.recovery.acknowledge") return this.acknowledgeRecovery(input, owner);
     if (action === "hardware.reserve") return this.reserve(input, owner);
     if (action === "hardware.release") return this.release(input, owner);
     if (action === "hardware.forceRelease") return this.override(input, owner);
@@ -258,7 +269,7 @@ export class HardwareService {
         const access = this.access.get(claim.reservationId);
         const knownAccess = access ? access.generation === claim.generation && claim.accessState === "open" && Boolean(access.connection) : claim.accessState === "closed" || claim.accessState === undefined;
         const linkedRuns = [claim.preparationRunId, claim.releaseRunId, ...claim.activeOperationIds].filter((id): id is string => Boolean(id));
-        const uncertain = claim.state !== "active" && !(claim.state === "recovery_required" && claim.recoveryCause === "owner") || !knownAccess || claim.activeOperationIds.length > 0 || linkedRuns.some(id => !next.receipts.some(record => record.receipt.runId === id)) || next.receipts.some(record => record.receipt.reservation && sameRef(record.receipt.reservation, claim) && record.receipt.state === "unknown");
+        const uncertain = claim.state !== "active" && !(claim.state === "recovery_required" && claim.recoveryCause === "owner") || !knownAccess || claim.activeOperationIds.length > 0 || linkedRuns.some(id => !next.receipts.some(record => record.receipt.runId === id)) || next.receipts.some(record => record.receipt.reservation && sameRef(record.receipt.reservation, claim) && record.receipt.state === "unknown" && !record.receipt.reconciliation && !record.receipt.resolution);
         if (uncertain || observation !== "active") this.recover(claim, "Storage reconciliation could not prove the exact owner and all prior effects are settled.", uncertain ? "effects" : "owner");
         if (!knownAccess) claim.accessState = "unknown";
         claim.activeOperationIds = [];
@@ -285,6 +296,7 @@ export class HardwareService {
   private async manage(action: string, input: Record<string, unknown>, owner: HardwareOwner): Promise<HardwareMutationResult> {
     requireHardware(owner.kind === "user", "FORBIDDEN", "Hardware catalog and configuration changes belong to the user.");
     let replacedPassword: string | undefined;
+    const cancelled: ReservationRef[] = [];
     const result = await this.change(async next => {
       const admitted = this.admit(next, action, input, owner);
       if (admitted.existing) return { receipt: admitted.record.receipt };
@@ -295,6 +307,11 @@ export class HardwareService {
         const password = savedPassword(previous);
         const item = await this.manageItem(next, action, input);
         if (password && password !== savedPassword(item ?? undefined)) replacedPassword = password;
+        if (previous?.enabled && item && !item.enabled) for (const claim of next.reservations) {
+          if (claim.hardwareId !== item.id || !claim.recovery || claim.recovery.phase === "continued") continue;
+          this.recoveryPhase(next, claim, "decision", "The node was disabled. Automatic recovery has stopped; its waiting work and original receipts remain held.", { code: "ENDPOINT_CHANGED" });
+          cancelled.push(refOf(claim));
+        }
         result = { item };
       }
       else if (action === "hardware.statuses.set") result = { item: this.setManualStatus(next, input) };
@@ -302,7 +319,7 @@ export class HardwareService {
       receipt.state = "succeeded"; receipt.finishedAt = now(); receipt.result = json(result);
       this.addHistory(next, action, "Hardware configuration updated.", owner);
       return { receipt };
-    });
+    }, false, () => { for (const ref of cancelled) this.cancelTasks(ref); });
     if (!replacedPassword || !this.options.discardSavedPassword) return result;
     return this.change(async next => {
       const receipt = next.receipts.find(record => record.receipt.runId === result.receipt.runId)!.receipt;
@@ -512,8 +529,10 @@ export class HardwareService {
       const priorUncertainty = hold.state === "recovery_required";
       const priorOperationIds = "reservationId" in hold ? [...hold.activeOperationIds] : [hold.runId];
       const priorRef = "reservationId" in hold ? refOf(hold) : undefined;
+      if (priorRef) this.retireRevokedJobs(next, priorRef);
       const generation = next.nextGeneration++; hold.generation = generation; hold.revision++;
       if ("reservationId" in hold) {
+        if (hold.recovery) { delete hold.recovery.blockedRunId; delete hold.recovery.waitingRunIds; delete hold.recovery.authorizedWaitingRunIds; }
         const hook = !hold.releaseRunId ? hold.acquiredItem.hooks.onRelease : undefined;
         hold.state = "releasing"; hold.updatedAt = now(); hold.activeOperationIds.push(admitted.record.receipt.runId);
         if (hook) hold.releaseRunId = admitted.record.receipt.runId;
@@ -737,6 +756,11 @@ export class HardwareService {
         }
         const context = {
           signal: childSignal,
+          authorizeDispatch: async (dispatchSignal: AbortSignal) => {
+            this.assertAdmission(); childSignal.throwIfAborted(); dispatchSignal.throwIfAborted();
+            this.currentConnectionCheck(work);
+            this.requireRevision(this.requireItem(this.state, work.item.id).revision, work.item.revision);
+          },
           resolveCredential: async (id: string) => { requireHardware(this.options.resolveCredential, "CREDENTIAL_UNAVAILABLE", "The configured hardware credential cannot be resolved."); return this.options.resolveCredential(id); },
           registerCleanup: (close: Access["cleanup"][number]) => { this.currentConnectionCheck(work); childSignal.throwIfAborted(); run.cleanup.push(close); },
         };
@@ -825,12 +849,20 @@ export class HardwareService {
   private async accessAction(action: string, input: Record<string, unknown>, owner: HardwareOwner, internal = false): Promise<HardwareMutationResult> {
     fields(input, ["requestId", "reservationId", "generation", ...(action === "hardware.access.invoke" ? ["operationId", "input"] : [])]);
     let dispatch: { runId: string; ref: ReservationRef; hardwareId: string } | undefined;
+    let cancelRef: ReservationRef | undefined;
     const result = await this.change(async next => {
       const admitted = this.admit(next, action, input, owner);
       if (admitted.existing) return this.mutationResult(next, admitted.record.receipt);
       if (action !== "hardware.access.close") await this.assertOwnerActive(owner);
       const claim = this.requireClaim(next, input, owner);
-      requireHardware(action === "hardware.access.close" || claim.state === "active", "INVALID_PHASE", "Hardware effects require an active reservation.");
+      const managedJob = action === "hardware.access.invoke" && input.operationId === "ssh.job";
+      requireHardware(action === "hardware.access.close" || claim.state === "active" || managedJob && claim.state === "recovery_required" && claim.recovery && claim.recovery.phase !== "decision", "INVALID_PHASE", "Hardware effects require an active reservation.");
+      if (action === "hardware.access.close") {
+        cancelRef = refOf(claim);
+        if (claim.recovery && claim.recovery.phase !== "continued") {
+          this.recoveryPhase(next, claim, "decision", "Managed access was closed. Automatic recovery has stopped.");
+        }
+      }
       if (action === "hardware.access.close" && claim.accessState === "closed" && !this.access.has(claim.reservationId)) {
         const receipt = admitted.record.receipt; receipt.reservation = refOf(claim); receipt.state = "succeeded"; receipt.finishedAt = now(); receipt.result = { closed: true };
         return this.mutationResult(next, receipt);
@@ -841,7 +873,7 @@ export class HardwareService {
         const operation = provider!.descriptor.operations.find(operation => operation.id === input.operationId);
         requireHardware(operation, "INVALID_INPUT", "This provider does not advertise the requested operation.");
         validateSchema(operation.inputSchema, input.input);
-        requireHardware(this.access.get(claim.reservationId)?.connection && claim.accessState === "open", "INVALID_PHASE", "Explicitly open this reservation's managed connection before invoking an operation.");
+        if (!managedJob || claim.state === "active") requireHardware(this.access.get(claim.reservationId)?.connection && claim.accessState === "open", "INVALID_PHASE", "Explicitly open this reservation's managed connection before invoking an operation.");
       }
       if (action === "hardware.access.open") {
         const inventory = await this.inspectInventory(next), endpoint = inventory.endpoints.get(item.id)!;
@@ -854,11 +886,23 @@ export class HardwareService {
         }
       }
       const receipt = admitted.record.receipt; receipt.reservation = refOf(claim); claim.activeOperationIds.push(receipt.runId); claim.revision++;
+      if (managedJob) {
+        requireHardware(!claim.recovery?.authorizedWaitingRunIds, "INVALID_PHASE", "This recovery can continue only the exact work named in the operator acknowledgement.");
+        requireHardware(claim.acquiredItem.typeId === "hardware.ssh", "INVALID_INPUT", "Durable jobs require the managed SSH provider.");
+        requireHardware(next.receipts.filter(record => record.job && !record.job.settled && record.receipt.reservation && sameRef(record.receipt.reservation, claim)).length < 32, "CAPACITY_EXCEEDED", "A reservation can retain at most 32 waiting managed jobs.");
+        const values = hardwareInput(() => hardwareRecord(input.input));
+        const policy = hardwareInput(() => parseHardwareJobPolicy(values.recovery));
+        admitted.record.job = { identity: { id: receipt.runId, binding: `${claim.reservationId}:${claim.generation}` }, input: clone(values) as JsonObject,
+          stage: policy.preparation ? "check" : "original", resume: "original", dispatched: false, settled: false };
+        if (!claim.recovery || claim.recovery.phase === "continued") { this.waitForRecovery(next, claim, receipt.runId, "The declared managed job is waiting for authenticated dispatch."); claim.recovery!.nextCheckAt = now(); }
+        return this.mutationResult(next, receipt);
+      }
       if (action === "hardware.access.open" && claim.accessState !== "open") claim.accessState = "opening";
       if (action === "hardware.access.close") claim.accessState = "closing";
       dispatch = { runId: receipt.runId, ref: refOf(claim), hardwareId: item.id };
       return this.mutationResult(next, receipt);
     }, internal);
+    if (cancelRef) this.cancelTasks(cancelRef);
     if (dispatch) { const work = dispatch; this.launch(work.hardwareId, work.runId, work.ref, async signal => {
       if (action !== "hardware.access.close") await this.assertOwnerActive(owner);
       const claim = this.currentClaim(work.ref, action === "hardware.access.close" ? ["preparing", "active", "releasing", "recovery_required"] : ["active"]);
@@ -870,7 +914,7 @@ export class HardwareService {
         if (access?.generation === claim.generation && access.connection) outcome = { state: "completed", value: json({ connectionId: claim.reservationId, operations: provider!.descriptor.operations }) };
         else {
           access = { generation: claim.generation, cleanup: [] }; this.access.set(claim.reservationId, access);
-          const opened = await bounded(signal, 10_000, childSignal => provider!.connect(provider!.parseConfig(claim.acquiredItem.config), this.accessContext(claim, childSignal, access!)));
+          const opened = await bounded(signal, this.connectionDeadline(claim), childSignal => provider!.connect(provider!.parseConfig(claim.acquiredItem.config), this.accessContext(claim, childSignal, access!)));
           if (opened.state === "completed") {
             const validConnection = opened.value && typeof opened.value.invoke === "function" && typeof opened.value.close === "function";
             if (validConnection) access.connection = opened.value;
@@ -889,9 +933,16 @@ export class HardwareService {
         outcome = await bounded(signal, timeoutMs, childSignal => access.connection!.invoke(String(input.operationId), values as JsonObject, childSignal), 2500);
         if (outcome.state === "completed") { const operation = provider!.descriptor.operations.find(operation => operation.id === input.operationId)!; try { validateSchema(operation.outputSchema, outcome.value); } catch { outcome = { state: "unknown", error: { code: "INVALID_PROVIDER_OUTPUT", message: "The provider returned invalid output after dispatch." } }; } }
       }
-      await this.finish(work.runId, work.ref, outcome, (_next, held) => {
+      await this.finish(work.runId, work.ref, outcome, (next, held) => {
         if (!held) return;
-        if (action === "hardware.access.open") held.accessState = outcome.state === "completed" ? "open" : outcome.state === "unknown" ? "unknown" : "closed";
+        if (outcome.state === "completed") held.lastContactAt = now();
+        if (action === "hardware.access.open") {
+          held.accessState = outcome.state === "completed" ? "open" : outcome.state === "unknown" ? "unknown" : "closed";
+        }
+        if (action === "hardware.access.invoke" && outcome.state === "unknown" && held.acquiredItem.typeId === "hardware.ssh") {
+          this.waitForRecovery(next, held, work.runId, outcome.error.message);
+          this.recoveryPhase(next, held, "decision", "The original operation has unknown effects and no durable job evidence. Inspect its effects before manual recovery.", { code: "UNSAFE_LEGACY_EFFECTS", runId: work.runId });
+        }
         if (action === "hardware.access.close") { held.accessState = outcome.state === "completed" ? "closed" : "unknown"; if (outcome.state !== "completed") this.recover(held, "Managed access cleanup is incomplete.", "cleanup"); }
       });
     }); }
@@ -963,11 +1014,23 @@ export class HardwareService {
     return result;
   }
 
-  private accessContext(claim: HardwareReservationRecord, signal: AbortSignal, access: Access): HardwareAccessContext {
+  private accessContext(claim: HardwareReservationRecord, signal: AbortSignal, access: Access, recovering = false): HardwareAccessContext {
     return { reservation: publicClaim(claim), signal,
-      resolveCredential: async id => { requireHardware(this.options.resolveCredential, "CREDENTIAL_UNAVAILABLE", "The configured hardware credential cannot be resolved."); return this.options.resolveCredential(id); },
+      authorizeDispatch: async dispatchSignal => {
+        await this.assertOwnerActive(claim.owner);
+        this.assertAdmission(); dispatchSignal.throwIfAborted();
+        const current = this.currentClaim(refOf(claim), ["active", "recovery_required"]);
+        requireHardware(current.lastOwnerObservation !== "confirmed_ended" && !this.hasNativeTabClosure(this.state, current) && (current.state === "active" || current.recovery && !["decision", "continued"].includes(current.recovery.phase)), "OWNER_CHANGED", "The exact execution no longer permits managed dispatch.");
+        const item = this.requireItem(this.state, current.hardwareId);
+        requireHardware(item.enabled && canonical(item.config) === canonical(current.acquiredItem.config), "ENDPOINT_CHANGED", "The node was disabled or its configuration changed before dispatch.");
+      },
+      resolveCredential: async id => { requireHardware(this.options.resolveCredential, "CREDENTIAL_UNAVAILABLE", "The configured hardware credential cannot be resolved."); const value = await this.options.resolveCredential(id);
+        await this.assertOwnerActive(claim.owner);
+        const current = this.currentClaim(refOf(claim), ["active", "recovery_required"]);
+        requireHardware(current.lastOwnerObservation !== "confirmed_ended" && (!current.recovery || current.recovery.phase !== "decision"), "OWNER_CHANGED", "The managed credential belongs to a stopped or held execution.");
+        signal.throwIfAborted(); return value; },
       recordEvent: async event => { await this.change(next => this.addHistory(next, event.kind, "Managed provider event.", claim.owner, claim), true); },
-      registerCleanup: close => { this.currentClaim(refOf(claim), ["active"]); signal.throwIfAborted(); access.cleanup.push(close); } };
+      registerCleanup: close => { this.currentClaim(refOf(claim), recovering ? ["recovery_required"] : ["active"]); signal.throwIfAborted(); access.cleanup.push(close); } };
   }
 
   beginShutdown(): void {
@@ -992,7 +1055,9 @@ export class HardwareService {
           const priorRef = refOf(claim), priorReleaseRunId = claim.acquiredItem.hooks.onRelease ? claim.releaseRunId : undefined;
           const hook = claim.acquiredItem.hooks.onRelease;
           const admitted = this.admit(next, "hardware.release", { requestId: `native-tab-closed-${randomUUID()}`, ...priorRef }, claim.owner);
+          this.retireRevokedJobs(next, priorRef);
           claim.generation = next.nextGeneration++; claim.revision++; claim.state = "releasing"; claim.updatedAt = now();
+          if (claim.recovery) { delete claim.recovery.blockedRunId; delete claim.recovery.waitingRunIds; delete claim.recovery.authorizedWaitingRunIds; }
           delete claim.recoveryReason; delete claim.recoveryCause;
           claim.activeOperationIds.push(admitted.record.receipt.runId);
           claim.releaseRunId = admitted.record.receipt.runId;
@@ -1114,7 +1179,7 @@ export class HardwareService {
     catch { return "unknown"; }
   }
 
-  private async change<T>(update: (next: HardwareStoredState) => T | Promise<T>, internal = false): Promise<T> {
+  private async change<T>(update: (next: HardwareStoredState) => T | Promise<T>, internal = false, afterSave?: () => void | Promise<void>): Promise<T> {
     const mutation = this.tail.then(async () => {
       if (!internal) this.assertAdmission();
       else { requireHardware(this.ready && !this.unavailableReason, "STORE_UNAVAILABLE", this.unavailableReason ?? "Hardware store is closed."); this.store.assertHeld(); }
@@ -1130,6 +1195,7 @@ export class HardwareService {
         throw error;
       }
       this.state = next;
+      await afterSave?.();
       if (this.connectionChecks.size) { const ids = new Set(next.items.map(item => item.id)); for (const id of this.connectionChecks.keys()) if (!ids.has(id)) this.connectionChecks.delete(id); }
       this.notifyChange();
       return clone(result);
@@ -1188,6 +1254,10 @@ export class HardwareService {
   }
   private recover(claim: HardwareReservationRecord, reason: string, cause: HardwareReservationRecord["recoveryCause"] = "effects"): void {
     claim.state = "recovery_required"; claim.revision++; claim.updatedAt = now(); claim.recoveryReason = reason;
+    if (claim.recovery && ["owner", "cleanup", "hook"].includes(cause ?? "")) {
+      claim.recovery.phase = "decision"; claim.recovery.reason = reason; claim.recovery.updatedAt = now(); delete claim.recovery.nextCheckAt;
+      claim.recovery.evidence = { code: cause === "owner" ? "OWNER_CHANGED" : cause === "cleanup" ? "CLEANUP_UNCONFIRMED" : "HOOK_UNRESOLVED" };
+    }
     if (claim.recoveryCause !== "effects" && claim.recoveryCause !== "cleanup" && claim.recoveryCause !== "hook" && claim.recoveryCause !== "restart") claim.recoveryCause = cause;
   }
   private provider(item: HardwareItem): HardwareTypeProvider<unknown> {
@@ -1232,15 +1302,15 @@ export class HardwareService {
 
   private pruneDetails(next: HardwareStoredState): void {
     const cutoff = Date.now() - this.retention.completedMaxAgeMs;
-    const completed = next.receipts.filter(record => ["succeeded", "failed"].includes(record.receipt.state)).sort((a, b) => Date.parse(a.receipt.finishedAt!) - Date.parse(b.receipt.finishedAt!));
+    const completed = next.receipts.filter(record => ["succeeded", "failed"].includes(record.receipt.state) || record.receipt.reconciliation).sort((a, b) => Date.parse(a.receipt.finishedAt!) - Date.parse(b.receipt.finishedAt!));
     const retained = new Set(completed.slice(-this.retention.completedMaxEntries));
     let bytes = 0;
     for (const record of [...completed].reverse()) {
       const { receipt } = record;
-      if (receipt.outputPruned || receipt.result === undefined) continue;
-      const size = Buffer.byteLength(JSON.stringify(receipt.result));
+      if (receipt.outputPruned || receipt.result === undefined && receipt.reconciliation?.result === undefined) continue;
+      const size = Buffer.byteLength(JSON.stringify([receipt.result, receipt.reconciliation?.result]));
       const reason = Date.parse(receipt.finishedAt!) < cutoff ? "age" : !retained.has(record) ? "count" : bytes + size > this.retention.outputMaxBytes ? "budget" : undefined;
-      if (reason) { delete receipt.result; receipt.outputPruned = { at: now(), reason }; }
+      if (reason) { delete receipt.result; if (receipt.reconciliation) delete receipt.reconciliation.result; receipt.outputPruned = { at: now(), reason }; }
       else bytes += size;
     }
     const unresolvedRuns = new Set(next.receipts.filter(record => ["running", "unknown"].includes(record.receipt.state)).map(record => record.receipt.runId));
@@ -1378,6 +1448,24 @@ export class HardwareService {
   private cancelTasks(ref: ReservationRef): void {
     for (const task of this.tasks.values()) if (task.ref && sameRef(task.ref, ref)) task.controller.abort(new Error("The reservation no longer permits this operation."));
   }
+  private retireRevokedJobs(next: HardwareStoredState, ref: ReservationRef): void {
+    const retired = new Set<string>();
+    for (const record of next.receipts) {
+      const { receipt, job } = record;
+      if (!job || !receipt.reservation || !sameRef(receipt.reservation, ref)) continue;
+      if (receipt.state === "running") {
+        const noDispatch = !job.dispatched && !job.environment && !job.machineId && job.resume === "original";
+        receipt.state = noDispatch ? "failed" : "unknown"; receipt.finishedAt = now();
+        receipt.error = noDispatch
+          ? { code: "CANCELLED", message: "The queued managed job was cancelled before dispatch when its reservation generation was revoked." }
+          : { code: "OUTCOME_UNKNOWN", message: "The reservation generation was revoked before the managed job outcome was confirmed. Its prior effects remain uncertain and it will not be resumed." };
+      }
+      delete record.job;
+      retired.add(receipt.runId);
+    }
+    const claim = next.reservations.find(claim => sameRef(claim, ref));
+    if (claim) claim.activeOperationIds = claim.activeOperationIds.filter(runId => !retired.has(runId));
+  }
   private launch(hardwareIdValue: string, runId: string, ref: ReservationRef | undefined, run: (signal: AbortSignal) => Promise<void>, onFailure?: (outcome: Exclude<ProviderOutcome<never>, { state: "completed" }>) => Promise<void>): void {
     const controller = new AbortController();
     const claim = ref && this.state.reservations.find(claim => sameRef(claim, ref));
@@ -1419,6 +1507,10 @@ export class HardwareService {
       if (claim) {
         claim.activeOperationIds = claim.activeOperationIds.filter(id => id !== runId); claim.revision++; claim.updatedAt = now();
         if (outcome.state === "unknown") this.recover(claim, outcome.error.message, "effects");
+        if (claim.acquiredItem.typeId === "hardware.ssh" && records[0].action === "hardware.access.open" && outcome.state !== "completed" && this.connectionRecoveryNeeded(outcome)) {
+          this.waitForRecovery(next, claim, runId, outcome.error.message);
+          if (!this.transientConnectionFailure(outcome.error.code)) this.recoveryPhase(next, claim, "decision", outcome.error.message);
+        }
       } else if (ref) for (const held of next.reservations) if (held.reservationId === ref.reservationId && held.activeOperationIds.includes(runId)) { held.activeOperationIds = held.activeOperationIds.filter(id => id !== runId); held.revision++; }
       update?.(next, claim, records[0].receipt);
       for (const record of records.slice(1)) { const requestId = record.receipt.requestId; record.receipt = { ...clone(records[0].receipt), requestId }; }
@@ -1445,6 +1537,402 @@ export class HardwareService {
     return { state: "completed", value: null };
   }
 
+  private connectionDeadline(claim: HardwareReservationRecord): number {
+    const configured = claim.acquiredItem.config.connectTimeoutMs;
+    return claim.acquiredItem.typeId === "hardware.ssh" && typeof configured === "number" ? Math.min(125_000, configured + 5000) : 10_000;
+  }
+
+  private transientConnectionFailure(code: string): boolean {
+    return ["SSH_CONNECTION_FAILED", "SSH_CONNECT_UNKNOWN", "SSH_NOT_STARTED", "OUTCOME_UNKNOWN", "SSH_JOB_RUNNING"].includes(code);
+  }
+
+  private connectionRecoveryNeeded(outcome: ProviderOutcome<unknown>): boolean {
+    return outcome.state === "unknown" || outcome.state === "failed" && ["SSH_CONNECTION_FAILED", "SSH_HOST_KEY_REJECTED", "SSH_AUTHENTICATION_FAILED", "SSH_HOST_KEY_CHANGED", "CREDENTIAL_NOT_FOUND", "CREDENTIAL_UNAVAILABLE"].includes(outcome.error.code);
+  }
+
+  private waitForRecovery(next: HardwareStoredState, claim: HardwareReservationRecord, runId: string, reason: string): void {
+    claim.state = "recovery_required"; claim.revision++; claim.updatedAt = now(); claim.recoveryReason = reason;
+    if (claim.recovery && claim.recovery.phase !== "continued") return;
+    claim.recovery = { phase: "waiting", originalRunId: runId, reason, attempts: 0, updatedAt: now(), nextCheckAt: new Date(Date.now() + 5000).toISOString(), ...(claim.lastContactAt ? { lastContactAt: claim.lastContactAt } : {}) };
+    this.addHistory(next, "recovery_waiting", reason, claim.owner, claim, undefined, runId);
+  }
+
+  private recoveryPhase(next: HardwareStoredState, claim: HardwareReservationRecord, phase: HardwareRecovery["phase"], reason: string, evidence?: JsonObject): void {
+    const recovery = claim.recovery!;
+    const changed = recovery.phase !== phase;
+    recovery.phase = phase; recovery.reason = reason; recovery.updatedAt = now();
+    if (evidence) recovery.evidence = connectionDiagnostics(evidence);
+    if (phase === "continued" || phase === "decision") delete recovery.nextCheckAt;
+    if (phase === "continued") { delete recovery.authorizedWaitingRunIds; delete recovery.waitingRunIds; delete recovery.blockedRunId; }
+    if (phase === "decision") {
+      recovery.blockedRunId = typeof evidence?.runId === "string" ? evidence.runId : recovery.blockedRunId ?? recovery.originalRunId;
+      recovery.waitingRunIds = next.receipts.filter(record => record.job && !record.job.settled && record.receipt.runId !== recovery.blockedRunId && record.receipt.reservation && sameRef(record.receipt.reservation, claim)).map(record => record.receipt.runId);
+    }
+    if (changed) { claim.revision++; claim.updatedAt = now(); }
+    // Repeated offline probes replace one diagnostic. They do not grow history or receipts.
+    if (["reconciling", "continued", "decision"].includes(phase) && !next.history.some(event => event.kind === `recovery_${phase}` && event.runId === recovery.originalRunId))
+      this.addHistory(next, `recovery_${phase}`, reason, claim.owner, claim, undefined, recovery.originalRunId);
+  }
+
+  private async retryRecovery(input: Record<string, unknown>, owner: HardwareOwner): Promise<HardwareMutationResult> {
+    requireHardware(owner.kind === "user", "FORBIDDEN", "Recovery decisions belong to the user.");
+    fields(input, ["requestId", "reservationId", "generation", "expectedHoldRevision", "originalRunId"]);
+    return this.change(next => {
+      const admitted = this.admit(next, "hardware.recovery.retry", input, owner);
+      if (admitted.existing) return this.mutationResult(next, admitted.record.receipt);
+      const claim = next.reservations.find(claim => claim.reservationId === input.reservationId && claim.generation === input.generation);
+      requireHardware(claim?.state === "recovery_required" && claim.recovery?.phase === "decision" && claim.recovery.originalRunId === input.originalRunId, "STALE_RESERVATION", "The exact recovery decision changed. Read its current scope.");
+      this.requireRevision(claim.revision, input.expectedHoldRevision);
+      requireHardware(claim.recovery.evidence?.code !== "PREPARATION_FAILED", "INVALID_PHASE", "A failed preparation requires its explicit new-attempt approval, not read-only reconciliation.");
+      if (claim.recovery.evidence?.code === "JOB_EXIT_FAILED") claim.recovery.authorizedWaitingRunIds ??= clone(claim.recovery.waitingRunIds ?? []);
+      this.recoveryPhase(next, claim, "waiting", "The operator reviewed this exact recovery. Continue only its declared scope; unknown effects remain protected.");
+      // A scoped retry can recheck preparation on the current boot. It cannot replay a dispatched stage.
+      if (claim.recovery!.evidence?.code === "SSH_JOB_ENVIRONMENT_CHANGED") {
+        const job = next.receipts.find(record => record.receipt.runId === claim.recovery!.blockedRunId)?.job;
+        if (job && !job.dispatched) { if (parseHardwareJobPolicy(job.input.recovery).preparation) job.stage = "check"; delete job.environment; }
+      }
+      claim.recovery!.nextCheckAt = now(); claim.recovery!.attempts = 0;
+      admitted.record.receipt.reservation = refOf(claim); admitted.record.receipt.state = "succeeded"; admitted.record.receipt.finishedAt = now(); admitted.record.receipt.result = { reconciliationRequested: true };
+      return this.mutationResult(next, admitted.record.receipt);
+    });
+  }
+
+  private async retryPreparation(input: Record<string, unknown>, owner: HardwareOwner): Promise<HardwareMutationResult> {
+    requireHardware(owner.kind === "user", "FORBIDDEN", "Only the operator can authorize a new preparation attempt.");
+    fields(input, ["requestId", "reservationId", "generation", "expectedHoldRevision", "originalRunId", "blockedRunId"]);
+    return this.change(async next => {
+      const admitted = this.admit(next, "hardware.recovery.retryPreparation", input, owner);
+      if (admitted.existing) return this.mutationResult(next, admitted.record.receipt);
+      const claim = next.reservations.find(held => held.reservationId === input.reservationId && held.generation === input.generation);
+      requireHardware(claim?.state === "recovery_required" && claim.recovery?.phase === "decision" && claim.recovery.originalRunId === input.originalRunId && claim.recovery.blockedRunId === input.blockedRunId && claim.recovery.evidence?.code === "PREPARATION_FAILED", "STALE_RESERVATION", "The exact failed preparation decision changed.");
+      this.requireRevision(claim.revision, input.expectedHoldRevision);
+      const blocked = next.receipts.find(record => record.receipt.runId === input.blockedRunId && record.receipt.reservation && sameRef(record.receipt.reservation, claim));
+      requireHardware(blocked?.job?.dispatched && ["prepare", "verify"].includes(blocked.job.stage) && (blocked.job.preparationAttempt ?? 0) < 8, "INVALID_PHASE", "Only a verified failed preparation can receive a new bounded attempt. Inspect or abandon this held job otherwise.");
+      requireHardware(![...this.tasks.values()].some(task => task.ref && sameRef(task.ref, claim)), "OPERATION_IN_PROGRESS", "Wait for the managed check to settle before approving new preparation.");
+      await this.assertOwnerActive(claim.owner);
+      requireHardware(claim.lastOwnerObservation !== "confirmed_ended" && !["owner", "hook", "cleanup"].includes(claim.recoveryCause ?? ""), "OWNER_CHANGED", "This preparation approval cannot restore an ended owner or settle other effects.");
+      claim.recovery.authorizedWaitingRunIds ??= [blocked.receipt.runId, ...(claim.recovery.waitingRunIds ?? [])];
+      const job = blocked.job;
+      job.preparationAttempt = (job.preparationAttempt ?? 0) + 1;
+      job.stage = "check"; job.dispatched = false; delete job.environment;
+      this.addHistory(next, "preparation_retry_approved", "The operator approved a distinct attempt of the same declared preparation. Prior stage effects and its original receipt remain retained.", owner, claim, undefined, blocked.receipt.runId);
+      this.recoveryPhase(next, claim, "waiting", "The operator authorized one new attempt of the declared preparation. The workload remains gated by verification.");
+      delete claim.recovery.blockedRunId;
+      claim.recovery.nextCheckAt = now(); claim.recovery.attempts = 0;
+      admitted.record.receipt.reservation = refOf(claim); admitted.record.receipt.state = "succeeded"; admitted.record.receipt.finishedAt = now(); admitted.record.receipt.result = { preparationAttempt: job.preparationAttempt, blockedRunId: blocked.receipt.runId };
+      return this.mutationResult(next, admitted.record.receipt);
+    });
+  }
+
+  private async acknowledgeRecovery(input: Record<string, unknown>, owner: HardwareOwner): Promise<HardwareMutationResult> {
+    requireHardware(owner.kind === "user", "FORBIDDEN", "Only the operator can acknowledge an exact unknown operation.");
+    fields(input, ["requestId", "reservationId", "generation", "expectedHoldRevision", "originalRunId", "blockedRunId", "waitingRunIds", "acceptUnresolvedEffects", "reason"]);
+    requireHardware(input.acceptUnresolvedEffects === true && Array.isArray(input.waitingRunIds) && input.waitingRunIds.length <= 32, "INVALID_INPUT", "Explicitly acknowledge the original effects and name the exact queued work.");
+    const reason = hardwareInput(() => hardwareText(input.reason, "Acknowledgement reason", 2000));
+    let dispatch: { runId: string; ref: ReservationRef; hardwareId: string; owner: HardwareOwner } | undefined;
+    const result = await this.change(async next => {
+      const admitted = this.admit(next, "hardware.recovery.acknowledge", input, owner);
+      if (admitted.existing) return this.mutationResult(next, admitted.record.receipt);
+      const claim = next.reservations.find(claim => claim.reservationId === input.reservationId && claim.generation === input.generation);
+      requireHardware(claim?.state === "recovery_required" && claim.recovery?.phase === "decision" && claim.recovery.originalRunId === input.originalRunId && claim.recovery.blockedRunId === input.blockedRunId, "STALE_RESERVATION", "The exact recovery decision changed.");
+      this.requireRevision(claim.revision, input.expectedHoldRevision);
+      requireHardware(["UNSAFE_LEGACY_EFFECTS", "UNPROVED_EFFECTS", "UNSAFE_RESTART"].includes(String(claim.recovery.evidence?.code)) && !["owner", "hook", "cleanup"].includes(claim.recoveryCause ?? ""), "UNPROVED_EFFECTS", "This decision cannot acknowledge ownership, hooks or unresolved local cleanup.");
+      const blocked = next.receipts.find(record => record.receipt.runId === input.blockedRunId && record.receipt.reservation && sameRef(record.receipt.reservation, claim));
+      requireHardware(blocked?.receipt.state === "unknown" && !blocked.receipt.reconciliation && !blocked.receipt.resolution, "STALE_RESERVATION", "The named unknown operation is no longer the current blocker.");
+      const waiting = next.receipts.filter(record => record.job && !record.job.settled && record !== blocked && record.receipt.reservation && sameRef(record.receipt.reservation, claim)).map(record => record.receipt.runId);
+      requireHardware(canonical(waiting) === canonical(input.waitingRunIds) && canonical(waiting) === canonical(claim.recovery.waitingRunIds), "REVISION_CONFLICT", "The already-declared queued work changed. Review its exact operation IDs.");
+      requireHardware(![...this.tasks.values()].some(task => task.ref && sameRef(task.ref, claim)), "OPERATION_IN_PROGRESS", "Wait for the current managed check to settle before acknowledging its effects.");
+      await this.assertOwnerActive(claim.owner);
+      requireHardware(claim.lastOwnerObservation !== "confirmed_ended", "OWNER_CHANGED", "The original owner ended. This decision cannot restore it.");
+      admitted.record.receipt.reservation = refOf(claim); claim.activeOperationIds.push(admitted.record.receipt.runId); claim.revision++;
+      dispatch = { runId: admitted.record.receipt.runId, ref: refOf(claim), hardwareId: claim.hardwareId, owner: clone(claim.owner) };
+      return this.mutationResult(next, admitted.record.receipt);
+    });
+    if (dispatch) {
+      const work = dispatch;
+      this.launch(work.hardwareId, work.runId, work.ref, async signal => {
+        await this.assertOwnerActive(work.owner); signal.throwIfAborted();
+        this.currentClaim(work.ref, ["recovery_required"]);
+        const closed = await this.closeAccess(work.ref, signal);
+        if (closed.state !== "completed") { await this.finish(work.runId, work.ref, closed, (_next, held) => { if (held) this.recover(held, "Acknowledgement could not confirm local cleanup. Keep the reservation held.", "cleanup"); }); return; }
+        await this.assertOwnerActive(work.owner); signal.throwIfAborted();
+        await this.finish(work.runId, work.ref, { state: "completed", value: { acknowledgedRunId: String(input.blockedRunId), waitingRunIds: input.waitingRunIds as string[] } }, (next, held) => {
+          requireHardware(held?.state === "recovery_required" && held.recovery?.phase === "decision" && held.recovery.blockedRunId === input.blockedRunId && held.lastOwnerObservation !== "confirmed_ended", "OWNER_CHANGED", "The acknowledgement target changed before continuation.");
+          const original = next.receipts.find(record => record.receipt.runId === input.blockedRunId)!;
+          original.receipt.resolution = { kind: "user_acknowledged", at: now(), requestId: String(input.requestId), reason };
+          delete original.job;
+          held.accessState = "closed";
+          held.recovery!.authorizedWaitingRunIds = clone(input.waitingRunIds as string[]);
+          this.recoveryPhase(next, held, "waiting", "The operator acknowledged the named operation's possible effects. Reconnect for only the already-declared waiting work; the original result remains unknown.");
+          held.recovery!.nextCheckAt = now();
+          this.addHistory(next, "recovery_acknowledged", reason, owner, held, undefined, String(input.blockedRunId));
+        });
+      });
+    }
+    return result;
+  }
+
+  private async scheduleRecovery(): Promise<void> {
+    for (const candidate of this.state.reservations) {
+      if (this.recoveryRuns.size >= 2) break;
+      const recovery = candidate.recovery;
+      if (candidate.state !== "recovery_required" || !recovery || ["decision", "continued"].includes(recovery.phase) || recovery.nextCheckAt && Date.parse(recovery.nextCheckAt) > Date.now()) continue;
+      if ([...this.tasks.values()].some(task => task.ref && sameRef(task.ref, candidate))) continue;
+      const ref = refOf(candidate), key = `${ref.reservationId}:${ref.generation}`;
+      if (this.recoveryRuns.has(key)) continue;
+      this.recoveryRuns.add(key);
+      const runId = `recovery-${candidate.reservationId}-${candidate.generation}`;
+      this.launch(candidate.hardwareId, runId, ref, async signal => {
+        try { await this.checkRecovery(ref, signal); }
+        catch (error) {
+          await this.saveRecoveryFailure(ref, error instanceof HardwareError ? error.code : "RECOVERY_CHECK_FAILED", error instanceof HardwareError ? error.message : "Recovery stopped without verified evidence. Inspect the original operation before continuing.", error instanceof HardwareError && typeof error.details?.runId === "string" ? { runId: error.details.runId } : undefined);
+        }
+        finally { this.recoveryRuns.delete(key); }
+      }, async outcome => {
+        this.recoveryRuns.delete(key);
+        await this.saveRecoveryFailure(ref, outcome.error.code, outcome.error.message, outcome.diagnostics);
+      });
+    }
+  }
+
+  private async recoveryOwner(ref: ReservationRef, signal: AbortSignal): Promise<HardwareReservationRecord> {
+    let claim = this.currentClaim(ref, ["recovery_required"]);
+    requireHardware(claim.recovery && !["decision", "continued"].includes(claim.recovery.phase) && claim.lastOwnerObservation !== "confirmed_ended" && !this.hasNativeTabClosure(this.state, claim), "OWNER_CHANGED", "This execution stopped or its recovery was cancelled. Keep its effects held.");
+    await this.assertOwnerActive(claim.owner);
+    this.assertAdmission(); signal.throwIfAborted();
+    claim = this.currentClaim(ref, ["recovery_required"]);
+    requireHardware(claim.recovery && !["decision", "continued"].includes(claim.recovery.phase) && claim.lastOwnerObservation !== "confirmed_ended" && !this.hasNativeTabClosure(this.state, claim), "OWNER_CHANGED", "The recovery owner changed before dispatch.");
+    const item = this.requireItem(this.state, claim.hardwareId);
+    requireHardware(item.enabled && canonical(item.config) === canonical(claim.acquiredItem.config), "ENDPOINT_CHANGED", "The node was disabled or its configuration changed. Keep its waiting work held.");
+    return claim;
+  }
+
+  private async assertRecoveryEndpoint(state: HardwareStoredState, claim: HardwareReservationRecord): Promise<void> {
+    const item = this.requireItem(state, claim.hardwareId), inventory = await this.inspectInventory(state), endpoint = inventory.endpoints.get(item.id)!;
+    requireHardware(item.enabled && canonical(item.config) === canonical(claim.acquiredItem.config), "ENDPOINT_CHANGED", "The node was disabled or its configuration changed. Keep its waiting work held.");
+    requireHardware(endpoint.inspection.ready, "ENDPOINT_UNAVAILABLE", endpoint.inspection.blockers.join("; ") || "Repair local Hardware readiness before recovery.");
+    requireHardware(!inventory.conflictingGroups.has(item.physicalResourceId) && canonical(inventory.groupKeys.get(item.physicalResourceId)) === canonical(claim.resourceKeys), "ENDPOINT_CONFLICT", "The acquired endpoint or its physical aliases changed. Keep the reservation held.");
+  }
+
+  /** Save dispatch intent and start the effect before the next public mutation can commit. */
+  private async recoveryEffect<T>(ref: ReservationRef, signal: AbortSignal, start: () => Promise<ProviderOutcome<T>>, prepare?: (next: HardwareStoredState, claim: HardwareReservationRecord) => void): Promise<ProviderOutcome<T>> {
+    let effect: Promise<ProviderOutcome<T>> | undefined;
+    await this.change(async next => {
+      const claim = next.reservations.find(held => sameRef(held, ref));
+      requireHardware(claim?.state === "recovery_required" && claim.recovery && !["decision", "continued"].includes(claim.recovery.phase) && claim.lastOwnerObservation !== "confirmed_ended" && !this.hasNativeTabClosure(next, claim), "OWNER_CHANGED", "Recovery stopped before dispatch.");
+      await this.assertOwnerActive(claim.owner);
+      await this.assertRecoveryEndpoint(next, claim);
+      signal.throwIfAborted();
+      prepare?.(next, claim);
+    }, false, async () => {
+      try { await this.recoveryOwner(ref, signal); }
+      catch (error) {
+        effect = Promise.resolve({ state: "failed", effects: "none", error: error instanceof HardwareError
+          ? { code: error.code, message: error.message }
+          : { code: "CANCELLED", message: "Managed dispatch was cancelled before the provider started." } });
+        return;
+      }
+      effect = start();
+    });
+    return effect!;
+  }
+
+  private async saveRecoveryFailure(ref: ReservationRef, code: string, reason: string, diagnostics?: JsonObject): Promise<void> {
+    if (this.stopping || this.unavailableReason) return;
+    await this.change(next => {
+      const claim = next.reservations.find(claim => sameRef(claim, ref));
+      if (!claim?.recovery || claim.state !== "recovery_required" || ["decision", "continued"].includes(claim.recovery.phase)) return;
+      const retry = this.transientConnectionFailure(code) && claim.lastOwnerObservation !== "confirmed_ended";
+      this.recoveryPhase(next, claim, retry ? "waiting" : "decision", reason, diagnostics ? { code, ...diagnostics } : { code });
+      if (retry) {
+        claim.recovery.attempts = Math.min(1_000_000, claim.recovery.attempts + 1);
+        claim.recovery.nextCheckAt = new Date(Date.parse(claim.recovery.updatedAt) + Math.min(300_000, 5000 * 2 ** Math.min(claim.recovery.attempts - 1, 6))).toISOString();
+      }
+    });
+  }
+
+  private async checkRecovery(ref: ReservationRef, signal: AbortSignal): Promise<void> {
+    let claim = await this.recoveryOwner(ref, signal);
+    const inventory = await this.inspectInventory(this.state);
+    claim = await this.recoveryOwner(ref, signal);
+    const item = this.requireItem(this.state, claim.hardwareId), endpoint = inventory.endpoints.get(item.id)!;
+    requireHardware(item.enabled && canonical(item.config) === canonical(claim.acquiredItem.config), "ENDPOINT_CHANGED", "The node was disabled or its configuration changed. Review this exact reservation.");
+    requireHardware(endpoint.inspection.ready, "ENDPOINT_UNAVAILABLE", endpoint.inspection.blockers.join("; ") || "Repair local Hardware readiness before recovery.");
+    requireHardware(!inventory.conflictingGroups.has(item.physicalResourceId) && canonical(inventory.groupKeys.get(item.physicalResourceId)) === canonical(claim.resourceKeys), "ENDPOINT_CONFLICT", "The acquired endpoint or its physical aliases changed. Review their ownership before recovery.");
+    const records = this.state.receipts.filter(record => record.receipt.reservation && sameRef(record.receipt.reservation, ref));
+    const unsafe = records.find(record => record.receipt.state === "unknown" && !record.receipt.reconciliation && !record.receipt.resolution && !record.job && record.action !== "hardware.access.open");
+    requireHardware(!unsafe && !["cleanup", "hook", "owner"].includes(claim.recoveryCause ?? ""), "UNPROVED_EFFECTS", "A legacy operation, cleanup, hook or owner has unresolved effects. Inspect its original receipt; reconnecting cannot acknowledge those effects.", unsafe ? { runId: unsafe.receipt.runId } : undefined);
+    await this.change(next => {
+      const held = this.requireClaim(next, ref as unknown as Record<string, unknown>, claim.owner);
+      requireHardware(held.recovery && !["decision", "continued"].includes(held.recovery.phase), "OWNER_CHANGED", "Recovery was stopped.");
+      this.recoveryPhase(next, held, "checking", held.recovery.reason);
+    });
+    let access = this.access.get(ref.reservationId);
+    if (!access?.connection || claim.accessState !== "open") {
+      if (access) {
+        const closed = await this.closeAccess(ref, signal);
+        if (closed.state !== "completed") { await this.saveRecoveryFailure(ref, "CLEANUP_UNCONFIRMED", "The old managed provider still requires cleanup. Keep its hold."); return; }
+      }
+      claim = await this.recoveryOwner(ref, signal);
+      const provider = this.provider(claim.acquiredItem);
+      let connectStarted = false;
+      const opened = await this.recoveryEffect(ref, signal, () => {
+        connectStarted = true;
+        access = { generation: ref.generation, cleanup: [] }; this.access.set(ref.reservationId, access);
+        return bounded(signal, this.connectionDeadline(claim), child => provider.connect(provider.parseConfig(claim.acquiredItem.config), this.accessContext(claim, child, access!, true)), 2500);
+      });
+      if (opened.state !== "completed") {
+        const closed = connectStarted ? await this.closeAccess(ref, new AbortController().signal) : { state: "completed" as const, value: null };
+        if (closed.state === "completed" && !this.stopping && !this.unavailableReason) await this.change(next => {
+          const held = next.reservations.find(held => sameRef(held, ref));
+          if (held) held.accessState = "closed";
+        });
+        await this.saveRecoveryFailure(ref, closed.state === "completed" ? opened.error.code : "CLEANUP_UNCONFIRMED", closed.state === "completed" ? opened.error.message : "Recovery could not confirm provider cleanup.", opened.diagnostics);
+        return;
+      }
+      requireHardware(access && opened.value && typeof opened.value.invoke === "function" && typeof opened.value.close === "function" && access.cleanup.length > 0, "INVALID_PROVIDER_OUTPUT", "Recovery requires a managed connection and registered cleanup.");
+      access.connection = opened.value;
+    }
+    claim = await this.recoveryOwner(ref, signal);
+    requireHardware(access.connection.inspectEnvironment, "ENVIRONMENT_UNSUPPORTED", "Automatic SSH recovery requires authenticated machine and boot identity checks.");
+    const environment = await this.recoveryEffect(ref, signal, () => bounded(signal, this.connectionDeadline(claim), child => access!.connection!.inspectEnvironment!(child), 2500));
+    if (environment.state !== "completed") {
+      await this.saveRecoveryFailure(ref, environment.error.code, environment.error.message, environment.diagnostics); return;
+    }
+    requireHardware(isRecord(environment.value) && typeof environment.value.machineId === "string" && environment.value.machineId.length > 0 && environment.value.machineId.length <= 256 && typeof environment.value.bootId === "string" && environment.value.bootId.length > 0 && environment.value.bootId.length <= 256, "INVALID_PROVIDER_OUTPUT", "Authenticated environment evidence requires bounded machine and boot identities.");
+    await this.recoveryOwner(ref, signal);
+    await this.change(next => {
+      const held = this.requireClaim(next, ref as unknown as Record<string, unknown>, claim.owner);
+      held.accessState = "open"; held.lastContactAt = now(); held.recovery!.lastContactAt = held.lastContactAt;
+      this.recoveryPhase(next, held, "reconciling", "Authenticated access returned. Reconcile the original operation before continuing.", json(environment.value));
+    });
+    // One durable job stage per paced check keeps cancellation and host admission responsive.
+    const jobRecord = this.state.receipts.find(record => record.receipt.reservation && sameRef(record.receipt.reservation, ref) && record.job && !record.job.settled);
+    if (jobRecord) {
+      requireHardware(!claim.recovery!.authorizedWaitingRunIds || claim.recovery!.authorizedWaitingRunIds.includes(jobRecord.receipt.runId), "OWNER_CHANGED", "This operation was not included in the exact acknowledgement scope.");
+      requireHardware(typeof access.connection.reconcileJob === "function", "JOB_UNSUPPORTED", "The provider cannot reconcile this durable job.");
+      const complete = await this.reconcileManagedJob(ref, jobRecord.receipt.runId, access.connection, signal, environment.value);
+      if (!complete) return;
+    }
+    claim = await this.recoveryOwner(ref, signal);
+    await this.change(async next => {
+      const held = this.requireClaim(next, ref as unknown as Record<string, unknown>, claim.owner);
+      await this.assertOwnerActive(held.owner);
+      await this.assertRecoveryEndpoint(next, held); signal.throwIfAborted();
+      requireHardware(held.recovery && !["decision", "continued"].includes(held.recovery.phase) && held.lastOwnerObservation !== "confirmed_ended", "OWNER_CHANGED", "Recovery was stopped before continuation.");
+      const unfinished = next.receipts.some(record => record.receipt.reservation && sameRef(record.receipt.reservation, ref) && record.job && !record.job.settled);
+      if (unfinished) { held.recovery.nextCheckAt = new Date(Date.now() + 1000).toISOString(); return; }
+      for (const record of next.receipts) if (record.receipt.reservation && sameRef(record.receipt.reservation, ref) && record.action === "hardware.access.open" && ["unknown", "failed"].includes(record.receipt.state))
+        record.receipt.reconciliation = { at: now(), state: "completed", evidence: { accessRestored: true } };
+      held.state = "active"; held.activeOperationIds = []; delete held.recoveryReason; delete held.recoveryCause;
+      this.recoveryPhase(next, held, "continued", "Verified recovery completed. Managed access and declared waiting work continued under the original owner.");
+    });
+  }
+
+  private jobStage(job: StoredHardwareJob): { identity: StoredHardwareJob["identity"]; input: JsonObject } {
+    const policy = parseHardwareJobPolicy(job.input.recovery);
+    const suffix = job.stage === "original" ? "" : job.stage === "restart" ? "-restart" : `${job.resume === "restart" ? "-restart" : ""}-${job.stage}${job.preparationAttempt ? `-attempt-${job.preparationAttempt}` : ""}`;
+    const script = ["original", "restart"].includes(job.stage) ? job.input.script : policy.preparation![`${job.stage}Script` as "checkScript" | "prepareScript" | "verifyScript"];
+    const preparation = !["original", "restart"].includes(job.stage);
+    return { identity: { ...job.identity, id: job.identity.id + suffix + (preparation ? `-${job.environment!.bootId}` : ""), ...(job.environment ? { expectedMachineId: job.environment.machineId, expectedBootId: job.environment.bootId } : {}) }, input: { ...job.input, script } };
+  }
+
+  private async reconcileManagedJob(ref: ReservationRef, runId: string, connection: HardwareConnection, signal: AbortSignal, environment: { machineId: string; bootId: string }): Promise<boolean> {
+    let claim = await this.recoveryOwner(ref, signal);
+    const record = this.state.receipts.find(record => record.receipt.runId === runId)!;
+    const job = clone(record.job!);
+    if (!job.dispatched) {
+      requireHardware(!(job.machineId ?? job.environment?.machineId) || (job.machineId ?? job.environment?.machineId) === environment.machineId, "ENDPOINT_CHANGED", "The authenticated machine identity changed. Keep the original job held.", { runId });
+      requireHardware(!job.environment || canonical(job.environment) === canonical(environment), "SSH_JOB_ENVIRONMENT_CHANGED", "The node rebooted after preparation or before job dispatch. Inspect the declared preparation before retrying this exact recovery.", { runId });
+      job.environment = clone(environment);
+    }
+    const stage = this.jobStage(job);
+    let evidence: HardwareJobEvidence;
+    if (!job.dispatched) {
+      const outcome = await this.recoveryEffect(ref, signal, () => bounded(signal, Number(stage.input.timeoutMs), child => connection.invoke("ssh.job", stage.input, child, stage.identity), 2500), next => {
+        const saved = next.receipts.find(record => record.receipt.runId === runId)!.job!;
+        saved.dispatched = true; saved.environment = clone(job.environment);
+      });
+      if (outcome.state === "completed") {
+        validateSchema(this.provider(claim.acquiredItem).descriptor.operations.find(op => op.id === "ssh.job")!.outputSchema, outcome.value);
+        // Read the durable receipt even after a normal invocation. SSH exit alone is insufficient evidence.
+      } else if (outcome.state === "failed") {
+        if (outcome.effects === "none") await this.change(next => { this.requireClaim(next, ref as unknown as Record<string, unknown>, claim.owner); next.receipts.find(record => record.receipt.runId === runId)!.job!.dispatched = false; });
+        await this.finish(runId, ref, outcome);
+        await this.saveRecoveryFailure(ref, outcome.error.code, outcome.error.message, { ...outcome.diagnostics, runId }); return false;
+      } else {
+        await this.finish(runId, ref, outcome);
+        // The original unknown receipt stays intact. Its next check observes the same durable identity.
+        await this.saveRecoveryFailure(ref, "SSH_JOB_RUNNING", outcome.error.message, { ...outcome.diagnostics, runId }); return false;
+      }
+    }
+    claim = await this.recoveryOwner(ref, signal);
+    const checked = await this.recoveryEffect(ref, signal, () => bounded(signal, this.connectionDeadline(claim), child => connection.reconcileJob!(stage.identity, stage.input, child), 2500));
+    if (checked.state !== "completed") { await this.saveRecoveryFailure(ref, checked.error.code, checked.error.message, { ...checked.diagnostics, runId }); return false; }
+    evidence = checked.value;
+    requireHardware(["running", "completed", "interrupted", "unknown"].includes(evidence.state) && typeof evidence.machineId === "string" && typeof evidence.bootId === "string", "INVALID_PROVIDER_OUTPUT", "The provider returned invalid durable job evidence.");
+    requireHardware(!job.machineId || job.machineId === evidence.machineId, "ENDPOINT_CHANGED", "The authenticated machine identity changed. Keep the original job held.", { runId });
+    await this.recoveryOwner(ref, signal);
+    if (evidence.state === "running") {
+      await this.change(next => { const saved = next.receipts.find(record => record.receipt.runId === runId)!.job!; saved.machineId = evidence.machineId; });
+      await this.saveRecoveryFailure(ref, "SSH_JOB_RUNNING", "The original managed job is still running. Reconnect to its retained status without launching another copy.", jobProgress(evidence, runId)); return false;
+    }
+    if (evidence.state === "unknown") { await this.saveRecoveryFailure(ref, "UNPROVED_EFFECTS", evidence.reason ?? "Durable job evidence is insufficient. Inspect the original operation.", jobProgress(evidence, runId)); return false; }
+    const policy = parseHardwareJobPolicy(job.input.recovery);
+    if (evidence.state === "interrupted" && (job.stage !== "original" || policy.interrupted !== "restart_once")) {
+      await this.saveRecoveryFailure(ref, "UNSAFE_RESTART", "This interrupted operation has no remaining declared safe restart. Prior writes and external effects remain possible.", jobProgress(evidence, runId)); return false;
+    }
+    const result = evidence.result;
+    if (evidence.state === "completed") {
+      requireHardware(result && Number.isInteger(result.exitCode), "INVALID_PROVIDER_OUTPUT", "A completed job requires its verified result.");
+      validateSchema(this.provider(claim.acquiredItem).descriptor.operations.find(op => op.id === "ssh.job")!.outputSchema, result);
+      if (["prepare", "verify"].includes(job.stage) && result.exitCode !== 0) {
+        await this.change(next => {
+          const held = this.requireClaim(next, ref as unknown as Record<string, unknown>, claim.owner), saved = next.receipts.find(record => record.receipt.runId === runId)!;
+          requireHardware(held.recovery && !["decision", "continued"].includes(held.recovery.phase), "OWNER_CHANGED", "Recovery stopped before saving preparation failure.");
+          if (saved.receipt.state === "running") {
+            saved.receipt.state = "failed"; saved.receipt.finishedAt = now();
+            saved.receipt.error = { code: "PREPARATION_FAILED", message: "The declared preparation or verification completed with a nonzero exit code. The workload did not start in this attempt." };
+          }
+          delete saved.receipt.outputPruned;
+          saved.receipt.result = { ...saved.receipt.result, preparationFailure: { ...jobProgress(evidence, runId), stage: job.stage, preparationAttempt: job.preparationAttempt ?? 0 } };
+          held.activeOperationIds = held.activeOperationIds.filter(id => id !== runId);
+          this.recoveryPhase(next, held, "decision", "The declared preparation or verification failed. Review its result before authorizing a new preparation attempt.", { ...jobProgress(evidence, runId), code: "PREPARATION_FAILED", stage: job.stage, preparationAttempt: job.preparationAttempt ?? 0 });
+        });
+        return false;
+      }
+    }
+    await this.change(next => {
+      const held = this.requireClaim(next, ref as unknown as Record<string, unknown>, claim.owner), saved = next.receipts.find(record => record.receipt.runId === runId)!;
+      requireHardware(held.recovery && !["decision", "continued"].includes(held.recovery.phase), "OWNER_CHANGED", "Recovery stopped before saving job evidence.");
+      const work = saved.job!; work.machineId = evidence.machineId;
+      held.recovery.evidence = jobProgress(evidence, runId);
+      if (evidence.state === "interrupted") {
+        work.resume = "restart"; work.stage = policy.preparation ? "check" : "restart"; work.dispatched = false;
+        delete work.environment;
+        this.addHistory(next, "job_restart_declared", "The original boot ended. The owner declared one safe restart; earlier external effects are not undone.", held.owner, held, undefined, runId);
+      } else if (["original", "restart"].includes(work.stage)) {
+        work.settled = true;
+        delete saved.receipt.outputPruned;
+        const { result: _output, ...proof } = evidence;
+        if (saved.receipt.state === "running") {
+          saved.receipt.state = "succeeded"; saved.receipt.result = clone(result!); saved.receipt.finishedAt = now();
+          saved.receipt.reconciliation = { at: now(), state: "completed", evidence: clone(proof) };
+        } else saved.receipt.reconciliation = { at: now(), state: "completed", evidence: clone(proof), result: clone(result!) };
+        delete saved.job;
+        held.activeOperationIds = held.activeOperationIds.filter(id => id !== runId);
+      } else {
+        work.stage = work.stage === "check" ? result!.exitCode === 0 ? work.resume : "prepare" : work.stage === "prepare" ? "verify" : work.resume;
+        work.dispatched = false;
+      }
+      if (evidence.state === "completed" && ["original", "restart"].includes(job.stage) && result!.exitCode !== 0)
+        this.recoveryPhase(next, held, "decision", "The managed job completed with a nonzero exit code. Review its verified result before continuing the named waiting work.", { ...jobProgress(evidence, runId), code: "JOB_EXIT_FAILED" });
+      else held.recovery.nextCheckAt = new Date(Date.now() + 1000).toISOString();
+    });
+    if (evidence.state === "completed" && ["original", "restart"].includes(job.stage) && result!.exitCode !== 0) return false;
+    return evidence.state === "completed" && ["original", "restart"].includes(job.stage);
+  }
+
   private scheduling = false;
   private lastRetentionSweep = Date.now();
   private async checkScheduledStatuses(): Promise<void> {
@@ -1456,9 +1944,10 @@ export class HardwareService {
         const cutoff = Date.now() - this.retention.completedMaxAgeMs;
         const held = new Set(this.state.reservations.map(claim => claim.reservationId));
         const unresolved = new Set(this.state.receipts.filter(record => ["running", "unknown"].includes(record.receipt.state)).map(record => record.receipt.runId));
-        const expired = this.state.receipts.some(({ receipt }) => ["succeeded", "failed"].includes(receipt.state) && receipt.result !== undefined && Date.parse(receipt.finishedAt!) < cutoff) || this.state.history.some(event => Date.parse(event.at) < cutoff && !(event.reservationId && held.has(event.reservationId) || event.runId && unresolved.has(event.runId)));
+        const expired = this.state.receipts.some(({ receipt }) => (["succeeded", "failed"].includes(receipt.state) || receipt.reconciliation) && (receipt.result !== undefined || receipt.reconciliation?.result !== undefined) && Date.parse(receipt.finishedAt!) < cutoff) || this.state.history.some(event => Date.parse(event.at) < cutoff && !(event.reservationId && held.has(event.reservationId) || event.runId && unresolved.has(event.runId)));
         if (expired) await this.change(() => undefined);
       }
+      await this.scheduleRecovery();
       if (!this.capacity.canSchedule(this.state)) return;
       const state = clone(this.state), inventory = await this.inspectInventory(state);
       const checks: ScheduledCheck[] = [];
@@ -1517,6 +2006,12 @@ function scriptDiagnostics(result: HardwareScriptResult, limit = 64 * 1024): Jso
   const stdout = Buffer.from(result.stdout).subarray(0, limit).toString("utf8");
   const stderr = Buffer.from(result.stderr).subarray(0, Math.max(0, limit - Buffer.byteLength(stdout))).toString("utf8");
   return json({ ...result, stdout, stderr, diagnosticsTruncated: stdout !== result.stdout || stderr !== result.stderr });
+}
+function jobProgress(evidence: HardwareJobEvidence, runId: string): JsonObject {
+  const value = json({ ...evidence, runId });
+  if (Buffer.byteLength(JSON.stringify(value)) <= 64 * 1024) return value;
+  const { result, ...proof } = evidence;
+  return json({ ...proof, runId, ...(result ? { result: { exitCode: result.exitCode, stdout: typeof result.stdout === "string" ? result.stdout.slice(0, 2048) : "", stderr: typeof result.stderr === "string" ? result.stderr.slice(0, 2048) : "", truncated: true } } : {}) });
 }
 function connectionDiagnostics(value: JsonObject): JsonObject {
   const text = JSON.stringify(value);

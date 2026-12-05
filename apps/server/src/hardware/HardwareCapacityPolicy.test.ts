@@ -62,6 +62,27 @@ describe("Hardware completion and cleanup byte allowances", () => {
     expect(() => policy.assertNewRequest(reconciled, "hardware.access.invoke")).toThrow(expect.objectContaining({ code: "CAPACITY_EXCEEDED" }));
     expect(() => policy.assertMutation(reconciled, { ...reconciled, receipts: [...reconciled.receipts, record("ordinary-at-capacity")] })).toThrow(expect.objectContaining({ code: "CAPACITY_EXCEEDED" }));
     expect(policy.canSchedule(reconciled)).toBe(false);
+    for (const action of ["hardware.recovery.retry", "hardware.recovery.acknowledge"]) {
+      const decision = reconciliationReceipt(`decision-${action}`); decision.action = action;
+      const decided = { ...before, receipts: [...before.receipts, decision] };
+      expect(() => policy.assertNewRequest(before, action), action).not.toThrow();
+      expect(() => policy.assertMutation(before, decided), action).not.toThrow();
+      expect(() => validateHardwareState(decided), action).not.toThrow();
+      expect(policy.canSchedule(decided), action).toBe(false);
+    }
+  });
+
+  it.each(["hardware.recovery.retry", "hardware.recovery.acknowledge"])("funds %s as an existing-hold decision while preserving final cleanup at the state boundary", action => {
+    const { before, saved } = reconciliationNearStateLimit();
+    saved.action = action;
+    const decided = { ...before, receipts: [...before.receipts, saved] };
+    expect(policy.accountedBytes(decided, "bookkeeping")).toBeLessThanOrEqual(HARDWARE_STATE_BYTES);
+    expect(policy.accountedBytes(decided, "cleanup")).toBeGreaterThan(HARDWARE_STATE_BYTES);
+    expect(() => policy.assertMutation(before, decided)).not.toThrow();
+    const final = { ...decided, reservations: structuredClone(decided.reservations), receipts: [...decided.receipts] };
+    acknowledgedOverride(final, `final-after-${action}`);
+    expect(() => policy.assertMutation(decided, final)).not.toThrow();
+    expect(() => validateHardwareState(final)).not.toThrow();
   });
 
   it("charges reconciliation as bookkeeping and preserves final cleanup space at the durable state limit", () => {

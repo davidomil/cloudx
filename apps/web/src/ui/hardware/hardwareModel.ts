@@ -1,11 +1,28 @@
 import type {
   HardwareFilter,
   HardwareOwner,
+  HardwareReservation,
   HardwareSummary,
   StatusBinding,
   StatusDefinition,
   WorkspaceTab,
 } from "@cloudx/shared";
+
+const recoveryLabels = {
+  waiting: "Offline; waiting",
+  checking: "Offline; waiting",
+  reconciling: "Online; reconciling",
+  continued: "Recovered; continued",
+  decision: "Needs your decision",
+} as const;
+
+export function reservationStateLabel(
+  reservation: HardwareReservation,
+): string {
+  return reservation.recovery
+    ? recoveryLabels[reservation.recovery.phase]
+    : reservation.state.replaceAll("_", " ");
+}
 
 export function ownerLabel(
   owner: HardwareOwner,

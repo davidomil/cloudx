@@ -125,6 +125,11 @@ vi.mock("../api.js", () => ({
   readTerminalCapabilities: terminalPanelMocks.readTerminalCapabilities
 }));
 
+vi.mock("./hardware/HardwareWorkflowRecovery.js", () => ({
+  HardwareWorkflowRecovery: ({ tabId, executionId, active }: { tabId: string; executionId?: string; active: boolean }) =>
+    createElement("div", { "data-hardware-tab": tabId, "data-hardware-execution": executionId, "data-hardware-active": String(active) })
+}));
+
 import { TerminalPanel } from "./TerminalPanel.js";
 import { disposeTerminalView } from "./terminalViewStore.js";
 
@@ -188,6 +193,19 @@ describe("TerminalPanel", () => {
     host = undefined;
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("projects Hardware recovery only for an agent tab using its verified execution identity", async () => {
+    await act(async () => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    expect(host!.querySelector("[data-hardware-tab]")).toBeNull();
+    terminalPanelMocks.readTerminalCapabilities.mockResolvedValue({ tabId: tab.id, providerId: "codex", executionId: "verified-execution", commandCapture: false });
+    const agent = { ...tab, pluginId: "codex-terminal" };
+    await act(async () => root!.render(createElement(TerminalPanel, { tab: agent, active: true, uiScale: 1 })));
+    expect(host!.querySelector("[data-hardware-tab]")?.getAttribute("data-hardware-execution")).toBe("verified-execution");
+    await act(async () => root!.render(createElement(TerminalPanel, { tab: { ...agent, status: "starting" }, active: true, uiScale: 1 })));
+    expect(host!.querySelector("[data-hardware-tab]")?.getAttribute("data-hardware-execution")).toBeNull();
+    await act(async () => root!.render(createElement(TerminalPanel, { tab: agent, active: false, uiScale: 1 })));
+    expect(host!.querySelector("[data-hardware-tab]")?.getAttribute("data-hardware-active")).toBe("false");
   });
 
   it.each(["standard-terminal", "codex-terminal"])("sends touch shortcuts through the native input path for %s", async pluginId => {

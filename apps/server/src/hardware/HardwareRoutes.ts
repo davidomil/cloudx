@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { isRecord, type HardwareAgentReadiness, type HardwareOwner } from "@cloudx/shared";
-import type { AgentHardwareContext } from "./AgentHardwareContext.js";
+import { ownerIdentity, type AgentHardwareContext } from "./AgentHardwareContext.js";
 import { HardwareError, requireHardware } from "./HardwareError.js";
 import type { HardwareService } from "./HardwareService.js";
 import type { HardwareSshPasswords } from "./HardwareSshPasswords.js";
@@ -42,7 +42,12 @@ export async function registerHardwareRoutes(app: FastifyInstance, hardware: Har
       const body = fields(request.body, ["tabId", "executionId", "action", "input"]);
       requireHardware(typeof body.tabId === "string" && typeof body.executionId === "string" && typeof body.action === "string" && isRecord(body.input), "INVALID_REQUEST", "Read the private Hardware context for this exact execution.");
       const owner = await contexts.authenticate({ tabId: body.tabId, executionId: body.executionId, capability: request.headers.authorization?.replace(/^Bearer /, "") ?? "" });
-      if (body.action === "hardware.context") return { owner, readiness: (await hardware.snapshot(owner)).readiness };
+      if (body.action === "hardware.context") {
+        const state = await hardware.snapshot(owner);
+        const reservations = state.reservations.filter(claim => claim.owner.kind === "agent" && ownerIdentity(claim.owner) === ownerIdentity(owner));
+        return { owner, readiness: state.readiness, reservations,
+          receipts: state.receipts.filter(receipt => receipt.reservation && reservations.some(claim => claim.reservationId === receipt.reservation!.reservationId && claim.generation === receipt.reservation!.generation)) };
+      }
       return { result: await hardware.execute(body.action, body.input, owner) };
     });
   });

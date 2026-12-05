@@ -16,6 +16,7 @@ import {
 
 import { terminalSocketPath } from "../../apps/server/src/terminal/TerminalBrokerProtocol.js";
 import { createTerminalRecoveryTest } from "./fixtures/terminal-recovery";
+import { expectTerminalToFit } from "./fixtures/terminal-geometry";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 let root: string;
@@ -373,6 +374,7 @@ for (const recovery of [
 
     await page.setViewportSize(viewport);
     await expect(rows).toHaveCount(originalRows);
+    await expectTerminalToFit(page.locator(".terminal-panel"));
     await saveCursorBeforeScrollback(page);
     await recoverTerminal(page, recovery);
 
@@ -428,6 +430,13 @@ async function openFixtureTerminal(page: Page) {
 }
 
 async function openTerminal(page: Page) {
+  // Keep unrelated Hardware polling from resizing the terminal during server restarts.
+  const hardware = await page.request.get(`${baseUrl}/api/hardware/state`);
+  expect(hardware.status()).toBe(200);
+  const hardwareState = await hardware.json();
+  await page.route("**/api/hardware/state", (route) =>
+    route.fulfill({ json: hardwareState }),
+  );
   await page.addInitScript(() => {
     const OriginalWebSocket = window.WebSocket;
     const sockets: WebSocket[] = [];
@@ -474,19 +483,8 @@ async function openTerminal(page: Page) {
   await expect(
     page.getByLabel("Codex command details", { exact: true }),
   ).toBeVisible();
-  await expect
-    .poll(() =>
-      page.locator(".terminal-panel").evaluate((panel) => {
-        const screen = panel.querySelector(".xterm-screen")!;
-        const viewport = panel.querySelector(".xterm-viewport")!;
-        return (
-          screen.getBoundingClientRect().height <=
-          viewport.getBoundingClientRect().height + 0.5
-        );
-      }),
-    )
-    .toBe(true);
   await expect(page.locator(".xterm-rows")).toContainText("READY");
+  await expectTerminalToFit(page.locator(".terminal-panel"));
   await page.locator(".xterm-helper-textarea").focus();
   terminalIdentity = await readTerminalIdentity(page);
   operations.record("original terminal", terminalIdentity);
@@ -627,6 +625,7 @@ async function growTerminalAndRestoreCursor(
       await page.setViewportSize(viewport);
       const rows = page.locator(".xterm-rows > div");
       await expect.poll(() => rows.count()).toBeGreaterThan(originalRows + 10);
+      await expectTerminalToFit(page.locator(".terminal-panel"));
       await page.keyboard.type("V");
       const completed = rows.first().locator(".xterm-fg-1");
       await expect(completed).toHaveText("DONE");
