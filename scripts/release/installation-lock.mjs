@@ -1,4 +1,7 @@
 import fs from "node:fs/promises";
+import { constants } from "node:fs";
+import process from "node:process";
+import { DatabaseSync } from "node:sqlite";
 import net from "node:net";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -7,6 +10,7 @@ import { processIdentity, isProcessIdentity } from "./process-identity.mjs";
 
 const originals = new WeakMap();
 const receipts = new WeakMap();
+let receptionUsed = false;
 const same = (a, b) => canonicalJson(a) === canonicalJson(b);
 const id = (value) =>
   typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
@@ -37,10 +41,10 @@ export class OriginalInstallationLock {
     );
     originals.set(this, record);
     record.server.on("error", (error) => {
-      record.failure ??= error;
+      failCustody(record, error);
     });
     record.server.on("close", () => {
-      record.failure ??= new Error("Original installation lock closed.");
+      failCustody(record, new Error("Original installation lock closed."));
     });
     Object.freeze(this);
   }
@@ -55,7 +59,6 @@ export class OriginalInstallationLock {
       root,
       identity: observed,
       server,
-      failure: null,
       revoked: false,
       transferred: false,
     };
@@ -76,61 +79,113 @@ export class OriginalInstallationLock {
     await custody.assertCurrent();
     return custody;
   }
-  static async receive({ message, handle, parent = process }) {
+  /** Fixed trusted-component IPC lineage; this does not attest a hostile parent or JS realm. */
+  static async receive(options = {}) {
     assert(
-      parent.connected &&
-        typeof parent.send === "function" &&
-        message?.type === "cloudx-bootstrap-lock-offer" &&
-        message.target?.pid === parent.pid &&
-        message.source?.pid === parent.ppid &&
-        typeof message.root === "string" &&
-        path.isAbsolute(message.root) &&
-        handle instanceof net.Server &&
-        handle.listening,
-      "Original parent IPC and an already-held public installation Server are required.",
+      options &&
+        Object.keys(options).every((key) =>
+          ["signal", "timeoutMs"].includes(key),
+        ),
+      "Reception options cannot supply a caller process, message or handle.",
     );
+    const { signal, timeoutMs = 60000 } = options;
+    boundedDeadline(timeoutMs);
     assert(
-      handle.address() !== null,
-      "Original public Unix installation lock identity is unavailable after IPC reception; retain the transfer and all possibly-live roots until a genuine public identity producer exists.",
+      !receptionUsed,
+      "Original process reception can be consumed only once.",
     );
+    receptionUsed = true;
     assert(
-      handle.address() === installationLockAddress(message.root),
-      "Received public installation lock does not match the exact original installation address.",
+      process.connected && typeof process.send === "function",
+      "The imported original process IPC channel is required.",
     );
-    assert(
-      same(
-        await identity(message.target.hostInstanceId, parent),
-        message.target,
-      ) &&
-        (await processIdentity(parent.ppid)) ===
-          message.source.processIdentity &&
-        (await fs.readlink(`/proc/${parent.ppid}/ns/pid`)) ===
-          message.source.pidNamespace &&
-        (await fs.realpath(message.root)) === message.root &&
-        parent.connected,
-      "Original transfer process, namespace or installation changed before lock reception.",
-    );
-    const record = {
-      root: message.root,
-      identity: Object.freeze(structuredClone(message.target)),
-      server: handle,
-      failure: null,
-      revoked: false,
-      transferred: true,
-      parent,
-      requireParent: true,
-      transfer: Object.freeze(structuredClone(message.transfer)),
-      nonce: message.nonce,
+    signal?.throwIfAborted();
+    let record;
+    let timer;
+    let rejectDelivery;
+    const parentPid = process.ppid;
+    const fail = (reason) => {
+      if (record) failCustody(record, reason);
+      rejectDelivery?.(reason);
     };
-    const custody = new OriginalInstallationLock(originals, record);
-    parent.once("disconnect", () => {
-      if (record.requireParent)
-        record.failure ??= new Error(
-          "Original bootstrap custody channel disconnected before durable delegation.",
+    const lost = () =>
+      fail(
+        new Error(
+          "Original parent IPC disconnected before durable delegation.",
+        ),
+      );
+    const cancelled = () => fail(signal.reason);
+    const detach = () =>
+      disposeAll([
+        () => clearTimeout(timer),
+        () => process.removeListener("message", delivered),
+        () => process.removeListener("disconnect", lost),
+        () => process.removeListener("error", fail),
+        () => signal?.removeEventListener("abort", cancelled),
+      ]);
+    const delivered = (message, server) => {
+      if (message?.type !== "cloudx-bootstrap-lock-offer") return;
+      if (record) {
+        fail(new Error("Duplicate original installation lock offer."));
+        return;
+      }
+      try {
+        const offer = lockOffer(message);
+        assert(
+          server instanceof net.Server && server.listening,
+          "Original IPC delivery requires an already-held public Server.",
         );
+        record = {
+          root: offer.root,
+          identity: offer.target,
+          server,
+          transferred: true,
+          parent: process,
+          parentPid,
+          requireParent: true,
+          offer,
+          signal,
+          revoked: false,
+          waiters: new Set(),
+          detach,
+        };
+        // Capture the event and install continuity observers before any validation await.
+        const custody = new OriginalInstallationLock(originals, record);
+        clearTimeout(timer);
+        rejectDelivery = undefined;
+        resolveDelivery({ custody, offer });
+      } catch (error) {
+        fail(error);
+      }
+    };
+    let resolveDelivery;
+    const delivery = new Promise((resolve, reject) => {
+      resolveDelivery = resolve;
+      rejectDelivery = reject;
+      process.on("message", delivered);
+      process.on("disconnect", lost);
+      process.on("error", fail);
+      signal?.addEventListener("abort", cancelled, { once: true });
+      timer = setTimeout(
+        () =>
+          fail(
+            new Error("Original lock delivery is unknown after its deadline."),
+          ),
+        timeoutMs,
+      );
+      if (!process.connected) lost();
+      if (signal?.aborted) cancelled();
     });
-    await custody.assertCurrent();
-    return custody;
+    try {
+      const received = await delivery;
+      await received.custody.assertCurrent();
+      record.reservation = await reservedTransfer(record);
+      await received.custody.assertCurrent();
+      return Object.freeze({ ...received, reservation: record.reservation });
+    } catch (error) {
+      if (record) failCustody(record, error);
+      throwErrors([error, ...detach()]);
+    }
   }
   get identity() {
     return originalMutatorBinding(this).identity;
@@ -142,65 +197,128 @@ export class OriginalInstallationLock {
     originalMutatorBinding(this).assertHeld();
   }
   async assertCurrent() {
-    const record = originalMutatorBinding(this);
-    record.assertHeld();
-    assert(
-      same(await identity(record.identity.hostInstanceId), record.identity) &&
-        (await fs.realpath(record.root)) === record.root,
-      "Original lock process, namespace or directory changed.",
-    );
-    record.assertHeld();
+    const record = originals.get(this);
+    try {
+      this.assertHeld();
+      assert(
+        same(await identity(record.identity.hostInstanceId), record.identity) &&
+          (await fs.realpath(record.root)) === record.root,
+        "Original lock process, namespace or directory changed.",
+      );
+      if (record.transferred) {
+        const directory = await fs.lstat(record.root);
+        assert(
+          directory.isDirectory() &&
+            directory.uid === process.getuid() &&
+            !(directory.mode & 0o022),
+          "Original installation directory must remain private and owned.",
+        );
+        const observed = {
+          dev: directory.dev,
+          ino: directory.ino,
+          uid: directory.uid,
+          mode: directory.mode,
+        };
+        if (record.directory)
+          assert(
+            same(record.directory, observed),
+            "Original installation directory identity changed.",
+          );
+        else record.directory = observed;
+      }
+      if (record.requireParent) {
+        assert(
+          process.ppid === record.parentPid &&
+            (await processIdentity(record.parentPid)) ===
+              record.offer.source.processIdentity &&
+            (await fs.readlink(`/proc/${record.parentPid}/ns/pid`)) ===
+              record.offer.source.pidNamespace,
+          "Original parent process identity or namespace changed.",
+        );
+      }
+      if (record.journalFile) await assertJournalFile(record);
+      this.assertHeld();
+    } catch (error) {
+      if (record) failCustody(record, error);
+      throw error;
+    }
   }
-  async acknowledge(parent, message) {
+  async acknowledge(...args) {
     const record = originals.get(this);
     assert(
-      record?.transferred &&
-        parent === record.parent &&
-        same(message.transfer, record.transfer) &&
-        message.nonce === record.nonce,
-      "Lock receipt must use the original receiving channel.",
+      args.length === 0 && record?.transferred && !record.ackUsed,
+      "The original receiving process can send its custody ACK only once.",
     );
-    await this.assertCurrent();
-    await new Promise((resolve, reject) =>
-      parent.send(
-        {
-          type: "cloudx-bootstrap-lock-ack",
-          transfer: record.transfer,
-          nonce: record.nonce,
-          identity: record.identity,
-        },
-        (error) => (error ? reject(error) : resolve()),
-      ),
-    );
-    this.assertHeld();
+    record.ackUsed = true;
+    try {
+      await this.assertCurrent();
+      assert(
+        same(await reservedTransfer(record), record.reservation),
+        "Original reservation changed before custody ACK.",
+      );
+      await this.assertCurrent();
+      await sendCustody(record, {
+        type: "cloudx-bootstrap-lock-ack",
+        transfer: record.offer.transfer,
+        nonce: record.offer.nonce,
+        identity: record.identity,
+      });
+      await this.assertCurrent();
+      record.acknowledged = true;
+    } catch (error) {
+      failCustody(record, error);
+      throw error;
+    }
   }
   async confirmDelegation(journal, mutator) {
     const record = originals.get(this);
-    const { ReleaseJournal } = await import("./journal.mjs");
     assert(
-      record?.transferred &&
-        journal instanceof ReleaseJournal &&
-        journal.root === record.root,
-      "Original lock delegation requires the same installation journal.",
+      record?.transferred && record.acknowledged && !record.confirmUsed,
+      "Original durable delegation requires its one-use custody ACK.",
     );
-    this.assertHeld();
-    const row = (await journal.read()).handoffs["original-bootstrap"];
-    assert(
-      same(
-        {
-          operationId: row?.operationId,
-          attempt: row?.attempt,
-          transferId: row?.transferId,
-        },
-        record.transfer,
-      ) &&
-        same(row.mutator, mutator) &&
-        same(mutator.identity, record.identity) &&
-        ["helper-custody", "successor-custody"].includes(row.stage),
-      "Original received custody has no matching durable sole-mutator delegation.",
-    );
-    this.assertHeld();
-    record.requireParent = false;
+    record.confirmUsed = true;
+    try {
+      const { ReleaseJournal } = await import("./journal.mjs");
+      assert(
+        journal instanceof ReleaseJournal && journal.root === record.root,
+        "Original lock delegation requires the same installation journal.",
+      );
+      const expected = Object.freeze({
+        epoch: record.reservation.mutator.epoch + 1,
+        identity: record.identity,
+        transferId: record.offer.transfer.transferId,
+      });
+      assert(
+        same(mutator, expected),
+        "Original delegation must advance the saved epoch exactly once.",
+      );
+      await this.assertCurrent();
+      await assertJournalFile(record);
+      await existingJournal(record);
+      const row = (await journal.read()).handoffs["original-bootstrap"];
+      assert(
+        same(row, {
+          ...record.reservedRow,
+          mutator: expected,
+          stage: "helper-custody",
+        }),
+        "Original received custody has no matching durable sole-mutator delegation.",
+      );
+      await this.assertCurrent();
+      record.requireParent = false;
+      throwErrors(record.detach());
+      // Cancellation remains sticky even after parent dependency retires.
+      record.signal?.addEventListener(
+        "abort",
+        () => failCustody(record, record.signal.reason),
+        { once: true },
+      );
+      if (record.signal?.aborted) failCustody(record, record.signal.reason);
+      this.assertHeld();
+    } catch (error) {
+      failCustody(record, error);
+      throw error;
+    }
   }
   async offer({
     manager,
@@ -210,90 +328,122 @@ export class OriginalInstallationLock {
     signal,
     timeoutMs = 10000,
   }) {
+    const record = originals.get(this);
+    assert(
+      record &&
+        !record.offerUsed &&
+        (!record.transferred || (record.acknowledged && !record.requireParent)),
+      "Original confirmed lock offer can be consumed only once.",
+    );
+    transfer = transferReference(transfer);
+    target = lockIdentity(target);
+    boundedDeadline(timeoutMs);
+    assert(
+      signal && typeof signal.throwIfAborted === "function",
+      "An original transfer cancellation scope is required.",
+    );
+    const child = invocation?.child;
+    record.offerUsed = true;
     const { SystemdCandidateManager } =
       await import("./systemd-candidate-manager.mjs");
     assert(
       manager instanceof SystemdCandidateManager,
       "The original manager placement producer is required.",
     );
-    const child = invocation?.child;
-    await manager.assertBootstrapInvocation(invocation);
-    const assertInvocation = () =>
-      manager.assertBootstrapInvocation(invocation);
-    const record = originals.get(this);
+    const assertInvocation = async () => {
+      assert(invocation.child === child, "Original bootstrap child changed.");
+      assert(
+        (await manager.assertBootstrapInvocation(invocation)) === undefined,
+        "Original manager invocation currentness must not return an authorization flag.",
+      );
+      assert(invocation.child === child, "Original bootstrap child changed.");
+    };
+    await assertInvocation();
     await this.assertCurrent();
-    assert(
-      signal &&
-        Number.isSafeInteger(timeoutMs) &&
-        timeoutMs > 0 &&
-        timeoutMs <= 60000,
-      "A bounded original transfer deadline and cancellation scope are required.",
-    );
-    assert(
-      typeof assertInvocation === "function" &&
-        (await assertInvocation()) === undefined,
-      "Original manager invocation currentness must not return an authorization flag.",
-    );
+    await assertInvocation();
     signal.throwIfAborted();
+    this.assertHeld();
     const nonce = cryptoNonce();
     const receipt = await new Promise((resolve, reject) => {
-      let timer;
-      const clear = () => {
-        clearTimeout(timer);
-        child.removeListener("message", received);
-        child.removeListener("disconnect", lost);
-        child.removeListener("exit", lost);
-        child.removeListener("error", failed);
-        signal.removeEventListener("abort", cancelled);
+      let timer,
+        settled = false,
+        acknowledgement,
+        sent = false;
+      const cleanup = () =>
+        disposeAll([
+          () => clearTimeout(timer),
+          () => child.removeListener("message", received),
+          () => child.removeListener("disconnect", lost),
+          () => child.removeListener("exit", lost),
+          () => child.removeListener("error", failed),
+          () => signal.removeEventListener("abort", cancelled),
+        ]);
+      const finish = (errors = []) => {
+        if (settled) {
+          if (errors.length) failCustody(record, errors[0]);
+          return;
+        }
+        if (!errors.length && (!acknowledgement || !sent)) return;
+        settled = true;
+        errors.push(...cleanup());
+        if (errors.length) {
+          failCustody(record, errors[0]);
+          try {
+            throwErrors(errors);
+          } catch (error) {
+            reject(error);
+          }
+        } else resolve(acknowledgement);
       };
-      const failed = (error) => {
-        clear();
-        reject(error);
-      };
+      const failed = (error) => finish([error]);
       const lost = () =>
         failed(
           new Error(
             "Original bootstrap exited or lost IPC before lock custody ACK.",
           ),
         );
-      const cancelled = () =>
-        failed(
-          signal.reason ?? new Error("Original bootstrap transfer cancelled."),
-        );
+      const cancelled = () => failed(signal.reason);
       const received = (message) => {
         if (message?.type !== "cloudx-bootstrap-lock-ack") return;
-        clear();
-        if (
-          !same(message.transfer, transfer) ||
-          message.nonce !== nonce ||
-          !same(message.identity, target)
-        )
-          reject(
-            new Error(
-              "Foreign or drifting original installation lock custody ACK.",
-            ),
+        try {
+          assert(
+            !acknowledgement &&
+              same(message.transfer, transfer) &&
+              message.nonce === nonce &&
+              same(message.identity, target),
+            "Foreign, duplicate or drifting original installation lock custody ACK.",
           );
-        else resolve(Object.freeze(structuredClone(message)));
+          acknowledgement = Object.freeze({
+            type: "cloudx-bootstrap-lock-ack",
+            transfer,
+            nonce,
+            identity: target,
+          });
+          finish();
+        } catch (error) {
+          failed(error);
+        }
       };
-      child.on("message", received);
-      child.once("disconnect", lost);
-      child.once("exit", lost);
-      child.once("error", failed);
-      signal.addEventListener("abort", cancelled, { once: true });
-      timer = setTimeout(
-        () =>
-          failed(
-            new Error(
-              "Original bootstrap lock custody ACK is unknown after its deadline.",
-            ),
-          ),
-        timeoutMs,
-      );
       try {
+        child.on("message", received);
+        child.once("disconnect", lost);
+        child.once("exit", lost);
+        child.once("error", failed);
+        signal.addEventListener("abort", cancelled, { once: true });
+        timer = setTimeout(
+          () =>
+            failed(
+              new Error(
+                "Original bootstrap lock custody ACK is unknown after its deadline.",
+              ),
+            ),
+          timeoutMs,
+        );
         assert(
           child.connected && child.exitCode == null,
           "Original bootstrap IPC is unavailable.",
         );
+        signal.throwIfAborted();
         child.send(
           {
             type: "cloudx-bootstrap-lock-offer",
@@ -305,7 +455,11 @@ export class OriginalInstallationLock {
           },
           record.server,
           (error) => {
-            if (error) failed(error);
+            if (error !== undefined && error !== null) failed(error);
+            else {
+              sent = true;
+              finish();
+            }
           },
         );
       } catch (error) {
@@ -318,6 +472,7 @@ export class OriginalInstallationLock {
       "Original manager invocation changed after lock custody ACK.",
     );
     signal.throwIfAborted();
+    this.assertHeld();
     receipts.set(receipt, {
       custody: this,
       transfer: structuredClone(transfer),
@@ -390,14 +545,260 @@ export function originalMutatorBinding(custody) {
     root: record.root,
     identity: record.identity,
     assertHeld() {
-      if (record.failure) throw record.failure;
-      assert(
-        !record.revoked &&
-          record.server.listening &&
-          record.server.address() === installationLockAddress(record.root) &&
-          (!record.requireParent || record.parent.connected),
-        "Original installation lock custody is revoked, closed or unknown.",
-      );
+      try {
+        if (record.failure) throw record.failure.reason;
+        assert(
+          !record.revoked &&
+            record.server.listening &&
+            (record.transferred
+              ? Boolean(record.offer)
+              : record.server.address() ===
+                installationLockAddress(record.root)) &&
+            (!record.requireParent || record.parent.connected),
+          "Original installation lock custody is revoked, closed or unknown.",
+        );
+      } catch (error) {
+        failCustody(record, error);
+        throw error;
+      }
     },
   };
+}
+
+function boundedDeadline(timeoutMs) {
+  assert(
+    Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000,
+    "A bounded original IPC deadline is required.",
+  );
+}
+function failCustody(record, reason) {
+  record.failure ??= { reason };
+  for (const reject of record.waiters ?? []) reject(record.failure.reason);
+}
+function transferReference(value) {
+  assert(
+    value && [value.operationId, value.attempt, value.transferId].every(id),
+    "An exact bounded original transfer is required.",
+  );
+  return Object.freeze({
+    operationId: value.operationId,
+    attempt: value.attempt,
+    transferId: value.transferId,
+  });
+}
+function lockIdentity(value) {
+  assert(
+    value &&
+      id(value.hostInstanceId) &&
+      Number.isSafeInteger(value.pid) &&
+      value.pid > 0 &&
+      typeof value.processIdentity === "string" &&
+      value.processIdentity.length <= 256 &&
+      isProcessIdentity(value.processIdentity) &&
+      typeof value.pidNamespace === "string" &&
+      value.pidNamespace.length > 0 &&
+      value.pidNamespace.length <= 256,
+    "An exact bounded original process identity is required.",
+  );
+  return Object.freeze({
+    hostInstanceId: value.hostInstanceId,
+    pid: value.pid,
+    processIdentity: value.processIdentity,
+    pidNamespace: value.pidNamespace,
+  });
+}
+function lockOffer(value) {
+  assert(
+    typeof value.root === "string" &&
+      value.root.length <= 4096 &&
+      !value.root.includes("\0") &&
+      path.isAbsolute(value.root) &&
+      typeof value.nonce === "string" &&
+      /^[a-f0-9]{64}$/.test(value.nonce),
+    "An exact bounded original lock offer and nonce are required.",
+  );
+  const source = lockIdentity(value.source),
+    target = lockIdentity(value.target);
+  assert(
+    source.pid === process.ppid && target.pid === process.pid,
+    "Original parent and receiving process identities must match the delivery.",
+  );
+  return Object.freeze({
+    type: "cloudx-bootstrap-lock-offer",
+    root: value.root,
+    transfer: transferReference(value.transfer),
+    nonce: value.nonce,
+    source,
+    target,
+  });
+}
+function fileIdentity(stat) {
+  assert(
+    stat.isFile() &&
+      stat.nlink === 1 &&
+      stat.uid === process.getuid() &&
+      !(stat.mode & 0o077),
+    "Original registry must remain a private owned regular file.",
+  );
+  return {
+    dev: stat.dev,
+    ino: stat.ino,
+    uid: stat.uid,
+    mode: stat.mode,
+    nlink: stat.nlink,
+  };
+}
+async function assertJournalFile(record) {
+  const stat = await fs.lstat(path.join(record.root, "registry.sqlite"));
+  assert(
+    same(fileIdentity(stat), record.journalFile),
+    "Original registry file identity changed.",
+  );
+}
+async function existingJournal(record) {
+  const { ReleaseJournal } = await import("./journal.mjs");
+  const journal = new ReleaseJournal(record.root);
+  // Do not let read() initialize a missing or empty registry on this receiving path.
+  const handle = await fs.open(
+    journal.file,
+    constants.O_RDONLY | constants.O_NOFOLLOW,
+  );
+  const errors = [];
+  try {
+    const observed = fileIdentity(await handle.stat());
+    if (record.journalFile)
+      assert(
+        same(record.journalFile, observed),
+        "Original registry file identity changed.",
+      );
+    else record.journalFile = observed;
+    let database;
+    try {
+      database = new DatabaseSync(journal.file, { readOnly: true });
+      assert(
+        database
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+          )
+          .all().length > 0,
+        "The original existing registry is required before custody ACK.",
+      );
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      database?.close();
+    } catch (error) {
+      errors.push(error);
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+  try {
+    await handle.close();
+  } catch (error) {
+    errors.push(error);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length)
+    throw new AggregateError(
+      errors,
+      "Original registry inspection and cleanup failed.",
+      { cause: errors[0] },
+    );
+  await assertJournalFile(record);
+  return journal;
+}
+async function reservedTransfer(record) {
+  const journal = await existingJournal(record);
+  const row = (await journal.read()).handoffs["original-bootstrap"];
+  assert(
+    row?.schema === 1 &&
+      row.kind === "original-bootstrap" &&
+      row.stage === "reserved" &&
+      row.helper?.stage === "placed" &&
+      same(row.helper.identity, record.identity) &&
+      same(transferReference(row), record.offer.transfer) &&
+      Number.isSafeInteger(row.mutator?.epoch) &&
+      row.mutator.epoch >= 0 &&
+      row.mutator.epoch < Number.MAX_SAFE_INTEGER &&
+      id(row.mutator.transferId) &&
+      same(row.mutator.identity, record.offer.source),
+    "Original reserved journal, placement, source, target, transfer and epoch must agree before custody ACK.",
+  );
+  boundedDeadline(row.deadlineMs);
+  if (record.reservedRow)
+    assert(
+      same(row, record.reservedRow),
+      "Original reserved journal row changed before custody ACK.",
+    );
+  else record.reservedRow = structuredClone(row);
+  await assertJournalFile(record);
+  return Object.freeze({
+    deadlineMs: row.deadlineMs,
+    mutator: Object.freeze({
+      epoch: row.mutator.epoch,
+      transferId: row.mutator.transferId,
+      identity: record.offer.source,
+    }),
+  });
+}
+function sendCustody(record, message) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (failed, reason) => {
+      if (settled) return;
+      settled = true;
+      const errors = failed ? [reason] : [];
+      errors.push(
+        ...disposeAll([
+          () => clearTimeout(timer),
+          () => record.waiters.delete(lost),
+        ]),
+      );
+      if (errors.length) {
+        try {
+          throwErrors(errors);
+        } catch (error) {
+          reject(error);
+        }
+      } else resolve();
+    };
+    const lost = (reason) => finish(true, reason);
+    const timer = setTimeout(
+      () =>
+        lost(new Error("Original custody ACK is unknown after its deadline.")),
+      record.reservation.deadlineMs,
+    );
+    record.waiters.add(lost);
+    try {
+      if (record.failure) throw record.failure.reason;
+      record.parent.send(message, (error) =>
+        finish(error !== undefined && error !== null, error),
+      );
+    } catch (error) {
+      lost(error);
+    }
+  });
+}
+
+function disposeAll(disposers) {
+  const errors = [];
+  for (const dispose of disposers) {
+    try {
+      dispose();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  return errors;
+}
+function throwErrors(errors) {
+  if (errors.length === 1) throw errors[0];
+  if (errors.length)
+    throw new AggregateError(
+      errors,
+      "Original custody exchange and cleanup failed.",
+      { cause: errors[0] },
+    );
 }

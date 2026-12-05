@@ -372,7 +372,7 @@ it("requires the new scope to match the original selected host allocation", asyn
   expect(f.state.leases[`bootstrap:${transferId}`]).toBeDefined();
 });
 
-it("refuses a received Unix Server whose public identity is unavailable instead of accepting a label or private descriptor", async () => {
+it("refuses a caller-selected Server, message and parent instead of treating null address as custody", async () => {
   const f = await fixture();
   const received = new net.Server();
   received.listening = true;
@@ -396,11 +396,123 @@ it("refuses a received Unix Server whose public identity is unavailable instead 
         target: { ...f.custody.identity, hostInstanceId: "helper" },
       },
     }),
-  ).rejects.toThrow(
-    "Original public Unix installation lock identity is unavailable",
-  );
+  ).rejects.toThrow("caller process, message or handle");
   expect(parent.send).not.toHaveBeenCalled();
   f.custody.assertHeld();
+});
+
+it("does not delegate when lock ACK arrives before an independently failing send callback", async () => {
+  const f = await fixture();
+  const failure = new Error("original handle send outcome failed");
+  const send = f.child.send.getMockImplementation();
+  f.child.send.mockImplementation((message, handle, done) => {
+    if (message.type !== "cloudx-bootstrap-lock-offer")
+      return send(message, handle, done);
+    expect(handle).toBe(fake.servers[0]);
+    f.child.emit("message", {
+      type: "cloudx-bootstrap-lock-ack",
+      transfer: message.transfer,
+      nonce: message.nonce,
+      identity: message.target,
+    });
+    setTimeout(() => done(failure), 0);
+  });
+  await f.transfer.start(ref, {
+    stopScopes: f.stopScopes,
+    signal: f.controller.signal,
+  });
+  await expect(f.transfer.delegate(ref)).rejects.toBe(failure);
+  expect(f.owner.delegateBootstrapMutator).not.toHaveBeenCalled();
+  expectJoinedMutatorExchange(f);
+});
+
+it("captures sender scalars before manager awaits and sends only its private original Server", async () => {
+  const f = await fixture();
+  const check = f.manager.assertBootstrapInvocation.bind(f.manager);
+  let invocation;
+  const inspect = vi
+    .spyOn(f.manager, "assertBootstrapInvocation")
+    .mockImplementation(async (value) => {
+      invocation = value;
+      await check(value);
+    });
+  const originalTarget = await f.transfer.start(ref, {
+    stopScopes: f.stopScopes,
+    signal: f.controller.signal,
+  });
+  const transfer = { ...ref },
+    target = { ...originalTarget };
+  inspect.mockImplementation(async (value) => {
+    transfer.transferId = "mutated";
+    target.hostInstanceId = "mutated";
+    await check(value);
+  });
+  const secondServer = new net.Server();
+  const receipt = await f.custody.offer({
+    manager: f.manager,
+    invocation,
+    transfer,
+    target,
+    server: secondServer,
+    signal: f.controller.signal,
+  });
+  expect(receipt.transfer).toEqual(ref);
+  expect(receipt.identity).toEqual(originalTarget);
+  expect(f.child.send.mock.calls[0][1]).toBe(fake.servers[0]);
+  expect(secondServer.listening).toBe(false);
+  expect(Object.isFrozen(receipt.identity)).toBe(true);
+  await expect(
+    f.custody.offer({
+      manager: f.manager,
+      invocation,
+      transfer: ref,
+      target: originalTarget,
+      signal: f.controller.signal,
+    }),
+  ).rejects.toThrow(/only once/);
+});
+
+it("refuses a receipt if the held Server fails during the final manager await", async () => {
+  const f = await fixture();
+  await f.transfer.start(ref, {
+    stopScopes: f.stopScopes,
+    signal: f.controller.signal,
+  });
+  const check = f.manager.assertBootstrapInvocation.bind(f.manager);
+  let calls = 0;
+  vi.spyOn(f.manager, "assertBootstrapInvocation").mockImplementation(
+    async (invocation) => {
+      await check(invocation);
+      if (++calls === 3) fake.servers[0].emit("error", 0);
+    },
+  );
+  const observed = await f.transfer.delegate(ref).then(
+    () => ({ accepted: true }),
+    (reason) => ({ reason }),
+  );
+  expect(observed).toEqual({ reason: 0 });
+  expect(f.owner.delegateBootstrapMutator).not.toHaveBeenCalled();
+  expectJoinedMutatorExchange(f);
+});
+
+it("retains sender failure and primitive cleanup errors and removes every other observer", async () => {
+  const f = await fixture();
+  await f.transfer.start(ref, {
+    stopScopes: f.stopScopes,
+    signal: f.controller.signal,
+  });
+  const primary = new Error("original send failed");
+  f.child.send.mockImplementation((_message, _handle, done) => done(primary));
+  const remove = f.child.removeListener.bind(f.child);
+  vi.spyOn(f.child, "removeListener").mockImplementation((name, listener) => {
+    remove(name, listener);
+    if (name === "message") throw false;
+    return f.child;
+  });
+  const failure = await f.transfer.delegate(ref).catch((error) => error);
+  expect(failure).toBeInstanceOf(AggregateError);
+  expect(failure.errors).toEqual([primary, false]);
+  expectJoinedMutatorExchange(f);
 });
 
 it("requires actual lock custody ACK and durable helper ACK without closing or rebinding the original Server", async () => {
@@ -459,7 +571,9 @@ it.each([new Error("original commit send failed"), false, 0, ""])(
     await expect(f.transfer.delegate(ref)).rejects.toBe(reason);
     expect(f.state.handoffs["original-bootstrap"].stage).toBe("unknown");
     expectJoinedMutatorExchange(f);
-    await expect(f.transfer.delegate(ref)).rejects.toThrow(/[Oo]riginal helper/);
+    await expect(f.transfer.delegate(ref)).rejects.toThrow(
+      /[Oo]riginal helper/,
+    );
     expect(f.owner.delegateBootstrapMutator).toHaveBeenCalledOnce();
   },
 );

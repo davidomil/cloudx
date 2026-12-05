@@ -1,24 +1,34 @@
-import type { Server } from "node:net";
-import type { ChildProcess } from "node:child_process";
 import type { OriginalLockIdentity } from "./journal.mjs";
 export interface BootstrapReference {
-  operationId: string;
-  attempt: string;
-  transferId: string;
+  readonly operationId: string;
+  readonly attempt: string;
+  readonly transferId: string;
 }
 export interface InstallationLockOffer {
-  type: "cloudx-bootstrap-lock-offer";
-  root: string;
-  transfer: BootstrapReference;
-  nonce: string;
-  source: OriginalLockIdentity;
-  target: OriginalLockIdentity;
+  readonly type: "cloudx-bootstrap-lock-offer";
+  readonly root: string;
+  readonly transfer: BootstrapReference;
+  readonly nonce: string;
+  readonly source: Readonly<OriginalLockIdentity>;
+  readonly target: Readonly<OriginalLockIdentity>;
 }
 export interface InstallationLockReceipt {
-  type: "cloudx-bootstrap-lock-ack";
-  transfer: BootstrapReference;
-  nonce: string;
-  identity: OriginalLockIdentity;
+  readonly type: "cloudx-bootstrap-lock-ack";
+  readonly transfer: BootstrapReference;
+  readonly nonce: string;
+  readonly identity: Readonly<OriginalLockIdentity>;
+}
+export interface ReceivedInstallationLock {
+  readonly custody: OriginalInstallationLock;
+  readonly offer: InstallationLockOffer;
+  readonly reservation: {
+    readonly deadlineMs: number;
+    readonly mutator: {
+      readonly epoch: number;
+      readonly transferId: string;
+      readonly identity: Readonly<OriginalLockIdentity>;
+    };
+  };
 }
 export function installationLockAddress(root: string, uid?: number): string;
 export function assertOriginalLockReceipt(
@@ -38,19 +48,15 @@ export class OriginalInstallationLock {
     root: string;
     hostInstanceId: string;
   }): Promise<OriginalInstallationLock>;
-  static receive(input: {
-    message: InstallationLockOffer;
-    handle: Server;
-    parent?: NodeJS.Process;
-  }): Promise<OriginalInstallationLock>;
+  static receive(options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<ReceivedInstallationLock>;
   readonly root: string;
   readonly identity: OriginalLockIdentity;
   assertHeld(): void;
   assertCurrent(): Promise<void>;
-  acknowledge(
-    parent: NodeJS.Process,
-    message: InstallationLockOffer,
-  ): Promise<void>;
+  acknowledge(): Promise<void>;
   confirmDelegation(
     journal: import("./journal.mjs").ReleaseJournal,
     mutator: import("./journal.mjs").OriginalJournalMutator,

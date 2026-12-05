@@ -1,7 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const retainedAllocations = [];
 const fake = vi.hoisted(() => ({
@@ -56,10 +55,9 @@ import {
   assertOriginalInstallerGrant,
   assertOriginalInstallerCustody,
 } from "./original-installer.mjs";
-import { OriginalInstallationLock } from "./installation-lock.mjs";
 import { ReleaseJournal } from "./journal.mjs";
-import { runBootstrapHelper } from "./bootstrap-entry.mjs";
 import { DatabaseSync } from "node:sqlite";
+import { lockActor } from "./fixtures/installation-lock-source.mjs";
 
 beforeEach(() => {
   fake.namespace = "pid:[owned]";
@@ -73,22 +71,30 @@ beforeEach(() => {
   );
 });
 afterEach(() => vi.restoreAllMocks());
-async function installation() {
+async function installation(actor) {
+  const installer = actor
+    ? await actor.source("original-installer.mjs")
+    : { OriginalInstaller, assertOriginalInstallerGrant };
+  const { ReleaseJournal: Journal } = actor
+    ? await actor.source("journal.mjs")
+    : { ReleaseJournal };
+
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "bootstrap-journal-"));
   const root = path.join(parent, "installation");
-  const allocated = await OriginalInstaller.allocate({
+  const allocated = await installer.OriginalInstaller.allocate({
     root,
     domains: ["session", "broker"],
     hostInstanceId: "original-host",
   });
-  const journal = new ReleaseJournal(root);
+  const journal = new Journal(root);
   journal.bindOriginalMutator(allocated.custody, { epoch: 0 });
   const reference = {
     operationId: "install",
     attempt: "attempt",
     transferId: "transfer",
   };
-  await assertOriginalInstallerGrant(allocated.grant, {
+  retainedAllocations.push(allocated);
+  await installer.assertOriginalInstallerGrant(allocated.grant, {
     root,
     domains: ["session", "broker"],
     custody: allocated.custody,
@@ -107,7 +113,7 @@ async function installation() {
       },
     };
   });
-  return { ...allocated, root, journal, reference };
+  return { ...allocated, root, journal, reference, Journal };
 }
 
 it("requires exclusive new installation and domain directory allocations instead of an empty registry", async () => {
@@ -272,34 +278,43 @@ it("rolls back a callback whose original namespace changes while its await is pe
 });
 
 it("revokes old journal writes after durable delegation while the same lock remains continuously held", async () => {
-  const f = await installation();
-  const parent = Object.assign(new EventEmitter(), {
-    pid: process.pid,
-    ppid: process.pid,
-    connected: true,
-    send: vi.fn((_message, done) => done?.()),
-  });
+  const source = lockActor();
+  const f = await installation(source);
+  const { OriginalInstallationLock: ReceivingLock } = await source.source(
+    "installation-lock.mjs",
+  );
+  const parent = source.actor;
   const target = { ...f.custody.identity, hostInstanceId: "helper" };
-  const helper = await OriginalInstallationLock.receive({
-    parent,
-    handle: fake.servers[0],
-    message: {
+  await f.journal.withTransaction((state) =>
+    Object.assign(state.handoffs["original-bootstrap"], {
+      stage: "reserved",
+      deadlineMs: 1000,
+      helper: { stage: "placed", identity: target },
+    }),
+  );
+  const pending = ReceivingLock.receive();
+  parent.emit(
+    "message",
+    {
       type: "cloudx-bootstrap-lock-offer",
       root: f.root,
       transfer: f.reference,
-      nonce: "nonce",
+      nonce: "a".repeat(64),
       source: f.custody.identity,
       target,
     },
-  });
+    source.state.servers[0],
+  );
+  const { custody: helper } = await pending;
+  await helper.acknowledge();
   const next = { epoch: 1, identity: target, transferId: "transfer" };
   await f.journal.delegateOriginalMutator(next, (state) => {
     state.handoffs["original-bootstrap"].mutator = next;
     state.handoffs["original-bootstrap"].stage = "helper-custody";
   });
-  expect(fake.servers[0].listening).toBe(true);
+  expect(source.state.servers[0].listening).toBe(true);
   await expect(f.journal.withTransaction(() => {})).rejects.toThrow("revoked");
-  const successor = new ReleaseJournal(f.root);
+  const successor = new f.Journal(f.root);
   await helper.confirmDelegation(successor, next);
   successor.bindOriginalMutator(helper, { epoch: 1 });
   parent.connected = false;
@@ -349,7 +364,11 @@ it("refuses to repair a partial delegated registry when an old or unbound reader
 });
 
 it("uses actual fixed helper reception and a durable same-journal handoff before acknowledging sole custody", async () => {
-  const f = await installation();
+  const source = lockActor();
+  const f = await installation(source);
+  const { runBootstrapHelper: helperEntry } = await source.source(
+    "bootstrap-entry.mjs",
+  );
   const target = { ...f.custody.identity, hostInstanceId: "helper" };
   await f.journal.withTransaction((state) => {
     Object.assign(state.handoffs["original-bootstrap"], {
@@ -359,17 +378,14 @@ it("uses actual fixed helper reception and a durable same-journal handoff before
     });
   });
   const next = { epoch: 1, identity: target, transferId: "transfer" };
-  const parent = Object.assign(new EventEmitter(), {
-    pid: process.pid,
-    ppid: process.pid,
-    connected: true,
-  });
+  const parent = source.actor;
   const messages = [];
+  let delegation;
   parent.send = (message, done) => {
     messages.push(message.type);
     done?.();
     if (message.type === "cloudx-bootstrap-lock-ack") {
-      void f.journal
+      delegation = f.journal
         .delegateOriginalMutator(next, (state) => {
           state.handoffs["original-bootstrap"].mutator = next;
           state.handoffs["original-bootstrap"].stage = "helper-custody";
@@ -383,20 +399,21 @@ it("uses actual fixed helper reception and a durable same-journal handoff before
         );
     }
   };
-  const running = runBootstrapHelper(parent);
+  const running = helperEntry();
   parent.emit(
     "message",
     {
       type: "cloudx-bootstrap-lock-offer",
       root: f.root,
       transfer: f.reference,
-      nonce: "source-nonce",
+      nonce: "a".repeat(64),
       source: f.custody.identity,
       target,
     },
-    fake.servers[0],
+    source.state.servers[0],
   );
   const helper = await running;
+  await delegation;
   expect(messages).toEqual([
     "cloudx-bootstrap-lock-ack",
     "cloudx-bootstrap-mutator-ready",
