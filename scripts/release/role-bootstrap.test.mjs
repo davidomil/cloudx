@@ -232,6 +232,44 @@ async function custodyFixture() {
   } };
 }
 
+async function preselectionCustodyFixture() {
+  const f = await custodyFixture();
+  const retained = { generation: 2, launchRef: { operationId: "update", role: "web", allocationId: "role-allocation" } };
+  fake.state.active.runtimes = { web: retained };
+  const transfer = fake.state.handoffs["original-bootstrap"];
+  const source = { hostInstanceId: "original-host", pid: 10 };
+  const target = { hostInstanceId: "helper", pid: 20 };
+  Object.assign(f.offer, {
+    source, target, selected: structuredClone(retained),
+    mutator: { epoch: 4, identity: source, transferId: "previous-transfer" },
+  });
+  Object.assign(transfer, {
+    stage: "helper-custody", operationId: "next", attempt: "next-attempt",
+    previous: structuredClone(fake.state.active),
+    selected: { operationId: "next", runtimes: { web: structuredClone(retained) } },
+    helper: { stage: "placed", identity: target },
+    mutator: { epoch: 5, identity: target, transferId: "transfer" },
+  });
+  fake.state.operations.next = { stage: "ready", attempt: "next-attempt" };
+  f.control.offer = structuredClone(f.offer);
+  return f;
+}
+
+it("answers the original helper peer before selection without changing the active role or its roots", async () => {
+  const f = await preselectionCustodyFixture();
+  const before = structuredClone(fake.state);
+  f.parent.emit("message", f.control, f.role);
+  await vi.waitFor(() => expect(f.parent.send).toHaveBeenCalledTimes(2));
+  const recipient = new RoleCustodyChannel(f.received);
+  const ack = await recipient.request({
+    type: "cloudx-role-custody-ack", transferId: "transfer", nonce: f.offer.nonce,
+    challenge: "44444444-4444-4444-8444-444444444444",
+  });
+  expect(ack.executionId).toBe("original-execution");
+  expect(fake.state).toEqual(before);
+  expect(fake.initializingReads).not.toHaveBeenCalled();
+});
+
 it("receives the exact complete durable offer through original control and reads without initialization", async () => {
   const f = await custodyFixture();
   f.parent.emit("message", f.control, f.role);
@@ -246,7 +284,7 @@ it("receives the exact complete durable offer through original control and reads
   expect(ack.executionId).toBe("original-execution");
   expect(ack.identity.component).toBe("web");
   expect(fake.initializingReads).not.toHaveBeenCalled();
-  expect(fake.existingReads).toHaveBeenCalledTimes(2);
+  expect(fake.existingReads).toHaveBeenCalledTimes(5);
 });
 
 it.each(["nonce", "target", "missing"])(
@@ -277,7 +315,7 @@ it.each(["execution", "receipt", "lease"])(
       type: "cloudx-role-custody-ack", transferId: "transfer", nonce: f.offer.nonce,
       challenge: "44444444-4444-4444-8444-444444444444",
     })}\n`);
-    await vi.waitFor(() => expect(fake.existingReads).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fake.existingReads).toHaveBeenCalledTimes(3));
     // The rejection remains on the original channel. No peer receipt is emitted.
     await Promise.resolve();
     expect(f.received.listenerCount("data")).toBe(0);
@@ -311,7 +349,7 @@ it("observes the exact committed allocation and lease after its offered peer ACK
   expect(observation.executionId).toBe("original-execution");
   expect(observation.identity.component).toBe("web");
   expect(fake.initializingReads).not.toHaveBeenCalled();
-  expect(fake.existingReads).toHaveBeenCalledTimes(3);
+  expect(fake.existingReads).toHaveBeenCalledTimes(8);
 });
 
 it.each(["execution", "receipt", "lease"])(
@@ -328,7 +366,7 @@ it.each(["execution", "receipt", "lease"])(
       type: "cloudx-role-observe", transferId: "transfer", nonce: f.offer.nonce,
       challenge: "44444444-4444-4444-8444-444444444444",
     })}\n`);
-    await vi.waitFor(() => expect(fake.existingReads).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fake.existingReads).toHaveBeenCalledTimes(3));
     expect(f.role.write).not.toHaveBeenCalled();
   },
 );

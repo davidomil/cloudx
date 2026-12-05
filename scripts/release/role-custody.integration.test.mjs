@@ -1,0 +1,224 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { EventEmitter } from "node:events";
+import { expect, it } from "vitest";
+import { retainedRoleActors } from "./fixtures/retained-role-source.mjs";
+
+const hash = (bytes) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+const retainedAllocations = [];
+
+// Start at an explicit selected-state fixture. This does not implement initial host adoption.
+async function retainedLifecycle() {
+  const actors = retainedRoleActors();
+  const old = actors.actor(process.pid, process.ppid);
+  const helper = actors.actor(888, process.pid);
+  const role = actors.actor(999, process.pid);
+  const selectedHost = actors.actor(777, process.pid);
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "retained-role-"));
+  const root = path.join(parent, "installation");
+  const { OriginalInstaller, assertOriginalInstallerGrant } = await old.source("original-installer.mjs");
+  const allocated = await OriginalInstaller.allocate({ root, domains: ["lifecycle"], hostInstanceId: "old-host" });
+  retainedAllocations.push(allocated);
+  await assertOriginalInstallerGrant(allocated.grant, {
+    root, domains: ["lifecycle"], custody: allocated.custody, consume: true,
+  });
+  const { ReleaseJournal } = await old.source("journal.mjs");
+  const journal = new ReleaseJournal(root);
+  journal.bindOriginalMutator(allocated.custody, { epoch: 0 });
+  const { ArtifactStore } = await old.source("artifact-store.mjs");
+  const store = new ArtifactStore({ root: path.join(parent, "artifacts") });
+  const { canonicalJson } = await old.source("manifest.mjs");
+  const entry = await fs.readFile(new URL("./fixtures/source-role-entry.mjs", import.meta.url));
+  const contents = [entry, Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("// inert bootstrap artifact\n")];
+  const components = ["lifecycle", "node", "bootstrap"].map((id, index) => ({
+    id, digest: hash(contents[index]), dependencies: index ? [] : ["node", "bootstrap"],
+    files: [{ path: index === 1 ? "node" : `${id}.mjs`, digest: hash(contents[index]), size: contents[index].length, mode: 0o600 }],
+  }));
+  for (const [index, component] of components.entries()) {
+    const directory = store.componentPath(component.digest);
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    await fs.writeFile(path.join(directory, component.files[0].path), contents[index], { mode: 0o600 });
+    await fs.writeFile(path.join(directory, ".receipt.json"), canonicalJson(component), { mode: 0o600 });
+  }
+  role.entryFiles.add(pathToFileURL(path.join(store.componentPath(components[0].digest), "lifecycle.mjs")).href);
+  const manifestDigest = hash("retained-lifecycle-manifest");
+  const manifest = { components, entrypoints: {
+    lifecycle: { componentId: "lifecycle", path: "lifecycle.mjs" },
+    node: { componentId: "node", path: "node" },
+    "role-bootstrap": { componentId: "bootstrap", path: "bootstrap.mjs" },
+  } };
+  const previous = {
+    operationId: "original", generation: 1, manifestDigest,
+    components: components.map((c) => c.digest).sort(),
+    runtimes: { lifecycle: { generation: 1, manifestDigest, componentDigest: components[0].digest } },
+  };
+  await journal.withTransaction((state) => {
+    state.active = structuredClone(previous);
+    state.operations.original = { id: "original", stage: "committed", attempt: "first", manifestDigest, manifest };
+    state.handoffs["original-bootstrap"] = {
+      schema: 1, kind: "original-bootstrap", stage: "selection-committed",
+      operationId: "original", attempt: "first", transferId: "initial",
+      ownerHostInstanceId: "old-host", selected: structuredClone(previous),
+      mutator: { epoch: 0, identity: allocated.custody.identity, transferId: "initial" },
+    };
+  });
+  const roleChild = actors.child(role);
+  old.dispatches.push(roleChild);
+  const bootstrap = await role.source("role-bootstrap.mjs");
+  const starting = bootstrap.runRoleBootstrap(role.parent);
+  const { OriginalRoleLaunches } = await old.source("role-launches.mjs");
+  const launches = new OriginalRoleLaunches({ journal, store, hostInstanceId: "old-host", configurations: {
+    lifecycle: { endpoint: "/inert/lifecycle.sock", env: {} },
+  } });
+  const observed = await launches.launch("original", "lifecycle");
+  const runtime = await starting;
+
+  // Real manager provenance checks run against an inert OS boundary. The selected host
+  // is an explicit precondition actor, not a ReleaseHost produced by this fixture.
+  const selectedChild = actors.child(selectedHost);
+  old.dispatches.push(selectedChild);
+  const { spawnOriginalChild } = await old.source("original-child.mjs");
+  spawnOriginalChild("/inert/selected-host", [], {});
+  const groups = new Map([
+    [process.pid, "/system.slice/old.service"],
+    [777, "/system.slice/selected.service"],
+    [888, "/system.slice/old.service"],
+  ]);
+  const transferId = randomUUID();
+  const io = {
+    uid: () => 0,
+    readlink: async (file) => file.endsWith("/mnt") ? "mnt:[fixture]" : "pid:[304]",
+    readFile: async (file) => {
+      if (file.endsWith("/boot_id")) return actors.identity(888).split(":")[0];
+      if (file.endsWith("/cgroup.procs")) return "888\n";
+      const pid = Number(file.split("/")[2]);
+      if (file.endsWith("/cgroup")) return `0::${groups.get(pid)}\n`;
+      if (file.endsWith("/stat")) {
+        const fields = Array(20).fill("0");
+        fields[0] = "S"; fields[1] = String(process.pid); fields[19] = String(pid);
+        return `${pid} (inert actor) ${fields.join(" ")}`;
+      }
+      throw Error(`Unplanned inert manager read: ${file}`);
+    },
+    exec: async (file, args) => {
+      if (file === "/usr/bin/busctl") {
+        groups.set(888, `/system.slice/cloudx-bootstrap-${transferId}.scope`);
+        return 'o "/fixture/job/1"';
+      }
+      if (args.includes("--property=Version")) return "Version=257\n";
+      const unit = args[2];
+      return `LoadState=loaded\nActiveState=active\nInvocationID=${"a".repeat(32)}\nControlGroup=/system.slice/${unit}\n`;
+    },
+  };
+  const { SystemdCandidateManager } = await old.source("systemd-candidate-manager.mjs");
+  const manager = new SystemdCandidateManager({ io });
+  const scopes = [await manager.captureOriginalScope(), await manager.captureOriginalScope(selectedChild)];
+  const helperChild = actors.child(helper);
+  old.dispatches.push(helperChild);
+  const cancellation = new AbortController();
+  const invocation = await manager.launchBootstrap({ signal: cancellation.signal, stopScopes: scopes,
+    allocation: { command: "/inert/fixed-node", args: ["/inert/bootstrap-entry.mjs"], entry: "/inert/bootstrap-entry.mjs", root,
+      transferId, stopOwners: { old: scopes[0].execution, next: scopes[1].execution } },
+  });
+  const target = { hostInstanceId: transferId, pid: 888, processIdentity: actors.identity(888), pidNamespace: "pid:[304]" };
+  const selection = await journal.read();
+  const selected = { ...structuredClone(selection.active), operationId: "next", generation: 2 };
+  const reference = { operationId: "next", attempt: "second", transferId };
+  await journal.withTransaction((state) => {
+    state.operations.next = { id: "next", attempt: "second", stage: "ready", manifestDigest, manifest };
+    state.handoffs["original-bootstrap"] = {
+      schema: 1, kind: "original-bootstrap", stage: "reserved", ...reference,
+      ownerHostInstanceId: "old-host", previous: structuredClone(state.active), selected,
+      deadlineMs: 1000, roleCustody: {},
+      helper: { stage: "placed", identity: target, manager: { unit: invocation.unit, ...invocation.binding } },
+      mutator: { epoch: 0, identity: allocated.custody.identity, transferId: "initial" },
+    };
+    state.leases[`bootstrap:${transferId}`] = { id: `bootstrap:${transferId}`, kind: "bootstrap", components: selected.components };
+  });
+  const offer = await launches.reserveCustody(observed.launchRef, { transferId, manager, invocation, signal: cancellation.signal });
+  const { OriginalInstallationLock } = await helper.source("installation-lock.mjs");
+  const receiving = OriginalInstallationLock.receive();
+  const offering = allocated.custody.offer({ manager, invocation, transfer: reference,
+    target, signal: cancellation.signal, timeoutMs: 1000 });
+  const { custody } = await receiving;
+  await custody.acknowledge();
+  const lockReceipt = await offering;
+  const { assertOriginalLockReceipt } = await old.source("installation-lock.mjs");
+  await assertOriginalLockReceipt(lockReceipt, { custody: allocated.custody, transfer: reference, target });
+  const next = { epoch: 1, identity: target, transferId };
+  // Exercise the journal's actual FULL delegation. Complete InstallationOwner
+  // orchestration and the selected passive ReleaseHost remain outside this fixture.
+  await journal.delegateOriginalMutator(next, (state) => {
+    state.handoffs["original-bootstrap"].stage = "helper-custody";
+    state.handoffs["original-bootstrap"].mutator = next;
+  });
+  const { ReleaseJournal: HelperJournal } = await helper.source("journal.mjs");
+  const helperJournal = new HelperJournal(root);
+  await custody.confirmDelegation(helperJournal, next);
+  helperJournal.bindOriginalMutator(custody, { epoch: 1 });
+  const { OriginalRoleLaunches: HelperLaunches } = await helper.source("role-launches.mjs");
+  const recipient = new HelperLaunches({ journal: helperJournal, store, hostInstanceId: transferId, parent: helper.parent });
+  return { actors, journal, helperJournal, launches, recipient, runtime, observed,
+    transferId, offer, roleChild, helperChild, custody };
+}
+
+it("delivers an original passive lifecycle through durable helper custody before selection without granting ownership", async () => {
+  const f = await retainedLifecycle();
+  const before = await f.journal.read();
+  await expect(f.journal.withTransaction(() => {})).rejects.toThrow(/revoked/);
+  await f.launches.offerCustody(f.observed.launchRef, f.transferId);
+  const accepted = await f.recipient.acceptCustody(f.observed.launchRef, f.transferId);
+  await f.recipient.assertCustodyAccepted(accepted);
+  await expect(f.recipient.observeForOwnership(f.observed.launchRef)).rejects.toThrow(/selection|ownership/i);
+  await expect(f.recipient.admit(f.observed.launchRef)).rejects.toThrow(/selection|ownership|original role/i);
+  const after = await f.helperJournal.read();
+  expect(after.active).toEqual(before.active);
+  expect(after.operations.next.stage).toBe("ready");
+  expect(after.handoffs["original-bootstrap"].stage).toBe("helper-custody");
+  expect(after.handoffs["original-bootstrap"].roleCustody[f.observed.launchRef.allocationId]).toEqual(f.offer);
+  expect(after.leases).toEqual(before.leases);
+  expect(f.runtime.identity().admission).toBe("passive");
+  expect(f.roleChild.sends.map(({ message }) => message.type)).toEqual(["cloudx-role-start", "cloudx-role-custody-offer"]);
+  expect(f.helperChild.sends.map(({ message }) => message.type)).toEqual(["cloudx-bootstrap-lock-offer", "cloudx-role-custody-receive"]);
+  expect(f.actors.network.servers).toHaveLength(1);
+  expect(f.actors.network.sockets.every((socket) => !socket.destroyed)).toBe(true);
+  expect(f.actors.locks).toHaveLength(1);
+  expect(f.actors.locks[0].listening).toBe(true);
+  await f.custody.assertCurrent();
+  await expect(f.recipient.acceptCustody(f.observed.launchRef, f.transferId)).rejects.toThrow(/replayed|another host|delivery/i);
+});
+
+it.each(["ready operation", "previous active selection"])("refuses a changed durable %s after delivery and preserves every remaining root", async (boundary) => {
+  const f = await retainedLifecycle();
+  await f.launches.offerCustody(f.observed.launchRef, f.transferId);
+  await f.helperJournal.withTransaction((state) => {
+    if (boundary === "ready operation") state.operations.next.stage = "committed";
+    else state.active.generation++;
+  });
+  const before = await f.helperJournal.read();
+  await expect(f.recipient.acceptCustody(f.observed.launchRef, f.transferId)).rejects.toThrow(/durable bootstrap offer/i);
+  const after = await f.helperJournal.read();
+  expect(after).toEqual(before);
+  expect(after.handoffs["original-bootstrap"].roleCustody[f.observed.launchRef.allocationId].stage).toBe("offered");
+  expect(f.runtime.identity().admission).toBe("passive");
+  expect(f.actors.network.sockets.every((socket) => !socket.destroyed)).toBe(true);
+  expect(f.actors.locks[0].listening).toBe(true);
+});
+
+it("cannot reconstruct recipient custody from durable rows without its original delivered counterpart", async () => {
+  const f = await retainedLifecycle();
+  await f.launches.offerCustody(f.observed.launchRef, f.transferId);
+  const before = await f.helperJournal.read();
+  const reconstructed = new f.recipient.constructor({
+    journal: f.helperJournal, store: {}, hostInstanceId: f.transferId,
+    parent: Object.assign(new EventEmitter(), { connected: true, pid: 888, ppid: process.pid }),
+  });
+  await expect(reconstructed.acceptCustody(f.observed.launchRef, f.transferId)).rejects.toThrow(/original parent sendHandle delivery/i);
+  expect(await f.helperJournal.read()).toEqual(before);
+  expect(f.actors.network.servers).toHaveLength(1);
+  expect(f.actors.network.sockets.every((socket) => !socket.destroyed)).toBe(true);
+  await f.custody.assertCurrent();
+});

@@ -114,10 +114,12 @@ export class OriginalRoleLaunches {
     allocation: RoleAllocation;
     lease: Record<string, unknown>;
   }>;
+  /** Deliver in one unchanged helper-custody or selection-committed phase. */
   offerCustody(
     reference: RoleLaunchReference,
     transferId: string,
   ): Promise<unknown>;
+  /** A peer ACK before selection grants transport custody, not writer admission. */
   acceptCustody(
     reference: RoleLaunchReference,
     transferId: string,

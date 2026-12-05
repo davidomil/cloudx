@@ -6,6 +6,19 @@ import { ReleaseJournal } from "./journal.mjs";
 import { assertRoleSelection, assertRoleOwnership } from "./role-launches.mjs";
 import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
 
+function custodyCheckpoint(state) {
+  const transfer = state.handoffs["original-bootstrap"];
+  return {
+    transfer,
+    active: state.active,
+    operation: state.operations[transfer?.operationId],
+  };
+}
+function assertCustodyCheckpoint(state, checkpoint) {
+  assert(canonicalJson(custodyCheckpoint(state)) === canonicalJson(checkpoint),
+    "Original role custody phase, complete transfer, active selection or pending operation changed during its response.");
+}
+
 /** Called only by the exact interpreter/bootstrap command accepted by the original parent. */
 export async function runRoleBootstrap(parent = process) {
   assert(
@@ -164,11 +177,12 @@ export async function runRoleBootstrap(parent = process) {
               journal && !custody,
               "Original retained role custody cannot be replayed.",
             );
-            const offer = journal.readExisting((state) =>
-              assertCustodyOffer(
+            const { offer, checkpoint } = journal.readExisting((state) => ({
+              offer: structuredClone(assertCustodyOffer(
                 state, allocation, control.transferId, "offered",
-              ),
-            );
+              )),
+              checkpoint: structuredClone(custodyCheckpoint(state)),
+            }));
             assertOriginalChannel();
             assert(
               offer.fromHostInstanceId === allocation.hostInstanceId &&
@@ -177,6 +191,7 @@ export async function runRoleBootstrap(parent = process) {
               "Foreign original role custody offer.",
             );
             custody = new RoleCustodyChannel(handle);
+            let responseCheckpoint;
             custody.listen(async (request) => {
               assert(
                 ["cloudx-role-custody-ack", "cloudx-role-observe"].includes(
@@ -216,6 +231,7 @@ export async function runRoleBootstrap(parent = process) {
                       canonicalJson(expectedLease),
                   "Retained role custody changed its complete original allocation or lease.",
                 );
+                responseCheckpoint = structuredClone(custodyCheckpoint(state));
                 return current;
               });
               return {
@@ -227,10 +243,15 @@ export async function runRoleBootstrap(parent = process) {
                 executionId: message.execution.executionId,
                 identity: originalIdentity(),
               };
-            });
+            }, () => journal.readExisting((state) => {
+              assertCustodyCheckpoint(state, responseCheckpoint);
+            }));
             await acknowledge("cloudx-role-custody-offered", {
               transferId: control.transferId,
               nonce: offer.nonce,
+            });
+            journal.readExisting((state) => {
+              assertCustodyCheckpoint(state, checkpoint);
             });
           } else throw new Error("Unsupported original role control action.");
         })

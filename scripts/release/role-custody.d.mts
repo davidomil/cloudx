@@ -6,7 +6,10 @@ export class RoleCustodyChannel {
   fault: Error | null;
   socket: Socket;
   static assertHandle(handle: unknown): asserts handle is Socket;
-  listen(handler: (message: any) => unknown | Promise<unknown>): void;
+  listen(
+    handler: (message: any) => unknown | Promise<unknown>,
+    assertResponseCurrent?: () => void,
+  ): void;
   request(message: Record<string, unknown>): Promise<any>;
 }
 export function assertCustodyOffer(

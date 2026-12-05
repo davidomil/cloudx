@@ -64,6 +64,18 @@ function transferBinding({ stage: _stage, mutator: _mutator, roleCustody: _offer
 function invocationBinding({ transferId, unit, execution, binding }) {
   return { transferId, unit, execution, binding };
 }
+function custodyCheckpoint(state) {
+  const transfer = state.handoffs["original-bootstrap"];
+  return {
+    transfer,
+    active: state.active,
+    operation: state.operations[transfer?.operationId],
+  };
+}
+function assertCustodyCheckpoint(state, checkpoint) {
+  assert(same(custodyCheckpoint(state), checkpoint),
+    "Original custody phase, complete transfer, active selection or pending operation changed during its exchange.");
+}
 function failReservation(reservation, reason) {
   if (!reservation.failed) {
     reservation.failed = true;
@@ -813,15 +825,17 @@ export class OriginalRoleLaunches {
       "Original role custody source namespace changed.");
   }
 
-  async #custodyCurrent(reservation, stage = "selection-committed") {
+  async #custodyCurrent(reservation, stage, checkpoint) {
     await this.#custodyActorsCurrent(reservation);
-    const observation = await this.#observe(reservation.ref, false, stage === "reserved" ? reservation : undefined);
+    const observation = await this.#observe(reservation.ref, false,
+      stage === "selection-committed" ? undefined : reservation, stage);
     this.#assertCustodyActors(reservation);
     assert(same(observation, reservation.observation), "Original retained role changed after custody reservation.");
     await this.#custodyActorsCurrent(reservation);
     const state = this.#readSnapshot(reservation.ref);
     this.#assertCustodyActors(reservation);
     this.#assertCustodyState(reservation, state, stage);
+    if (checkpoint) assertCustodyCheckpoint(state, checkpoint);
     reservation.pair?.assertCurrent();
     return reservation.offer;
   }
@@ -844,8 +858,8 @@ export class OriginalRoleLaunches {
         same(state.leases[`role:${reservation.ref.allocationId}`], offer.lease) &&
         same(state.active?.runtimes?.[reservation.ref.role], offer.selected) &&
         state.operations[row.operationId]?.attempt === row.attempt &&
-        state.operations[row.operationId]?.stage === (stage === "reserved" ? "ready" : "committed") &&
-        (stage === "reserved" ? same(state.active, row.previous) :
+        state.operations[row.operationId]?.stage === (stage === "selection-committed" ? "committed" : "ready") &&
+        (stage !== "selection-committed" ? same(state.active, row.previous) :
           state.active?.operationId === row.operationId &&
           state.active.generation === row.selected.generation &&
           state.active.manifestDigest === row.selected.manifestDigest &&
@@ -864,11 +878,16 @@ export class OriginalRoleLaunches {
     assert(!reservation.attempted, "Original role custody delivery was already attempted; never replay it.");
     reservation.attempted = true;
     try {
-      const offer = await this.#custodyCurrent(reservation);
+      const checkpoint = custodyCheckpoint(this.#readSnapshot(ref));
+      const stage = checkpoint.transfer?.stage;
+      assert(["helper-custody", "selection-committed"].includes(stage),
+        "Original retained transport requires exact helper custody or committed selection.");
+      const current = () => this.#custodyCurrent(reservation, stage, checkpoint);
+      const offer = await current();
       reservation.pair = await OriginalConnectedChannel.allocate({
         nonce: offer.nonce, signal: reservation.signal, timeoutMs: reservation.binding.deadlineMs,
       });
-      await this.#custodyCurrent(reservation);
+      await current();
       const roleAcknowledgement = await this.#sendCustodyHandle(reservation,
         reservation.live.child, {
           type: "cloudx-role-custody-offer", transferId,
@@ -882,12 +901,12 @@ export class OriginalRoleLaunches {
             "The original role did not acknowledge this complete custody offer.",
           );
         });
-      await this.#custodyCurrent(reservation);
+      await current();
       await this.#sendCustodyHandle(reservation, reservation.child, {
         type: "cloudx-role-custody-receive", transferId,
         allocationId: ref.allocationId, offer: structuredClone(offer),
       }, reservation.pair.second);
-      await this.#custodyCurrent(reservation);
+      await current();
       reservation.delivered = true;
       return structuredClone(roleAcknowledgement);
     } catch (reason) {
@@ -968,6 +987,7 @@ export class OriginalRoleLaunches {
       "Original retained role allocation is missing.",
     );
     const offer = assertCustodyOffer(state, allocation, transferId, "offered");
+    const checkpoint = custodyCheckpoint(state);
     assert(
       offer.toHostInstanceId === this.hostInstanceId &&
         !this.#live.has(ref.allocationId),
@@ -985,7 +1005,7 @@ export class OriginalRoleLaunches {
     );
     received.consumed = true;
     try {
-      return await this.#acceptReceivedCustody(ref, transferId, allocation, offer, received);
+      return await this.#acceptReceivedCustody(ref, transferId, allocation, offer, received, checkpoint);
     } catch (reason) {
       if (!received.failed) {
         received.failed = true;
@@ -995,8 +1015,8 @@ export class OriginalRoleLaunches {
     }
   }
 
-  async #acceptReceivedCustody(ref, transferId, allocation, offer, received) {
-    await this.#receivedCustodyCurrent(allocation, transferId, received);
+  async #acceptReceivedCustody(ref, transferId, allocation, offer, received, checkpoint) {
+    await this.#receivedCustodyCurrent(allocation, transferId, received, checkpoint);
     const custody = new RoleCustodyChannel(received.handle);
     received.custody = custody;
     const execution = allocation.execution,
@@ -1022,7 +1042,7 @@ export class OriginalRoleLaunches {
       transferId,
       "offered",
     );
-    await this.#receivedCustodyCurrent(allocation, transferId, received);
+    await this.#receivedCustodyCurrent(allocation, transferId, received, checkpoint);
     this.#live.set(ref.allocationId, {
       allocation,
       execution,
@@ -1048,12 +1068,17 @@ export class OriginalRoleLaunches {
     return accepted;
   }
 
-  #assertReceivedCustody(state, allocation, transferId, received) {
+  #assertReceivedCustody(state, allocation, transferId, received, checkpoint) {
     if (received.failed) throw received.fault;
     const offer = assertCustodyOffer(state, allocation, transferId, "offered");
     const row = state.handoffs["original-bootstrap"];
     const selected = state.active?.runtimes?.[allocation.role];
+    if (checkpoint) assertCustodyCheckpoint(state, checkpoint);
     assert(
+      ["helper-custody", "selection-committed"].includes(row.stage) &&
+        state.operations[row.operationId]?.stage ===
+          (row.stage === "helper-custody" ? "ready" : "committed") &&
+        (row.stage !== "helper-custody" || same(state.active, row.previous)) &&
       received.parent.connected &&
         Object.keys(received.message).sort().join() === "allocationId,offer,transferId,type" &&
         received.message.transferId === transferId &&
@@ -1107,16 +1132,16 @@ export class OriginalRoleLaunches {
     );
   }
 
-  async #receivedCustodyCurrent(allocation, transferId, received) {
+  async #receivedCustodyCurrent(allocation, transferId, received, checkpoint) {
     const state = this.#readSnapshot(allocation);
-    const offer = this.#assertReceivedCustody(state, allocation, transferId, received);
+    const offer = this.#assertReceivedCustody(state, allocation, transferId, received, checkpoint);
     const identity = await processIdentity(received.parent.pid);
-    this.#assertReceivedCustody(state, allocation, transferId, received);
+    this.#assertReceivedCustody(state, allocation, transferId, received, checkpoint);
     assert(identity === offer.target.processIdentity, "Original custody recipient process changed.");
     const namespace = await fs.readlink(`/proc/${received.parent.pid}/ns/pid`);
-    this.#assertReceivedCustody(state, allocation, transferId, received);
+    this.#assertReceivedCustody(state, allocation, transferId, received, checkpoint);
     assert(namespace === offer.target.pidNamespace, "Original custody recipient namespace changed.");
-    return this.#assertReceivedCustody(this.#readSnapshot(allocation), allocation, transferId, received);
+    return this.#assertReceivedCustody(this.#readSnapshot(allocation), allocation, transferId, received, checkpoint);
   }
 
   async assertCustodyAccepted(receipt) {
@@ -1125,13 +1150,15 @@ export class OriginalRoleLaunches {
       accepted && !accepted.custody.fault,
       "Custody acknowledgement is not an original received-channel receipt.",
     );
+    const state = this.#readSnapshot(accepted.ref);
+    const checkpoint = custodyCheckpoint(state);
     assertCustodyOffer(
-      this.#readSnapshot(accepted.ref),
+      state,
       accepted.allocation,
       receipt.transferId,
       "offered",
     );
-    await this.#receivedCustodyCurrent(accepted.allocation, receipt.transferId, accepted.received);
+    await this.#receivedCustodyCurrent(accepted.allocation, receipt.transferId, accepted.received, checkpoint);
     const ack = await accepted.custody.request({
       type: "cloudx-role-custody-ack",
       transferId: receipt.transferId,
@@ -1149,7 +1176,7 @@ export class OriginalRoleLaunches {
       !accepted.custody.fault,
       "Original role custody changed before commit.",
     );
-    await this.#receivedCustodyCurrent(accepted.allocation, receipt.transferId, accepted.received);
+    await this.#receivedCustodyCurrent(accepted.allocation, receipt.transferId, accepted.received, checkpoint);
     return true;
   }
 
@@ -1197,6 +1224,8 @@ export class OriginalRoleLaunches {
       !original.live.custody.fault,
       "Original received role channel changed before custody commit.",
     );
+    assert(state.handoffs["original-bootstrap"]?.stage === "selection-committed",
+      "Original retained role ownership requires the selection commit.");
     const offer = assertCustodyOffer(
       state,
       original.allocation,
@@ -1220,13 +1249,17 @@ export class OriginalRoleLaunches {
     lease.hostInstanceId = this.hostInstanceId;
     offer.stage = "committed";
   }
-  async #observe(allocationOrReference, forOwnership, reservation) {
+  async #observe(allocationOrReference, forOwnership, reservation, custodyStage) {
     const state = this.#readSnapshot(allocationOrReference);
     const ref = allocationOrReference.allocationDigest
       ? reference(allocationOrReference)
       : allocationOrReference;
     let allocation;
+    let checkpoint;
     if (forOwnership) {
+      assert(state.handoffs["original-bootstrap"]?.stage === "selection-committed",
+        "Original retained role ownership requires the selection commit.");
+      checkpoint = custodyCheckpoint(state);
       allocation = state.operations[ref.operationId]?.roleLaunches?.[ref.role];
       assert(
         allocation && same(reference(allocation), ref),
@@ -1249,7 +1282,7 @@ export class OriginalRoleLaunches {
         "Original retained role custody is not offered to this host.",
       );
       allocation = structuredClone(allocation);
-      await this.#receivedCustodyCurrent(allocation, received.transferId, received.delivery);
+      await this.#receivedCustodyCurrent(allocation, received.transferId, received.delivery, checkpoint);
     } else allocation = this.#requireOriginal(state, ref);
     const live = this.#live.get(allocation.allocationId);
     if (live?.failure) throw live.failure.reason;
@@ -1297,7 +1330,7 @@ export class OriginalRoleLaunches {
     else if (endpointIdentity) live.endpointIdentity = endpointIdentity;
     if (forOwnership && live.custody) {
       const current = this.#readSnapshot(ref);
-      await this.#receivedCustodyCurrent(allocation, live.transferId, live.delivery);
+      await this.#receivedCustodyCurrent(allocation, live.transferId, live.delivery, checkpoint);
       assertCustodyOffer(current, allocation, live.transferId, "offered");
       assert(
         same(
@@ -1309,7 +1342,7 @@ export class OriginalRoleLaunches {
       if (allocation.role !== "web")
         assertRoleSelection(current, allocation, this.hostInstanceId);
     } else if (reservation)
-      this.#assertCustodyState(reservation, this.#readSnapshot(ref), "reserved");
+      this.#assertCustodyState(reservation, this.#readSnapshot(ref), custodyStage ?? "reserved");
     else await this.#current(allocation);
     assert(
       !live.fault &&
@@ -1322,7 +1355,7 @@ export class OriginalRoleLaunches {
     if (live.custody) {
       const current = this.#readSnapshot(ref);
       if (forOwnership)
-        this.#assertReceivedCustody(current, allocation, live.transferId, live.delivery);
+        this.#assertReceivedCustody(current, allocation, live.transferId, live.delivery, checkpoint);
       else this.#assertCommittedCustody(current, ref, live);
     }
     const result = {

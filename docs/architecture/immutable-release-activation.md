@@ -223,6 +223,23 @@ old writer. Delivery uses only the saved original role child and manager helper
 invocation. The recipient must obtain its own original peer ACK before committing
 custody. Delivery does not release a role or bootstrap lease.
 
+Transport and the helper's own peer ACK can now finish during `helper-custody`,
+before selection requires the old host to exit. This removes the ordering cycle
+between that exit and the old host's original IPC sender. The active selection
+must still equal the previous selection, the pending operation must remain ready,
+and the exact helper identity must own the next mutator epoch. Each exchange binds
+its complete transfer, active selection and pending operation across awaits.
+Selection drift refuses delivery or acceptance and retains the original roots.
+Ownership observation and custody commit require the selection commit; writer
+admission still requires the ownership commit. Peer responses check currentness
+before sending and in the response write callback.
+
+The original role parent records first-failure presence separately from its raw
+reason. An early `error(undefined)`, `error(false)` or `error(0)` therefore refuses
+reservation before durable offers or transport. A later error cannot replace that
+first reason. The [Node22.23.1 event contract](https://nodejs.org/download/release/v22.23.1/docs/api/events.html#emitteremiteventname-args)
+documents forwarded listener arguments; it supplies no native custody evidence.
+
 The concrete transport uses public Node TCP APIs: one listener on
 `127.0.0.1:0`, one original connecting Socket, exact counterpart tuples and a
 bounded private handshake. It pauses both endpoints before public IPC delivery.
@@ -254,6 +271,26 @@ needs passive identity, custody and admission composition. The composed
 bootstrap tree/effect/writer/remote settlement. These producers and the native
 harness adaptation remain required. The new channel producer does not bypass
 those boundaries or establish a complete positive bootstrap graph.
+
+The retained-role integration starts from an explicit selected-state fixture.
+It uses actual indexed journal/SQLite, artifact verification, original role
+allocation, manager provenance checks, received-lock delegation and peer protocol
+source with inert process, socket, manager-I/O, import-hook and role-entry collaborators.
+The first hop uses the original lock sender, received ACK and receipt verification,
+then calls the journal's FULL delegation directly. It does not exercise complete
+`InstallationOwner` orchestration or manifest preparation/installation.
+It proves this bounded preselection exchange, not initial host adoption or the
+complete helper/successor graph. The native harness remains unadapted and unrun.
+
+Full host writer delegation also requires an ingress-to-application settlement
+binding. `StableIngress.close()` waits for listener closure but does not join its
+asynchronous HTTP lease checkpoint. WebSocket leases deliberately remain held
+after close. The original ingress request ID is not forwarded into lifecycle,
+session and browser ownership, so current attachment observations cannot settle
+that allocation. Complete the original request/application custody and local and
+remote completion or transfer receipts before revoking the old journal writer.
+Socket closure, completed HTTP transport and an empty local set do not supply
+those receipts.
 
 Ingress selects only the proven private gateway. Each accepted HTTP or WebSocket
 request reserves its original dependencies and a bounded allocation before

@@ -5,6 +5,7 @@ import { assert, canonicalJson } from "./manifest.mjs";
 export class RoleCustodyChannel {
   #pending;
   #handler;
+  #assertResponseCurrent;
   #buffer = "";
   #failure;
   #responding = false;
@@ -34,12 +35,17 @@ export class RoleCustodyChannel {
       "Original role custody requires an open received net.Socket handle.",
     );
   }
-  listen(handler) {
+  listen(handler, assertResponseCurrent) {
     assert(
       !this.#handler && !this.#pending && !this.#responding,
       "Original role custody already has a receiver.",
     );
+    assert(
+      assertResponseCurrent === undefined || typeof assertResponseCurrent === "function",
+      "Original role response currentness requires a synchronous check.",
+    );
     this.#handler = handler;
+    this.#assertResponseCurrent = assertResponseCurrent;
   }
   request(message) {
     try {
@@ -84,7 +90,7 @@ export class RoleCustodyChannel {
       return Promise.reject(error);
     }
   }
-  async #send(message) {
+  async #send(message, assertCurrent) {
     assert(!this.fault, "Original role custody channel is unknown.");
     const encoded = `${canonicalJson(message)}\n`;
     assert(
@@ -92,9 +98,13 @@ export class RoleCustodyChannel {
       "Original role custody message exceeds its byte budget.",
     );
     await new Promise((resolve, reject) =>
-      this.socket.write(encoded, (error) =>
-        error == null ? resolve() : reject(error),
-      ),
+      this.socket.write(encoded, (error) => {
+        if (error != null) return reject(error);
+        try {
+          assertCurrent?.();
+          resolve();
+        } catch (reason) { reject(reason); }
+      }),
     );
     if (this.#failure) throw this.#failure.reason;
   }
@@ -145,7 +155,8 @@ export class RoleCustodyChannel {
     Promise.resolve()
       .then(() => handler(message))
       .then(async (response) => {
-        await this.#send(response);
+        this.#assertResponseCurrent?.();
+        await this.#send(response, this.#assertResponseCurrent);
         assert(!this.fault, "Original role custody changed during acknowledgement.");
         this.#handler = handler;
         this.#responding = false;
@@ -188,6 +199,8 @@ export class RoleCustodyChannel {
 export function assertCustodyOffer(state, allocation, transferId, stage) {
   const transfer = state.handoffs?.["original-bootstrap"];
   const offer = transfer?.roleCustody?.[allocation.allocationId];
+  const same = (a, b) => canonicalJson(a) === canonicalJson(b);
+  const beforeSelection = transfer?.stage === "helper-custody";
   assert(
     transfer?.schema === 1 &&
       transfer.kind === "original-bootstrap" &&
@@ -200,7 +213,26 @@ export function assertCustodyOffer(state, allocation, transferId, stage) {
       ].includes(transfer.stage) &&
       (transfer.stage !== "successor-custody" || stage === "committed") &&
       transfer.transferId === transferId &&
-      transfer.operationId === state.active?.operationId &&
+      (beforeSelection
+        ? stage === "offered" &&
+          state.operations?.[transfer.operationId]?.stage === "ready" &&
+          same(state.active, transfer.previous) &&
+          same(state.active?.runtimes?.[allocation.role], offer?.selected) &&
+          same(transfer.selected?.runtimes?.[allocation.role], offer?.selected) &&
+          offer?.source && offer.target &&
+          offer.fromHostInstanceId === offer.source.hostInstanceId &&
+          offer.toHostInstanceId === offer.target.hostInstanceId &&
+          Number.isSafeInteger(offer.mutator?.epoch) &&
+          offer.mutator.epoch >= 0 && offer.mutator.epoch < Number.MAX_SAFE_INTEGER &&
+          same(offer.mutator.identity, offer.source) &&
+          transfer.helper?.stage === "placed" &&
+          same(transfer.helper.identity, offer.target) &&
+          same(transfer.mutator, {
+            epoch: offer.mutator.epoch + 1,
+            identity: offer.target,
+            transferId,
+          })
+        : transfer.operationId === state.active?.operationId) &&
       transfer.attempt === state.operations?.[transfer.operationId]?.attempt &&
       offer?.transferId === transferId &&
       offer.stage === stage &&
