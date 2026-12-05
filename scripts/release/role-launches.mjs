@@ -13,6 +13,8 @@ import {
 import { findOperationByDigest } from "./journal.mjs";
 import { processIdentity } from "./process-identity.mjs";
 import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
+import { OriginalConnectedChannel } from "./original-channel.mjs";
+import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
 
 const roles = ["web", "lifecycle", "broker", "host"];
 const processEnvironment = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -52,6 +54,29 @@ const reference = (allocation) => ({
   role: allocation.role,
   allocationId: allocation.allocationId,
 });
+const transferReference = ({ operationId, attempt, transferId }) => ({
+  operationId, attempt, transferId,
+});
+const custodyKey = (ref, transferId) => `${transferId}:${ref.allocationId}`;
+function transferBinding({ stage: _stage, mutator: _mutator, roleCustody: _offers, ...binding }) {
+  return binding;
+}
+function invocationBinding({ transferId, unit, execution, binding }) {
+  return { transferId, unit, execution, binding };
+}
+function failReservation(reservation, reason) {
+  if (!reservation.failed) {
+    reservation.failed = true;
+    reservation.failure = reason;
+  } else if (!Object.is(reason, reservation.failure)) {
+    if (reason instanceof AggregateError && reason.errors.some((error) => Object.is(error, reservation.failure)))
+      reservation.failure = reason;
+    else if (!(reservation.failure instanceof AggregateError &&
+      reservation.failure.errors.some((error) => Object.is(error, reason))))
+      reservation.failure = new AggregateError([reservation.failure, reason],
+        "Original role custody has independent unknown outcomes.", { cause: reservation.failure });
+  }
+}
 
 /** Original parent allocations; the existing journal protects every launch before effects. */
 export class OriginalRoleLaunches {
@@ -60,6 +85,8 @@ export class OriginalRoleLaunches {
   #receivedCustody = new Map();
   #acceptedCustody = new WeakMap();
   #custodyObservations = new WeakMap();
+  #custodyReservations = new Map();
+  #recipientParentFailure;
   constructor({
     journal,
     store,
@@ -76,16 +103,68 @@ export class OriginalRoleLaunches {
       if (message?.type !== "cloudx-role-custody-receive") return;
       const key = `${message.transferId}:${message.allocationId}`;
       if (this.#receivedCustody.has(key)) {
-        this.#receivedCustody.get(key).fault ??= new Error(
-          "Duplicate original role custody delivery.",
-        );
+        const received = this.#receivedCustody.get(key);
+        received.duplicates ??= [];
+        received.duplicates.push(handle);
+        if (!received.failed) {
+          received.failed = true;
+          received.fault = new Error("Duplicate original role custody delivery.");
+        }
         return;
       }
-      this.#receivedCustody.set(key, {
-        handle,
-        parent,
-        message: structuredClone(message),
-      });
+      const received = {
+        handle, parent,
+        failed: !!this.#recipientParentFailure,
+        fault: this.#recipientParentFailure?.reason,
+      };
+      this.#receivedCustody.set(key, received);
+      try {
+        received.message = structuredClone(message);
+      } catch (reason) {
+        if (!received.failed) {
+          received.failed = true;
+          received.fault = reason;
+        }
+      }
+    });
+    const failed = (reason) => {
+      this.#recipientParentFailure ??= { reason };
+      for (const received of this.#receivedCustody.values()) {
+        if (!received.failed) {
+          received.failed = true;
+          received.fault = this.#recipientParentFailure.reason;
+        }
+      }
+    };
+    parent.on("error", failed);
+    parent.on("disconnect", () => failed(new Error("Original recipient parent disconnected before custody commit.")));
+  }
+
+  #readSnapshot(ref) {
+    return this.journal.readExisting((state) => {
+      const active = structuredClone(state.active);
+      const transfer = structuredClone(state.handoffs["original-bootstrap"]);
+      const operations = {};
+      for (const id of new Set([ref.operationId, active?.operationId, transfer?.operationId])) {
+        if (typeof id === "string" && id.length) {
+          const operation = state.operations[id];
+          if (operation) operations[id] = structuredClone(operation);
+        }
+      }
+      const allocation = operations[ref.operationId]?.roleLaunches?.[ref.role];
+      const leaseId = `role:${ref.allocationId}`;
+      const lease = state.leases[leaseId];
+      return {
+        schema: state.schema,
+        revision: state.revision,
+        active,
+        operations,
+        handoffs: { "original-bootstrap": transfer },
+        leases: lease ? { [leaseId]: structuredClone(lease) } : {},
+        origin: allocation
+          ? structuredClone(findOperationByDigest(state, allocation.manifestDigest))
+          : undefined,
+      };
     });
   }
 
@@ -296,8 +375,8 @@ export class OriginalRoleLaunches {
       "Unknown role launch remains protected; it cannot be replayed.",
     );
     try {
-      const state = await this.journal.read();
-      const origin = findOperationByDigest(state, allocation.manifestDigest);
+      const state = this.#readSnapshot(allocation);
+      const origin = state.origin;
       for (const component of origin.manifest.components.filter((item) =>
         allocation.components.includes(item.digest),
       ))
@@ -476,7 +555,7 @@ export class OriginalRoleLaunches {
     return structuredClone(allocation);
   }
   async #current(allocation) {
-    const state = await this.journal.read();
+    const state = this.#readSnapshot(allocation);
     const selected = state.active?.runtimes?.[allocation.role];
     assert(
       selected &&
@@ -511,7 +590,7 @@ export class OriginalRoleLaunches {
     });
   }
   async admit(ref) {
-    const state = await this.journal.read();
+    const state = this.#readSnapshot(ref);
     const allocation = this.#requireOriginal(state, ref);
     assertRoleOwnership(state, allocation, this.hostInstanceId);
     const live = this.#live.get(allocation.allocationId);
@@ -553,7 +632,7 @@ export class OriginalRoleLaunches {
         "Original writer admission did not acknowledge this allocation.",
       );
       assertRoleOwnership(
-        await this.journal.read(),
+        this.#readSnapshot(ref),
         allocation,
         this.hostInstanceId,
       );
@@ -568,66 +647,314 @@ export class OriginalRoleLaunches {
     }
   }
 
-  async offerCustody(ref, transferId, handle) {
-    const state = await this.journal.read();
-    const allocation = this.#requireOriginal(state, ref);
-    const live = this.#live.get(allocation.allocationId);
+  /** Reserve under the old writer before delegation. This allocates no transport. */
+  async reserveCustody(ref, options) {
     assert(
-      live?.child && !live.fault && live.child.connected,
-      "Only the original role parent can offer retained custody.",
+      arguments.length === 2 && options &&
+        Object.keys(options).sort().join() === "invocation,manager,signal,transferId" &&
+        options.manager instanceof SystemdCandidateManager,
+      "Original manager custody reservation requires its closed invocation, signal and transfer input.",
     );
-    const offer = assertCustodyOffer(state, allocation, transferId, "offered");
+    const { transferId, manager, invocation, signal } = options;
     assert(
-      !live.custodyOfferAttempt,
-      "Original role custody was already offered; reconcile the exact attempt.",
+      signal && typeof signal.throwIfAborted === "function" &&
+        typeof signal.addEventListener === "function" &&
+        typeof signal.removeEventListener === "function",
+      "Original role custody requires its transfer cancellation scope.",
     );
-    live.custodyOfferAttempt = transferId;
+    ref = structuredClone(ref);
+    const key = custodyKey(ref, transferId);
+    assert(!this.#custodyReservations.has(key), "Original role custody is already reserved; never replay its attempt.");
+    const reservation = {
+      ref, transferId, manager, invocation, signal, child: invocation?.child,
+      failed: false, attempted: false, possibleDelivery: false,
+    };
+    this.#custodyReservations.set(key, reservation);
+    try {
+      signal.throwIfAborted();
+      const state = this.#readSnapshot(ref);
+      const row = state.handoffs?.["original-bootstrap"];
+      const allocation = this.#requireOriginal(state, ref);
+      const live = this.#live.get(ref.allocationId);
+      const lease = state.leases[`role:${ref.allocationId}`];
+      assert(
+        row?.schema === 1 && row.kind === "original-bootstrap" &&
+          row.stage === "reserved" && row.transferId === transferId &&
+          row.helper?.stage === "placed" &&
+          row.ownerHostInstanceId === this.hostInstanceId &&
+          row.mutator?.identity?.hostInstanceId === this.hostInstanceId &&
+          row.mutator.identity.pid === process.pid &&
+          Number.isSafeInteger(row.mutator.epoch) && row.mutator.epoch >= 0 &&
+          row.mutator.epoch < Number.MAX_SAFE_INTEGER &&
+          state.operations[row.operationId]?.attempt === row.attempt &&
+          state.operations[row.operationId]?.stage === "ready" &&
+          same(state.active, row.previous) &&
+          same(state.active?.runtimes?.[ref.role], row.selected?.runtimes?.[ref.role]) &&
+          same(row.selected.runtimes[ref.role].launchRef, ref) &&
+          path.isAbsolute(this.journal.root) &&
+          allocation.installationRoot === this.journal.root &&
+          allocation.stage === "live" && !allocation.custody && live?.child && !live.custody &&
+          state.operations[ref.operationId]?.attempt === allocation.attempt &&
+          lease?.kind === "role-launch" && same(lease.consumer, ref) &&
+          lease.hostInstanceId === this.hostInstanceId &&
+          same(lease.components, allocation.components) &&
+          !row.roleCustody?.[ref.allocationId] &&
+          Number.isSafeInteger(row.deadlineMs) && row.deadlineMs > 0 && row.deadlineMs <= 60000,
+        "Original retained-role custody requires its unchanged reserved transfer, placed helper, source, selection and full roots.",
+      );
+      const target = row.helper.identity;
+      assert(
+        target.hostInstanceId === transferId &&
+          target.hostInstanceId !== this.hostInstanceId &&
+          target.pid !== process.pid && invocation?.transferId === transferId &&
+          invocation.child?.pid === target.pid &&
+          invocation.execution?.pid === target.pid &&
+          invocation.execution.processIdentity === target.processIdentity &&
+          invocation.execution.pidNamespace === target.pidNamespace &&
+          invocation.unit === row.helper.manager?.unit &&
+          same(invocation.binding, {
+            invocationId: row.helper.manager.invocationId,
+            controlGroup: row.helper.manager.controlGroup,
+          }) && invocation.execution.controlGroup === row.helper.manager.controlGroup,
+        "Original role custody target must be the exact placed manager helper invocation.",
+      );
+      const offer = {
+        transferId, stage: "offered", nonce: randomUUID(),
+        root: this.journal.root, operationId: row.operationId, attempt: row.attempt,
+        allocationDigest: allocation.allocationDigest,
+        fromHostInstanceId: this.hostInstanceId, toHostInstanceId: target.hostInstanceId,
+        source: structuredClone(row.mutator.identity), target: structuredClone(target),
+        mutator: structuredClone(row.mutator), helper: structuredClone(row.helper),
+        reference: ref, selected: structuredClone(row.selected.runtimes[ref.role]),
+        allocation, lease: structuredClone(lease),
+      };
+      assert(
+        [{ type: "cloudx-role-custody-receive", transferId, allocationId: ref.allocationId, offer },
+          { type: "cloudx-role-custody-offer", transferId, allocationDigest: offer.allocationDigest,
+            nonce: offer.nonce, offer }]
+          .every((message) => Buffer.byteLength(canonicalJson(message)) <= 65536),
+        "Original role custody offer exceeds its transport metadata budget.",
+      );
+      Object.assign(reservation, {
+        offer: structuredClone(offer), live, root: this.journal.root,
+        transfer: transferReference(row), binding: structuredClone(transferBinding(row)),
+        invocationBinding: structuredClone(invocationBinding(invocation)),
+      });
+      const failed = (reason) => failReservation(reservation, reason);
+      const lost = () => failed(new Error("Original role custody actor was lost; retain its roots."));
+      for (const actor of [live.child, invocation.child]) {
+        actor.on("error", failed);
+        actor.on("exit", lost);
+        actor.on("disconnect", lost);
+      }
+      signal.addEventListener("abort", () => failed(signal.reason), { once: true });
+      await this.#custodyActorsCurrent(reservation);
+      reservation.observation = await this.#observe(ref, false, reservation);
+      this.#assertCustodyActors(reservation);
+      await this.#custodyActorsCurrent(reservation);
+      await this.journal.withTransaction((current) => {
+        this.#assertCustodyActors(reservation);
+        assert(
+          same(current.handoffs["original-bootstrap"], row) &&
+            same(this.#requireOriginal(current, ref), allocation) &&
+            same(current.leases[`role:${ref.allocationId}`], lease) &&
+            same(current.active, state.active) &&
+            current.operations[row.operationId]?.attempt === row.attempt &&
+            current.operations[row.operationId]?.stage === "ready",
+          "Original retained-role reservation changed during manager and role currentness checks.",
+        );
+        current.handoffs["original-bootstrap"].roleCustody[ref.allocationId] = structuredClone(offer);
+      });
+      reservation.durable = true;
+      await this.#custodyCurrent(reservation, "reserved");
+      return structuredClone(offer);
+    } catch (reason) {
+      failReservation(reservation, reason);
+      throw reservation.failure;
+    }
+  }
+
+  #assertCustodyActors(reservation) {
+    if (reservation.failed) throw reservation.failure;
+    reservation.signal.throwIfAborted();
     assert(
-      offer.fromHostInstanceId === this.hostInstanceId,
-      "Custody offer belongs to another original host.",
+      this.journal.root === reservation.root &&
+        reservation.invocation.child === reservation.child &&
+        same(invocationBinding(reservation.invocation), reservation.invocationBinding) &&
+        reservation.child.connected && reservation.child.exitCode == null &&
+        reservation.child.signalCode == null &&
+        reservation.live === this.#live.get(reservation.ref.allocationId) &&
+        reservation.live.child.connected && reservation.live.child.exitCode == null &&
+        reservation.live.child.signalCode == null,
+      "Original role custody actors or helper invocation changed.",
     );
-    RoleCustodyChannel.assertHandle(handle);
-    await this.observe(ref);
-    const acknowledged = waitForRoleMessage(
-      live.child,
-      "cloudx-role-custody-offered",
-      (failed) =>
-        live.child.send(
-          {
-            type: "cloudx-role-custody-offer",
-            transferId,
-            allocationDigest: allocation.allocationDigest,
-            nonce: offer.nonce,
-          },
-          handle,
-          { keepOpen: true },
-          (error) => {
-            if (error) {
-              live.fault ??= error;
-              failed(error);
-            }
-          },
-        ),
-    );
-    const receipt = await acknowledged;
+    if (reservation.live.fault != null) throw reservation.live.fault;
+    if (reservation.invocation.failure != null) throw reservation.invocation.failure;
+  }
+
+  async #custodyActorsCurrent(reservation) {
+    this.#assertCustodyActors(reservation);
+    const checked = await reservation.manager.assertBootstrapInvocation(reservation.invocation);
+    this.#assertCustodyActors(reservation);
+    assert(checked === undefined, "Original manager currentness cannot return an authorization flag.");
+    const sourceIdentity = await processIdentity(process.pid);
+    this.#assertCustodyActors(reservation);
+    assert(sourceIdentity === reservation.offer.source.processIdentity,
+      "Original role custody source process changed.");
+    const sourceNamespace = await fs.readlink(`/proc/${process.pid}/ns/pid`);
+    this.#assertCustodyActors(reservation);
+    assert(sourceNamespace === reservation.offer.source.pidNamespace,
+      "Original role custody source namespace changed.");
+  }
+
+  async #custodyCurrent(reservation, stage = "selection-committed") {
+    await this.#custodyActorsCurrent(reservation);
+    const observation = await this.#observe(reservation.ref, false, stage === "reserved" ? reservation : undefined);
+    this.#assertCustodyActors(reservation);
+    assert(same(observation, reservation.observation), "Original retained role changed after custody reservation.");
+    await this.#custodyActorsCurrent(reservation);
+    const state = this.#readSnapshot(reservation.ref);
+    this.#assertCustodyActors(reservation);
+    this.#assertCustodyState(reservation, state, stage);
+    reservation.pair?.assertCurrent();
+    return reservation.offer;
+  }
+
+  #assertCustodyState(reservation, state, stage) {
+    this.#assertCustodyActors(reservation);
+    const row = state.handoffs?.["original-bootstrap"];
+    const offer = reservation.offer;
+    const mutator = stage === "reserved" ? offer.mutator : {
+      epoch: offer.mutator.epoch + 1, identity: offer.target, transferId: offer.transferId,
+    };
     assert(
-      receipt.transferId === transferId &&
-        receipt.nonce === offer.nonce &&
-        receipt.allocationDigest === allocation.allocationDigest &&
-        !live.fault,
-      "The role did not acknowledge original custody handle receipt.",
+      row?.stage === stage && same(transferReference(row), reservation.transfer) &&
+        same(transferBinding(row), reservation.binding) && same(row.mutator, mutator) &&
+        (reservation.durable
+          ? same(row.roleCustody?.[reservation.ref.allocationId], offer)
+          : !row.roleCustody?.[reservation.ref.allocationId]) &&
+        same(this.#requireOriginal(state, reservation.ref), offer.allocation) &&
+        state.operations[reservation.ref.operationId]?.attempt === offer.allocation.attempt &&
+        same(state.leases[`role:${reservation.ref.allocationId}`], offer.lease) &&
+        same(state.active?.runtimes?.[reservation.ref.role], offer.selected) &&
+        state.operations[row.operationId]?.attempt === row.attempt &&
+        state.operations[row.operationId]?.stage === (stage === "reserved" ? "ready" : "committed") &&
+        (stage === "reserved" ? same(state.active, row.previous) :
+          state.active?.operationId === row.operationId &&
+          state.active.generation === row.selected.generation &&
+          state.active.manifestDigest === row.selected.manifestDigest &&
+          same(state.active.components, row.selected.components)),
+      "Original role custody selection, helper epoch, full offer, allocation or lease changed.",
     );
-    assertCustodyOffer(
-      await this.journal.read(),
-      allocation,
-      transferId,
-      "offered",
-    );
-    return structuredClone(receipt);
+  }
+
+  /** Delivery preserves the original pair. Only the recipient's peer ACK can accept custody. */
+  async offerCustody(ref, transferId) {
+    assert(arguments.length === 2, "Original custody delivery takes exactly two arguments and no caller Socket.");
+    ref = structuredClone(ref);
+    const reservation = this.#custodyReservations.get(custodyKey(ref, transferId));
+    assert(reservation && same(reservation.ref, ref), "Original private custody reservation is required before delivery.");
+    if (reservation.failed) throw reservation.failure;
+    assert(!reservation.attempted, "Original role custody delivery was already attempted; never replay it.");
+    reservation.attempted = true;
+    try {
+      const offer = await this.#custodyCurrent(reservation);
+      reservation.pair = await OriginalConnectedChannel.allocate({
+        nonce: offer.nonce, signal: reservation.signal, timeoutMs: reservation.binding.deadlineMs,
+      });
+      await this.#custodyCurrent(reservation);
+      const roleAcknowledgement = await this.#sendCustodyHandle(reservation,
+        reservation.live.child, {
+          type: "cloudx-role-custody-offer", transferId,
+          allocationDigest: offer.allocationDigest, nonce: offer.nonce,
+          offer: structuredClone(offer),
+        }, reservation.pair.first, (message) => {
+          assert(
+            message.transferId === transferId && message.nonce === offer.nonce &&
+              message.allocationDigest === offer.allocationDigest &&
+              message.instanceId === reservation.live.receipt.instanceId,
+            "The original role did not acknowledge this complete custody offer.",
+          );
+        });
+      await this.#custodyCurrent(reservation);
+      await this.#sendCustodyHandle(reservation, reservation.child, {
+        type: "cloudx-role-custody-receive", transferId,
+        allocationId: ref.allocationId, offer: structuredClone(offer),
+      }, reservation.pair.second);
+      await this.#custodyCurrent(reservation);
+      reservation.delivered = true;
+      return structuredClone(roleAcknowledgement);
+    } catch (reason) {
+      failReservation(reservation, reason);
+      if (reservation.pair && !reservation.possibleDelivery) {
+        try {
+          await reservation.pair.close();
+        } catch (cleanup) {
+          failReservation(reservation, new AggregateError([reservation.failure, cleanup],
+            "Original custody delivery and its owned pair cleanup failed.", { cause: reservation.failure }));
+        }
+      }
+      throw reservation.failure;
+    }
+  }
+
+  #sendCustodyHandle(reservation, child, message, handle, acknowledge) {
+    return new Promise((resolve, reject) => {
+      let settled = false, sent = false, answer, answered = !acknowledge;
+      const disposers = [];
+      let deadline;
+      const finish = (errors = []) => {
+        if (errors.length) failReservation(reservation, errors[0]);
+        if (settled || (!errors.length && (!sent || !answered))) return;
+        settled = true;
+        for (const dispose of [() => clearTimeout(deadline), ...disposers]) {
+          try { dispose(); } catch (reason) { errors.push(reason); }
+        }
+        if (errors.length) {
+          failReservation(reservation, errors[0]);
+          reject(errors.length === 1 ? errors[0] : new AggregateError(errors,
+            "Original custody send and exchange cleanup failed.", { cause: errors[0] }));
+        } else resolve(answer);
+      };
+      const failed = (reason) => finish([reason]);
+      const lost = () => failed(new Error("Original custody child was lost before joined delivery."));
+      const cancelled = () => failed(reservation.signal.reason);
+      const receive = (value) => {
+        if (value?.type !== "cloudx-role-custody-offered") return;
+        try {
+          assert(!answered, "Duplicate original role custody acknowledgement.");
+          acknowledge(value);
+          answer = structuredClone(value);
+          answered = true;
+          finish();
+        } catch (reason) { failed(reason); }
+      };
+      try {
+        for (const [event, listener] of [
+          ["error", failed], ["exit", lost], ["disconnect", lost],
+          ...(acknowledge ? [["message", receive]] : []),
+        ]) {
+          child.on(event, listener);
+          disposers.push(() => child.removeListener(event, listener));
+        }
+        reservation.signal.addEventListener("abort", cancelled, { once: true });
+        disposers.push(() => reservation.signal.removeEventListener("abort", cancelled));
+        deadline = setTimeout(() => failed(new Error("Original custody send is unknown after its deadline.")),
+          reservation.binding.deadlineMs);
+        this.#assertCustodyActors(reservation);
+        reservation.pair.assertCurrent();
+        reservation.possibleDelivery = true;
+        child.send(message, handle, { keepOpen: true }, (reason) => {
+          if (reason != null) failed(reason);
+          else { sent = true; finish(); }
+        });
+      } catch (reason) { failed(reason); }
+    });
   }
 
   async acceptCustody(ref, transferId) {
-    const state = await this.journal.read();
+    ref = structuredClone(ref);
+    const state = this.#readSnapshot(ref);
     const allocation =
       state.operations[ref.operationId]?.roleLaunches?.[ref.role];
     assert(
@@ -642,15 +969,30 @@ export class OriginalRoleLaunches {
     );
     const key = `${transferId}:${ref.allocationId}`;
     const received = this.#receivedCustody.get(key);
+    if (received?.failed) throw received.fault;
     assert(
       received &&
-        !received.fault &&
+        !received.failed &&
         !received.consumed &&
         received.parent.connected,
       "Retained role custody requires original parent sendHandle delivery.",
     );
     received.consumed = true;
+    try {
+      return await this.#acceptReceivedCustody(ref, transferId, allocation, offer, received);
+    } catch (reason) {
+      if (!received.failed) {
+        received.failed = true;
+        received.fault = reason;
+      }
+      throw received.fault;
+    }
+  }
+
+  async #acceptReceivedCustody(ref, transferId, allocation, offer, received) {
+    await this.#receivedCustodyCurrent(allocation, transferId, received);
     const custody = new RoleCustodyChannel(received.handle);
+    received.custody = custody;
     const execution = allocation.execution,
       receipt = allocation.receipt;
     assert(
@@ -669,15 +1011,12 @@ export class OriginalRoleLaunches {
     );
     assertRoleCustodyReceipt(ack, allocation, execution, receipt);
     assertCustodyOffer(
-      await this.journal.read(),
+      this.#readSnapshot(ref),
       allocation,
       transferId,
       "offered",
     );
-    assert(
-      !received.fault && received.parent.connected,
-      "Original parent custody delivery changed during ACK.",
-    );
+    await this.#receivedCustodyCurrent(allocation, transferId, received);
     this.#live.set(ref.allocationId, {
       allocation,
       execution,
@@ -699,8 +1038,79 @@ export class OriginalRoleLaunches {
       hostInstanceId: this.hostInstanceId,
       nonce: offer.nonce,
     });
-    this.#acceptedCustody.set(accepted, { ref, custody, allocation, offer });
+    this.#acceptedCustody.set(accepted, { ref, custody, allocation, offer, received });
     return accepted;
+  }
+
+  #assertReceivedCustody(state, allocation, transferId, received) {
+    if (received.failed) throw received.fault;
+    const offer = assertCustodyOffer(state, allocation, transferId, "offered");
+    const row = state.handoffs["original-bootstrap"];
+    const selected = state.active?.runtimes?.[allocation.role];
+    assert(
+      received.parent.connected &&
+        Object.keys(received.message).sort().join() === "allocationId,offer,transferId,type" &&
+        received.message.transferId === transferId &&
+        received.message.allocationId === allocation.allocationId &&
+        same(received.message.offer, offer) &&
+        offer.root === this.journal.root && allocation.installationRoot === this.journal.root &&
+        offer.operationId === row.operationId && offer.attempt === row.attempt &&
+        same(offer.reference, reference(allocation)) &&
+        same(offer.selected, selected) &&
+        same(row.selected.runtimes[allocation.role], selected) &&
+        same(offer.allocation, allocation) &&
+        same(state.operations[allocation.operationId]?.roleLaunches?.[allocation.role], offer.allocation) &&
+        state.operations[allocation.operationId]?.attempt === allocation.attempt &&
+        same(offer.lease, state.leases[`role:${allocation.allocationId}`]) &&
+        offer.fromHostInstanceId === offer.source?.hostInstanceId &&
+        offer.source.hostInstanceId === allocation.hostInstanceId &&
+        offer.toHostInstanceId === this.hostInstanceId &&
+        offer.target?.hostInstanceId === this.hostInstanceId &&
+        received.parent.ppid === offer.source.pid && received.parent.pid === offer.target.pid &&
+        same(row.helper, offer.helper) && row.helper.stage === "placed" &&
+        same(row.helper.identity, offer.target) &&
+        Number.isSafeInteger(offer.mutator?.epoch) &&
+        offer.mutator.epoch >= 0 && offer.mutator.epoch < Number.MAX_SAFE_INTEGER &&
+        Number.isSafeInteger(row.mutator?.epoch) &&
+        same(offer.mutator.identity, offer.source) &&
+        same(row.mutator, {
+          epoch: offer.mutator.epoch + 1, identity: offer.target, transferId,
+        }),
+      "Original received custody delivery does not match its complete durable helper offer and target epoch.",
+    );
+    return offer;
+  }
+
+  #assertCommittedCustody(state, ref, live) {
+    if (live.delivery.duplicates?.length) throw live.delivery.fault;
+    const original = live.delivery.message.offer;
+    const offer = assertCustodyOffer(state, original.allocation, live.transferId, "committed");
+    const custody = { hostInstanceId: this.hostInstanceId, transferId: live.transferId };
+    assert(
+      same(offer, { ...original, stage: "committed" }) &&
+        offer.toHostInstanceId === this.hostInstanceId &&
+        offer.root === this.journal.root &&
+        same(state.active?.runtimes?.[ref.role], offer.selected) &&
+        same(state.operations[ref.operationId]?.roleLaunches?.[ref.role], {
+          ...offer.allocation, custody,
+        }) && state.operations[ref.operationId]?.attempt === offer.allocation.attempt &&
+        same(state.leases[`role:${ref.allocationId}`], {
+          ...offer.lease, hostInstanceId: this.hostInstanceId,
+        }),
+      "Original committed custody allocation, offer, selection or full lease changed.",
+    );
+  }
+
+  async #receivedCustodyCurrent(allocation, transferId, received) {
+    const state = this.#readSnapshot(allocation);
+    const offer = this.#assertReceivedCustody(state, allocation, transferId, received);
+    const identity = await processIdentity(received.parent.pid);
+    this.#assertReceivedCustody(state, allocation, transferId, received);
+    assert(identity === offer.target.processIdentity, "Original custody recipient process changed.");
+    const namespace = await fs.readlink(`/proc/${received.parent.pid}/ns/pid`);
+    this.#assertReceivedCustody(state, allocation, transferId, received);
+    assert(namespace === offer.target.pidNamespace, "Original custody recipient namespace changed.");
+    return this.#assertReceivedCustody(this.#readSnapshot(allocation), allocation, transferId, received);
   }
 
   async assertCustodyAccepted(receipt) {
@@ -710,11 +1120,12 @@ export class OriginalRoleLaunches {
       "Custody acknowledgement is not an original received-channel receipt.",
     );
     assertCustodyOffer(
-      await this.journal.read(),
+      this.#readSnapshot(accepted.ref),
       accepted.allocation,
       receipt.transferId,
       "offered",
     );
+    await this.#receivedCustodyCurrent(accepted.allocation, receipt.transferId, accepted.received);
     const ack = await accepted.custody.request({
       type: "cloudx-role-custody-ack",
       transferId: receipt.transferId,
@@ -732,6 +1143,7 @@ export class OriginalRoleLaunches {
       !accepted.custody.fault,
       "Original role custody changed before commit.",
     );
+    await this.#receivedCustodyCurrent(accepted.allocation, receipt.transferId, accepted.received);
     return true;
   }
 
@@ -791,9 +1203,10 @@ export class OriginalRoleLaunches {
       "Original retained role custody offer changed before its commit.",
     );
     assert(
-      !original.live.delivery.fault && original.live.delivery.parent.connected,
+      !original.live.delivery.failed && original.live.delivery.parent.connected,
       "Original recipient parent custody changed before commit.",
     );
+    this.#assertReceivedCustody(state, original.allocation, original.live.transferId, original.live.delivery);
     stored.custody = {
       hostInstanceId: this.hostInstanceId,
       transferId: original.live.transferId,
@@ -801,8 +1214,8 @@ export class OriginalRoleLaunches {
     lease.hostInstanceId = this.hostInstanceId;
     offer.stage = "committed";
   }
-  async #observe(allocationOrReference, forOwnership) {
-    const state = await this.journal.read();
+  async #observe(allocationOrReference, forOwnership, reservation) {
+    const state = this.#readSnapshot(allocationOrReference);
     const ref = allocationOrReference.allocationDigest
       ? reference(allocationOrReference)
       : allocationOrReference;
@@ -815,6 +1228,7 @@ export class OriginalRoleLaunches {
       );
       const received = this.#live.get(ref.allocationId);
       if (!received?.custody) return this.observe(ref);
+      if (received.delivery.failed) throw received.delivery.fault;
       const offer = assertCustodyOffer(
         state,
         allocation,
@@ -824,13 +1238,15 @@ export class OriginalRoleLaunches {
       assert(
         offer.toHostInstanceId === this.hostInstanceId &&
           !received.custody.fault &&
-          !received.delivery.fault &&
+          !received.delivery.failed &&
           received.delivery.parent.connected,
         "Original retained role custody is not offered to this host.",
       );
       allocation = structuredClone(allocation);
+      await this.#receivedCustodyCurrent(allocation, received.transferId, received.delivery);
     } else allocation = this.#requireOriginal(state, ref);
     const live = this.#live.get(allocation.allocationId);
+    if (live?.custody && !forOwnership) this.#assertCommittedCustody(state, ref, live);
     assert(
       live &&
         !live.fault &&
@@ -873,7 +1289,8 @@ export class OriginalRoleLaunches {
       );
     else if (endpointIdentity) live.endpointIdentity = endpointIdentity;
     if (forOwnership && live.custody) {
-      const current = await this.journal.read();
+      const current = this.#readSnapshot(ref);
+      await this.#receivedCustodyCurrent(allocation, live.transferId, live.delivery);
       assertCustodyOffer(current, allocation, live.transferId, "offered");
       assert(
         same(
@@ -884,7 +1301,9 @@ export class OriginalRoleLaunches {
       );
       if (allocation.role !== "web")
         assertRoleSelection(current, allocation, this.hostInstanceId);
-    } else await this.#current(allocation);
+    } else if (reservation)
+      this.#assertCustodyState(reservation, this.#readSnapshot(ref), "reserved");
+    else await this.#current(allocation);
     assert(
       !live.fault &&
         (await processIdentity(live.execution.pid)) ===
@@ -893,6 +1312,12 @@ export class OriginalRoleLaunches {
           live.execution.pidNamespace,
       "Original role changed during observation.",
     );
+    if (live.custody) {
+      const current = this.#readSnapshot(ref);
+      if (forOwnership)
+        this.#assertReceivedCustody(current, allocation, live.transferId, live.delivery);
+      else this.#assertCommittedCustody(current, ref, live);
+    }
     const result = {
       generation: allocation.generation,
       manifestDigest: allocation.manifestDigest,
@@ -926,7 +1351,7 @@ export class OriginalRoleLaunches {
         ? {
             offer: structuredClone(
               assertCustodyOffer(
-                await this.journal.read(),
+                this.#readSnapshot(ref),
                 allocation,
                 live.transferId,
                 "offered",

@@ -6,6 +6,9 @@ export class RoleCustodyChannel {
   #pending;
   #handler;
   #buffer = "";
+  #failure;
+  #responding = false;
+  #queued;
   fault = null;
   constructor(socket) {
     RoleCustodyChannel.assertHandle(socket);
@@ -18,6 +21,7 @@ export class RoleCustodyChannel {
         new Error("Original role custody channel closed; retain all roots."),
       ),
     );
+    socket.resume();
   }
   static assertHandle(handle) {
     assert(
@@ -32,15 +36,16 @@ export class RoleCustodyChannel {
   }
   listen(handler) {
     assert(
-      !this.#handler && !this.#pending,
+      !this.#handler && !this.#pending && !this.#responding,
       "Original role custody already has a receiver.",
     );
     this.#handler = handler;
   }
   request(message) {
     try {
+      if (this.#failure) throw this.#failure.reason;
       assert(
-        !this.fault && !this.#pending && !this.#handler,
+        !this.fault && !this.#pending && !this.#handler && !this.#responding,
         "Original role custody is unavailable or already has pending work.",
       );
       assert(
@@ -63,8 +68,17 @@ export class RoleCustodyChannel {
           resolve,
           reject,
           deadline,
+          written: false,
+          answered: false,
         };
-        this.#send(message).catch((error) => this.#fail(error));
+        const pending = this.#pending;
+        this.#send(message).then(
+          () => {
+            pending.written = true;
+            this.#complete(pending);
+          },
+          (error) => this.#fail(error),
+        );
       });
     } catch (error) {
       return Promise.reject(error);
@@ -79,12 +93,13 @@ export class RoleCustodyChannel {
     );
     await new Promise((resolve, reject) =>
       this.socket.write(encoded, (error) =>
-        error ? reject(error) : resolve(),
+        error == null ? resolve() : reject(error),
       ),
     );
-    assert(!this.fault, "Original role custody changed while sending.");
+    if (this.#failure) throw this.#failure.reason;
   }
   #receive(chunk) {
+    if (this.#failure) return;
     try {
       this.#buffer += chunk;
       assert(
@@ -106,39 +121,67 @@ export class RoleCustodyChannel {
       if (this.#pending) {
         const pending = this.#pending;
         assert(
-          message.challenge === pending.challenge,
+          !pending.answered && message.challenge === pending.challenge,
           "Original role custody ACK has a foreign challenge.",
         );
-        this.#pending = undefined;
-        clearTimeout(pending.deadline);
-        pending.resolve(message);
+        pending.answered = true;
+        pending.response = message;
+        this.#complete(pending);
+      } else if (this.#responding) {
+        assert(!this.#queued, "Original role custody has more than one queued peer request.");
+        this.#queued = message;
       } else {
         assert(this.#handler, "Unsolicited original role custody message.");
-        const handler = this.#handler;
-        this.#handler = undefined;
-        Promise.resolve()
-          .then(() => handler(message))
-          .then(async (response) => {
-            await this.#send(response);
-            assert(
-              !this.fault,
-              "Original role custody changed during acknowledgement.",
-            );
-            this.#handler = handler;
-          })
-          .catch((error) => this.#fail(error));
+        this.#respond(message);
       }
     } catch (error) {
       this.#fail(error);
     }
   }
+  #respond(message) {
+    const handler = this.#handler;
+    this.#handler = undefined;
+    this.#responding = true;
+    Promise.resolve()
+      .then(() => handler(message))
+      .then(async (response) => {
+        await this.#send(response);
+        assert(!this.fault, "Original role custody changed during acknowledgement.");
+        this.#handler = handler;
+        this.#responding = false;
+        if (this.#queued) {
+          const queued = this.#queued;
+          this.#queued = undefined;
+          this.#respond(queued);
+        }
+      })
+      .catch((error) => this.#fail(error));
+  }
+  #complete(pending) {
+    if (
+      this.#pending !== pending ||
+      this.#failure ||
+      !pending.written ||
+      !pending.answered
+    )
+      return;
+    this.#pending = undefined;
+    clearTimeout(pending.deadline);
+    pending.resolve(pending.response);
+  }
   #fail(error) {
-    this.fault ??= error;
+    if (!this.#failure) {
+      this.#failure = { reason: error };
+      this.fault =
+        error instanceof Error
+          ? error
+          : new Error("Original role custody channel failed.", { cause: error });
+    }
     if (!this.#pending) return;
     const pending = this.#pending;
     this.#pending = undefined;
     clearTimeout(pending.deadline);
-    pending.reject(this.fault);
+    pending.reject(this.#failure.reason);
   }
 }
 

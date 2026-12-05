@@ -6,27 +6,23 @@ const fake = vi.hoisted(() => ({
   ready: null,
   endpointInstance: null,
   endpointInode: 10,
+  allocateChannel: vi.fn(),
+  assertBootstrapInvocation: vi.fn(),
+  net: { sockets: [], servers: [], writes: [], options: {} },
+}));
+vi.mock("./original-channel.mjs", () => ({
+  OriginalConnectedChannel: { allocate: fake.allocateChannel },
+}));
+vi.mock("./systemd-candidate-manager.mjs", () => ({
+  SystemdCandidateManager: class {
+    assertBootstrapInvocation(invocation) {
+      return fake.assertBootstrapInvocation(invocation);
+    }
+  },
 }));
 vi.mock("node:net", async () => {
-  const { EventEmitter } = await import("node:events");
-  return {
-    default: {
-      Socket: class extends EventEmitter {
-        readable = true;
-        writable = true;
-        destroyed = false;
-        connecting = false;
-        pending = false;
-        setEncoding() {}
-        write(data, done) {
-          queueMicrotask(() => {
-            done();
-            this.peer.emit("data", data);
-          });
-        }
-      },
-    },
-  };
+  const { createInertNet } = await import("./fixtures/connected-channel-source.mjs");
+  return createInertNet(fake.net);
 });
 vi.mock("node:child_process", () => ({ spawn: fake.spawn }));
 vi.mock("./process-identity.mjs", () => ({
@@ -98,6 +94,7 @@ import { OriginalRoleLaunches, assertRoleOwnership } from "./role-launches.mjs";
 import fs from "node:fs/promises";
 import net from "node:net";
 import { RoleCustodyChannel } from "./role-custody.mjs";
+import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
 
 const hash = (letter) => `sha256:${letter.repeat(64)}`;
 function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
@@ -159,10 +156,12 @@ function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
       },
     },
     leases: {},
+    handoffs: {},
   };
   const journal = {
     root: "/owned/install",
     read: async () => structuredClone(state),
+    readExisting: (read) => read(structuredClone(state)),
     withTransaction: async (change) => {
       const copy = structuredClone(state);
       const result = await change(copy);
@@ -201,6 +200,12 @@ function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
 beforeEach(() => {
   fake.spawn.mockReset();
   fake.pidIdentity.mockReset();
+  fake.allocateChannel.mockReset();
+  fake.assertBootstrapInvocation.mockReset();
+  fake.net.sockets.length = 0;
+  fake.net.servers.length = 0;
+  fake.net.writes.length = 0;
+  fake.net.options = {};
   fake.endpointInstance = null;
   fake.endpointInode = 10;
   fake.ready = null;
@@ -517,82 +522,154 @@ it("keeps original writer ownership after a compatible web-only selection", asyn
     assertRoleOwnership(f.state, allocation, "original-host"),
   ).toThrow(/selection commit/i);
 });
-it("refuses a saved retained-role label without original parent handle delivery", async () => {
-  const f = fixture();
-  const ready = await f.launches.launch("update", "web");
-  const allocation = f.state.operations.update.roleLaunches.web;
-  f.state.handoffs = {
-    "original-bootstrap": {
-      schema: 1,
-      kind: "original-bootstrap",
-      stage: "selection-committed",
-      transferId: "transfer",
-      operationId: "update",
-      attempt: "original-attempt",
-      roleCustody: {
-        [allocation.allocationId]: {
-          stage: "offered",
-          transferId: "transfer",
-          allocationDigest: allocation.allocationDigest,
-          nonce: "33333333-3333-3333-3333-333333333333",
-          fromHostInstanceId: "original-host",
-          toHostInstanceId: "next-host",
-        },
-      },
-    },
+async function retainedCustodyFixture(role = "web") {
+  const f = role === "web" ? fixture() : initialLifecycleFixture();
+  let ready = await f.launches.launch("update", role);
+  if (role !== "web") {
+    f.state.handoffs["original-bootstrap"].stage = "ownership-committed";
+    ready = await f.launches.admit(ready.launchRef);
+  }
+  const allocation = f.state.operations.update.roleLaunches[role];
+  const transferId = "33333333-3333-4333-8333-333333333333";
+  const identity = {
+    hostInstanceId: transferId,
+    pid: 1000,
+    processIdentity: "11111111-1111-1111-1111-111111111111:20",
+    pidNamespace: "pid:[304]",
   };
-  await expect(
-    f.make("next-host").acceptCustody(ready.launchRef, "transfer"),
-  ).rejects.toThrow(/original parent sendHandle/i);
-  expect(Object.keys(f.state.leases)).toHaveLength(1);
-});
-
-it("commits retained role custody only after original handle delivery and fresh producer acknowledgements", async () => {
-  const f = fixture();
-  const ready = await f.launches.launch("update", "web");
-  const allocation = f.state.operations.update.roleLaunches.web;
-  const transferId = "transfer",
-    nonce = "33333333-3333-4333-8333-333333333333";
+  const selected = {
+    ...structuredClone(f.state.active),
+    operationId: "next-update",
+    generation: 3,
+  };
+  f.state.operations["next-update"] = {
+    ...structuredClone(f.state.operations.update),
+    id: "next-update",
+    attempt: "next-attempt",
+    expectedGeneration: 2,
+    stage: "ready",
+  };
   f.state.handoffs = {
     "original-bootstrap": {
       schema: 1,
       kind: "original-bootstrap",
-      stage: "selection-committed",
+      stage: "reserved",
       transferId,
-      operationId: "update",
-      attempt: "original-attempt",
-      roleCustody: {
-        [allocation.allocationId]: {
-          transferId,
-          stage: "offered",
-          nonce,
-          allocationDigest: allocation.allocationDigest,
-          fromHostInstanceId: "original-host",
-          toHostInstanceId: "next-host",
+      operationId: "next-update",
+      attempt: "next-attempt",
+      previous: structuredClone(f.state.active),
+      selected,
+      ownerHostInstanceId: "original-host",
+      deadlineMs: 1000,
+      bootstrap: { components: [hash("b"), hash("c")] },
+      helper: {
+        stage: "placed",
+        identity,
+        stopOwners: { old: { pid: process.pid }, next: { pid: 1001 } },
+        manager: {
+          unit: `cloudx-bootstrap-${transferId}.scope`,
+          invocationId: "a".repeat(32),
+          controlGroup: `/system.slice/cloudx-bootstrap-${transferId}.scope`,
         },
       },
+      mutator: {
+        epoch: 4,
+        transferId: "prior-transfer",
+        identity: {
+          hostInstanceId: "original-host",
+          pid: process.pid,
+          processIdentity: "11111111-1111-1111-1111-111111111111:10",
+          pidNamespace: "pid:[304]",
+        },
+      },
+      roleCustody: {},
+      ownership: null,
     },
   };
-  const roleSocket = new net.Socket(),
-    hostSocket = new net.Socket();
-  roleSocket.peer = hostSocket;
-  hostSocket.peer = roleSocket;
+  const transfer = f.state.handoffs["original-bootstrap"];
+  const parent = Object.assign(new EventEmitter(), {
+    connected: true, pid: identity.pid, ppid: process.pid,
+  });
+  const recipient = new OriginalRoleLaunches({
+    journal: f.journal,
+    store: f.store,
+    hostInstanceId: identity.hostInstanceId,
+    configurations: f.launches.configurations,
+    parent,
+  });
+  const helper = Object.assign(new EventEmitter(), {
+    pid: identity.pid,
+    connected: true,
+    exitCode: null,
+    signalCode: null,
+  });
+  helper.send = vi.fn((message, handle, options, done) => {
+    expect(options).toEqual({ keepOpen: true });
+    parent.emit("message", message, handle);
+    done();
+  });
+  const invocation = {
+    child: helper,
+    transferId,
+    unit: transfer.helper.manager.unit,
+    execution: {
+      pid: identity.pid,
+      processIdentity: identity.processIdentity,
+      pidNamespace: identity.pidNamespace,
+      controlGroup: transfer.helper.manager.controlGroup,
+    },
+    binding: {
+      invocationId: transfer.helper.manager.invocationId,
+      controlGroup: transfer.helper.manager.controlGroup,
+    },
+  };
+  const manager = new SystemdCandidateManager();
+  fake.assertBootstrapInvocation.mockImplementation(async (value) => {
+    expect(value).toBe(invocation);
+  });
+  fake.pidIdentity.mockImplementation(async (pid) =>
+    pid === identity.pid ? identity.processIdentity : "11111111-1111-1111-1111-111111111111:10",
+  );
+  const first = new net.Socket(), second = new net.Socket();
+  first.peer = second;
+  second.peer = first;
+  let listenerClosed;
+  let pair = {
+    first,
+    second,
+    assertCurrent: vi.fn(),
+    close: vi.fn(async () => listenerClosed()),
+    listenerClosed: new Promise((resolve) => { listenerClosed = resolve; }),
+  };
+  fake.allocateChannel.mockResolvedValue(pair);
+  const useOriginalChannel = () => fake.allocateChannel.mockImplementation(async (options) => {
+    const { OriginalConnectedChannel } = await vi.importActual("./original-channel.mjs");
+    pair = await OriginalConnectedChannel.allocate(options);
+    return pair;
+  });
   const child = fake.spawn.mock.results[0].value;
-  child.send = (message, handle, options, done) => {
+  const roleAcknowledgement = (message) => ({
+    type: "cloudx-role-custody-offered",
+    transferId,
+    nonce: message.nonce,
+    allocationDigest: allocation.allocationDigest,
+    instanceId: ready.instanceId,
+  });
+  child.send = vi.fn((message, handle, options, done) => {
     expect(message.type).toBe("cloudx-role-custody-offer");
-    expect(handle).toBe(roleSocket);
+    expect(handle).toBe(pair.first);
     expect(options).toEqual({ keepOpen: true });
     const producer = new RoleCustodyChannel(handle);
     producer.listen((request) => ({
       type: "cloudx-role-custody-receipt",
       challenge: request.challenge,
       transferId,
-      nonce,
+      nonce: message.nonce,
       allocationDigest: allocation.allocationDigest,
       executionId: allocation.execution.executionId,
       identity: {
-        component: "web",
-        generation: "2",
+        component: role,
+        generation: String(ready.generation),
         manifestDigest: hash("d").slice(7),
         instanceId: ready.instanceId,
         pid: 999,
@@ -603,59 +680,519 @@ it("commits retained role custody only after original handle delivery and fresh 
     }));
     done();
     queueMicrotask(() =>
-      child.emit("message", {
-        type: "cloudx-role-custody-offered",
-        transferId,
-        nonce,
-        allocationDigest: allocation.allocationDigest,
-      }),
+      child.emit("message", roleAcknowledgement(message)),
     );
+  });
+  const cancellation = new AbortController();
+  const reserve = () => f.launches.reserveCustody(ready.launchRef, {
+    transferId, manager, invocation, signal: cancellation.signal,
+  });
+  const select = () => {
+    const current = f.state.handoffs["original-bootstrap"];
+    current.stage = "selection-committed";
+    current.mutator = { epoch: 5, identity, transferId };
+    f.state.active = structuredClone(selected);
+    f.state.operations["next-update"].stage = "committed";
   };
-  const parent = Object.assign(new EventEmitter(), { connected: true });
-  const recipient = new OriginalRoleLaunches({
-    journal: f.journal,
-    store: f.store,
-    hostInstanceId: "next-host",
-    configurations: f.launches.configurations,
-    parent,
+  return { ...f, ready, allocation,
+    get transfer() { return f.state.handoffs["original-bootstrap"]; },
+    transferId, identity, parent,
+    recipient, helper, invocation, manager, child,
+    get pair() { return pair; },
+    cancellation, reserve, useOriginalChannel,
+    select, roleAcknowledgement };
+}
+
+it("reserves the complete original retained-role offer before allocating any channel", async () => {
+  const f = await retainedCustodyFixture();
+  const offer = await f.reserve();
+  expect(offer).toMatchObject({
+    transferId: f.transferId,
+    stage: "offered",
+    root: f.journal.root,
+    operationId: "next-update",
+    attempt: "next-attempt",
+    fromHostInstanceId: "original-host",
+    toHostInstanceId: f.identity.hostInstanceId,
+    source: f.transfer.mutator.identity,
+    target: f.identity,
+    mutator: f.transfer.mutator,
+    helper: f.transfer.helper,
+    reference: f.ready.launchRef,
+    selected: f.transfer.selected.runtimes.web,
+    allocation: f.allocation,
+    lease: f.state.leases[`role:${f.allocation.allocationId}`],
   });
-  parent.emit(
-    "message",
-    {
-      type: "cloudx-role-custody-receive",
-      transferId,
-      allocationId: allocation.allocationId,
-    },
-    hostSocket,
-  );
-  await f.launches.offerCustody(ready.launchRef, transferId, roleSocket);
-  const accepted = await recipient.acceptCustody(ready.launchRef, transferId);
+  expect(f.transfer.roleCustody[f.allocation.allocationId]).toEqual(offer);
+  expect(fake.allocateChannel).not.toHaveBeenCalled();
+  expect(f.child.send).not.toHaveBeenCalled();
+  expect(f.helper.send).not.toHaveBeenCalled();
+  await expect(f.reserve()).rejects.toThrow(/already|replay/i);
+});
+
+it("reserves an original retained lifecycle without opening reserved writer admission", async () => {
+  const f = await retainedCustodyFixture("lifecycle");
+  const offer = await f.reserve();
+  expect(offer.allocation.role).toBe("lifecycle");
+  await expect(f.launches.observe(f.ready.launchRef)).rejects.toThrow(/selection commit/i);
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+  expect(f.state.leases[`role:${f.allocation.allocationId}`].hostInstanceId).toBe("original-host");
+});
+
+it("delivers original counterparts and commits custody only after genuine peer acknowledgements", async () => {
+  const f = await retainedCustodyFixture();
+  const offer = await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  expect(fake.allocateChannel).toHaveBeenCalledWith({
+    nonce: offer.nonce, signal: f.cancellation.signal, timeoutMs: 1000,
+  });
+  expect(f.helper.send.mock.calls[0].slice(0, 3)).toEqual([
+    { type: "cloudx-role-custody-receive", transferId: f.transferId,
+      allocationId: f.allocation.allocationId, offer },
+    f.pair.second,
+    { keepOpen: true },
+  ]);
+  expect(f.pair.close).not.toHaveBeenCalled();
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+  expect(f.allocation.custody).toBeUndefined();
+  const accepted = await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
   await expect(
-    recipient.assertCustodyAccepted({ ...accepted }),
+    f.recipient.assertCustodyAccepted({ ...accepted }),
   ).rejects.toThrow(/original received-channel/i);
-  await recipient.assertCustodyAccepted(accepted);
-  const observed = await recipient.observeForOwnership(ready.launchRef);
+  await f.recipient.assertCustodyAccepted(accepted);
+  const observed = await f.recipient.observeForOwnership(f.ready.launchRef);
   expect(() =>
-    recipient.commitCustody(f.state, ready.launchRef, { ...observed }),
+    f.recipient.commitCustody(f.state, f.ready.launchRef, { ...observed }),
   ).toThrow(/exact original live observation/i);
-  recipient.commitCustody(f.state, ready.launchRef, observed);
+  f.recipient.commitCustody(f.state, f.ready.launchRef, observed);
   expect(f.state.operations.update.roleLaunches.web.custody).toEqual({
-    transferId,
-    hostInstanceId: "next-host",
+    transferId: f.transferId,
+    hostInstanceId: f.identity.hostInstanceId,
   });
-  expect((await recipient.observe(ready.launchRef)).hostInstanceId).toBe(
-    "next-host",
+  expect((await f.recipient.observe(f.ready.launchRef)).hostInstanceId).toBe(
+    f.identity.hostInstanceId,
   );
   f.state.handoffs["original-bootstrap"].stage = "successor-custody";
-  expect((await recipient.observe(ready.launchRef)).hostInstanceId).toBe(
-    "next-host",
+  expect((await f.recipient.observe(f.ready.launchRef)).hostInstanceId).toBe(
+    f.identity.hostInstanceId,
   );
   await expect(
-    recipient.acceptCustody(ready.launchRef, transferId),
+    f.recipient.acceptCustody(f.ready.launchRef, f.transferId),
   ).rejects.toThrow(/durable bootstrap offer/i);
-  await expect(f.launches.observe(ready.launchRef)).rejects.toThrow(
+  await expect(f.launches.observe(f.ready.launchRef)).rejects.toThrow(
     /original role allocation is unavailable/i,
   );
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it("joins the production allocator, original role delivery and peer custody under inert public-net actors", async () => {
+  const f = await retainedCustodyFixture();
+  f.useOriginalChannel();
+  await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  expect(fake.net.servers).toHaveLength(1);
+  expect(fake.net.servers[0].listening).toBe(false);
+  expect(fake.net.servers[0].closed).toBeUndefined();
+  const accepted = await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
+  await f.recipient.assertCustodyAccepted(accepted);
+  const observed = await f.recipient.observeForOwnership(f.ready.launchRef);
+  f.recipient.commitCustody(f.state, f.ready.launchRef, observed);
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("committed");
+  expect(f.pair.first.destroyed).toBe(false);
+  expect(f.pair.second.destroyed).toBe(false);
+  await f.pair.close();
+  await f.pair.listenerClosed;
+  expect(fake.net.servers[0].closed).toBe(true);
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it("materializes passive indexed rows inside readExisting without initializing a registry", async () => {
+  const f = await retainedCustodyFixture();
+  f.journal.read = () => { throw new Error("Passive custody must not initialize the registry."); };
+  f.journal.readExisting = (read) => {
+    const snapshot = structuredClone(f.state);
+    let open = true;
+    for (const collection of ["operations", "handoffs", "leases"]) {
+      snapshot[collection] = new Proxy(snapshot[collection], {
+        get(target, key) {
+          if (!open) throw new Error("Indexed view escaped its read transaction.");
+          return target[key];
+        },
+      });
+    }
+    try { return read(snapshot); } finally { open = false; }
+  };
+  await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  const accepted = await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
+  await f.recipient.assertCustodyAccepted(accepted);
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it.each([
+  ["stage", (f) => { f.transfer.stage = "helper-custody"; }],
+  ["unplaced helper", (f) => { f.transfer.helper.stage = "dispatching"; }],
+  ["source", (f) => { f.transfer.mutator.identity.hostInstanceId = "foreign"; }],
+  ["source PID", (f) => { f.transfer.mutator.identity.pid++; }],
+  ["target", (f) => { f.transfer.helper.identity.pid++; }],
+  ["attempt", (f) => { f.transfer.attempt = "foreign"; }],
+  ["selection", (f) => { f.transfer.selected.runtimes.web.generation++; }],
+  ["lease", (f) => { f.state.leases[`role:${f.allocation.allocationId}`].components = []; }],
+  ["root", (f) => { f.journal.root = "/foreign"; }],
+])("refuses a changed %s before reserving role custody or creating a channel", async (_name, change) => {
+  const f = await retainedCustodyFixture();
+  change(f);
+  await expect(f.reserve()).rejects.toThrow(/original|custody|bootstrap|retained/i);
+  expect(f.transfer.roleCustody).toEqual({});
+  expect(fake.allocateChannel).not.toHaveBeenCalled();
+  expect(f.child.send).not.toHaveBeenCalled();
+  expect(f.helper.send).not.toHaveBeenCalled();
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it("refuses reconstructed managers and invocation labels before durable role offers", async () => {
+  const f = await retainedCustodyFixture();
+  await expect(f.launches.reserveCustody(f.ready.launchRef, {
+    transferId: f.transferId, manager: { assertBootstrapInvocation() {} },
+    invocation: f.invocation, signal: f.cancellation.signal,
+  })).rejects.toThrow(/original manager/i);
+  expect(f.transfer.roleCustody).toEqual({});
+  fake.assertBootstrapInvocation.mockResolvedValueOnce(true);
+  await expect(f.reserve()).rejects.toThrow(/currentness|authorization/i);
+  expect(f.transfer.roleCustody).toEqual({});
+  expect(fake.allocateChannel).not.toHaveBeenCalled();
+});
+
+it("detects reservation drift across the original manager wait before persisting an offer", async () => {
+  const f = await retainedCustodyFixture();
+  fake.assertBootstrapInvocation.mockImplementationOnce(async () => {
+    f.transfer.selected.runtimes.web.componentDigest = hash("f");
+  });
+  await expect(f.reserve()).rejects.toThrow(/changed|retained/i);
+  expect(f.transfer.roleCustody).toEqual({});
+  expect(fake.allocateChannel).not.toHaveBeenCalled();
+});
+
+it("refuses original custody delivery before selection and refuses external socket authority", async () => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId, f.pair.first))
+    .rejects.toThrow(/two|socket|arguments/i);
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId))
+    .rejects.toThrow(/selection|custody/i);
+  expect(fake.allocateChannel).not.toHaveBeenCalled();
+  expect(f.child.send).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["epoch", (f) => { f.transfer.mutator.epoch++; }],
+  ["mutator", (f) => { f.transfer.mutator.identity.pid++; }],
+  ["helper", (f) => { f.transfer.helper.manager.invocationId = "b".repeat(32); }],
+  ["role", (f) => { f.state.operations.update.roleLaunches.web.endpoint = "/foreign.sock"; }],
+  ["selected role", (f) => { f.state.active.runtimes.web.launchRef.allocationId = "foreign"; }],
+  ["reserved selection", (f) => { f.transfer.selected.runtimes.web.generation++; }],
+  ["offer", (f) => { f.transfer.roleCustody[f.allocation.allocationId].nonce = "foreign"; }],
+  ["lease", (f) => { f.state.leases[`role:${f.allocation.allocationId}`].hostInstanceId = "foreign"; }],
+  ["child", (f) => { f.invocation.child = Object.assign(new EventEmitter(), { connected: true }); }],
+])("retains roots and sends no handle after a reserved %s changes", async (_name, change) => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  change(f);
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toThrow();
+  expect(fake.allocateChannel).not.toHaveBeenCalled();
+  expect(f.child.send).not.toHaveBeenCalled();
+  expect(f.helper.send).not.toHaveBeenCalled();
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+async function untilStarted(condition) {
+  for (let turns = 0; turns < 1000 && !condition(); turns++) await Promise.resolve();
+  expect(condition()).toBe(true);
+}
+
+it("joins a delayed role send callback after the role ACK before delivering the counterpart", async () => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  let complete;
+  f.child.send.mockImplementation((message, _handle, _options, done) => {
+    complete = done;
+    f.child.emit("message", f.roleAcknowledgement(message));
+  });
+  let returned = false;
+  const delivery = f.launches.offerCustody(f.ready.launchRef, f.transferId)
+    .then(() => { returned = true; });
+  await untilStarted(() => typeof complete === "function");
+  expect(returned).toBe(false);
+  expect(f.helper.send).not.toHaveBeenCalled();
+  complete();
+  await delivery;
+  expect(f.helper.send).toHaveBeenCalledTimes(1);
+  expect(f.pair.close).not.toHaveBeenCalled();
+});
+
+it("snapshots the delivery reference before awaits and never exposes its private offer", async () => {
+  const f = await retainedCustodyFixture();
+  const returnedOffer = await f.reserve();
+  returnedOffer.target.pid++;
+  f.select();
+  const ref = { ...f.ready.launchRef };
+  fake.assertBootstrapInvocation.mockImplementationOnce(async () => {
+    ref.allocationId = "foreign";
+  });
+  await f.launches.offerCustody(ref, f.transferId);
+  expect(f.helper.send.mock.calls[0][0].allocationId).toBe(f.allocation.allocationId);
+  expect(f.helper.send.mock.calls[0][0].offer.target.pid).toBe(f.identity.pid);
+  expect(f.pair.close).not.toHaveBeenCalled();
+});
+
+it.each([false, 0, undefined])("keeps primitive failure %s sticky after a possible role handle send", async (reason) => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  f.child.send.mockImplementation(() => { throw reason; });
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toBe(reason);
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toBe(reason);
+  expect(f.child.send).toHaveBeenCalledTimes(1);
+  expect(f.helper.send).not.toHaveBeenCalled();
+  expect(f.pair.close).not.toHaveBeenCalled();
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it.each([false, 0])("does not mask send callback failure %s with an earlier role ACK", async (reason) => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  f.child.send.mockImplementation((message, _handle, _options, done) => {
+    f.child.emit("message", f.roleAcknowledgement(message));
+    done(reason);
+  });
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toBe(reason);
+  expect(f.helper.send).not.toHaveBeenCalled();
+  expect(f.pair.close).not.toHaveBeenCalled();
+});
+
+it("retains both endpoints after a half-received helper delivery and refuses replay", async () => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  const failure = new Error("Helper counterpart send is unknown.");
+  f.helper.send.mockImplementation((message, handle, _options, done) => {
+    f.parent.emit("message", message, handle);
+    done(failure);
+  });
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toBe(failure);
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toBe(failure);
+  expect(f.pair.close).not.toHaveBeenCalled();
+  expect(f.helper.send).toHaveBeenCalledTimes(1);
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it("closes an owned pair only when currentness fails before any possible delivery", async () => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  const failure = new Error("Original pair changed before dispatch.");
+  f.pair.assertCurrent.mockImplementation(() => { throw failure; });
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toBe(failure);
+  expect(f.pair.close).toHaveBeenCalledTimes(1);
+  expect(f.child.send).not.toHaveBeenCalled();
+  expect(f.helper.send).not.toHaveBeenCalled();
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it("preserves primary and independent owned-pair cleanup errors in encounter order", async () => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  f.pair.assertCurrent.mockImplementation(() => { throw false; });
+  f.pair.close.mockRejectedValue(0);
+  const failure = await f.launches.offerCustody(f.ready.launchRef, f.transferId).catch((reason) => reason);
+  expect(failure).toBeInstanceOf(AggregateError);
+  expect(failure.errors).toEqual([false, 0]);
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toBe(failure);
+  expect(f.child.send).not.toHaveBeenCalled();
+  expect(f.helper.send).not.toHaveBeenCalled();
+});
+
+it("retains possible delivery on cancellation and joins no invented settlement", async () => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  let began = false;
+  f.child.send.mockImplementation(() => { began = true; });
+  const delivery = f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  const observed = delivery.catch((reason) => reason);
+  await untilStarted(() => began);
+  f.cancellation.abort(0);
+  expect(await observed).toBe(0);
+  expect(f.pair.close).not.toHaveBeenCalled();
+  expect(f.helper.send).not.toHaveBeenCalled();
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+});
+
+it("requires original counterpart delivery and refuses edited full recipient offers", async () => {
+  const f = await retainedCustodyFixture();
+  const offer = await f.reserve();
+  f.select();
+  await expect(f.recipient.acceptCustody(f.ready.launchRef, f.transferId))
+    .rejects.toThrow(/original parent sendHandle/i);
+  f.parent.emit("message", { type: "cloudx-role-custody-receive",
+    transferId: f.transferId, allocationId: f.allocation.allocationId,
+    offer: { ...offer, root: "/foreign" } }, f.pair.second);
+  await expect(f.recipient.acceptCustody(f.ready.launchRef, f.transferId))
+    .rejects.toThrow(/offer|delivery/i);
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it.each(["execution", "receipt"])("refuses current allocation %s drift during recipient identity checks", async (changed) => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  if (changed === "execution") {
+    const identity = fake.pidIdentity.getMockImplementation();
+    fake.pidIdentity.mockImplementationOnce(async (pid) => {
+      f.state.operations.update.roleLaunches.web.execution.identity = "foreign:99";
+      return identity(pid);
+    });
+  } else {
+    const readlink = fs.readlink.getMockImplementation();
+    fs.readlink.mockImplementationOnce(async (file) => {
+      f.state.operations.update.roleLaunches.web.receipt.instanceId = "foreign";
+      return readlink(file);
+    });
+  }
+  await expect(f.recipient.acceptCustody(f.ready.launchRef, f.transferId))
+    .rejects.toThrow(/allocation|custody|changed/i);
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it.each(["execution", "receipt", "stage"])("refuses current allocation %s drift at custody commit", async (changed) => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
+  const observed = await f.recipient.observeForOwnership(f.ready.launchRef);
+  const current = f.state.operations.update.roleLaunches.web;
+  if (changed === "execution") current.execution.pid++;
+  else if (changed === "receipt") current.receipt.instanceId = "foreign";
+  else current.stage = "unknown";
+  expect(() => f.recipient.commitCustody(f.state, f.ready.launchRef, observed))
+    .toThrow(/allocation|custody|changed/i);
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+  expect(f.state.leases[`role:${f.allocation.allocationId}`].hostInstanceId).toBe("original-host");
+});
+
+it.each([false, 0, undefined])("keeps parent error %s before delivery sticky for the eventual recipient", async (reason) => {
+  const f = await retainedCustodyFixture();
+  f.parent.emit("error", reason);
+  await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  await expect(f.recipient.acceptCustody(f.ready.launchRef, f.transferId)).rejects.toBe(reason);
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it("does not recover original parent lineage when connected is restored after disconnect", async () => {
+  const f = await retainedCustodyFixture();
+  f.parent.connected = false;
+  f.parent.emit("disconnect");
+  f.parent.connected = true;
+  await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  await expect(f.recipient.acceptCustody(f.ready.launchRef, f.transferId))
+    .rejects.toThrow(/parent disconnected/i);
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+});
+
+it("waits for a delayed helper counterpart send callback after genuine receiver possession", async () => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  let complete;
+  f.helper.send.mockImplementation((message, handle, _options, done) => {
+    f.parent.emit("message", message, handle);
+    complete = done;
+  });
+  let returned = false;
+  const delivery = f.launches.offerCustody(f.ready.launchRef, f.transferId)
+    .then(() => { returned = true; });
+  await untilStarted(() => typeof complete === "function");
+  await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
+  expect(returned).toBe(false);
+  expect(f.transfer.roleCustody[f.allocation.allocationId].stage).toBe("offered");
+  complete();
+  await delivery;
+  expect(f.pair.close).not.toHaveBeenCalled();
+});
+
+it.each([false, 0, undefined])("retains late primitive source failure %s after both handle deliveries", async (reason) => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  f.helper.emit("error", reason);
+  await expect(f.launches.offerCustody(f.ready.launchRef, f.transferId)).rejects.toBe(reason);
+  expect(f.pair.close).not.toHaveBeenCalled();
+  expect(f.child.send).toHaveBeenCalledTimes(1);
+  expect(f.helper.send).toHaveBeenCalledTimes(1);
+});
+
+it("observes durably committed custody after original parent retirement and refuses duplicate delivery", async () => {
+  const f = await retainedCustodyFixture();
+  const offer = await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
+  const observed = await f.recipient.observeForOwnership(f.ready.launchRef);
+  f.recipient.commitCustody(f.state, f.ready.launchRef, observed);
+  f.parent.connected = false;
+  f.parent.emit("disconnect");
+  expect((await f.recipient.observe(f.ready.launchRef)).hostInstanceId).toBe(f.identity.hostInstanceId);
+  const duplicate = new net.Socket();
+  f.parent.emit("message", { type: "cloudx-role-custody-receive", transferId: f.transferId,
+    allocationId: f.allocation.allocationId, offer }, duplicate);
+  await expect(f.recipient.observe(f.ready.launchRef)).rejects.toThrow();
+  expect(duplicate.destroyed).toBe(false);
+  expect(f.pair.close).not.toHaveBeenCalled();
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it.each([
+  ["offer stage", (f) => { f.transfer.roleCustody[f.allocation.allocationId].stage = "offered"; }],
+  ["offer snapshot", (f) => { f.transfer.roleCustody[f.allocation.allocationId].helper.manager.unit = "foreign.scope"; }],
+  ["execution", (f) => { f.state.operations.update.roleLaunches.web.execution.executionId = "foreign"; }],
+  ["receipt", (f) => { f.state.operations.update.roleLaunches.web.receipt.instanceId = "foreign"; }],
+  ["allocation stage", (f) => { f.state.operations.update.roleLaunches.web.stage = "unknown"; }],
+  ["custody", (f) => { f.state.operations.update.roleLaunches.web.custody.transferId = "foreign"; }],
+  ["lease roots", (f) => { f.state.leases[`role:${f.allocation.allocationId}`].components = []; }],
+  ["extra lease field", (f) => { f.state.leases[`role:${f.allocation.allocationId}`].authority = "foreign"; }],
+])("permits only the exact committed transition and refuses changed %s", async (_name, change) => {
+  const f = await retainedCustodyFixture();
+  await f.reserve();
+  f.select();
+  await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+  await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
+  const observed = await f.recipient.observeForOwnership(f.ready.launchRef);
+  f.recipient.commitCustody(f.state, f.ready.launchRef, observed);
+  const writes = fake.net.writes.length;
+  change(f);
+  await expect(f.recipient.observe(f.ready.launchRef)).rejects.toThrow();
+  expect(fake.net.writes).toHaveLength(writes);
+  expect(f.pair.close).not.toHaveBeenCalled();
   expect(Object.keys(f.state.leases)).toHaveLength(1);
 });
 it("refuses replayed or edited original local ownership observations", async () => {

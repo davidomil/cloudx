@@ -1,6 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { processIdentity } from "./process-identity.mjs";
-import { assert } from "./manifest.mjs";
+import { assert, canonicalJson } from "./manifest.mjs";
 import { installRoleImportBoundary } from "./role-imports.mjs";
 import { ReleaseJournal } from "./journal.mjs";
 import { assertRoleSelection, assertRoleOwnership } from "./role-launches.mjs";
@@ -67,10 +67,8 @@ export async function runRoleBootstrap(parent = process) {
         journal,
         "Original writer bootstrap requires its installation journal.",
       );
-      assertRoleSelection(
-        await journal.read(),
-        allocation,
-        allocation.hostInstanceId,
+      journal.readExisting((state) =>
+        assertRoleSelection(state, allocation, allocation.hostInstanceId),
       );
       assertOriginalChannel();
     }
@@ -99,10 +97,7 @@ export async function runRoleBootstrap(parent = process) {
       "Started role does not match the original launch binding.",
     );
     const originalIdentity = () => {
-      assert(
-        !controlFault,
-        "Original role control is unknown; retain all roots.",
-      );
+      if (controlFault) throw controlFault.reason;
       const current = runtime.identity();
       assert(
         current.instanceId === identity.instanceId &&
@@ -127,16 +122,16 @@ export async function runRoleBootstrap(parent = process) {
             instanceId: originalIdentity().instanceId,
             ...extra,
           },
-          (error) => (error ? reject(error) : resolve()),
+          (error) => (error == null ? resolve() : reject(error)),
         ),
       );
     let controlling = false;
     controlMessage = (control, handle) => {
       if (!control?.type?.startsWith("cloudx-role-")) return;
       if (controlling || controlFault) {
-        controlFault ??= new Error(
-          "Concurrent original role control is unknown.",
-        );
+        controlFault ??= {
+          reason: new Error("Concurrent original role control is unknown."),
+        };
         return;
       }
       controlling = true;
@@ -152,10 +147,8 @@ export async function runRoleBootstrap(parent = process) {
               journal && typeof runtime.admit === "function",
               "Original writer admission is unavailable.",
             );
-            assertRoleOwnership(
-              await journal.read(),
-              allocation,
-              allocation.hostInstanceId,
+            journal.readExisting((state) =>
+              assertRoleOwnership(state, allocation, allocation.hostInstanceId),
             );
             assertOriginalChannel();
             await runtime.admit();
@@ -171,16 +164,16 @@ export async function runRoleBootstrap(parent = process) {
               journal && !custody,
               "Original retained role custody cannot be replayed.",
             );
-            const offer = assertCustodyOffer(
-              await journal.read(),
-              allocation,
-              control.transferId,
-              "offered",
+            const offer = journal.readExisting((state) =>
+              assertCustodyOffer(
+                state, allocation, control.transferId, "offered",
+              ),
             );
             assertOriginalChannel();
             assert(
               offer.fromHostInstanceId === allocation.hostInstanceId &&
-                control.nonce === offer.nonce,
+                control.nonce === offer.nonce &&
+                canonicalJson(control.offer) === canonicalJson(offer),
               "Foreign original role custody offer.",
             );
             custody = new RoleCustodyChannel(handle);
@@ -191,34 +184,40 @@ export async function runRoleBootstrap(parent = process) {
                 ),
                 "Unsupported retained role custody request.",
               );
-              const state = await journal.read();
-              const durable = assertCustodyOffer(
-                state,
-                allocation,
-                control.transferId,
-                request.type === "cloudx-role-custody-ack"
-                  ? "offered"
-                  : "committed",
-              );
-              assert(
-                !custody.fault &&
-                  !controlFault &&
-                  request.transferId === control.transferId &&
-                  request.nonce === durable.nonce,
-                "Retained role custody request changed its original offer.",
-              );
-              if (request.type === "cloudx-role-observe") {
-                const stored =
-                  state.operations[allocation.operationId]?.roleLaunches?.[
-                    allocation.role
-                  ];
-                assert(
-                  stored?.custody?.hostInstanceId ===
-                    durable.toHostInstanceId &&
-                    stored.custody.transferId === control.transferId,
-                  "Retained role custody is not durably committed to the recipient.",
+              const durable = journal.readExisting((state) => {
+                const current = assertCustodyOffer(
+                  state,
+                  allocation,
+                  control.transferId,
+                  request.type === "cloudx-role-custody-ack"
+                    ? "offered" : "committed",
                 );
-              }
+                assert(
+                  !custody.fault &&
+                    !controlFault &&
+                    request.transferId === control.transferId &&
+                    request.nonce === current.nonce &&
+                    canonicalJson({ ...current, stage: "offered" }) ===
+                      canonicalJson(offer),
+                  "Retained role custody request changed its original offer.",
+                );
+                const committed = current.stage === "committed";
+                const stored = state.operations[allocation.operationId]?.roleLaunches?.[allocation.role];
+                const expectedAllocation = committed ? {
+                  ...offer.allocation,
+                  custody: { hostInstanceId: offer.toHostInstanceId, transferId: control.transferId },
+                } : offer.allocation;
+                const expectedLease = committed ? {
+                  ...offer.lease, hostInstanceId: offer.toHostInstanceId,
+                } : offer.lease;
+                assert(
+                  canonicalJson(stored) === canonicalJson(expectedAllocation) &&
+                    canonicalJson(state.leases[`role:${allocation.allocationId}`]) ===
+                      canonicalJson(expectedLease),
+                  "Retained role custody changed its complete original allocation or lease.",
+                );
+                return current;
+              });
               return {
                 type: "cloudx-role-custody-receipt",
                 challenge: request.challenge,
@@ -236,7 +235,7 @@ export async function runRoleBootstrap(parent = process) {
           } else throw new Error("Unsupported original role control action.");
         })
         .catch((error) => {
-          controlFault ??= error;
+          controlFault ??= { reason: error };
         })
         .finally(() => {
           controlling = false;
@@ -254,7 +253,7 @@ export async function runRoleBootstrap(parent = process) {
           pid: parent.pid,
           processIdentity: message.execution.identity,
         },
-        (error) => (error ? reject(error) : resolve()),
+        (error) => (error == null ? resolve() : reject(error)),
       ),
     );
     assertOriginalChannel();

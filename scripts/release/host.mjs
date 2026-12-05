@@ -250,6 +250,7 @@ export class ReleaseHost {
         store: this.store,
         manager: this.manager,
         custody: this.custody,
+        launches: this.launches,
       });
       await this.reconcileEndpoint();
       this.server = http.createServer((request, response) => {

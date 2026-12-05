@@ -83,10 +83,40 @@ export class OriginalRoleLaunches {
     >;
   });
   admit(reference: RoleLaunchReference): Promise<RoleObservation>;
+  reserveCustody(
+    reference: RoleLaunchReference,
+    options: {
+      transferId: string;
+      manager: import("./systemd-candidate-manager.mjs").SystemdCandidateManager;
+      invocation: import("./systemd-candidate-manager.mjs").OriginalBootstrapInvocation;
+      signal: AbortSignal;
+    },
+  ): Promise<{
+    transferId: string;
+    stage: "offered";
+    nonce: string;
+    root: string;
+    operationId: string;
+    attempt: string;
+    allocationDigest: string;
+    fromHostInstanceId: string;
+    toHostInstanceId: string;
+    source: import("./journal.mjs").OriginalLockIdentity;
+    target: import("./journal.mjs").OriginalLockIdentity;
+    mutator: {
+      epoch: number;
+      identity: import("./journal.mjs").OriginalLockIdentity;
+      transferId: string;
+    };
+    helper: Record<string, unknown>;
+    reference: RoleLaunchReference;
+    selected: Record<string, unknown>;
+    allocation: RoleAllocation;
+    lease: Record<string, unknown>;
+  }>;
   offerCustody(
     reference: RoleLaunchReference,
     transferId: string,
-    handle: import("node:net").Socket,
   ): Promise<unknown>;
   acceptCustody(
     reference: RoleLaunchReference,

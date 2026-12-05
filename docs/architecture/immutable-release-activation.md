@@ -215,6 +215,46 @@ inheritance, native shared-library isolation or OS containment.
 Initial lifecycle/broker/host ownership and host-self
 transfer still require genuine bootstrap/handoff producers and refuse here.
 
+The retained-role channel producer is a partial C0 continuation. The original
+launcher reserves the complete role allocation, lease, selection, source,
+placed-helper identity and mutator epoch in the existing journal before channel
+allocation. Helper placement reserves these offers before delegation revokes the
+old writer. Delivery uses only the saved original role child and manager helper
+invocation. The recipient must obtain its own original peer ACK before committing
+custody. Delivery does not release a role or bootstrap lease.
+
+The concrete transport uses public Node TCP APIs: one listener on
+`127.0.0.1:0`, one original connecting Socket, exact counterpart tuples and a
+bounded private handshake. It pauses both endpoints before public IPC delivery.
+The allocator stops listener admission without waiting for retained connections.
+It keeps the original endpoints and listener-closure observation owned through
+settlement or an explicit unknown result. The [Node22.23.1 net contract](https://nodejs.org/download/release/v22.23.1/docs/api/net.html#serverclosecallback)
+and [tagged child-process implementation](https://github.com/nodejs/node/blob/v22.23.1/lib/internal/child_process.js)
+are primary references: server closure can wait for socket copies held by children.
+A completed send or local socket close does not prove remote or writer release.
+This is trusted fixed-component composition, not hostile-parent or JS-realm
+authentication or native/kernel acceptance.
+
+This changes the internal retained-role contract. `reserveCustody` requires the
+original manager invocation; `offerCustody` no longer accepts a caller Socket.
+Both delivery messages carry the complete durable offer. The role bootstrap and
+recipient reject a changed offer. The host, helper, role launcher and role bootstrap
+must ship as coordinated approved artifacts. There is no compatibility overload
+or legacy wire fallback. Passive inspection uses the noncreating `readExisting`
+path. Requests join peer ACK and write completion, including late send failures.
+One queued peer request can wait for the responder's preceding write callback.
+An offered or committed observation also checks the complete original allocation
+and lease, with only the exact committed custody transition permitted.
+
+The complete source continuation remains unfinished. A selected passive host
+producer must exist before helper placement. The current first-hop lock protocol
+cannot transfer from a helper to its prelaunched sibling. A real successor host
+needs passive identity, custody and admission composition. The composed
+`CandidateSupervisor` settles preparations only; it cannot supply the required
+bootstrap tree/effect/writer/remote settlement. These producers and the native
+harness adaptation remain required. The new channel producer does not bypass
+those boundaries or establish a complete positive bootstrap graph.
+
 Ingress selects only the proven private gateway. Each accepted HTTP or WebSocket
 request reserves its original dependencies and a bounded allocation before
 forwarding. HTTP completion needs the original complete request and upstream

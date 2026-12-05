@@ -4,6 +4,7 @@ import path from "node:path";
 import { assert, canonicalJson, resolveComponentClosure } from "./manifest.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
 import { OriginalInstallationLock } from "./installation-lock.mjs";
+import { OriginalRoleLaunches } from "./role-launches.mjs";
 export {
   OriginalInstallationLock,
   assertOriginalLockReceipt,
@@ -29,17 +30,20 @@ function originalTransfer(state, ref) {
 /** One fixed transient helper, protected in the existing journal before any dispatch. */
 export class BootstrapTransfer {
   #live = new Map();
-  constructor({ journal, owner, store, manager, custody }) {
+  constructor({ journal, owner, store, manager, custody, launches }) {
     assert(
       custody instanceof OriginalInstallationLock &&
-        manager instanceof SystemdCandidateManager,
-      "Bootstrap transfer requires original installation custody and the existing manager backend.",
+        manager instanceof SystemdCandidateManager &&
+        launches instanceof OriginalRoleLaunches &&
+        launches.journal === journal,
+      "Bootstrap transfer requires original installation custody, role launches and the existing manager backend.",
     );
     this.journal = journal;
     this.owner = owner;
     this.store = store;
     this.manager = manager;
     this.custody = custody;
+    this.launches = launches;
   }
   reserve(input) {
     return this.owner.reserveBootstrapTransfer(input);
@@ -165,9 +169,27 @@ export class BootstrapTransfer {
       });
       retained.identity = identity;
       retained.signal = signal;
+      // The old writer must reserve retained role offers before delegation revokes it.
+      for (const [role, selected] of Object.entries(row.selected.runtimes)) {
+        const previous = row.previous?.runtimes?.[role];
+        if (
+          !selected.launchRef ||
+          !previous ||
+          !same(selected, previous)
+        ) continue;
+        await this.launches.reserveCustody(selected.launchRef, {
+          transferId: ref.transferId,
+          manager: this.manager,
+          invocation: retained.invocation,
+          signal,
+        });
+        signal.throwIfAborted();
+        await this.custody.assertCurrent();
+        await this.manager.assertBootstrapInvocation(retained.invocation);
+      }
       return Object.freeze(structuredClone(identity));
     } catch (failure) {
-      retained.failure = failure;
+      retained.failure = { reason: failure };
       const errors = [failure];
       try {
         await this.journal.withTransaction((state) => {
@@ -316,7 +338,7 @@ export class BootstrapTransfer {
       );
       return result;
     } catch (failure) {
-      original.failure = failure;
+      original.failure = { reason: failure };
       const errors = [failure];
       try {
         await this.journal.withTransaction((state) => {

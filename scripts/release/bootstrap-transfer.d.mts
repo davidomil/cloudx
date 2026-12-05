@@ -1,6 +1,7 @@
 import type { InstallationOwner } from "./release-owner.mjs";
 import type { ReleaseJournal, OriginalLockIdentity } from "./journal.mjs";
 import type { ArtifactStore } from "./artifact-store.mjs";
+import type { OriginalRoleLaunches } from "./role-launches.mjs";
 import type {
   SystemdCandidateManager,
   OriginalManagerScope,
@@ -20,6 +21,7 @@ export class BootstrapTransfer {
     store: ArtifactStore;
     manager: SystemdCandidateManager;
     custody: OriginalInstallationLock;
+    launches: OriginalRoleLaunches;
   });
   reserve(
     input: Parameters<InstallationOwner["reserveBootstrapTransfer"]>[0],

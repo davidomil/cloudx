@@ -66,6 +66,7 @@ import {
   assertReceivedInstallationLock,
 } from "./installation-lock.mjs";
 import { BootstrapTransfer } from "./bootstrap-transfer.mjs";
+import { OriginalRoleLaunches } from "./role-launches.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
 import { spawnOriginalChild } from "./original-child.mjs";
 
@@ -274,16 +275,22 @@ async function fixture() {
     componentPath: (digest) => `/installation/artifacts/${digest}`,
     has: vi.fn(async () => true),
   };
+  const launches = new OriginalRoleLaunches({
+    journal, store, hostInstanceId: custody.identity.hostInstanceId,
+    parent: Object.assign(new EventEmitter(), { connected: true }),
+  });
   const transfer = new BootstrapTransfer({
     journal,
     owner,
     store,
     manager,
     custody,
+    launches,
   });
   const controller = new AbortController();
   return {
     transfer,
+    launches,
     custody,
     state,
     journal,
@@ -826,4 +833,72 @@ it("retains primary transfer and journal-persistence failures together", async (
     "primary artifact read",
     "journal unavailable",
   ]);
+});
+
+it("reserves retained-role channels against the original placed helper before delegating its writer", async () => {
+  const f = await fixture();
+  const binding = {
+    generation: 1, manifestDigest: hash("d"), componentDigest: hash("c"),
+    launchRef: { operationId: "prior", role: "web", allocationId: "retained-web" },
+  };
+  const row = f.state.handoffs["original-bootstrap"];
+  row.previous = { runtimes: { web: binding } };
+  row.selected.runtimes.web = structuredClone(binding);
+  const reserve = vi.spyOn(f.launches, "reserveCustody").mockImplementation(async (reference, context) => {
+    expect(reference).toEqual(binding.launchRef);
+    expect(context.manager).toBe(f.manager);
+    expect(context.invocation.child).toBe(f.child);
+    expect(context.transferId).toBe(ref.transferId);
+    expect(row.stage).toBe("reserved");
+    expect(row.helper.stage).toBe("placed");
+    expect(f.owner.delegateBootstrapMutator).not.toHaveBeenCalled();
+  });
+  await f.transfer.start(ref, { stopScopes: f.stopScopes, signal: f.controller.signal });
+  expect(reserve).toHaveBeenCalledTimes(1);
+  expect(row.stage).toBe("reserved");
+});
+
+it.each([false, 0, undefined])(
+  "keeps a retained-role reservation failure %s unknown without delegating or replaying",
+  async (reason) => {
+    const f = await fixture();
+    const binding = {
+      launchRef: { operationId: "prior", role: "web", allocationId: "retained-web" },
+    };
+    const row = f.state.handoffs["original-bootstrap"];
+    row.previous = { runtimes: { web: binding } };
+    row.selected.runtimes.web = structuredClone(binding);
+    const roots = structuredClone(f.state.leases);
+    vi.spyOn(f.launches, "reserveCustody").mockRejectedValue(reason);
+    await expect(f.transfer.start(ref, {
+      stopScopes: f.stopScopes, signal: f.controller.signal,
+    })).rejects.toBe(reason);
+    expect(row.stage).toBe("unknown");
+    expect(f.state.leases).toEqual(roots);
+    expect(f.owner.delegateBootstrapMutator).not.toHaveBeenCalled();
+    await expect(f.transfer.delegate(ref)).rejects.toThrow(/original helper/i);
+    await expect(f.transfer.start(ref, {
+      stopScopes: f.stopScopes, signal: f.controller.signal,
+    })).rejects.toThrow(/cannot be replayed/i);
+  },
+);
+
+it("keeps roots and refuses delegation when cancellation follows role reservation", async () => {
+  const f = await fixture();
+  const binding = {
+    launchRef: { operationId: "prior", role: "web", allocationId: "retained-web" },
+  };
+  const row = f.state.handoffs["original-bootstrap"];
+  row.previous = { runtimes: { web: binding } };
+  row.selected.runtimes.web = structuredClone(binding);
+  const roots = structuredClone(f.state.leases);
+  vi.spyOn(f.launches, "reserveCustody").mockImplementation(async () => {
+    f.controller.abort(false);
+  });
+  await expect(f.transfer.start(ref, {
+    stopScopes: f.stopScopes, signal: f.controller.signal,
+  })).rejects.toBe(false);
+  expect(row.stage).toBe("unknown");
+  expect(f.state.leases).toEqual(roots);
+  expect(f.owner.delegateBootstrapMutator).not.toHaveBeenCalled();
 });
