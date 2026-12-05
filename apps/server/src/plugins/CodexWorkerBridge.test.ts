@@ -664,7 +664,8 @@ it("handles completion before the start reply and retains the native error", () 
   owner.fromServer({ method: "turn/completed", params: { threadId: "thread", turn: { id: "turn", status: "failed", error: { message: "Provider rejected the turn." } } } });
   expect(saved).toHaveLength(0);
   owner.fromServer(response);
-  expect(saved.at(-1)).toMatchObject({ status: "failed", error: "Provider rejected the turn." });
+  expect(saved.at(-1)).toMatchObject({ status: "failed", providerIncident: { classification: "unclassified" } });
+  expect(JSON.stringify(saved)).not.toContain("Provider rejected the turn.");
 });
 
 it("preserves only native final messages from the pinned worker turn", () => {

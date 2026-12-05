@@ -1,4 +1,5 @@
 import { isSettledCiAdmissionRecovery, type ForgeCiAdmissionRecovery } from "./forgeCiAdmissionRecovery.js";
+import { isCodexNativeError, type CodexNativeError } from "./codexNativeWork.js";
 import type { ForgeCiAdmission, ForgeRepository, ForgeReviewComment, ForgeReviewPublication, ForgeReviewSubmission } from "./forge.js";
 
 export const FORGE_PLUGIN_ID = "forge";
@@ -193,6 +194,7 @@ export interface ForgeTurnCompletion {
   error?: string;
   executionId?: string;
   nativeError?: { code: string };
+  providerIncident?: CodexNativeError;
 }
 export const MAX_FORGE_MODEL_CAPACITY_RETRIES = 5;
 export interface ForgeExecutionSettings {
@@ -219,7 +221,12 @@ export function isForgeTurnCompletion(value: unknown): value is ForgeTurnComplet
     typeof turn.status === "string" && ["running", "completed", "interrupted", "failed"].includes(turn.status) &&
     (turn.error === undefined || typeof turn.error === "string" && turn.error.length <= 100_000) &&
     (turn.executionId === undefined || typeof turn.executionId === "string" && turn.executionId.trim().length > 0 && turn.executionId.length <= 256) &&
-    (turn.nativeError === undefined || isForgeNativeError(turn.nativeError));
+    (turn.nativeError === undefined || isForgeNativeError(turn.nativeError)) &&
+    (turn.providerIncident === undefined || isCodexNativeError(turn.providerIncident) &&
+      ["workerId", "attemptId", "executionId", "threadId", "turnId"].every(key =>
+        (turn.providerIncident as Record<string, unknown>)[key] === turn[key]) &&
+      (turn.nativeError === undefined || (turn.nativeError as { code: string }).code === turn.providerIncident.code) &&
+      (turn.status !== "completed" || turn.providerIncident.kind !== "terminal"));
 }
 function isForgeNativeError(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -281,6 +288,9 @@ export interface ForgeWorker {
   attemptId?: string;
   completion?: ForgeWorkerCompletion;
   executionSettings?: ForgeExecutionSettings;
+  /** Latest provider access incident survives subsequent attempts and terminal cleanup. */
+  providerIncident?: CodexNativeError;
+  providerIncidentResolvedByTurnId?: string;
   /** Safe launch and cleanup evidence retained independently across service restarts. */
   executionFailures?: { launch?: ForgeExecutionFailure; cleanup?: ForgeExecutionFailure };
   modelCapacityRecovery?: {

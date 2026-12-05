@@ -46,7 +46,7 @@ function fixture() {
       activeTabs.add(tabId);
       const bridge = new CodexWorkerTurn({ workerId: input.id, attemptId: input.attemptId, executionId: `execution-${input.attemptId}`, expectedThreadId: `conversation-${input.id}` }, (turn: ForgeTurnCompletion) => receipts.set(input.attemptId, structuredClone(turn)));
       bridges.set(input.attemptId, bridge);
-      bridge.fromClient({ id: 1, method: "turn/start", params: { threadId: `conversation-${input.id}` } });
+      bridge.fromClient({ id: 1, method: "turn/start", params: { threadId: `conversation-${input.id}`, model: input.model } });
       bridge.fromServer({ id: 1, result: { turn: { id: `turn-${input.attemptId}` } } });
       return tabId;
     }),
@@ -63,9 +63,9 @@ function fixture() {
   } as unknown as ForgeWorkflowDependencies;
   const createService = () => { const service = new ForgeWorkflowService(deps); services.push(service); return service; };
   const service = createService();
-  const fail = (worker: ForgeWorker, code = "serverOverloaded") => bridges.get(worker.attemptId!)!.fromServer({
+  const fail = (worker: ForgeWorker, code = "serverOverloaded", diagnostic = "Selected model is at capacity. Please try a different model.") => bridges.get(worker.attemptId!)!.fromServer({
     method: "turn/completed", params: { threadId: `conversation-${worker.id}`, turn: { id: `turn-${worker.attemptId}`, status: "failed",
-      error: { message: "Selected model is at capacity. Please try a different model.", codexErrorInfo: code } } },
+      error: { message: diagnostic, codexErrorInfo: code } } },
   });
   const current = (id?: string) => stored.find(worker => !id || worker.id === id)!;
   return { service, createService, settings, provider, runtime, reports, receipts, bridges, activeTabs, fail, current, stored: () => stored, seed: (workers: ForgeWorker[]) => { stored = parseWorkers(structuredClone(workers)); }, deps };
@@ -717,9 +717,272 @@ describe("Forge native model capacity recovery", () => {
   });
 });
 
+describe("Forge provider access incidents", () => {
+  it.each(["stop", "pause"] as const)("pins Continue after %s receives a policy failure before polling", async action => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    const originalSettings = structuredClone(f.current().executionSettings);
+    f.fail(worker, "cyberPolicy");
+    const incident = structuredClone(f.receipts.get(worker.attemptId!)!.providerIncident);
+    await f.service[action](worker.id);
+    expect(f.current().providerIncident).toBeUndefined();
+    Object.assign(f.settings, { workerModel: "gpt-6-sol", workerAccountId: "other-account", workerReasoningEffort: "low" });
+    const continued = await f.service.continueWorker(worker.id, "Access is resolved. Continue the saved implementation.", placement);
+    expect(continued.status).toBe("running");
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject({ ...originalSettings,
+      preserveConversation: true, expectedThreadId: incident!.threadId });
+    expect(f.current().providerIncident).toEqual(incident);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    f.bridges.get(continued.attemptId!)!.fromServer({ method: "turn/completed", params: {
+      threadId: incident!.threadId, turn: { id: `turn-${continued.attemptId}`, status: "completed" } } });
+    await f.service.poll();
+    expect(f.current().providerIncidentResolvedByTurnId).toBe(`turn-${continued.attemptId}`);
+    expect(f.current().providerIncident).toEqual(incident);
+  });
+
+  it.each(["workerId", "attemptId", "threadId", "turnId", "executionId"] as const)("rejects a stale retained %s before Continue replaces the attempt", async field => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    await f.service.poll();
+    f.fail(worker, "cyberPolicy");
+    await f.service.stop(worker.id);
+    const receipt = f.receipts.get(worker.attemptId!)!;
+    receipt[field] = "stale";
+    receipt.providerIncident![field] = "stale";
+    Object.assign(f.settings, { workerModel: "gpt-6-sol", workerAccountId: "other-account" });
+    await expect(f.service.continueWorker(worker.id, "Continue after resolving access.", placement)).rejects.toThrow("retained native turn receipt does not match");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.current().attemptId).toBe(worker.attemptId);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("preserves the prior attempt when native cleanup blocks Continue before incident observation", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, "cyberPolicy");
+    await f.service.stop(worker.id);
+    f.runtime.close.mockRejectedValue(new Error("The original native execution is still owned."));
+    await expect(f.service.continueWorker(worker.id, "Continue after resolving access.", placement)).rejects.toThrow("original native execution is still owned");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.current()).toMatchObject({ attemptId: worker.attemptId, status: "cleanup_failed" });
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.receipts.get(worker.attemptId!)).toMatchObject({ status: "failed", providerIncident: { code: "cyberPolicy" } });
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("honors Stop during the retained native receipt read before Continue", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, "cyberPolicy");
+    await f.service.pause(worker.id);
+    let reading!: () => void;
+    const started = new Promise<void>(resolve => { reading = resolve; });
+    let release!: (turn: ForgeTurnCompletion) => void;
+    const receipt = new Promise<ForgeTurnCompletion>(resolve => { release = resolve; });
+    f.runtime.readTurnCompletion.mockImplementationOnce(async () => { reading(); return receipt; });
+    const continuing = f.service.continueWorker(worker.id, "Continue after resolving access.", placement);
+    await started;
+    const stopping = f.service.stop(worker.id);
+    const outcomes = Promise.allSettled([continuing, stopping]);
+    release(structuredClone(f.receipts.get(worker.attemptId!)!));
+    const [continued, stopped] = await outcomes;
+    expect(continued).toMatchObject({ status: "rejected", reason: new Error("Worker stopped by user.") });
+    expect(stopped.status).toBe("fulfilled");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.current()).toMatchObject({ status: "stopped", attemptId: worker.attemptId });
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unclassified terminal stop out of automatic capacity recovery", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.bridges.get(worker.attemptId!)!.fromServer({ method: "error", params: { threadId: `conversation-${worker.id}`,
+      turnId: `turn-${worker.attemptId}`, willRetry: false, error: { message: "A provider access block occurred. Request ID: req_original" } } });
+    f.fail(worker, "serverOverloaded");
+    await f.service.poll();
+    expect(f.current()).toMatchObject({ status: "failed", providerIncident: { classification: "unclassified", requestId: "req_original" } });
+    expect(f.current().modelCapacityRecovery).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await f.service.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("confirms a clean native completion after an unclassified retry notice (previous failure: %s)", async previousFailure => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    if (previousFailure) {
+      f.fail(worker, "cyberPolicy");
+      await f.service.poll();
+      await f.service.resume(worker.id, placement);
+    }
+    const originalIncident = structuredClone(f.current().providerIncident);
+    const current = f.current();
+    const bridge = f.bridges.get(current.attemptId!)!;
+    bridge.fromServer({ method: "error", params: { threadId: `conversation-${worker.id}`, turnId: `turn-${current.attemptId}`,
+      willRetry: true, error: { message: "Transient unknown provider diagnostic", codexErrorInfo: "unknownCode" } } });
+    await f.service.poll();
+    if (previousFailure) expect(f.current().providerIncident).toEqual(originalIncident);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    bridge.fromServer({ method: "turn/completed", params: { threadId: `conversation-${worker.id}`,
+      turn: { id: `turn-${current.attemptId}`, status: "completed" } } });
+    await f.service.poll();
+    expect(f.current().providerIncidentResolvedByTurnId).toBe(`turn-${current.attemptId}`);
+    if (previousFailure) expect(f.current().providerIncident).toEqual(originalIncident);
+  });
+
+  it.each(["cyberPolicy", "misalignmentPolicyViolation", "unauthorized", "unknownCode"])("retains %s without automatically sending another turn", async code => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    const initial = structuredClone(f.current());
+    f.fail(worker, code, "High demand; possible cybersecurity risk; Daybreak access. Authorization: Bearer secret");
+    await f.service.poll();
+    expect(f.current()).toMatchObject({ status: "failed", executionSettings: initial.executionSettings,
+      providerIncident: { classification: code === "unauthorized" ? "access" : code === "unknownCode" ? "unclassified" : "policy",
+        workerId: worker.id, attemptId: worker.attemptId, executionId: `execution-${worker.attemptId}`,
+        threadId: `conversation-${worker.id}`, turnId: `turn-${worker.attemptId}`, model: initial.executionSettings!.model,
+        observedAt: "2026-11-04T00:00:00.000Z" } });
+    expect(f.current().modelCapacityRecovery).toBeUndefined();
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await f.service.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    expect(JSON.stringify(f.stored())).not.toMatch(/Bearer secret|possible cybersecurity risk/);
+  });
+
+  it.each(["cyberPolicy", "misalignmentPolicyViolation", "unauthorized", "unknownCode"])("pins manual %s recovery until a clean native completion", async code => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, code);
+    await f.service.poll();
+    const incident = structuredClone(f.current().providerIncident);
+    const originalSettings = structuredClone(f.current().executionSettings);
+    Object.assign(f.settings, { workerModel: "gpt-6-sol", workerAccountId: "other-account", workerReasoningEffort: "low" });
+    const resumed = await f.service.resume(worker.id, placement);
+    expect(resumed.status).toBe("running");
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject({ ...originalSettings, preserveConversation: true, expectedThreadId: incident!.threadId });
+    expect(f.current().providerIncident).toEqual(incident);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    f.bridges.get(resumed.attemptId!)!.fromServer({ method: "turn/completed", params: {
+      threadId: `conversation-${worker.id}`, turn: { id: `turn-${resumed.attemptId}`, status: "completed" } } });
+    await f.service.poll();
+    expect(f.current().providerIncidentResolvedByTurnId).toBe(`turn-${resumed.attemptId}`);
+    expect(f.current().providerIncident).toEqual(incident);
+    expect(f.current().completion?.readyAt).toBeUndefined();
+    expect(f.current().pendingPublication).toBeUndefined();
+  });
+
+  it.each(["workerId", "attemptId", "threadId", "turnId", "executionId"] as const)("rejects stale %s in the source incident receipt", async field => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, "cyberPolicy");
+    await f.service.poll();
+    f.receipts.get(worker.attemptId!)![field] = "stale";
+    const resumed = await f.service.resume(worker.id, placement);
+    expect(resumed.status).toBe("failed");
+    expect(resumed.error).toContain("no longer matches");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+  });
+
+  it.each([false, true])("resumes a quiesced access stop without turn/completed only for a terminal notice (willRetry: %s)", async willRetry => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.bridges.get(worker.attemptId!)!.fromServer({ method: "error", params: { threadId: `conversation-${worker.id}`,
+      turnId: `turn-${worker.attemptId}`, willRetry, error: { message: "provider access stop", codexErrorInfo: "cyberPolicy" } } });
+    await f.service.poll();
+    // The original receipt remains running. Stopping the owned process is independent evidence.
+    f.activeTabs.clear();
+    await f.service.poll();
+    expect(f.current().status).toBe("failed");
+    expect(f.receipts.get(worker.attemptId!)?.status).toBe("running");
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    if (willRetry) {
+      expect(f.current().providerIncident).toMatchObject({ kind: "retry", classification: "policy" });
+      const resumed = await f.service.resume(worker.id, placement);
+      expect(resumed.status).toBe("failed");
+      expect(resumed.error).toContain("no longer matches");
+      expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+      return;
+    }
+    const originalIncident = structuredClone(f.current().providerIncident);
+    const resumed = await f.service.resume(worker.id, placement);
+    expect(resumed.status).toBe("running");
+    expect(f.runtime.close).toHaveBeenCalled();
+    expect(f.receipts.get(worker.attemptId!)?.status).toBe("running");
+    expect(f.current().providerIncident).toEqual(originalIncident);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.runtime.launch.mock.calls.at(-1)?.[0].expectedThreadId).toBe(originalIncident!.threadId);
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps incidents unresolved after restart, stop and failed manual recovery", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, "cyberPolicy");
+    await f.service.poll();
+    const incident = structuredClone(f.current().providerIncident);
+    await f.service.stop(worker.id);
+    await f.service.dispose();
+    const restarted = f.createService();
+    await restarted.dashboard();
+    await restarted.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.current().providerIncident).toEqual(incident);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    const resumed = await restarted.resume(worker.id, placement);
+    f.fail(resumed, "unknownCode", "secret diagnostic");
+    await restarted.poll();
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.current().providerIncident).toMatchObject({ classification: "unclassified", attemptId: resumed.attemptId });
+  });
+
+  it.each(["workerId", "attemptId", "threadId", "turnId", "executionId"] as const)("does not resolve an incident from a stale recovery %s", async field => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, "cyberPolicy");
+    await f.service.poll();
+    const resumed = await f.service.resume(worker.id, placement);
+    await f.service.poll();
+    const turn = f.receipts.get(resumed.attemptId!)!;
+    turn.status = "completed";
+    turn[field] = "stale";
+    await f.service.poll();
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.current().pendingPublication).toBeUndefined();
+  });
+
+  it("projects persisted provider incidents without retaining unknown private fields", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, "cyberPolicy");
+    await f.service.poll();
+    const raw = structuredClone(f.stored());
+    Object.assign(raw[0]!.providerIncident!, { credentials: "private token" });
+    Object.assign(raw[0]!.completion!.turn!.providerIncident!, { transcript: "private request body" });
+    const projected = parseWorkers(raw);
+    expect(JSON.stringify(projected)).not.toMatch(/private token|private request body/);
+    raw[0]!.providerIncident!.workerId = "stale";
+    expect(() => parseWorkers(raw)).toThrow("Invalid saved provider incident");
+  });
+});
+
 it("validates structured native errors and persisted recovery boundaries", () => {
   const turn = { workerId: "worker", attemptId: "attempt", threadId: "thread", turnId: "turn", status: "failed", nativeError: { code: "serverOverloaded" } };
   expect(isForgeTurnCompletion(turn)).toBe(true);
   expect(isForgeTurnCompletion({ ...turn, nativeError: { code: 1 } })).toBe(false);
   expect(isForgeTurnCompletion({ ...turn, executionId: "" })).toBe(false);
+  const incident = { message: "Provider safety check", kind: "terminal", classification: "policy", code: "cyberPolicy",
+    workerId: "worker", attemptId: "attempt", threadId: "thread", turnId: "turn" };
+  const policyTurn = { ...turn, nativeError: { code: "cyberPolicy" }, providerIncident: incident };
+  expect(isForgeTurnCompletion(policyTurn)).toBe(true);
+  expect(isForgeTurnCompletion({ ...policyTurn, providerIncident: { ...incident, turnId: "stale" } })).toBe(false);
+  expect(isForgeTurnCompletion({ ...policyTurn, providerIncident: { ...incident, classification: "invented" } })).toBe(false);
+  expect(isForgeTurnCompletion({ ...turn, providerIncident: incident })).toBe(false);
+  expect(isForgeTurnCompletion({ ...policyTurn, status: "completed" })).toBe(false);
 });

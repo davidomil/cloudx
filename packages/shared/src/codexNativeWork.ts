@@ -7,6 +7,14 @@ export interface CodexNativeError {
   requestId?: string;
   incidentId?: string;
   httpStatusCode?: number;
+  classification?: "policy" | "access" | "capacity" | "unclassified" | "other";
+  observedAt?: string;
+  model?: string;
+  executionId?: string;
+  threadId?: string;
+  turnId?: string;
+  workerId?: string;
+  attemptId?: string;
 }
 
 /** Native observations are independent of terminal process liveness. */
@@ -36,11 +44,18 @@ export function isCodexNativeWork(value: unknown): value is CodexNativeWork {
       !member(value.turnStatus, ["running", "completed", "interrupted", "failed"]) ||
       !member(value.goalStatus, ["active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"]) ||
       !member(value.recoveryStatus, ["awaiting_goal_resume", "awaiting_turn", "running", "succeeded", "failed"])) return false;
-  const error = value.lastError;
-  return error === undefined || isRecord(error) && typeof error.message === "string" && error.message.length > 0 && error.message.length <= 1024 &&
+  return value.lastError === undefined || isCodexNativeError(value.lastError);
+}
+
+export function isCodexNativeError(error: unknown): error is CodexNativeError {
+  return isRecord(error) && typeof error.message === "string" && error.message.length > 0 && error.message.length <= 1024 &&
     (error.kind === "retry" || error.kind === "terminal") &&
     (error.code === undefined || identity(error.code)) && (error.requestId === undefined || identity(error.requestId)) &&
     (error.incidentId === undefined || identity(error.incidentId)) &&
+    member(error.classification, ["policy", "access", "capacity", "unclassified", "other"]) &&
+    (error.observedAt === undefined || typeof error.observedAt === "string" && error.observedAt.length <= 64 && Number.isFinite(Date.parse(error.observedAt))) &&
+    (error.model === undefined || typeof error.model === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/u.test(error.model)) &&
+    ["executionId", "threadId", "turnId", "workerId", "attemptId"].every(key => error[key] === undefined || identity(error[key])) &&
     (error.httpStatusCode === undefined || typeof error.httpStatusCode === "number" && Number.isInteger(error.httpStatusCode) && error.httpStatusCode >= 100 && error.httpStatusCode <= 599);
 }
 
@@ -54,12 +69,25 @@ export function parseCodexNativeWork(value: unknown): CodexNativeWork {
     ...(value.goalStatus === undefined ? {} : { goalStatus: value.goalStatus }),
     ...(value.recoveryStatus === undefined ? {} : { recoveryStatus: value.recoveryStatus }),
     ...(value.incidentResolvedByTurnId === undefined ? {} : { incidentResolvedByTurnId: value.incidentResolvedByTurnId }),
-    ...(value.lastError === undefined ? {} : { lastError: {
-      message: value.lastError.message, kind: value.lastError.kind,
-      ...(value.lastError.code === undefined ? {} : { code: value.lastError.code }),
-      ...(value.lastError.requestId === undefined ? {} : { requestId: value.lastError.requestId }),
-      ...(value.lastError.incidentId === undefined ? {} : { incidentId: value.lastError.incidentId }),
-      ...(value.lastError.httpStatusCode === undefined ? {} : { httpStatusCode: value.lastError.httpStatusCode })
-    } })
+    ...(value.lastError === undefined ? {} : { lastError: parseCodexNativeError(value.lastError) })
+  };
+}
+
+export function parseCodexNativeError(value: unknown): CodexNativeError {
+  if (!isCodexNativeError(value)) throw new Error("Invalid Codex native error.");
+  return {
+    message: value.message, kind: value.kind,
+    ...(value.code === undefined ? {} : { code: value.code }),
+    ...(value.requestId === undefined ? {} : { requestId: value.requestId }),
+    ...(value.incidentId === undefined ? {} : { incidentId: value.incidentId }),
+    ...(value.httpStatusCode === undefined ? {} : { httpStatusCode: value.httpStatusCode }),
+    ...(value.classification === undefined ? {} : { classification: value.classification }),
+    ...(value.observedAt === undefined ? {} : { observedAt: value.observedAt }),
+    ...(value.model === undefined ? {} : { model: value.model }),
+    ...(value.executionId === undefined ? {} : { executionId: value.executionId }),
+    ...(value.threadId === undefined ? {} : { threadId: value.threadId }),
+    ...(value.turnId === undefined ? {} : { turnId: value.turnId }),
+    ...(value.workerId === undefined ? {} : { workerId: value.workerId }),
+    ...(value.attemptId === undefined ? {} : { attemptId: value.attemptId })
   };
 }

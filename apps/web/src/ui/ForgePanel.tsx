@@ -7,6 +7,7 @@ import type { AgentUsageSummary, DirectoryOwnershipAvailability, DirectoryOwners
 
 import { AgentSwitchMenu, useAgentSwitchMenu } from "./AgentSwitchMenu.js";
 import { openNativeWorkDetails } from "./nativeWorkDetails.js";
+import { ProviderIncidentDetails, ProviderAccessGuidance, needsProviderAccessReview } from "./ProviderIncidentDetails.js";
 import { useCooperationBoards } from "./cooperation/cooperationBoards.js";
 import { ControlButton } from "./Control.js";
 import { DirectoryOwnershipRecovery } from "./DirectoryOwnershipRecovery.js";
@@ -725,6 +726,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     reviews.every(review => review.status === "completed");
   const canStop = ["starting", "running", "waiting_for_answer", "awaiting_publication", "awaiting_merge", "paused", "awaiting_review", "failed"].includes(worker.status);
   const progress = worker.providerRetryAt || worker.modelCapacityRecovery?.retryAt ? undefined : autoReviewProgress(worker);
+  const providerIncident = worker.providerIncident ?? worker.completion?.turn?.providerIncident;
   const draft = archivedDraft ?? worker.draft;
   const card = <article className="forge-worker" aria-label={worker.batch ? `Batch worker ${worker.title}` : `${worker.kind} worker #${worker.number}`}>
     <div className="forge-worker-heading"><strong>{worker.batch ? "Batch" : `${worker.kind === "issue" ? "Issue" : "Review"} #${worker.number}`} · {worker.title}</strong>{!archivedDraft ? <span className={`forge-status forge-status-${worker.status}`}>{forgeWorkerStatusLabel(worker)}</span> : null}</div>
@@ -734,6 +736,16 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     {!archivedDraft && worker.activity ? <p role="status" className="forge-notice">{activityText(worker.activity)}</p> : null}
     {!archivedDraft && !worker.activity && busy ? <p role="status" className="forge-muted">Worker action pending. Waiting for Forge to report its phase.</p> : null}
     {!archivedDraft && worker.error && worker.status !== "awaiting_publication" ? <p role="alert" className="forge-notice">{worker.error}</p> : null}
+    {!archivedDraft && providerIncident ? <details open={!worker.providerIncidentResolvedByTurnId} aria-label="Provider incident">
+      <summary>{worker.providerIncidentResolvedByTurnId ? "Resolved provider incident" : "Provider incident"}</summary>
+      <ProviderIncidentDetails incident={providerIncident} />
+      {worker.providerIncidentResolvedByTurnId ? <p>Provider recovery confirmed by native completion of turn <code>{worker.providerIncidentResolvedByTurnId}</code>. The failed attempt remains recorded.</p>
+        : needsProviderAccessReview(providerIncident) ? <>
+          <ProviderAccessGuidance />
+          <p>After resolving access, use Resume to deliberately continue the same conversation with the saved model and account. A manual request does not establish provider acceptance. Recovery requires a subsequent successful native completion.</p>
+          {["starting", "running"].includes(worker.status) ? <p role="status">Same-conversation resume requested. Waiting for native completion.</p> : null}
+        </> : null}
+    </details> : null}
     {!archivedDraft ? (["launch", "cleanup"] as const).map(phase => {
       const failure = worker.executionFailures?.[phase];
       const label = phase === "launch" ? "Launch failure" : "Cleanup failure";

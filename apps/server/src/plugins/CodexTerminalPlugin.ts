@@ -274,6 +274,7 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
             resumeArgs: buildCodexRemoteTuiArgs(launchTemplate.args, []) } } : {}),
           ...(selection && work ? { workHealth: {
             tabId: input.tab.id, executionId: selection.executionId, receiptPath: work.receiptPath,
+            ...(input.agentTurn ? { workerId: input.agentTurn.workerId, attemptId: input.agentTurn.attemptId } : {}),
             ...(targetedRecovery ? { expectedThreadId: input.tab.nativeWork!.threadId, recovery: true,
               previousError: input.tab.nativeWork?.lastError, previousGoalStatus: input.tab.nativeWork?.goalStatus } : {})
           } } : {}),

@@ -137,6 +137,52 @@ describe("Forge model capacity controls", () => {
   });
 });
 
+describe("Forge provider incident controls", () => {
+  const providerIncident: NonNullable<ForgeWorker["providerIncident"]> = {
+    message: "The provider stopped this native turn for a cybersecurity safety or access check.", kind: "terminal",
+    classification: "policy", code: "cyberPolicy", requestId: "req_safety", observedAt: "2026-12-05T00:00:00.000Z",
+    model: "gpt-6-astra", workerId: worker.id, attemptId: "attempt-original", executionId: "execution-original",
+    threadId: "conversation-original", turnId: "turn-original",
+  };
+
+  it("shows redacted access guidance and waits for deliberate same-conversation Resume", async () => {
+    const f = fixture({ workers: [{ ...worker, status: "failed", providerIncident }] });
+    const panel = await renderPanel(f);
+    const card = panel.querySelector('[aria-label="issue worker #7"]')!;
+    const incident = card.querySelector('[aria-label="Provider incident"]')!;
+    expect(incident.textContent).toContain("cyberPolicy");
+    expect(incident.textContent).toContain("req_safety");
+    expect(incident.textContent).toContain("execution-original");
+    expect(incident.textContent).toContain("conversation-original");
+    expect(incident.textContent).toContain("turn-original");
+    expect(incident.textContent).toContain("attempt-original");
+    expect(incident.textContent).toContain("gpt-6-astra");
+    expect(incident.querySelector("time")?.dateTime).toBe(providerIncident.observedAt);
+    expect(incident.textContent).toContain("same conversation with the saved model and account");
+    expect(incident.textContent).toContain("Recovery requires a subsequent successful native completion");
+    expect(incident.querySelector('a[href*="additional-safety-checks"]')).not.toBeNull();
+    expect(incident.querySelector('a[href*="daybreak-trusted-access"]')).not.toBeNull();
+    expect(f.calls.some(call => call.hook === "forge.worker.resume")).toBe(false);
+    await click(card, "Resume");
+    expect(f.calls).toContainEqual({ hook: "forge.worker.resume", input: { id: worker.id, windowId: "window-1", paneId: "pane-2" }, tabId: tab.id });
+  });
+
+  it("keeps a requested recovery pending until native completion", async () => {
+    const panel = await renderPanel(fixture({ workers: [{ ...worker, status: "running", providerIncident }] }));
+    const incident = panel.querySelector('[aria-label="Provider incident"]')!;
+    expect(incident.textContent).toContain("Waiting for native completion");
+    expect(incident.textContent).not.toContain("Provider recovery confirmed");
+  });
+
+  it("retains the original incident after a clean native turn resolves recovery", async () => {
+    const panel = await renderPanel(fixture({ workers: [{ ...worker, providerIncident, providerIncidentResolvedByTurnId: "recovery-turn" }] }));
+    const incident = panel.querySelector('[aria-label="Provider incident"]')!;
+    expect(incident.textContent).toContain("Provider recovery confirmed by native completion of turn recovery-turn");
+    expect(incident.textContent).toContain("turn-original");
+    expect(incident.querySelector("a")).toBeNull();
+  });
+});
+
 type HookHandler = (hook: string, input: Record<string, unknown>) => unknown | Promise<unknown>;
 function fixture(overrides: Partial<ForgeDashboard> = {}, handler?: HookHandler) {
   const dashboard: ForgeDashboard = { configured: true, repository, workers: [], ...overrides };

@@ -5450,6 +5450,31 @@ describe("ForgeRuntime Codex tabs", () => {
     await expect(runtime.launch({ ...request, model: "claude-opus-5-5" })).rejects.toThrow("runs on Codex");
   });
 
+  it.each(["review", "issue"] as const)("requires the exact saved provider incident conversation for %s recovery", async purpose => {
+    const deps = dependencies({ trustRepository: true });
+    deps.reviewConversations = { prepare: vi.fn(async (launch, options) => {
+      const binding = options.binding ?? { ...conversationBinding(launch.tabId), threadId: randomUUID() };
+      await options.save(binding);
+      return binding.threadId!;
+    }) };
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare(`provider-${purpose}`, purpose === "review");
+    const fixture = installReviewTabs(deps, workspace);
+    const request = { ...fixture.request, ...(purpose === "issue" ? { preserveConversation: true as const } : {}) };
+    const first = await runtime.launch(request);
+    const threadId = fixture.resumedIds[0]!;
+    await runtime.close(first);
+    const recovery = { ...request, attemptId: "attempt-2", expectedThreadId: threadId };
+    await expect(runtime.launch({ ...recovery, expectedThreadId: randomUUID() })).rejects.toThrow("exact saved Codex conversation");
+    expect(deps.workspaceCommands.createTab).toHaveBeenCalledOnce();
+    vi.mocked(deps.reviewConversations.prepare).mockResolvedValueOnce(randomUUID());
+    await expect(runtime.launch(recovery)).rejects.toThrow("different conversation than its saved incident");
+    expect(fixture.resumedIds).toEqual([threadId]);
+    const resumed = await runtime.launch({ ...recovery, attemptId: "attempt-3" });
+    expect(fixture.resumedIds).toEqual([threadId, threadId]);
+    await runtime.close(resumed);
+  });
+
   it.each(["review", "batch", "issue"] as const)("keeps one Claude %s conversation id across launches without the Codex app server", async purpose => {
     const deps = dependencies({ trustRepository: true });
     deps.reviewConversations = { prepare: vi.fn() };
