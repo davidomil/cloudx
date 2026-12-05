@@ -1074,6 +1074,7 @@ export class ForgeRuntime {
       accountId?: string;
       claudeLaunchMode?: ClaudeLaunchMode;
       preserveConversation?: true;
+      expectedThreadId?: string;
       cooperationContinuationOf?: string;
       recordFailure?: (error: unknown) => Promise<void>;
       prompt: string;
@@ -1090,6 +1091,8 @@ export class ForgeRuntime {
     if ((owned.batchConversation || owned.claudeConversation?.key === "batchConversation") && !input.preserveConversation)
       throw new Error("Resume this issue with its preserved conversation.");
     const conversationKey = owned.role === "reviewer" ? "reviewConversation" : input.preserveConversation ? "batchConversation" : undefined;
+    if (input.expectedThreadId && (!conversationKey || owned[conversationKey]?.threadId !== input.expectedThreadId))
+      throw new Error("Provider incident recovery requires its exact saved Codex conversation.");
     const providerId = isClaudeModel(input.model) ? "claude" : "codex";
     if (conversationKey && providerId === "claude" && owned[conversationKey])
       throw new Error("This worker's preserved conversation runs on Codex. Choose a Codex model in Forge settings to resume it.");
@@ -1233,7 +1236,7 @@ export class ForgeRuntime {
     };
     const prepareAgentSession = conversationKey && providerId === "claude" ? prepareClaudeSession : conversationKey ? async (launch: PreparedAgentLaunch) => {
       await claimConversationTab(launch);
-      return this.reviewConversations.prepare({ ...launch, prepareExecution: () => prepareExecution(launch.tabId), recordExecutionNotDispatched: executionId => recordExecutionNotDispatched(launch.tabId, executionId) }, {
+      const threadId = await this.reviewConversations.prepare({ ...launch, prepareExecution: () => prepareExecution(launch.tabId), recordExecutionNotDispatched: executionId => recordExecutionNotDispatched(launch.tabId, executionId) }, {
         purpose: conversationKey === "batchConversation" ? "batch" : "review",
         binding: owned[conversationKey],
         model: input.model,
@@ -1244,6 +1247,9 @@ export class ForgeRuntime {
           await this.manifest(owned.id).write(owned);
         },
       }, signal);
+      if (input.expectedThreadId && threadId !== input.expectedThreadId)
+        throw new PluginSessionNotStartedError(new Error("Prepared provider recovery selected a different conversation than its saved incident."));
+      return threadId;
     } : undefined;
     const recordFailureBeforeCleanup = async (error: unknown): Promise<void> => {
       try { await input.recordFailure?.(error); }

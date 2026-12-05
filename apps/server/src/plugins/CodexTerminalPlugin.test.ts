@@ -279,6 +279,7 @@ describe("CodexTerminalPlugin", () => {
       expect(command).toContain(`"expectedThreadId":"${sessionId}"`);
       expect(command).toContain('"app-server","--listen","stdio://"');
       expect(command).toContain(`"resume","${sessionId}","--","Continue the review."`);
+      expect(factory.bridgeLaunch().workHealth).toMatchObject({ workerId: agentTurn.workerId, attemptId: agentTurn.attemptId });
     });
   });
 

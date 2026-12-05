@@ -151,6 +151,7 @@ interface Runtime {
       prompt: string;
       recordFailure?: (error: unknown) => Promise<void>;
       preserveConversation?: true;
+      expectedThreadId?: string;
       cooperationContinuationOf?: string;
       windowId: string;
       paneId: string;
@@ -2303,6 +2304,7 @@ export class ForgeWorkflowService {
     }
     if (!turn || turn.status === "running") return;
     completion.turn = turn;
+    this.observeProviderIncident(worker, turn);
     await this.persist();
   }
   private async observeCompletion(worker: ForgeWorker, observation?: NativeCompletionObservation): Promise<void> {
@@ -2312,6 +2314,7 @@ export class ForgeWorkflowService {
     const observed = await this.readMatchingNativeCompletion(worker, observation);
     if (observed) {
       if (!completion.turn || completion.turn.status === "running") completion.turn = observed;
+      this.observeProviderIncident(worker, completion.turn);
       this.acknowledgeCiRepairLaunch(worker, completion.attemptId);
       const rebaseLaunch = worker.rebaseRecovery?.launch;
       if (rebaseLaunch?.state === "dispatching" && rebaseLaunch.attemptId === completion.attemptId)
@@ -2379,6 +2382,40 @@ export class ForgeWorkflowService {
       : `Model capacity recovery exhausted after ${MAX_FORGE_MODEL_CAPACITY_RETRIES} automatic retries. Resume when capacity is available.`;
     await this.persist();
     this.log(worker, "warn", "model_capacity_waiting", { retries, retryAt: worker.modelCapacityRecovery.retryAt });
+    return true;
+  }
+
+  private observeProviderIncident(worker: ForgeWorker, turn: ForgeTurnCompletion): void {
+    const incident = turn.providerIncident;
+    if (incident && ["policy", "access", "unclassified"].includes(incident.classification ?? "") &&
+        (incident.kind === "terminal" || turn.status === "failed" || !worker.providerIncident)) {
+      worker.providerIncident = incident;
+      worker.providerIncidentResolvedByTurnId = undefined;
+    }
+    if ((!incident || incident.kind === "retry") && turn.status === "completed" && worker.providerIncident &&
+        turn.workerId === worker.id && turn.attemptId === worker.attemptId &&
+        turn.threadId === worker.providerIncident.threadId && turn.executionId &&
+        (turn.executionId !== worker.providerIncident.executionId && turn.attemptId !== worker.providerIncident.attemptId ||
+          worker.providerIncident.kind === "retry" && turn.executionId === worker.providerIncident.executionId &&
+          turn.attemptId === worker.providerIncident.attemptId && turn.turnId === worker.providerIncident.turnId)) {
+      worker.providerIncidentResolvedByTurnId = turn.turnId;
+    }
+  }
+
+  private async requireProviderIncidentRecovery(worker: ForgeWorker): Promise<boolean> {
+    const incident = worker.providerIncident;
+    if (!incident || worker.providerIncidentResolvedByTurnId) return false;
+    if (!worker.executionSettings || !incident.attemptId || !incident.executionId || !incident.threadId || !incident.turnId ||
+        incident.workerId !== worker.id || worker.completion?.turn && worker.completion.turn.threadId !== incident.threadId)
+      throw new Error("Provider incident recovery requires its original execution, conversation and model settings. Inspect the retained incident before resuming.");
+    const turn = await this.waitForWorkerIO(worker, "Confirming saved provider incident", () => this.deps.runtime.readTurnCompletion(worker.id, incident.attemptId!));
+    if (!isForgeTurnCompletion(turn) || turn.status !== "failed" && !(turn.status === "running" && turn.providerIncident?.kind === "terminal") || turn.workerId !== worker.id ||
+        turn.attemptId !== incident.attemptId || turn.executionId !== incident.executionId ||
+        turn.threadId !== incident.threadId || turn.turnId !== incident.turnId ||
+        turn.providerIncident?.classification !== incident.classification || turn.providerIncident?.code !== incident.code ||
+        turn.providerIncident?.kind !== incident.kind || turn.providerIncident?.observedAt !== incident.observedAt ||
+        turn.providerIncident?.requestId !== incident.requestId || turn.providerIncident?.model !== incident.model)
+      throw new Error("Provider incident recovery no longer matches its terminal native receipt. Inspect the retained conversation before resuming.");
     return true;
   }
 
@@ -3638,7 +3675,7 @@ export class ForgeWorkflowService {
     if (item.number !== worker.number || item.state !== "open")
       throw new Error("Conflict recovery requires the original issue to remain open.");
     signal?.throwIfAborted();
-    await this.quiesce(worker, { retainReport: Boolean(modelCapacityRecovery || worker.pendingContinuation?.ciRepair) });
+    await this.quiesce(worker, { retainReport: Boolean(modelCapacityRecovery || worker.pendingContinuation?.ciRepair || worker.providerIncident && !worker.providerIncidentResolvedByTurnId) });
     const prepared = await this.waitForWorkerIO(worker, "Preparing conflict recovery", () => this.deps.runtime.prepareIssueRebase(
       workerWorkspace(worker), worker.headSha!, worker.baseBranch, signal, saved?.phase === "resolving" ? saved : undefined));
     signal?.throwIfAborted();
@@ -4217,8 +4254,12 @@ export class ForgeWorkflowService {
     const signal = this.operations.get(worker.id)?.signal;
     signal?.throwIfAborted();
     const settings = this.deps.settings();
+    const providerIncidentRecovery = await this.requireProviderIncidentRecovery(worker);
+    signal?.throwIfAborted();
+    if (providerIncidentRecovery && modelCapacityRecovery === "automatic")
+      throw new Error("A provider access incident requires deliberate same-conversation resume after access is resolved.");
     if (modelCapacityRecovery && !worker.executionSettings) throw new Error("The original model settings are missing. Resume explicitly after inspecting this worker.");
-    const executionSettings = modelCapacityRecovery ? worker.executionSettings! : {
+    const executionSettings = modelCapacityRecovery || providerIncidentRecovery ? worker.executionSettings! : {
       model: worker.kind === "issue" ? settings.workerModel : settings.reviewModel,
       reasoningEffort: worker.kind === "issue" ? settings.workerReasoningEffort : settings.reviewReasoningEffort,
       ...((worker.kind === "issue" ? settings.workerAccountId : settings.reviewAccountId) ? { accountId: worker.kind === "issue" ? settings.workerAccountId : settings.reviewAccountId } : {}),
@@ -4392,6 +4433,7 @@ export class ForgeWorkflowService {
         prompt,
         recordFailure,
         ...(worker.kind === "issue" ? { preserveConversation: true as const } : {}),
+        ...(providerIncidentRecovery ? { expectedThreadId: worker.providerIncident!.threadId } : {}),
         ...(this.cooperationContinuations.has(worker.id) ? { cooperationContinuationOf: this.cooperationContinuations.get(worker.id)! } : {}),
         ...placement,
       },

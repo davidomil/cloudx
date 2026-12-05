@@ -185,7 +185,7 @@ it("identifies each rejected native start once while keeping routine and duplica
   expect(tab.saved).toHaveLength(count);
   const next = rejected(72);
   expect(next.incidentId).not.toBe(first.incidentId);
-  expect({ ...next, incidentId: undefined }).toEqual({ ...first, incidentId: undefined });
+  expect({ ...next, incidentId: undefined, observedAt: undefined }).toEqual({ ...first, incidentId: undefined, observedAt: undefined });
   expect(tab.last().turnId).toBeUndefined();
   expect(conversation(true, threadId, next).last().lastError).toEqual(next);
   expect(JSON.stringify(tab.saved)).not.toMatch(/credential|private|Authorization/);
@@ -199,7 +199,7 @@ it("does not accept native incident identities or restore malformed identities",
 
 it.each(["terminal", "retry"])("preserves the complete saved other processing-error diagnostic on exact resume for %s receipts", kind => {
   const savedError = nativeWorkError({ ...providerError, codexErrorInfo: "other", httpStatusCode: 200 }, kind);
-  expect(savedError).toEqual({ message: "The provider reported an internal processing error.", kind, code: "other", requestId, httpStatusCode: 200 });
+  expect(savedError).toEqual({ message: "The provider reported an internal processing error.", kind, classification: "unclassified", code: "other", requestId, httpStatusCode: 200 });
   const tab = conversation(true, threadId, savedError);
   expect(tab.last().lastError).toEqual(savedError);
   expect(JSON.stringify(tab.saved)).not.toMatch(/credential|private|Authorization|provider response body/);
@@ -214,7 +214,7 @@ it("restores only accepted safe messages and supported diagnostic fields", () =>
     message: "Authorization: Bearer secret; private conversation", kind: "terminal", code: "other",
     requestId: "secret", httpStatusCode: 900, additionalDetails: "private request body"
   });
-  expect(unsafe.last().lastError).toEqual({ message: "Codex reported a native turn error.", kind: "terminal", code: "other" });
+  expect(unsafe.last().lastError).toEqual({ message: "Codex reported a native turn error.", kind: "terminal", classification: "unclassified", code: "other" });
   expect(JSON.stringify(unsafe.saved)).not.toMatch(/secret|private|Authorization|additionalDetails/);
 });
 
@@ -276,7 +276,7 @@ it("resolves a failed recovery incident only after a later matching successful n
   expect(tab.last().incidentResolvedByTurnId).toBe("later-turn");
   tab.start("new-failure");
   tab.complete("failed", providerError, "new-failure");
-  expect(tab.last()).toMatchObject({ turnStatus: "failed", recoveryStatus: "failed", lastError: failure });
+  expect(tab.last()).toMatchObject({ turnStatus: "failed", recoveryStatus: "failed", lastError: { ...failure, observedAt: expect.any(String), turnId: "new-failure" } });
   expect(tab.last().incidentResolvedByTurnId).toBeUndefined();
 });
 
@@ -340,8 +340,87 @@ it("rejects stale recovery binding and stops observation after ambiguous foregro
 });
 
 it("extracts only supported bounded error classifications and request IDs", () => {
-  expect(nativeWorkError({ message: "very high demand; user prompt follows", codexErrorInfo: "serverOverloaded" }, "retry")).toEqual({ message: "The provider is experiencing high demand.", kind: "retry", code: "serverOverloaded" });
+  expect(nativeWorkError({ message: "very high demand; user prompt follows", codexErrorInfo: "serverOverloaded" }, "retry")).toEqual({ message: "The provider is experiencing high demand.", kind: "retry", classification: "capacity", code: "serverOverloaded" });
   const unsafe = nativeWorkError({ message: "Authorization: Bearer secret\nprivate conversation", additionalDetails: "secret", codexErrorInfo: "private-secret", requestId: "secret", httpStatusCode: 900 }, "terminal");
-  expect(unsafe).toEqual({ message: "Codex reported a native turn error. Diagnostic content was omitted.", kind: "terminal" });
+  expect(unsafe).toEqual({ message: "Provider block reason unavailable. The native error is unclassified; inspect provider access or contact support.", kind: "terminal", classification: "unclassified" });
   expect(nativeWorkError({ message: `${"x".repeat(4096)} Request ID: ${requestId}` }, "terminal")).not.toHaveProperty("requestId");
+});
+
+const recordedBlock = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+
+it("explains the recorded untyped block without inventing a native policy code or retaining prompt content", () => {
+  const error = nativeWorkError({ message: `${recordedBlock} Authorization: Bearer PRIVATE_FIXTURE_SECRET; private request` }, "terminal");
+  expect(error).toMatchObject({ classification: "unclassified", kind: "terminal" });
+  expect(error.message).toContain("provider safety or access block was reported");
+  expect(error.message).toContain("unclassified");
+  expect(error).not.toHaveProperty("code");
+  expect(JSON.stringify(error)).not.toMatch(/PRIVATE_FIXTURE_SECRET|private request|try rephrasing|status-and-access/);
+});
+
+it.each(["cyberPolicy", "misalignmentPolicyViolation", "unauthorized"])("gives typed %s priority over overload wording", code => {
+  for (const info of [code, { [code]: { httpStatusCode: 403 } }]) {
+    const error = nativeWorkError({ message: `${recordedBlock} high demand; server overloaded; private prompt`, codexErrorInfo: info }, "terminal");
+    expect(error).toMatchObject({ code, classification: code === "unauthorized" ? "access" : "policy" });
+    expect(error.message).not.toMatch(/high demand|overloaded|private prompt/);
+  }
+  const restored = conversation(true, threadId, { code, kind: "terminal", message: "The provider is experiencing high demand." });
+  expect(restored.last().lastError.message).not.toContain("high demand");
+});
+
+it.each([undefined, "unknownProviderCode", "other"])("does not infer capacity from overload words with code %s", code => {
+  const error = nativeWorkError({ message: "high demand; server overloaded; private request", codexErrorInfo: code }, "terminal");
+  expect(error.classification).toBe("unclassified");
+  expect(error.code).not.toBe("serverOverloaded");
+  expect(error.message).not.toContain("high demand");
+});
+
+it("keeps an authoritative terminal policy stop when completion supplies only a generic error", () => {
+  const tab = conversation();
+  tab.start("policy-turn");
+  tab.fromServer({ method: "error", params: { threadId, turnId: "policy-turn", willRetry: false,
+    error: { codexErrorInfo: "cyberPolicy", message: "stopped", requestId: "req_policy" } } });
+  const incident = tab.last().lastError;
+  tab.complete("failed", { message: "high demand" }, "policy-turn");
+  expect(tab.last()).toMatchObject({ turnStatus: "failed", lastError: incident });
+  expect(tab.last().incidentResolvedByTurnId).toBeUndefined();
+});
+
+it("retains the exact policy incident across routine updates, cancellation and same-conversation recovery", () => {
+  const tab = conversation();
+  tab.fromClient({ id: 2, method: "turn/start", params: { threadId, model: "gpt-6.1-sol", input: [{ text: "private prompt" }] } });
+  tab.fromServer({ id: 2, result: { turn: { id: "policy-turn" } } });
+  const native = { message: `${recordedBlock} high demand`, codexErrorInfo: "cyberPolicy", requestId: "req_policy" };
+  tab.fromServer({ method: "error", params: { threadId, turnId: "policy-turn", willRetry: false, error: native } });
+  const incident = tab.last().lastError;
+  expect(incident).toMatchObject({ classification: "policy", code: "cyberPolicy", requestId: "req_policy", observedAt: expect.any(String),
+    executionId, threadId, turnId: "policy-turn", model: "gpt-6.1-sol" });
+  tab.complete("failed", { ...native, requestId: undefined }, "policy-turn");
+  tab.goal("blocked");
+  expect(tab.last().lastError).toEqual(incident);
+  const restored = conversation(true, threadId, incident, "blocked");
+  expect(restored.last()).toMatchObject({ recoveryStatus: "awaiting_goal_resume", lastError: incident });
+  restored.start("cancelled-recovery");
+  restored.complete("interrupted", undefined, "cancelled-recovery");
+  expect(restored.last().incidentResolvedByTurnId).toBeUndefined();
+  expect(restored.last().lastError).toEqual(incident);
+  restored.resumeGoal();
+  restored.start("deliberate-recovery");
+  restored.complete("completed", undefined, "stale-turn");
+  expect(restored.last().incidentResolvedByTurnId).toBeUndefined();
+  restored.complete("completed", undefined, "deliberate-recovery");
+  expect(restored.last()).toMatchObject({ incidentResolvedByTurnId: "deliberate-recovery", lastError: incident });
+  expect(JSON.stringify(tab.saved)).not.toMatch(/private prompt|tokensUsed|timeUsedSeconds|objective/);
+});
+
+it("does not attribute a rejected policy start to a previously completed turn", () => {
+  const tab = conversation();
+  tab.start("previous-turn");
+  tab.complete("completed", undefined, "previous-turn");
+  tab.fromClient({ id: 2, method: "turn/start", params: { threadId } });
+  tab.fromServer({ id: 2, error: { message: recordedBlock } });
+  expect(tab.last().turnId).toBeUndefined();
+  expect(tab.last().lastError).toMatchObject({ incidentId: expect.any(String), executionId, threadId, classification: "unclassified" });
+  expect(tab.last().lastError.turnId).toBeUndefined();
+  tab.complete("completed", undefined, "previous-turn");
+  expect(tab.last().incidentResolvedByTurnId).toBeUndefined();
 });

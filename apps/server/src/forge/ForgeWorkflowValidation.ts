@@ -1,4 +1,5 @@
 import { parseCiAdmission, parseCiAdmissionRecovery } from "./ForgeCiAdmissionValidation.js";
+import { isCodexNativeError, parseCodexNativeError } from "@cloudx/shared";
 import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, FORGE_EXECUTION_PRECONDITION_REASONS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH, hasManualCiRepairEvidence, isForgeTurnCompletion } from "@cloudx/shared";
 import { createHash } from "node:crypto";
 import type {
@@ -1072,7 +1073,7 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     if (worker.status === "draft" && (!parsed.batch || [
       "repositoryPath", "worktreePath", "branch", "tabId", "attemptId", "completion", "retainedWorkspace",
       "publicationState", "publicationFailure", "publicationRecovery", "completedRewrite", "pendingPublication", "changeNumber", "changeUrl", "headSha", "mergeAttempted",
-      "mergeConflict", "ciRepair", "ciRecovery", "ciAdmission", "ciAdmissionRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "humanWait", "humanContinuation",
+      "mergeConflict", "ciRepair", "ciRecovery", "ciAdmission", "ciAdmissionRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "providerIncident", "providerIncidentResolvedByTurnId", "humanWait", "humanContinuation",
     ].some(key => worker[key] !== undefined) || parsed.batch.results !== undefined || parsed.batch.recovery !== undefined))
       throw new Error("A draft batch cannot own execution or publication state.");
     if (worker.completion !== undefined) {
@@ -1095,7 +1096,10 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
         throw new Error("A completion handoff requires a valid report and successful native turn before its deadline.");
       if (report && (report.kind !== worker.kind || worker.attemptId !== undefined && report.kind === "review" && report.headSha !== worker.headSha))
         throw new Error("Saved completion report must match the worker revision.");
-      parsed.completion = { attemptId, deadlineAt, ...(readyAt ? { readyAt } : {}), ...(turn === undefined ? {} : { turn: turn as NonNullable<ForgeWorker["completion"]>["turn"] }), ...(report ? { report } : {}), ...(reportError ? { reportError } : {}), ...(continuationRequired ? { continuationRequired } : {}) };
+      parsed.completion = { attemptId, deadlineAt, ...(readyAt ? { readyAt } : {}), ...(turn === undefined ? {} : { turn: {
+        ...turn as NonNullable<NonNullable<ForgeWorker["completion"]>["turn"]>,
+        ...(isForgeTurnCompletion(turn) && turn.providerIncident ? { providerIncident: parseCodexNativeError(turn.providerIncident) } : {})
+      } }), ...(report ? { report } : {}), ...(reportError ? { reportError } : {}), ...(continuationRequired ? { continuationRequired } : {}) };
       if (completion.reviewScope !== undefined) {
         const scope = parseReviewScope(completion.reviewScope);
         if (worker.kind !== "review" || worker.attemptId !== undefined && scope.current.headSha !== worker.headSha ||
@@ -1136,6 +1140,18 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
         ...(settings.accountId === undefined ? {} : { accountId: nonblankText(settings.accountId, "worker account", 256) }),
         ...(settings.claudeLaunchMode === undefined ? {} : { claudeLaunchMode: settings.claudeLaunchMode as NonNullable<ForgeWorker["executionSettings"]>["claudeLaunchMode"] }),
       };
+    }
+    if (worker.providerIncident !== undefined) {
+      if (!isCodexNativeError(worker.providerIncident) || worker.providerIncident.workerId !== parsed.id ||
+          !["policy", "access", "unclassified"].includes(worker.providerIncident.classification ?? ""))
+        throw new Error("Invalid saved provider incident.");
+      parsed.providerIncident = parseCodexNativeError(worker.providerIncident);
+    }
+    if (worker.providerIncidentResolvedByTurnId !== undefined) {
+      if (!parsed.providerIncident || typeof worker.providerIncidentResolvedByTurnId !== "string" ||
+          !/^[a-zA-Z0-9_-]{1,128}$/u.test(worker.providerIncidentResolvedByTurnId))
+        throw new Error("Invalid saved provider incident completion.");
+      parsed.providerIncidentResolvedByTurnId = worker.providerIncidentResolvedByTurnId;
     }
     if (worker.modelCapacityRecovery !== undefined) {
       const recovery = object(worker.modelCapacityRecovery);

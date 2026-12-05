@@ -8,7 +8,7 @@ import type { CodexNativeWork, WorkspaceTab } from "@cloudx/shared";
 import { CodexNativeWorkPanel } from "./CodexNativeWorkPanel.js";
 import { openNativeWorkDetails } from "./nativeWorkDetails.js";
 
-const { CodexNativeWorkObservation } = await import(pathToFileURL(`${process.cwd()}/apps/server/helpers/codex-native-work.mjs`).href);
+const { CodexNativeWorkObservation, nativeWorkError } = await import(pathToFileURL(`${process.cwd()}/apps/server/helpers/codex-native-work.mjs`).href);
 
 const nativeWork: CodexNativeWork = {
   version: 1, tabId: "affected", executionId: "affected-execution", threadId: "exact-conversation",
@@ -40,6 +40,37 @@ afterEach(async () => {
 });
 
 describe("Codex native work recovery", () => {
+  it.each(["cyberPolicy", "misalignmentPolicyViolation", "unauthorized", undefined])("shows support and deliberate same-conversation resume for %s without automatic actions", async code => {
+    const incident = nativeWorkError({ message: "Flagged for possible cybersecurity risk; high demand; PRIVATE_FIXTURE_PROMPT", codexErrorInfo: code, requestId: "req_policy" }, "terminal", {
+      executionId: "failed-execution", threadId: nativeWork.threadId, turnId: "policy-turn", observedAt: nativeWork.updatedAt, model: "gpt-6.1-sol"
+    });
+    const current = withWork({ lastError: incident });
+    const original = structuredClone(current);
+    await show(current);
+    expect(host.querySelector("h2")?.textContent).toContain(code ? "Provider safety or access stop" : "Unclassified provider stop");
+    expect(host.textContent).toContain("A client restart does not remove a provider restriction");
+    expect(host.textContent).toContain("failed-execution");
+    expect(host.textContent).toContain("policy-turn");
+    expect(host.textContent).toContain("gpt-6.1-sol");
+    expect(host.textContent).toContain(nativeWork.updatedAt);
+    expect(host.textContent).not.toMatch(/PRIVATE_FIXTURE_PROMPT|high demand|Restart only this client/);
+    expect(host.querySelector('a')?.href).toContain("help.openai.com/en/articles/20001326");
+    expect(recover).not.toHaveBeenCalled();
+    await toggleDetails();
+    expect(panel()).toBeNull();
+    expect(current).toEqual(original);
+    await act(async () => openNativeWorkDetails(current));
+    const prepare = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Prepare same-conversation resume")!;
+    expect(prepare.disabled).toBe(false);
+    await act(async () => prepare.click());
+    expect(recover).toHaveBeenCalledExactlyOnceWith({ action: "restart-native", executionId: nativeWork.executionId, sessionId: nativeWork.threadId });
+    await show({ ...current, nativeWork: { ...current.nativeWork!, executionId: "resumed-execution", turnStatus: undefined, recoveryStatus: "awaiting_goal_resume" } });
+    expect(host.textContent).toContain("/goal resume");
+    expect(host.textContent).not.toContain("Recovery succeeded");
+    expect(host.textContent).toContain("failed-execution");
+    expect(recover).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["running", "completed", "interrupted", undefined] as const)("has no whole native-work block for healthy %s work, including remounts and routine updates", async turnStatus => {
     const current = withWork({ turnStatus, goalStatus: "active", lastError: undefined });
     await show(current);
@@ -320,6 +351,7 @@ describe("Codex native work recovery", () => {
     await rejectStart(1);
     const firstError = observed.at(-1)!.lastError!;
     expect(firstError.incidentId).toEqual(expect.any(String));
+    expect(host.textContent).toContain(firstError.incidentId);
     expect(panel()).not.toBeNull();
     await toggleDetails();
     expect(panel()).toBeNull();
@@ -329,7 +361,7 @@ describe("Codex native work recovery", () => {
     await rejectStart(2);
     const nextError = observed.at(-1)!.lastError!;
     expect(nextError.incidentId).not.toBe(firstError.incidentId);
-    expect({ ...nextError, incidentId: undefined }).toEqual({ ...firstError, incidentId: undefined });
+    expect({ ...nextError, incidentId: undefined, observedAt: undefined }).toEqual({ ...firstError, incidentId: undefined, observedAt: undefined });
     expect(panel()).not.toBeNull();
     expect(recover).not.toHaveBeenCalled();
   });

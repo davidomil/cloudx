@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 
 const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 const TURN_ID = /^[a-zA-Z0-9_-]{1,128}$/u;
+const MODEL = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/u;
 const GOAL_STATUSES = new Set(["active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"]);
 const ERROR_MESSAGES = {
   contextWindowExceeded: "Codex reached the context window limit.",
@@ -11,8 +12,9 @@ const ERROR_MESSAGES = {
   rateLimitExceeded: "The provider rate limit was reached.",
   flexUnavailable: "The provider service tier is unavailable.",
   serverOverloaded: "The provider is experiencing high demand.",
-  cyberPolicy: "The native turn was stopped by provider policy.",
-  misalignmentPolicyViolation: "The native turn was stopped by provider policy.",
+  server_overloaded: "The provider is experiencing high demand.",
+  cyberPolicy: "The provider stopped this native turn for a cybersecurity safety or access check.",
+  misalignmentPolicyViolation: "The provider stopped this native turn for a safety check.",
   tooManyDenials: "The native turn stopped after repeated approval denials.",
   httpConnectionFailed: "Codex could not connect to the provider.",
   responseStreamConnectionFailed: "Codex could not connect to the provider response stream.",
@@ -26,29 +28,40 @@ const ERROR_MESSAGES = {
   activeTurnNotSteerable: "The active native turn cannot accept steering.",
   other: "Codex reported a native turn error."
 };
+const UNCLASSIFIED = "Provider block reason unavailable. The native error is unclassified; inspect provider access or contact support.";
+const REPORTED_BLOCK = "A provider safety or access block was reported. The native reason is unclassified; inspect provider access or contact support.";
+const UNCLASSIFIED_MESSAGES = new Set([ERROR_MESSAGES.other, ERROR_MESSAGES.internalServerError, UNCLASSIFIED, REPORTED_BLOCK]);
+const INCIDENT_IDENTITIES = ["executionId", "threadId", "turnId", "workerId", "attemptId"];
 
 /** Retain classifications and request identity, never native free-form error content. */
-export function nativeWorkError(error, kind) {
-  const info = error?.codexErrorInfo ?? error?.code;
-  const candidate = typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] : undefined;
+export function nativeWorkError(error, kind, context = {}) {
+  const info = error?.codexErrorInfo ?? error?.codex_error_info ?? error?.code;
+  const candidate = typeof info === "string" ? info : info && typeof info === "object" && Object.keys(info).length === 1 ? Object.keys(info)[0] : undefined;
   const code = Object.hasOwn(ERROR_MESSAGES, candidate) ? candidate : undefined;
   const status = code && typeof info === "object" ? info[code]?.httpStatusCode : error?.httpStatusCode;
   // Limit inspection too: a provider may include its entire rejected request.
   const text = typeof error?.message === "string" ? error.message.slice(0, 4096) : "";
   const requestId = text.match(/\brequest[ _-]?id\s*[:=]?\s*([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|req_[a-z0-9_-]{1,100})\b/iu)?.[1];
-  const message = /high demand|server overloaded/iu.test(text) ? ERROR_MESSAGES.serverOverloaded
+  const classification = code === "cyberPolicy" || code === "misalignmentPolicyViolation" ? "policy"
+    : code === "unauthorized" ? "access" : code === "serverOverloaded" || code === "server_overloaded" ? "capacity"
+    : !code || code === "other" ? "unclassified" : "other";
+  const message = code && code !== "other" ? ERROR_MESSAGES[code]
+    : /cybersecurity risk|daybreak|cyber[_ -]?policy|(?:safety|access|policy) (?:block|restriction)/iu.test(text) ? REPORTED_BLOCK
     : /error (?:occurred )?(?:while )?processing (?:your |the )?request/iu.test(text) ? ERROR_MESSAGES.internalServerError
-    : code ? ERROR_MESSAGES[code] : "Codex reported a native turn error. Diagnostic content was omitted.";
+    : code ? ERROR_MESSAGES[code] : UNCLASSIFIED;
   return {
-    message, kind, ...(code ? { code } : {}),
+    message, kind, classification, ...(code ? { code } : {}),
     ...(requestId ? { requestId } : typeof error?.requestId === "string" && /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|req_[a-z0-9_-]{1,100})$/iu.test(error.requestId) ? { requestId: error.requestId } : {}),
-    ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { httpStatusCode: status } : {})
+    ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { httpStatusCode: status } : {}),
+    ...Object.fromEntries(INCIDENT_IDENTITIES.filter(key => typeof context[key] === "string" && TURN_ID.test(context[key])).map(key => [key, context[key]])),
+    ...(typeof context.model === "string" && MODEL.test(context.model) ? { model: context.model } : {}),
+    ...(typeof context.observedAt === "string" && context.observedAt.length <= 64 && Number.isFinite(Date.parse(context.observedAt)) ? { observedAt: context.observedAt } : {})
   };
 }
 
 function restoredNativeWorkError(error) {
-  const restored = nativeWorkError(error, error.kind === "retry" ? "retry" : "terminal");
-  if (Object.values(ERROR_MESSAGES).includes(error.message)) restored.message = error.message;
+  const restored = nativeWorkError(error, error.kind === "retry" ? "retry" : "terminal", error);
+  if (restored.classification === "unclassified" && UNCLASSIFIED_MESSAGES.has(error.message)) restored.message = error.message;
   if (typeof error.incidentId === "string" && TURN_ID.test(error.incidentId)) restored.incidentId = error.incidentId;
   return restored;
 }
@@ -71,6 +84,7 @@ export class CodexNativeWorkObservation {
     this.goalResumeRequired = false;
     this.recoveryTurnId = undefined;
     this.startedTurnId = undefined;
+    this.model = undefined;
   }
 
   selected() {
@@ -88,6 +102,7 @@ export class CodexNativeWorkObservation {
         !["active", "complete"].includes(this.binding.previousGoalStatus);
       this.recoveryTurnId = undefined;
       this.startedTurnId = undefined;
+      this.model = undefined;
       this.state = {
         version: 1, tabId: this.binding.tabId, executionId: this.binding.executionId, threadId,
         ...(this.recovering && this.binding.previousError ? { lastError: restoredNativeWorkError(this.binding.previousError) } : {}),
@@ -109,6 +124,7 @@ export class CodexNativeWorkObservation {
       resumeGoal: message.method === "thread/goal/set" && message.params.status === "active" &&
         message.params.objective == null && !Object.hasOwn(message.params, "tokenBudget")
     };
+    if (request.method === "turn/start" && typeof message.params.model === "string" && MODEL.test(message.params.model)) this.model = message.params.model;
     this.pending.set(message.id, request);
     if (request.resumeGoal && this.recovering && this.state.recoveryStatus !== "failed") this.recoveryTurnId = undefined;
   }
@@ -116,11 +132,17 @@ export class CodexNativeWorkObservation {
   fromServer(message) {
     if (!this.selected()) return;
     if (!message.method) {
+      if (!message.error && message.result?.thread?.id === this.state.threadId &&
+          typeof message.result.model === "string" && MODEL.test(message.result.model)) this.model = message.result.model;
       const request = this.pending.get(message.id);
       if (!request || request.threadId !== this.state.threadId) return;
       this.pending.delete(message.id);
       if (message.error) {
-        if (request.method === "turn/start") this.recordError(message.error, "terminal", true, randomUUID());
+        if (request.method === "turn/start") {
+          delete this.state.turnId;
+          this.startedTurnId = undefined;
+          this.recordError(message.error, "terminal", true, randomUUID());
+        }
       } else if (request.method === "turn/start") {
         this.startTurn(message.result?.turn?.id);
       } else if (Object.hasOwn(message.result ?? {}, "goal")) {
@@ -178,7 +200,7 @@ export class CodexNativeWorkObservation {
         !["completed", "interrupted", "failed"].includes(status) || this.state.turnId && this.state.turnId !== turnId) return;
     this.state.turnId = turnId;
     this.state.turnStatus = error || this.state.turnStatus === "failed" && this.state.lastError?.kind === "terminal" ? "failed" : status;
-    if (error) this.state.lastError = nativeWorkError(error, "terminal");
+    if (error) this.recordError(error, "terminal");
     if (this.recovering && this.state.turnStatus !== "completed") this.state.recoveryStatus = "failed";
     if (this.state.turnStatus === "failed") delete this.state.incidentResolvedByTurnId;
     else if (this.state.turnStatus === "completed" && this.startedTurnId === turnId &&
@@ -202,7 +224,18 @@ export class CodexNativeWorkObservation {
 
   recordError(error, kind, affectsTurn = true, incidentId) {
     delete this.state.incidentResolvedByTurnId;
-    this.state.lastError = { ...nativeWorkError(error, kind), ...(incidentId ? { incidentId } : {}) };
+    const previous = this.state.lastError;
+    const diagnostic = nativeWorkError(error, kind);
+    if (previous?.executionId === this.binding.executionId && previous?.turnId === this.state.turnId && previous?.kind === "terminal" &&
+        ["policy", "access"].includes(previous.classification) && !["policy", "access"].includes(diagnostic.classification)) return;
+    const sameIncident = !incidentId && previous?.executionId === this.binding.executionId && previous?.turnId === this.state.turnId &&
+      previous?.message === diagnostic.message && previous?.code === diagnostic.code && (!diagnostic.requestId || previous?.requestId === diagnostic.requestId);
+    this.state.lastError = { ...nativeWorkError(error, kind, {
+      executionId: this.binding.executionId, threadId: this.state.threadId, turnId: this.state.turnId,
+      workerId: this.binding.workerId, attemptId: this.binding.attemptId, model: this.model,
+      observedAt: sameIncident ? previous.observedAt : new Date().toISOString()
+    }), ...(sameIncident && previous.requestId && !diagnostic.requestId ? { requestId: previous.requestId } : {}),
+    ...(incidentId ? { incidentId } : {}) };
     if (kind === "terminal") {
       if (affectsTurn) this.state.turnStatus = "failed";
       if (this.recovering) this.state.recoveryStatus = "failed";

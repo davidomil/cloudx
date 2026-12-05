@@ -16,6 +16,22 @@ Forge setup screen from the isolated demo. No provider account is connected.
 
 Auto review coordinates the loop; manual work pauses for review and Resume. [Diagram source](diagrams/forge.mmd).
 
+## Provider safety or access stops
+
+The worker card retains a redacted provider incident with the failed
+worker, attempt, execution, conversation and turn, timestamp, available
+request ID and model. Policy and access stops do not enter Forge's model
+capacity retry mechanism. Unknown diagnostics stay unclassified.
+
+Use the support and access links in the incident to investigate a possible
+false positive. After resolving access, select **Resume** deliberately.
+Forge verifies the failed receipt and continues the same saved conversation
+with its original model and account settings. It preserves the checkout
+and existing evidence. Resume does not prove provider acceptance; a
+subsequent successful native completion confirms recovery. Cancellation
+and stale or unrelated completions leave the incident unresolved. A
+missing required review still prevents merge.
+
 ## Set up
 
 1.  Create implementation and review templates in [Rules &

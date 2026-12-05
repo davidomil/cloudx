@@ -11,7 +11,7 @@ import { CodexWorkspaceScope } from "./codex-workspace-scope.mjs";
 import { CodexRemotePermissions } from "./codex-remote-permissions.mjs";
 import { forwardNativeOutput } from "./codex-worker-output.mjs";
 import { CodexCommandDetailsCapture, saveCommandDetails } from "./codex-command-details.mjs";
-import { CodexNativeWorkObservation } from "./codex-native-work.mjs";
+import { CodexNativeWorkObservation, nativeWorkError } from "./codex-native-work.mjs";
 import { CodexBackendDiagnostics } from "./codex-backend-diagnostics.mjs";
 import { CodexResumeTimings } from "./codex-resume-timings.mjs";
 import { CooperationNativeControl } from "./cooperation-native-control.mjs";
@@ -30,7 +30,8 @@ export class CodexWorkerTurn {
     this.saveFinal = saveFinal;
     this.request = undefined;
     this.turn = undefined;
-    this.earlyCompletions = [];
+    this.model = undefined;
+    this.earlyEvents = [];
     this.auxiliaryThreadRequests = new Set();
     this.auxiliaryThreads = new Set();
   }
@@ -55,10 +56,13 @@ export class CodexWorkerTurn {
     if (this.request) throw new Error("A Forge attempt cannot start another Codex turn.");
     if (this.binding.expectedThreadId && threadId !== this.binding.expectedThreadId)
       throw new Error("Native worker selected a different conversation than its prepared thread.");
-    this.request = { id: message.id, threadId };
+    this.request = { id: message.id, threadId,
+      model: typeof message.params?.model === "string" ? message.params.model : this.model };
   }
 
   fromServer(message) {
+    if (!message.method && !message.error && message.result?.thread?.id === this.binding.expectedThreadId &&
+        typeof message.result.model === "string") this.model = message.result.model;
     // Only the reply to an observed ephemeral system-thread request can admit
     // auxiliary turns. Request-ID prefixes and thread notifications are not proof.
     if (!message.method && this.auxiliaryThreadRequests.delete(message.id)) {
@@ -74,23 +78,34 @@ export class CodexWorkerTurn {
     if (!this.turn && message.id === this.request.id && !message.method) {
       const turnId = message.result?.turn?.id;
       if (typeof turnId !== "string" || !turnId)
-        throw new Error(`Native worker turn/start failed: ${message.error?.message ?? "missing turn identity"}`);
+        throw new Error(`Native worker turn/start failed: ${message.error ? nativeWorkError(message.error, "terminal").message : "missing turn identity"}`);
       this.turn = {
         workerId: this.binding.workerId, attemptId: this.binding.attemptId,
         ...(this.binding.executionId ? { executionId: this.binding.executionId } : {}),
         threadId: this.request.threadId, turnId, status: "running"
       };
       this.save(this.turn);
-      for (const completion of this.earlyCompletions) this.complete(completion);
-      this.earlyCompletions = [];
+      for (const event of this.earlyEvents)
+        if (event.method === "error") this.observeError(event.params);
+        else this.complete(event.params);
+      this.earlyEvents = [];
     }
     if (message.method === "item/completed" && message.params?.threadId === this.turn?.threadId && message.params?.turnId === this.turn?.turnId && message.params?.item?.phase === "final_answer")
       this.preserveFinal(message.params.item);
+    if (message.method === "error" && message.id == null && typeof message.params?.willRetry === "boolean" &&
+        typeof message.params?.error?.message === "string") {
+      if (this.turn) this.observeError(message.params);
+      else if (message.params.threadId === this.request.threadId) {
+        if (this.earlyEvents.length >= 32) throw new Error("Native worker completion queue exceeded its limit.");
+        this.earlyEvents.push(message);
+      }
+      return;
+    }
     if (message.method !== "turn/completed" || message.id != null) return;
     if (!this.turn) {
       if (message.params?.threadId === this.request.threadId) {
-        if (this.earlyCompletions.length >= 32) throw new Error("Native worker completion queue exceeded its limit.");
-        this.earlyCompletions.push(message.params);
+        if (this.earlyEvents.length >= 32) throw new Error("Native worker completion queue exceeded its limit.");
+        this.earlyEvents.push(message);
       }
       return;
     }
@@ -101,14 +116,32 @@ export class CodexWorkerTurn {
     if (!this.turn || this.turn.status !== "running" || params?.threadId !== this.turn.threadId || params?.turn?.id !== this.turn.turnId) return;
     const status = params.turn.status;
     if (!["completed", "interrupted", "failed"].includes(status)) return;
-    const error = params.turn.error?.message;
+    const observedError = params.turn.error ? this.interpretError(params.turn.error, "terminal") : undefined;
+    // A later generic completion must not replace an authoritative access stop.
+    const retainedStop = ["policy", "access", "unclassified"].includes(this.turn.providerIncident?.classification) && this.turn.providerIncident.kind === "terminal";
+    const providerIncident = retainedStop ? this.turn.providerIncident : observedError ?? this.turn.providerIncident;
     // Native turn/completed contains only the final agent message summary.
     for (const item of params.turn.items ?? []) this.preserveFinal(item);
-    const code = params.turn.error?.codexErrorInfo ?? params.turn.error?.codex_error_info;
-    const nativeError = typeof code === "string" && code.trim() && code.length <= 256
-      ? { code } : undefined;
-    this.turn = { ...this.turn, status, ...(typeof error === "string" ? { error } : {}), ...(nativeError ? { nativeError } : {}) };
+    const nativeError = providerIncident?.code ? { code: providerIncident.code } : undefined;
+    this.turn = { ...this.turn, status: observedError || retainedStop ? "failed" : status,
+      ...(providerIncident ? { providerIncident, error: providerIncident.message } : {}), ...(nativeError ? { nativeError } : {}) };
     this.save(this.turn);
+  }
+
+  observeError(params) {
+    if (!this.turn || this.turn.status !== "running" || params.threadId !== this.turn.threadId || params.turnId !== this.turn.turnId) return;
+    const incident = this.interpretError(params.error, params.willRetry ? "retry" : "terminal");
+    if (!["policy", "access", "unclassified"].includes(incident.classification)) return;
+    if (["policy", "access", "unclassified"].includes(this.turn.providerIncident?.classification) && this.turn.providerIncident.kind === "terminal") return;
+    this.turn = { ...this.turn, providerIncident: incident };
+    this.save(this.turn);
+  }
+
+  interpretError(error, kind) {
+    return nativeWorkError(error, kind, {
+      workerId: this.turn.workerId, attemptId: this.turn.attemptId, executionId: this.turn.executionId,
+      threadId: this.turn.threadId, turnId: this.turn.turnId, observedAt: new Date().toISOString(), model: this.request.model
+    });
   }
 
   preserveFinal(item) {

@@ -40,6 +40,21 @@ describe("native work contracts", () => {
     expect(parseCodexNativeWork(resolved)).toEqual(resolved);
   });
 
+  it("retains redacted policy incident origin when the current execution and turn change", () => {
+    const incident = { ...work.lastError!, classification: "policy" as const, observedAt: work.updatedAt, model: "gpt-6.1-sol",
+      executionId: work.executionId, threadId: work.threadId, turnId: work.turnId, workerId: "worker-1", attemptId: "attempt-1" };
+    const resumed = { ...work, executionId: "restarted-execution", turnId: "next-turn", lastError: incident };
+    expect(parseCodexNativeWork({ ...resumed, lastError: { ...incident, prompt: "private request" } })).toEqual(resumed);
+  });
+
+  it.each([
+    { classification: "retryable" }, { observedAt: "unknown" }, { observedAt: "1".repeat(65) },
+    { model: "private prompt content" }, { model: "a".repeat(129) }, { model: null },
+    { executionId: "../execution" }, { threadId: "" }, { turnId: null }, { workerId: "with spaces" }, { attemptId: "a".repeat(129) }
+  ])("rejects malformed incident metadata: %j", metadata => {
+    expect(isCodexNativeWork({ ...work, lastError: { ...work.lastError, ...metadata } })).toBe(false);
+  });
+
   it.each([
     { version: 2 }, { tabId: "../tab" }, { executionId: "" }, { threadId: null }, { updatedAt: "unknown" },
     { turnStatus: "idle" }, { goalStatus: "failed" }, { recoveryStatus: "ready" },
