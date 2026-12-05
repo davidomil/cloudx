@@ -1,11 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { renameSync, writeFileSync } from "node:fs";
 import { lockActor } from "./fixtures/installation-lock-source.mjs";
 import { DatabaseSync } from "node:sqlite";
 
 const retainedInstallations = [];
+afterEach(() => vi.restoreAllMocks());
 
 async function fixture() {
   const f = lockActor();
@@ -105,6 +107,130 @@ async function fixture() {
     ReleaseJournal: ReceivingJournal,
   };
 }
+
+async function passiveObservation(f, phase) {
+  if (phase === "receive") return () => f.receive();
+  const { custody } = await f.receive();
+  if (phase === "acknowledge") return () => custody.acknowledge();
+  await custody.acknowledge();
+  const next = { epoch: 1, transferId: "transfer", identity: f.target };
+  await f.journal.delegateOriginalMutator(next, (state) => {
+    state.handoffs["original-bootstrap"].stage = "helper-custody";
+    state.handoffs["original-bootstrap"].mutator = next;
+  });
+  return () => custody.confirmDelegation(new f.ReleaseJournal(f.root), next);
+}
+
+function beforePassiveObservation(f, change) {
+  const read = f.ReleaseJournal.prototype.readExisting;
+  vi.spyOn(f.ReleaseJournal.prototype, "readExisting").mockImplementation(
+    function (...args) {
+      change();
+      return read.apply(this, args);
+    },
+  );
+}
+
+it("reads an unchanged existing registry without ACK or listener release", async () => {
+  const f = await fixture();
+  const before = await fs.lstat(f.journal.file);
+  let observed = false;
+  beforePassiveObservation(f, () => {
+    observed = true;
+  });
+  const { custody } = await f.receive();
+  expect(observed).toBe(true);
+  expect((await fs.lstat(f.journal.file)).ino).toBe(before.ino);
+  expect(f.messages).toEqual([]);
+  custody.assertHeld();
+});
+
+it.each(["receive", "acknowledge", "confirm"])(
+  "does not recreate a registry that disappears before %s observes its row",
+  async (phase) => {
+    const f = await fixture();
+    const observe = await passiveObservation(f, phase);
+    const messages = f.messages.length;
+    const original = await fs.lstat(f.journal.file);
+    let disappeared = false;
+    beforePassiveObservation(f, () => {
+      renameSync(f.journal.file, `${f.journal.file}.original`);
+      disappeared = true;
+    });
+    await expect(observe()).rejects.toThrow();
+    expect(disappeared).toBe(true);
+    expect(f.messages).toHaveLength(messages);
+    expect(f.handle.listening).toBe(true);
+    await expect(fs.lstat(f.journal.file)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect((await fs.lstat(`${f.journal.file}.original`)).ino).toBe(
+      original.ino,
+    );
+  },
+);
+
+it.each(["receive", "acknowledge", "confirm"])(
+  "does not initialize an empty replacement before %s observes its row",
+  async (phase) => {
+    const f = await fixture();
+    const observe = await passiveObservation(f, phase);
+    const messages = f.messages.length;
+    let replaced = false;
+    beforePassiveObservation(f, () => {
+      renameSync(f.journal.file, `${f.journal.file}.original`);
+      writeFileSync(f.journal.file, "", { mode: 0o600 });
+      replaced = true;
+    });
+    await expect(observe()).rejects.toThrow();
+    expect(replaced).toBe(true);
+    expect(f.messages).toHaveLength(messages);
+    expect(f.handle.listening).toBe(true);
+    expect((await fs.stat(f.journal.file)).size).toBe(0);
+  },
+);
+
+it.each(
+  ["receive", "acknowledge", "confirm"].flatMap((phase) =>
+    ["metadata", "row"].flatMap((boundary) =>
+      ["missing", "replaced"].map((change) => ({ phase, boundary, change })),
+    ),
+  ),
+)(
+  "refuses $change registry during $phase $boundary observation without creation",
+  async ({ phase, boundary, change }) => {
+    const f = await fixture();
+    const observe = await passiveObservation(f, phase);
+    const messages = f.messages.length;
+    const prepare = DatabaseSync.prototype.prepare;
+    let changed = false;
+    vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+      function (sql) {
+        if (
+          !changed &&
+          (boundary === "metadata"
+            ? sql === "SELECT id,payload FROM metadata"
+            : sql.startsWith("SELECT payload FROM records"))
+        ) {
+          renameSync(f.journal.file, `${f.journal.file}.original`);
+          if (change === "replaced")
+            writeFileSync(f.journal.file, "", { mode: 0o600 });
+          changed = true;
+        }
+        return prepare.call(this, sql);
+      },
+    );
+    await expect(observe()).rejects.toThrow();
+    expect(changed).toBe(true);
+    expect(f.messages).toHaveLength(messages);
+    expect(f.handle.listening).toBe(true);
+    if (change === "missing")
+      await expect(fs.lstat(f.journal.file)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    else expect((await fs.stat(f.journal.file)).size).toBe(0);
+  },
+);
 
 it("consumes its imported process delivery with null address and immutable descriptions before ACK and durable delegation", async () => {
   const f = await fixture();

@@ -345,6 +345,61 @@ export class ReleaseJournal {
       });
     return new IndexedRecords(query, this.metrics).state(snapshot);
   }
+  /** Read existing data in one readonly transaction without initializing a registry. */
+  readExisting(read) {
+    const db = new DatabaseSync(this.file, { readOnly: true, timeout: 0 });
+    const errors = [];
+    let begun = false,
+      result;
+    try {
+      db.exec("BEGIN");
+      begun = true;
+      const tables = db
+        .prepare(
+          "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .all()
+        .map((row) => row.name)
+        .sort();
+      assert(
+        canonicalJson(tables) ===
+          canonicalJson([
+            "manifests",
+            "metadata",
+            "protection_roots",
+            "records",
+          ]),
+        "The existing registry schema is partial or foreign; explicit reconciliation is required before writes.",
+      );
+      result = read(
+        new IndexedRecords((query) => query(db), this.metrics).state(
+          metadata(db),
+        ),
+      );
+    } catch (error) {
+      errors.push(error);
+    }
+    if (begun) {
+      try {
+        db.exec("ROLLBACK");
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    try {
+      db.close();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length)
+      throw new AggregateError(
+        errors,
+        "Existing registry read and cleanup failed.",
+        { cause: errors[0] },
+      );
+    return result;
+  }
   async withTransaction(change) {
     return this.#withTransaction(change);
   }

@@ -295,7 +295,9 @@ export class OriginalInstallationLock {
       await this.assertCurrent();
       await assertJournalFile(record);
       await existingJournal(record);
-      const row = (await journal.read()).handoffs["original-bootstrap"];
+      const row = journal.readExisting(
+        (state) => state.handoffs["original-bootstrap"],
+      );
       assert(
         same(row, {
           ...record.reservedRow,
@@ -711,7 +713,9 @@ async function existingJournal(record) {
 }
 async function reservedTransfer(record) {
   const journal = await existingJournal(record);
-  const row = (await journal.read()).handoffs["original-bootstrap"];
+  const row = journal.readExisting(
+    (state) => state.handoffs["original-bootstrap"],
+  );
   assert(
     row?.schema === 1 &&
       row.kind === "original-bootstrap" &&

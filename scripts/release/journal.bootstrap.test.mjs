@@ -363,6 +363,156 @@ it("refuses to repair a partial delegated registry when an old or unbound reader
   inspected.close();
 });
 
+it("reads current existing WAL rows without creating or admitting a writer", async () => {
+  const f = await installation();
+  const writer = new DatabaseSync(f.journal.file);
+  try {
+    writer.exec("PRAGMA wal_autocheckpoint=0");
+    writer.exec("BEGIN");
+    writer.prepare("SELECT id,payload FROM metadata").all();
+    const reader = new ReleaseJournal(f.root);
+    for (const revision of [1, 2]) {
+      await f.journal.withTransaction((state) => {
+        state.bindings.current = { revision };
+      });
+      expect((await fs.stat(`${f.journal.file}-wal`)).size).toBeGreaterThan(0);
+      expect(reader.readExisting((state) => state.bindings.current)).toEqual({
+        revision,
+      });
+    }
+    expect(() =>
+      reader.readExisting((state) => {
+        state.bindings.forbidden = true;
+      }),
+    ).toThrow("Invalid registry write");
+    expect(
+      reader.readExisting((state) => state.bindings.forbidden),
+    ).toBeUndefined();
+  } finally {
+    writer.close();
+  }
+});
+
+it("does not create missing registry directories or files for an existing-data read", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "existing-registry-"));
+  const root = path.join(parent, "missing");
+  expect(() =>
+    new ReleaseJournal(root).readExisting((state) => state.active),
+  ).toThrow();
+  expect(await fs.readdir(parent)).toEqual([]);
+});
+
+it("does not repair a partial schema through an existing-data read", async () => {
+  const f = await installation();
+  const database = new DatabaseSync(f.journal.file);
+  try {
+    database.exec("DROP TABLE protection_roots");
+  } finally {
+    database.close();
+  }
+  expect(() =>
+    new ReleaseJournal(f.root).readExisting(
+      (state) => state.handoffs["original-bootstrap"],
+    ),
+  ).toThrow("partial or foreign");
+  const inspected = new DatabaseSync(f.journal.file, { readOnly: true });
+  try {
+    expect(
+      inspected
+        .prepare("SELECT name FROM sqlite_schema WHERE name='protection_roots'")
+        .get(),
+    ).toBeUndefined();
+  } finally {
+    inspected.close();
+  }
+});
+
+it("keeps the actual existing-data SQLite connection readonly", async () => {
+  const f = await installation();
+  const prepare = DatabaseSync.prototype.prepare;
+  let attempted = false;
+  const inspection = vi
+    .spyOn(DatabaseSync.prototype, "prepare")
+    .mockImplementation(function (sql) {
+      if (sql === "SELECT id,payload FROM metadata") {
+        attempted = true;
+        this.exec("CREATE TABLE forbidden(value)");
+      }
+      return prepare.call(this, sql);
+    });
+  expect(() => f.journal.readExisting((state) => state.active)).toThrow(
+    /readonly/,
+  );
+  inspection.mockRestore();
+  expect(attempted).toBe(true);
+  const database = new DatabaseSync(f.journal.file, { readOnly: true });
+  try {
+    expect(
+      database
+        .prepare("SELECT name FROM sqlite_schema WHERE name='forbidden'")
+        .get(),
+    ).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+it("preserves readonly query, rollback and close failures in encounter order", async () => {
+  const f = await installation();
+  const prepare = DatabaseSync.prototype.prepare;
+  const exec = DatabaseSync.prototype.exec;
+  const close = DatabaseSync.prototype.close;
+  let closed = 0;
+  vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+    function (sql) {
+      if (sql === "SELECT id,payload FROM metadata") throw false;
+      return prepare.call(this, sql);
+    },
+  );
+  vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (sql) {
+    const result = exec.call(this, sql);
+    if (sql === "ROLLBACK") throw 0;
+    return result;
+  });
+  vi.spyOn(DatabaseSync.prototype, "close").mockImplementation(function () {
+    close.call(this);
+    closed++;
+    throw undefined;
+  });
+  let failure;
+  try {
+    new ReleaseJournal(f.root).readExisting(
+      (state) => state.handoffs["original-bootstrap"],
+    );
+  } catch (error) {
+    failure = error;
+  }
+  expect(closed).toBe(1);
+  expect(failure).toBeInstanceOf(AggregateError);
+  expect(failure.errors).toEqual([false, 0, undefined]);
+  expect(failure.cause).toBe(false);
+});
+
+it.each([undefined, null, false, 0, ""])(
+  "retains a primitive readonly close failure %s",
+  async (reason) => {
+    const f = await installation();
+    const close = DatabaseSync.prototype.close;
+    vi.spyOn(DatabaseSync.prototype, "close").mockImplementation(function () {
+      close.call(this);
+      throw reason;
+    });
+    let rejected = false;
+    try {
+      new ReleaseJournal(f.root).readExisting((state) => state.active);
+    } catch (error) {
+      rejected = true;
+      expect(error).toBe(reason);
+    }
+    expect(rejected).toBe(true);
+  },
+);
+
 it("uses actual fixed helper reception and a durable same-journal handoff before acknowledging sole custody", async () => {
   const source = lockActor();
   const f = await installation(source);

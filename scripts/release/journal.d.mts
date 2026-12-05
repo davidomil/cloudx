@@ -55,6 +55,7 @@ export class ReleaseJournal {
   root: string;
   file: string;
   read(): Promise<InstallationState>;
+  readExisting<T>(read: (state: InstallationState) => T): T;
   readActive(): Promise<ActiveGeneration | null>;
   initialize(): Promise<void>;
   bindOriginalMutator(
