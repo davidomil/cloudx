@@ -12,9 +12,9 @@
 // continue the same prompt. So Stop only records a pending stop and starts
 // `claude-hook-receipt.mjs --settle <configDir> <stopId>`, which completes the
 // turn once the transcript shows that Stop's hooks ended it.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -28,7 +28,8 @@ const CONVERSATION_RECEIPT = ".cloudx-conversation.json";
 const TURN_RECEIPT = ".cloudx-turn.json";
 const FORGE_TURN_BINDING = ".cloudx-forge-turn.json";
 const PENDING_STOP = ".cloudx-turn-stop.json";
-// Where the current turn's records start in the transcript, and how many Stops it had.
+const TURN_LOCK = ".cloudx-turn.lock";
+// The active native prompt's transcript offset, Stop count and queued submission.
 const TURN_STOPS = ".cloudx-turn-stops.json";
 const MAX_INPUT_BYTES = 1_048_576;
 const MAX_FINAL_TEXT_BYTES = 1024 * 1024;
@@ -84,7 +85,8 @@ export function forgeReceiptsForEvent(event, payload, binding, current) {
     if (current) return [];
     return [{ path: binding.receiptPath, value: { ...identity, status: "running" } }];
   }
-  if (!current || current.status !== "running" || current.threadId !== threadId || current.turnId !== turnId) return [];
+  if (!current || current.workerId !== binding.workerId || current.attemptId !== binding.attemptId ||
+      current.status !== "running" || current.threadId !== threadId || current.turnId !== turnId) return [];
   if (event === "Stop") {
     const receipts = [{ path: binding.receiptPath, value: { ...current, status: "completed" } }];
     if (typeof payload.last_assistant_message === "string" && Buffer.byteLength(payload.last_assistant_message) <= MAX_FINAL_TEXT_BYTES)
@@ -123,6 +125,24 @@ function writeAtomicFile(target, value) {
   try { fsyncSync(directory); } finally { closeSync(directory); }
 }
 
+// All receipt writers share this permanent inode. Numeric fd mode keeps the
+// kernel lock on our inherited open file description after flock exits. A
+// killed helper releases ownership without stale-lock deletion or recovery.
+function withTurnLock(configDir, action) {
+  const descriptor = openSync(path.join(configDir, TURN_LOCK), constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+  try {
+    if (!fstatSync(descriptor).isFile()) throw new Error("Claude turn ownership requires a regular lock file.");
+    const result = spawnSync("flock", ["--exclusive", "--timeout", "10", "3"], { stdio: ["ignore", "ignore", "pipe", descriptor], timeout: 11_000 });
+    if (result.error || result.status !== 0) throw new Error("Claude turn receipt ownership could not be acquired.");
+    return action();
+  } finally { closeSync(descriptor); }
+}
+
+function stopRecordPath(configDir, stopId) {
+  if (!CONVERSATION_ID.test(stopId ?? "")) throw new Error("An exact Stop identity is required.");
+  return path.join(configDir, `.cloudx-turn-stop.${stopId}.json`);
+}
+
 async function readStdin() {
   const chunks = [];
   let size = 0;
@@ -134,9 +154,10 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function applyEvent(configDir, binding, event, payload, { tab = true } = {}) {
-  if (tab) for (const receipt of receiptsForEvent(event, payload, binding)) writeAtomicFile(path.join(configDir, receipt.name), receipt.value);
-  const forge = readForgeBinding(configDir);
+function applyEvent(configDir, binding, event, payload, { tab = true, forge = readForgeBinding(configDir), promptGeneration } = {}) {
+  if (tab) for (const receipt of receiptsForEvent(event, payload, binding)) writeAtomicFile(path.join(configDir, receipt.name), {
+    ...receipt.value, ...(receipt.name === TURN_RECEIPT && promptGeneration ? { promptGeneration } : {})
+  });
   if (forge) for (const receipt of forgeReceiptsForEvent(event, payload, forge, readJson(forge.receiptPath))) writeAtomicFile(receipt.path, receipt.value);
 }
 
@@ -235,12 +256,42 @@ function transcriptPathOf(payload) {
   return typeof payload?.transcript_path === "string" && path.isAbsolute(payload.transcript_path) ? payload.transcript_path : undefined;
 }
 
-// A prompt starts a turn: its records follow the transcript's current end.
-function recordPrompt(configDir, payload) {
-  if (!CONVERSATION_ID.test(String(payload?.session_id ?? ""))) return;
-  writeAtomicFile(path.join(configDir, TURN_STOPS), {
-    sessionId: payload.session_id, turnId: payload.prompt_id, offset: transcriptSize(transcriptPathOf(payload)), stops: 0
+function sameTurnExecution(turn, binding, payload) {
+  return turn?.binding?.tabId === binding.tabId && turn.binding.executionId === binding.executionId && turn.sessionId === payload?.session_id;
+}
+
+function transcriptHasPrompt(payload) {
+  let found = false;
+  new TranscriptReader(transcriptPathOf(payload), 0).read(line => {
+    let record;
+    try { record = JSON.parse(line); } catch { return; }
+    if (record.type === "user" && record.isSidechain !== true && record.promptId === payload.prompt_id &&
+      (!record.sessionId || record.sessionId === payload.session_id)) found = true;
   });
+  return found;
+}
+
+// A queued submission has its own receipt generation. It does not replace
+// the native prompt that is still responding or counting its Stop hooks.
+function recordPrompt(configDir, binding, payload) {
+  if (!CONVERSATION_ID.test(String(payload?.session_id ?? ""))) return;
+  const promptGeneration = randomUUID();
+  const turnPath = path.join(configDir, TURN_STOPS);
+  const known = readJson(turnPath);
+  const sameExecution = sameTurnExecution(known, binding, payload);
+  const submitted = {
+    binding, forge: readForgeBinding(configDir) ?? null, promptGeneration,
+    sessionId: payload.session_id, turnId: payload.prompt_id, offset: transcriptSize(transcriptPathOf(payload)), stops: 0
+  };
+  let active;
+  if (sameExecution && known.turnId === payload.prompt_id) active = known;
+  // Native inbox feedback can start without a submission hook. Its recorded
+  // native prompt already owns the response when Enter submits a draft.
+  else if (sameExecution && transcriptHasPrompt(payload)) active = {
+    ...submitted, promptGeneration: randomUUID(), offset: undefined
+  };
+  writeAtomicFile(turnPath, active ? { ...active, queued: { promptGeneration } } : submitted);
+  return promptGeneration;
 }
 
 // The turn stays running until the settle process sees this Stop's hooks
@@ -249,22 +300,32 @@ function recordStop(configDir, binding, payload) {
   const transcriptPath = transcriptPathOf(payload);
   const turnPath = path.join(configDir, TURN_STOPS);
   const known = readJson(turnPath);
-  const turn = known?.sessionId === payload?.session_id && known?.turnId === payload?.prompt_id
+  const sameExecution = sameTurnExecution(known, binding, payload);
+  const turn = sameExecution && known.sessionId === payload?.session_id && known.turnId === payload?.prompt_id
     ? known
     // Without the turn's prompt, this Stop's summary is the first after now.
-    : { sessionId: payload?.session_id, turnId: payload?.prompt_id, offset: transcriptSize(transcriptPath), stops: 0 };
+    : { binding, forge: sameExecution ? known.forge : null, promptGeneration: sameExecution ? known.queued?.promptGeneration ?? known.promptGeneration : randomUUID(),
+      sessionId: payload?.session_id, turnId: payload?.prompt_id, offset: transcriptSize(transcriptPath), stops: 0 };
+  // Hookless native prompts start summary tracking at their first Stop.
+  if (turn.offset === undefined) turn.offset = transcriptSize(transcriptPath);
   const stopIndex = turn.stops + 1;
   writeAtomicFile(turnPath, { ...turn, stops: stopIndex });
   const cap = Number(process.env.CLAUDE_CODE_STOP_HOOK_BLOCK_CAP ?? DEFAULT_STOP_CONTINUATION_CAP);
   const stopId = randomUUID();
-  writeAtomicFile(path.join(configDir, PENDING_STOP), {
-    stopId, binding, transcriptPath, offset: turn.offset, stopIndex, cap: Number.isFinite(cap) ? cap : DEFAULT_STOP_CONTINUATION_CAP, payload
-  });
+  const pending = {
+    stopId, binding, forge: turn.forge, promptGeneration: turn.promptGeneration,
+    transcriptPath, offset: turn.offset, stopIndex, cap: Number.isFinite(cap) ? cap : DEFAULT_STOP_CONTINUATION_CAP, payload
+  };
+  writeAtomicFile(stopRecordPath(configDir, stopId), pending);
+  // This latest-Stop projection is diagnostic. Settlers own only their unique record.
+  writeAtomicFile(path.join(configDir, PENDING_STOP), pending);
   spawn(process.execPath, [fileURLToPath(import.meta.url), "--settle", configDir, stopId], { detached: true, stdio: "ignore" }).unref();
 }
 
 function tabTurnCanComplete(current, pending) {
   if (!current) return true;
+  if (current.status !== "running") return false;
+  if (current.promptGeneration !== pending.promptGeneration) return false;
   if (current.sessionId !== pending.payload.session_id) return false;
   if (current.turnId === pending.payload.prompt_id) return true;
   // Enter during another turn can submit a queued prompt with that turn's
@@ -284,32 +345,54 @@ function tabTurnCanComplete(current, pending) {
   return currentSeen && latestPromptId === pending.payload.prompt_id;
 }
 
+function stopWasReplaced(configDir, pending) {
+  const latest = readJson(path.join(configDir, TURN_STOPS));
+  return latest?.binding?.tabId === pending.binding.tabId && latest.binding.executionId === pending.binding.executionId &&
+    latest.promptGeneration === pending.promptGeneration && latest.sessionId === pending.payload.session_id &&
+    latest.turnId === pending.payload.prompt_id && latest.stops > pending.stopIndex;
+}
+
 // Completes the turn once its Stop settled. A continued Stop leaves the turn
 // to the next Stop; if Claude writes no response after it before the
 // timeout, Claude ended the turn after all, and this Stop completes it.
 async function settle(configDir, stopId) {
-  const pendingPath = path.join(configDir, PENDING_STOP);
+  const pendingPath = stopRecordPath(configDir, stopId);
   const deadline = Date.now() + SETTLE_TIMEOUT_MS;
   let scanner;
   let reader;
   while (true) {
     const pending = readJson(pendingPath);
-    // A later Stop owns the turn now.
     if (pending?.stopId !== stopId) return;
     if (!scanner) {
       scanner = new StopScanner(pending.stopIndex, pending.cap);
       reader = new TranscriptReader(pending.transcriptPath, pending.offset);
     }
     reader.read(line => scanner.lines(line));
-    if (scanner.outcome === "continued" && scanner.followed) return;
-    if (scanner.outcome === "settled" || Date.now() > deadline) {
-      rmSync(pendingPath, { force: true });
-      // When a newer prompt already replaced the tab's turn, only the Forge
-      // attempt, which tracks its own first turn, still completes.
-      const current = readJson(path.join(configDir, TURN_RECEIPT));
-      const tab = tabTurnCanComplete(current, pending);
-      return applyEvent(configDir, pending.binding, "Stop", pending.payload, { tab });
+    const continued = scanner.outcome === "continued" && scanner.followed;
+    const completed = scanner.outcome === "settled" || Date.now() > deadline;
+    if (!continued && !completed && !stopWasReplaced(configDir, pending)) {
+      await sleep(SETTLE_POLL_MS);
+      continue;
     }
+    const finished = withTurnLock(configDir, () => {
+      if (readJson(pendingPath)?.stopId !== stopId) return true;
+      const replaced = stopWasReplaced(configDir, pending);
+      if (!continued && !completed && !replaced) return false;
+      if (completed && !replaced && !continued) {
+        // A newer prompt can own the tab while the captured Forge attempt
+        // still needs its own first turn. Never reread a replacement binding.
+        const selected = readJson(path.join(configDir, CONVERSATION_RECEIPT));
+        const executionMatches = !selected || selected.tabId === pending.binding.tabId && selected.executionId === pending.binding.executionId;
+        const tab = executionMatches && tabTurnCanComplete(readJson(path.join(configDir, TURN_RECEIPT)), pending);
+        applyEvent(configDir, pending.binding, "Stop", pending.payload, { tab, forge: pending.forge ?? null, promptGeneration: pending.promptGeneration });
+      }
+      // Keep ownership replayable if publication fails or this process dies.
+      rmSync(pendingPath, { force: true });
+      const projection = path.join(configDir, PENDING_STOP);
+      if (readJson(projection)?.stopId === stopId) rmSync(projection, { force: true });
+      return true;
+    });
+    if (finished) return;
     await sleep(SETTLE_POLL_MS);
   }
 }
@@ -324,15 +407,19 @@ async function main() {
   const [configDir, tabId, executionId, event] = args;
   if (!configDir || !path.isAbsolute(configDir) || !tabId || !CONVERSATION_ID.test(executionId ?? "") || !event) return;
   const payload = JSON.parse(await readStdin());
-  const navigation = guardConversationEvent(configDir, executionId, event, payload);
-  if (event === "Stop") return recordStop(configDir, { tabId, executionId }, payload);
-  if (event === "UserPromptSubmit") {
-    const forge = readForgeBinding(configDir);
-    if (forge && (!CONVERSATION_ID.test(String(payload?.session_id ?? "")) || forge.expectedThreadId && forge.expectedThreadId !== payload.session_id))
-      throw new Error("Forge prompt belongs to a different conversation.");
-    recordPrompt(configDir, payload);
-  }
-  applyEvent(configDir, { tabId, executionId, ...(navigation ? { historical: navigation.historical } : {}) }, event, payload);
+  return withTurnLock(configDir, () => {
+    const binding = { tabId, executionId };
+    const navigation = guardConversationEvent(configDir, executionId, event, payload);
+    if (event === "Stop") return recordStop(configDir, binding, payload);
+    let promptGeneration;
+    if (event === "UserPromptSubmit") {
+      const forge = readForgeBinding(configDir);
+      if (forge && (!CONVERSATION_ID.test(String(payload?.session_id ?? "")) || forge.expectedThreadId && forge.expectedThreadId !== payload.session_id))
+        throw new Error("Forge prompt belongs to a different conversation.");
+      promptGeneration = recordPrompt(configDir, binding, payload);
+    }
+    applyEvent(configDir, { ...binding, ...(navigation ? { historical: navigation.historical } : {}) }, event, payload, { promptGeneration });
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
