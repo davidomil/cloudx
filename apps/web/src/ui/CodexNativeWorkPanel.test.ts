@@ -40,6 +40,34 @@ afterEach(async () => {
 });
 
 describe("Codex native work recovery", () => {
+  it.each(["cyberPolicy", undefined])("displays the original unresolved %s incident through retry and generic recovery failure", async code => {
+    const threadId = "00000000-0000-4000-8000-000000000002";
+    const original = nativeWorkError({ message: "Possible cybersecurity risk; Daybreak access", codexErrorInfo: code, requestId: "req_original" }, "terminal", {
+      executionId: "original-execution", threadId, turnId: "original-failed-turn", model: "gpt-6.1-sol", observedAt: "2026-12-05T04:00:00Z"
+    });
+    const observed: CodexNativeWork[] = [];
+    const observer = new CodexNativeWorkObservation({ tabId: tab.id, executionId: "00000000-0000-4000-8000-000000000001",
+      receiptPath: "/work/native-receipt", recovery: true, expectedThreadId: threadId, previousError: original },
+    (work: CodexNativeWork) => observed.push(work), { selectedThreadId: threadId });
+    observer.fromServer({ method: "turn/started", params: { threadId, turn: { id: "recovery-turn" } } });
+    observer.fromServer({ method: "error", params: { threadId, turnId: "recovery-turn", willRetry: true,
+      error: { codexErrorInfo: "responseStreamDisconnected", message: "Retrying" } } });
+    await show({ ...tab, nativeWork: observed.at(-1)! });
+    expect(host.textContent).toContain("original-execution");
+    expect(host.textContent).toContain("original-failed-turn");
+    expect(host.textContent).toContain("req_original");
+    expect(host.textContent).toContain("gpt-6.1-sol");
+    expect(host.textContent).toContain("2026-12-05T04:00:00Z");
+    expect(host.textContent).not.toContain("responseStreamDisconnected");
+    observer.fromServer({ method: "turn/completed", params: { threadId,
+      turn: { id: "recovery-turn", status: "failed", error: { codexErrorInfo: "other", message: "high demand" } } } });
+    await show({ ...tab, nativeWork: observed.at(-1)! });
+    expect(host.querySelector("h2")?.textContent).toBe(code ? "Provider safety or access stop" : "Unclassified provider stop");
+    expect(host.textContent).toContain("req_original");
+    expect(host.textContent).not.toContain("Recovery succeeded");
+    expect(recover).not.toHaveBeenCalled();
+  });
+
   it.each(["cyberPolicy", "misalignmentPolicyViolation", "unauthorized", undefined])("shows support and deliberate same-conversation resume for %s without automatic actions", async code => {
     const incident = nativeWorkError({ message: "Flagged for possible cybersecurity risk; high demand; PRIVATE_FIXTURE_PROMPT", codexErrorInfo: code, requestId: "req_policy" }, "terminal", {
       executionId: "failed-execution", threadId: nativeWork.threadId, turnId: "policy-turn", observedAt: nativeWork.updatedAt, model: "gpt-6.1-sol"

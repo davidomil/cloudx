@@ -66,6 +66,22 @@ function restoredNativeWorkError(error) {
   return restored;
 }
 
+/** Refine an unresolved stop without replacing its original failure evidence. */
+export function retainProviderIncident(previous, incoming) {
+  if (!incoming) return previous;
+  if (previous?.kind !== "terminal" || !["policy", "access", "unclassified"].includes(previous.classification)) return incoming;
+  if (incoming.kind === "retry") return previous;
+  const sameOrigin = [...INCIDENT_IDENTITIES, "incidentId"].every(key => previous[key] === incoming[key]);
+  const typedAccess = ["policy", "access"].includes(incoming.classification);
+  if (typedAccess && !sameOrigin) return incoming;
+  if (sameOrigin && previous.classification === "unclassified" && typedAccess) return {
+    ...incoming, ...previous, message: incoming.message, classification: incoming.classification, code: incoming.code
+  };
+  if (sameOrigin && previous.code === incoming.code && !previous.requestId && incoming.requestId)
+    return { ...previous, requestId: incoming.requestId };
+  return previous;
+}
+
 /** Selected native work health is independent of terminal liveness and switch activity. */
 export class CodexNativeWorkObservation {
   constructor(binding, save, selection) {
@@ -223,19 +239,18 @@ export class CodexNativeWorkObservation {
   }
 
   recordError(error, kind, affectsTurn = true, incidentId) {
+    const unresolved = this.state.incidentResolvedByTurnId ? undefined : this.state.lastError;
     delete this.state.incidentResolvedByTurnId;
     const previous = this.state.lastError;
     const diagnostic = nativeWorkError(error, kind);
-    if (previous?.executionId === this.binding.executionId && previous?.turnId === this.state.turnId && previous?.kind === "terminal" &&
-        ["policy", "access"].includes(previous.classification) && !["policy", "access"].includes(diagnostic.classification)) return;
     const sameIncident = !incidentId && previous?.executionId === this.binding.executionId && previous?.turnId === this.state.turnId &&
       previous?.message === diagnostic.message && previous?.code === diagnostic.code && (!diagnostic.requestId || previous?.requestId === diagnostic.requestId);
-    this.state.lastError = { ...nativeWorkError(error, kind, {
+    this.state.lastError = retainProviderIncident(unresolved, { ...nativeWorkError(error, kind, {
       executionId: this.binding.executionId, threadId: this.state.threadId, turnId: this.state.turnId,
       workerId: this.binding.workerId, attemptId: this.binding.attemptId, model: this.model,
       observedAt: sameIncident ? previous.observedAt : new Date().toISOString()
     }), ...(sameIncident && previous.requestId && !diagnostic.requestId ? { requestId: previous.requestId } : {}),
-    ...(incidentId ? { incidentId } : {}) };
+    ...(incidentId ? { incidentId } : {}) });
     if (kind === "terminal") {
       if (affectsTurn) this.state.turnStatus = "failed";
       if (this.recovering) this.state.recoveryStatus = "failed";

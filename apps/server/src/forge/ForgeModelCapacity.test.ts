@@ -718,6 +718,99 @@ describe("Forge native model capacity recovery", () => {
 });
 
 describe("Forge provider access incidents", () => {
+  it.each(["stop", "pause"] as const)("pins Continue after %s receives a policy failure before polling", async action => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    const originalSettings = structuredClone(f.current().executionSettings);
+    f.fail(worker, "cyberPolicy");
+    const incident = structuredClone(f.receipts.get(worker.attemptId!)!.providerIncident);
+    await f.service[action](worker.id);
+    expect(f.current().providerIncident).toBeUndefined();
+    Object.assign(f.settings, { workerModel: "gpt-6-sol", workerAccountId: "other-account", workerReasoningEffort: "low" });
+    const continued = await f.service.continueWorker(worker.id, "Access is resolved. Continue the saved implementation.", placement);
+    expect(continued.status).toBe("running");
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject({ ...originalSettings,
+      preserveConversation: true, expectedThreadId: incident!.threadId });
+    expect(f.current().providerIncident).toEqual(incident);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+    expect(f.runtime.cleanup).not.toHaveBeenCalled();
+    f.bridges.get(continued.attemptId!)!.fromServer({ method: "turn/completed", params: {
+      threadId: incident!.threadId, turn: { id: `turn-${continued.attemptId}`, status: "completed" } } });
+    await f.service.poll();
+    expect(f.current().providerIncidentResolvedByTurnId).toBe(`turn-${continued.attemptId}`);
+    expect(f.current().providerIncident).toEqual(incident);
+  });
+
+  it.each(["workerId", "attemptId", "threadId", "turnId", "executionId"] as const)("rejects a stale retained %s before Continue replaces the attempt", async field => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    await f.service.poll();
+    f.fail(worker, "cyberPolicy");
+    await f.service.stop(worker.id);
+    const receipt = f.receipts.get(worker.attemptId!)!;
+    receipt[field] = "stale";
+    receipt.providerIncident![field] = "stale";
+    Object.assign(f.settings, { workerModel: "gpt-6-sol", workerAccountId: "other-account" });
+    await expect(f.service.continueWorker(worker.id, "Continue after resolving access.", placement)).rejects.toThrow("retained native turn receipt does not match");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.current().attemptId).toBe(worker.attemptId);
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("preserves the prior attempt when native cleanup blocks Continue before incident observation", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, "cyberPolicy");
+    await f.service.stop(worker.id);
+    f.runtime.close.mockRejectedValue(new Error("The original native execution is still owned."));
+    await expect(f.service.continueWorker(worker.id, "Continue after resolving access.", placement)).rejects.toThrow("original native execution is still owned");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.current()).toMatchObject({ attemptId: worker.attemptId, status: "cleanup_failed" });
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.receipts.get(worker.attemptId!)).toMatchObject({ status: "failed", providerIncident: { code: "cyberPolicy" } });
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("honors Stop during the retained native receipt read before Continue", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.fail(worker, "cyberPolicy");
+    await f.service.pause(worker.id);
+    let reading!: () => void;
+    const started = new Promise<void>(resolve => { reading = resolve; });
+    let release!: (turn: ForgeTurnCompletion) => void;
+    const receipt = new Promise<ForgeTurnCompletion>(resolve => { release = resolve; });
+    f.runtime.readTurnCompletion.mockImplementationOnce(async () => { reading(); return receipt; });
+    const continuing = f.service.continueWorker(worker.id, "Continue after resolving access.", placement);
+    await started;
+    const stopping = f.service.stop(worker.id);
+    const outcomes = Promise.allSettled([continuing, stopping]);
+    release(structuredClone(f.receipts.get(worker.attemptId!)!));
+    const [continued, stopped] = await outcomes;
+    expect(continued).toMatchObject({ status: "rejected", reason: new Error("Worker stopped by user.") });
+    expect(stopped.status).toBe("fulfilled");
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+    expect(f.current()).toMatchObject({ status: "stopped", attemptId: worker.attemptId });
+    expect(f.current().providerIncidentResolvedByTurnId).toBeUndefined();
+    expect(f.reports.remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unclassified terminal stop out of automatic capacity recovery", async () => {
+    const f = fixture();
+    const worker = await f.service.startIssue(repository, 1, placement);
+    f.bridges.get(worker.attemptId!)!.fromServer({ method: "error", params: { threadId: `conversation-${worker.id}`,
+      turnId: `turn-${worker.attemptId}`, willRetry: false, error: { message: "A provider access block occurred. Request ID: req_original" } } });
+    f.fail(worker, "serverOverloaded");
+    await f.service.poll();
+    expect(f.current()).toMatchObject({ status: "failed", providerIncident: { classification: "unclassified", requestId: "req_original" } });
+    expect(f.current().modelCapacityRecovery).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await f.service.poll();
+    expect(f.runtime.launch).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])("confirms a clean native completion after an unclassified retry notice (previous failure: %s)", async previousFailure => {
     const f = fixture();
     const worker = await f.service.startIssue(repository, 1, placement);

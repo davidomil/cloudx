@@ -1496,6 +1496,8 @@ export class ForgeWorkflowService {
       for (const member of members) {
         await this.recoverResources(member);
         await this.quiesce(member, { retainReport: Boolean(member.completion && (!member.completion.readyAt || member.completion.reportError || member.completion.continuationRequired || member.batch?.recovery)) });
+        await this.observeContinuationProviderIncident(member, controller.signal);
+        controller.signal.throwIfAborted();
         member.attemptId = undefined;
         if (member.kind === "review" && member.completion?.continuationRequired) member.completion = undefined;
       }
@@ -2383,6 +2385,22 @@ export class ForgeWorkflowService {
     await this.persist();
     this.log(worker, "warn", "model_capacity_waiting", { retries, retryAt: worker.modelCapacityRecovery.retryAt });
     return true;
+  }
+
+  private async observeContinuationProviderIncident(worker: ForgeWorker, signal: AbortSignal): Promise<void> {
+    const attemptId = worker.attemptId;
+    if (!attemptId || !worker.completion) return;
+    const receipt = await this.waitForWorkerIO(worker, "Inspecting retained native turn before continuation", () => this.deps.runtime.readTurnCompletion(worker.id, attemptId));
+    signal.throwIfAborted();
+    if (receipt === undefined) return;
+    const turn = await this.readMatchingNativeCompletion(worker, { turn: receipt });
+    signal.throwIfAborted();
+    if (!turn)
+      throw new Error("The retained native turn receipt does not match this worker attempt. Inspect it with Resume before continuing.");
+    const previousIncident = worker.providerIncident;
+    const previousResolution = worker.providerIncidentResolvedByTurnId;
+    this.observeProviderIncident(worker, turn);
+    if (worker.providerIncident !== previousIncident || worker.providerIncidentResolvedByTurnId !== previousResolution) await this.persist();
   }
 
   private observeProviderIncident(worker: ForgeWorker, turn: ForgeTurnCompletion): void {

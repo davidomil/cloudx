@@ -11,7 +11,7 @@ import { CodexWorkspaceScope } from "./codex-workspace-scope.mjs";
 import { CodexRemotePermissions } from "./codex-remote-permissions.mjs";
 import { forwardNativeOutput } from "./codex-worker-output.mjs";
 import { CodexCommandDetailsCapture, saveCommandDetails } from "./codex-command-details.mjs";
-import { CodexNativeWorkObservation, nativeWorkError } from "./codex-native-work.mjs";
+import { CodexNativeWorkObservation, nativeWorkError, retainProviderIncident } from "./codex-native-work.mjs";
 import { CodexBackendDiagnostics } from "./codex-backend-diagnostics.mjs";
 import { CodexResumeTimings } from "./codex-resume-timings.mjs";
 import { CooperationNativeControl } from "./cooperation-native-control.mjs";
@@ -117,13 +117,12 @@ export class CodexWorkerTurn {
     const status = params.turn.status;
     if (!["completed", "interrupted", "failed"].includes(status)) return;
     const observedError = params.turn.error ? this.interpretError(params.turn.error, "terminal") : undefined;
-    // A later generic completion must not replace an authoritative access stop.
-    const retainedStop = ["policy", "access", "unclassified"].includes(this.turn.providerIncident?.classification) && this.turn.providerIncident.kind === "terminal";
-    const providerIncident = retainedStop ? this.turn.providerIncident : observedError ?? this.turn.providerIncident;
+    const providerIncident = retainProviderIncident(this.turn.providerIncident, observedError);
+    const terminalStop = ["policy", "access", "unclassified"].includes(providerIncident?.classification) && providerIncident.kind === "terminal";
     // Native turn/completed contains only the final agent message summary.
     for (const item of params.turn.items ?? []) this.preserveFinal(item);
     const nativeError = providerIncident?.code ? { code: providerIncident.code } : undefined;
-    this.turn = { ...this.turn, status: observedError || retainedStop ? "failed" : status,
+    this.turn = { ...this.turn, status: observedError || terminalStop ? "failed" : status,
       ...(providerIncident ? { providerIncident, error: providerIncident.message } : {}), ...(nativeError ? { nativeError } : {}) };
     this.save(this.turn);
   }
@@ -132,8 +131,9 @@ export class CodexWorkerTurn {
     if (!this.turn || this.turn.status !== "running" || params.threadId !== this.turn.threadId || params.turnId !== this.turn.turnId) return;
     const incident = this.interpretError(params.error, params.willRetry ? "retry" : "terminal");
     if (!["policy", "access", "unclassified"].includes(incident.classification)) return;
-    if (["policy", "access", "unclassified"].includes(this.turn.providerIncident?.classification) && this.turn.providerIncident.kind === "terminal") return;
-    this.turn = { ...this.turn, providerIncident: incident };
+    const providerIncident = retainProviderIncident(this.turn.providerIncident, incident);
+    if (providerIncident === this.turn.providerIncident) return;
+    this.turn = { ...this.turn, providerIncident };
     this.save(this.turn);
   }
 

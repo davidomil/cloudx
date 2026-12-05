@@ -348,6 +348,61 @@ it("extracts only supported bounded error classifications and request IDs", () =
 
 const recordedBlock = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
 
+it.each(["cyberPolicy", "misalignmentPolicyViolation", "unauthorized", undefined])("keeps an unresolved %s incident through recovery retries and generic failure", code => {
+  const original = nativeWorkError({ message: recordedBlock, codexErrorInfo: code, requestId: "req_original" }, "terminal", {
+    executionId: otherThreadId, threadId, turnId: "original-failed-turn", model: "gpt-6.1-sol", observedAt: "2026-12-05T04:00:00Z"
+  });
+  const tab = conversation(true, threadId, original, "blocked");
+  tab.resumeGoal();
+  tab.start("recovery-turn");
+  tab.fromServer({ method: "error", params: { threadId, turnId: "recovery-turn", willRetry: true,
+    error: { codexErrorInfo: "responseStreamDisconnected", message: "Reconnecting; PRIVATE_FIXTURE_PROMPT", requestId: "req_recovery" } } });
+  expect(tab.last()).toMatchObject({ turnStatus: "running", recoveryStatus: "running", lastError: original });
+  expect(tab.last().incidentResolvedByTurnId).toBeUndefined();
+  tab.complete("failed", { codexErrorInfo: "other", message: "high demand; PRIVATE_FIXTURE_PROMPT", requestId: "req_generic" }, "recovery-turn");
+  expect(tab.last()).toMatchObject({ turnStatus: "failed", recoveryStatus: "failed", lastError: original });
+  expect(tab.last().incidentResolvedByTurnId).toBeUndefined();
+  expect(JSON.stringify(tab.saved)).not.toContain("PRIVATE_FIXTURE_PROMPT");
+  tab.start("cancelled-turn");
+  tab.complete("interrupted", undefined, "cancelled-turn");
+  expect(tab.last().lastError).toEqual(original);
+  expect(tab.last().incidentResolvedByTurnId).toBeUndefined();
+  tab.start("successful-turn");
+  tab.complete("completed", undefined, "successful-turn");
+  expect(tab.last()).toMatchObject({ incidentResolvedByTurnId: "successful-turn", lastError: original });
+  tab.start("later-failure");
+  tab.complete("failed", { codexErrorInfo: "other", message: "Another failure" }, "later-failure");
+  expect(tab.last().lastError).toMatchObject({ executionId, turnId: "later-failure", code: "other" });
+  expect(tab.last().incidentResolvedByTurnId).toBeUndefined();
+});
+
+it.each(["notification", "completion"])("upgrades a matching unclassified native stop from a typed %s", via => {
+  const tab = conversation();
+  tab.start("policy-turn");
+  tab.fromServer({ method: "error", params: { threadId, turnId: "policy-turn", willRetry: false,
+    error: { message: recordedBlock } } });
+  const original = tab.last().lastError;
+  const typed = { codexErrorInfo: "cyberPolicy", message: "high demand", requestId: "req_typed" };
+  if (via === "notification") {
+    tab.fromServer({ method: "error", params: { threadId, turnId: "policy-turn", willRetry: false, error: typed } });
+    tab.complete("failed", { codexErrorInfo: "other", message: "high demand" }, "policy-turn");
+  } else tab.complete("failed", typed, "policy-turn");
+  expect(tab.last().lastError).toMatchObject({ classification: "policy", code: "cyberPolicy", requestId: "req_typed",
+    executionId: original.executionId, threadId: original.threadId, turnId: original.turnId, observedAt: original.observedAt });
+});
+
+it("keeps the recorded untyped safety explanation and request identity through a generic completion", () => {
+  const tab = conversation();
+  tab.start("untyped-stop");
+  tab.fromServer({ method: "error", params: { threadId, turnId: "untyped-stop", willRetry: false,
+    error: { message: recordedBlock, requestId: "req_original" } } });
+  const original = tab.last().lastError;
+  tab.complete("failed", { codexErrorInfo: "other", message: "high demand", requestId: "req_generic" }, "untyped-stop");
+  expect(tab.last()).toMatchObject({ turnStatus: "failed", lastError: original });
+  expect(tab.last().lastError.message).toContain("provider safety or access block was reported");
+  expect(tab.last().lastError.requestId).toBe("req_original");
+});
+
 it("explains the recorded untyped block without inventing a native policy code or retaining prompt content", () => {
   const error = nativeWorkError({ message: `${recordedBlock} Authorization: Bearer PRIVATE_FIXTURE_SECRET; private request` }, "terminal");
   expect(error).toMatchObject({ classification: "unclassified", kind: "terminal" });

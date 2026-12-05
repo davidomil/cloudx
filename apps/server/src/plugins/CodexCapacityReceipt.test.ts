@@ -11,6 +11,40 @@ function fixture() {
 const completion = (error: unknown, threadId = "conversation", turnId = "turn") => ({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
 
 describe("Owned native model-capacity receipts", () => {
+  it.each(["cyberPolicy", "misalignmentPolicyViolation", "unauthorized"].flatMap(code =>
+    ["notification", "completion"].flatMap(via => [false, true].map(requestKnown => ({ code, via, requestKnown })))
+  ))("upgrades an unclassified stop to $code from a matching $via while keeping its origin (request known: $requestKnown)", ({ code, via, requestKnown }) => {
+    const f = fixture();
+    f.turn.fromServer(f.started);
+    f.turn.fromServer({ method: "error", params: { threadId: "conversation", turnId: "turn", willRetry: false,
+      error: { message: "Possible cybersecurity risk. Daybreak access. PRIVATE_FIXTURE_PROMPT", httpStatusCode: 200,
+        ...(requestKnown ? { requestId: "req_original" } : {}) } } });
+    const original = f.receipts.at(-1)!.providerIncident!;
+    const typed = { message: "high demand; PRIVATE_FIXTURE_PROMPT", codexErrorInfo: code, requestId: "req_policy", httpStatusCode: 403 };
+    if (via === "notification") {
+      f.turn.fromServer({ method: "error", params: { threadId: "conversation", turnId: "turn", willRetry: false, error: typed } });
+      f.turn.fromServer(completion({ message: "high demand", codexErrorInfo: "other" }));
+    } else f.turn.fromServer(completion(typed));
+    expect(f.receipts.at(-1)).toMatchObject({ status: "failed", nativeError: { code }, providerIncident: {
+      classification: code === "unauthorized" ? "access" : "policy", code, requestId: requestKnown ? "req_original" : "req_policy", httpStatusCode: 200,
+      executionId: original.executionId, threadId: original.threadId, turnId: original.turnId,
+      workerId: original.workerId, attemptId: original.attemptId, model: original.model, observedAt: original.observedAt
+    } });
+    expect(JSON.stringify(f.receipts)).not.toContain("PRIVATE_FIXTURE_PROMPT");
+  });
+
+  it.each([undefined, "cyberPolicy", "misalignmentPolicyViolation", "unauthorized"])("keeps a terminal %s stop out of capacity classification", code => {
+    const f = fixture();
+    f.turn.fromServer(f.started);
+    f.turn.fromServer({ method: "error", params: { threadId: "conversation", turnId: "turn", willRetry: false,
+      error: { message: "Possible cybersecurity risk", codexErrorInfo: code, requestId: "req_initial" } } });
+    const original = f.receipts.at(-1)!.providerIncident!;
+    f.turn.fromServer(completion({ message: "high demand", codexErrorInfo: "serverOverloaded" }));
+    expect(f.receipts.at(-1)?.providerIncident).toEqual(original);
+    expect(f.receipts.at(-1)?.nativeError?.code).not.toBe("serverOverloaded");
+    expect(f.receipts.at(-1)?.status).toBe("failed");
+  });
+
   it.each(["codexErrorInfo", "codex_error_info"])("preserves terminal %s classification", field => {
     const f = fixture();
     f.turn.fromServer(f.started);
