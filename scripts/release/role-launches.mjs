@@ -411,14 +411,17 @@ export class OriginalRoleLaunches {
       });
       const live = { child, allocation, fault: null, receipt: null };
       this.#live.set(allocation.allocationId, live);
-      child.once("exit", () => {
-        live.fault ??= new Error(
+      const failed = (reason) => {
+        if (live.failure) return;
+        live.failure = { reason };
+        live.fault = reason;
+      };
+      child.once("exit", () =>
+        failed(new Error(
           "The original role process exited; writer settlement remains unknown.",
-        );
-      });
-      child.on("error", (error) => {
-        live.fault ??= error;
-      });
+        )),
+      );
+      child.on("error", failed);
       const ready = new Promise((resolve, reject) => {
         const deadline = setTimeout(
           () =>
@@ -506,7 +509,7 @@ export class OriginalRoleLaunches {
       try {
         await this.#record(allocation, (stored) => {
           stored.stage = "unknown";
-          stored.diagnostic = String(error.message).slice(0, 4096);
+          stored.diagnostic = String(error?.message ?? error).slice(0, 4096);
         });
       } catch (recording) {
         throw new AggregateError(
@@ -555,6 +558,8 @@ export class OriginalRoleLaunches {
     return structuredClone(allocation);
   }
   async #current(allocation) {
+    const failure = this.#live.get(allocation.allocationId)?.failure;
+    if (failure) throw failure.reason;
     const state = this.#readSnapshot(allocation);
     const selected = state.active?.runtimes?.[allocation.role];
     assert(
@@ -788,6 +793,7 @@ export class OriginalRoleLaunches {
         reservation.live.child.signalCode == null,
       "Original role custody actors or helper invocation changed.",
     );
+    if (reservation.live.failure) throw reservation.live.failure.reason;
     if (reservation.live.fault != null) throw reservation.live.fault;
     if (reservation.invocation.failure != null) throw reservation.invocation.failure;
   }
@@ -1159,7 +1165,7 @@ export class OriginalRoleLaunches {
       original &&
         same(original.ref, ref) &&
         original.live === this.#live.get(ref.allocationId) &&
-        !original.live.fault &&
+        !original.live.failure && !original.live.fault &&
         digest(observation) === original.observationDigest,
       "Role custody commit requires its exact original live observation.",
     );
@@ -1246,6 +1252,7 @@ export class OriginalRoleLaunches {
       await this.#receivedCustodyCurrent(allocation, received.transferId, received.delivery);
     } else allocation = this.#requireOriginal(state, ref);
     const live = this.#live.get(allocation.allocationId);
+    if (live?.failure) throw live.failure.reason;
     if (live?.custody && !forOwnership) this.#assertCommittedCustody(state, ref, live);
     assert(
       live &&

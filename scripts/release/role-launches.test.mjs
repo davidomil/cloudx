@@ -730,6 +730,40 @@ it("reserves the complete original retained-role offer before allocating any cha
   await expect(f.reserve()).rejects.toThrow(/already|replay/i);
 });
 
+it.each([undefined, false, 0])(
+  "retains original role error %s before reservation without offering, delivering or committing custody",
+  async (reason) => {
+    const f = await retainedCustodyFixture();
+    f.useOriginalChannel();
+    const roots = structuredClone(f.state.leases);
+    f.child.emit("error", reason);
+    const continuation = (async () => {
+      await f.reserve();
+      f.select();
+      await f.launches.offerCustody(f.ready.launchRef, f.transferId);
+      await f.recipient.acceptCustody(f.ready.launchRef, f.transferId);
+      const observed = await f.recipient.observeForOwnership(f.ready.launchRef);
+      f.recipient.commitCustody(f.state, f.ready.launchRef, observed);
+    })();
+    await expect(continuation).rejects.toBe(reason);
+    expect(f.transfer.roleCustody).toEqual({});
+    expect(fake.allocateChannel).not.toHaveBeenCalled();
+    expect(f.child.send).not.toHaveBeenCalled();
+    expect(f.helper.send).not.toHaveBeenCalled();
+    expect(f.state.leases).toEqual(roots);
+    await expect(f.reserve()).rejects.toThrow(/already|replay/i);
+  },
+);
+
+it.each([undefined, false, 0])("keeps the first original role failure %s after another error before reservation", async (reason) => {
+  const f = await retainedCustodyFixture();
+  f.child.emit("error", reason);
+  f.child.emit("error", new Error("later original role failure"));
+  await expect(f.reserve()).rejects.toBe(reason);
+  expect(f.transfer.roleCustody).toEqual({});
+  expect(fake.allocateChannel).not.toHaveBeenCalled();
+});
+
 it("reserves an original retained lifecycle without opening reserved writer admission", async () => {
   const f = await retainedCustodyFixture("lifecycle");
   const offer = await f.reserve();
