@@ -92,6 +92,37 @@ function validReadiness(value: unknown): boolean {
   );
 }
 
+function validNodeRecovery(value: unknown): boolean {
+  if (value === undefined) return true;
+  const timestamp = (value: unknown) =>
+    typeof value === "string" && Number.isFinite(Date.parse(value));
+  return (
+    isRecord(value) &&
+    ["waiting", "checking", "reconciling", "continued", "decision"].includes(
+      String(value.phase),
+    ) &&
+    typeof value.originalRunId === "string" &&
+    Boolean(value.originalRunId) &&
+    (value.blockedRunId === undefined ||
+      (typeof value.blockedRunId === "string" &&
+        value.blockedRunId.length > 0)) &&
+    (value.waitingRunIds === undefined ||
+      (Array.isArray(value.waitingRunIds) &&
+        value.waitingRunIds.length <= 32 &&
+        value.waitingRunIds.every(
+          (id) => typeof id === "string" && id.length > 0,
+        ) &&
+        new Set(value.waitingRunIds).size === value.waitingRunIds.length)) &&
+    typeof value.reason === "string" &&
+    Number.isSafeInteger(value.attempts) &&
+    Number(value.attempts) >= 0 &&
+    timestamp(value.updatedAt) &&
+    (value.lastContactAt === undefined || timestamp(value.lastContactAt)) &&
+    (value.nextCheckAt === undefined || timestamp(value.nextCheckAt)) &&
+    (value.evidence === undefined || isRecord(value.evidence))
+  );
+}
+
 function parseHardwareState(value: unknown): HardwareStateView {
   if (
     !isRecord(value) ||
@@ -131,6 +162,13 @@ function parseHardwareState(value: unknown): HardwareStateView {
     )
       throw new Error("Invalid execution readiness");
     if (!validReadiness(value.readiness)) throw new Error("Invalid readiness");
+    if (
+      !(value.reservations as unknown[]).every(
+        (reservation) =>
+          isRecord(reservation) && validNodeRecovery(reservation.recovery),
+      )
+    )
+      throw new Error("Invalid node recovery");
     for (const summary of value.items as unknown[]) {
       if (
         !isRecord(summary) ||
@@ -142,6 +180,12 @@ function parseHardwareState(value: unknown): HardwareStateView {
       )
         throw new Error("Invalid item summary");
       parseHardwareItem(summary.item);
+      if (
+        summary.reservation !== null &&
+        (!isRecord(summary.reservation) ||
+          !validNodeRecovery(summary.reservation.recovery))
+      )
+        throw new Error("Invalid node recovery");
       if (summary.connectionCheck !== undefined)
         parseHardwareConnectionObservation(summary.connectionCheck);
     }

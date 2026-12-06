@@ -95,6 +95,19 @@ it("runs the authenticated reservation, notes, managed access, and release workf
   expect((await f.hardware.snapshot(f.owner())).items[0].availability).toBe("available");
 });
 
+it("returns the exact owner's retained hold and receipts in the workflow helper context", async () => {
+  const f = await fixture();
+  const response = await f.agent("hardware.reserve", { hardwareId: f.item.id, expectedItemRevision: f.item.revision, purpose: "Retained workflow recovery" });
+  const result = response.json<{ result: HardwareMutationResult }>().result;
+  await settled(f, result.receipt);
+  await f.hardware.ownerUnknown(f.owner(), "The execution connection is unavailable. Keep its reservation held.");
+  const context = (await f.agent("hardware.context", {})).json();
+  expect(context).toMatchObject({ owner: f.owner(), readiness: { state: "ready" }, reservations: [{ reservationId: result.reservation!.reservationId, owner: f.owner(), state: "recovery_required", recoveryReason: expect.stringContaining("unavailable") }], receipts: [expect.objectContaining({ runId: result.receipt.runId })] });
+  expect(JSON.stringify(context)).not.toContain("capability");
+  f.change({ ...f.owner(), executionId: "replacement-execution" });
+  expect((await f.agent("hardware.context", {})).json()).toMatchObject({ reservations: [], receipts: [] });
+});
+
 it("stages a key setup password through a write-only route without saving it to disk or Hardware state", async () => {
   const f = await fixture();
   const id = "ssh-registration-11111111-2222-4333-8444-555555555555";

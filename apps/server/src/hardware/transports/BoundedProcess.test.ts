@@ -7,6 +7,20 @@ import { BoundedProcessSet } from "./BoundedProcess.js";
 const signal = () => new AbortController().signal;
 
 describe("bounded hardware transport processes", () => {
+  it("inspects bounded protocol bytes before public redaction and decodes payloads with the same secret policy", async () => {
+    const processes = new BoundedProcessSet();
+    let receipt: { id: string } | undefined, decoded: { stdout: string; stderr: string; truncated: boolean } | undefined;
+    try {
+      const result = await processes.run({ executable: process.execPath, args: ["-e", "process.stdout.write(JSON.stringify({id:'id'}))"], secrets: ["id"], timeoutMs: 1000, maxOutputBytes: 100, signal: signal(), inspectOutput: (stdout, stderr, truncated, decode) => {
+        receipt = JSON.parse(stdout.toString("utf8"));
+        decoded = decode(Buffer.from(receipt!.id), stderr, 100, truncated);
+      } });
+      expect(receipt).toEqual({ id: "id" });
+      expect(decoded).toEqual({ stdout: "[redacted]", stderr: "", truncated: false });
+      expect(result.stdout).toBe('{"[redacted]":"[redacted]"}');
+    } finally { await processes.close(signal()); }
+  });
+
   it("drains a separate bounded diagnostic channel, redacts it and preserves the upload descriptor", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-diagnostic-pipe-"));
     const source = path.join(directory, "source");

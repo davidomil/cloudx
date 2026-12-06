@@ -201,6 +201,58 @@ describe("Hardware operation and observation views", () => {
     expect(html).not.toContain("succeeded");
   });
 
+  it("shows verified reconciliation output while preserving the original unknown outcome", () => {
+    const receipt: OperationReceipt = {
+      requestId: "interrupted-request",
+      runId: "interrupted-run",
+      state: "unknown",
+      startedAt: "2026-11-03T00:00:00Z",
+      error: {
+        code: "OUTCOME_UNKNOWN",
+        message: "The original client disconnected.",
+      },
+      reconciliation: {
+        at: "2026-11-03T00:01:00Z",
+        state: "completed",
+        evidence: { state: "completed", machineId: "machine", bootId: "boot" },
+        result: { exitCode: 0, stdout: "verified retained report", stderr: "" },
+      },
+    };
+    const html = renderToStaticMarkup(createElement(ReceiptView, { receipt }));
+    expect(html).toContain("unknown</strong>");
+    expect(html).toContain("The original client disconnected.");
+    expect(html).toContain("Verified reconciliation");
+    expect(html).toContain("verified retained report");
+    expect(html).not.toContain("succeeded</strong>");
+  });
+
+  it("shows an operator acknowledgement without claiming that abandoned work completed", () => {
+    const receipt: OperationReceipt = {
+      requestId: "abandoned-request",
+      runId: "abandoned-run",
+      state: "unknown",
+      startedAt: "2026-11-03T00:00:00Z",
+      error: {
+        code: "OUTCOME_UNKNOWN",
+        message: "The original effects remain uncertain.",
+      },
+      resolution: {
+        kind: "user_acknowledged",
+        at: "2026-11-03T00:01:00Z",
+        requestId: "scoped-approval",
+        reason:
+          "Reviewed the original writes and accepted their possible effects.",
+      },
+    };
+    const html = renderToStaticMarkup(createElement(ReceiptView, { receipt }));
+    expect(html).toContain("unknown</strong>");
+    expect(html).toContain("Operator acknowledgement");
+    expect(html).toContain("abandoned this operation");
+    expect(html).toContain("Reviewed the original writes");
+    expect(html).toContain("scoped-approval");
+    expect(html).not.toContain("Verified reconciliation");
+  });
+
   it("shows exact false values, source, freshness, errors and next-check information", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-03T00:00:15Z"));

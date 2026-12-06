@@ -8,7 +8,7 @@ const releaseLifecycle = "Release explicitly when work ends, including known fai
 const protocol = `For managed hardware, the host supplies CLOUDX_HARDWARE_CONTEXT and CLOUDX_HARDWARE_HELPER for this exact execution. Run ${helper} COMMAND. If managed access is needed and the helper is unavailable, deliberately relaunch the AI tab; do not copy a context from another execution. The helper reads private credentials and never prints them.
 
 Commands:
-- context: authenticated owner and readiness.
+- context: authenticated owner, readiness, exact owned reservations/recovery progress, and their operation receipts.
 - tags list, types list, statuses list, items list, reservations list: use optional --input query.json; page until nextCursor is null.
 - items get --id ID: full current notes, revisions, aliases, access metadata, and holds.
 - statuses refresh --input refresh.json: requestId, hardwareId, optional statusIds; reservationId and generation when owned.
@@ -18,7 +18,7 @@ Commands:
 - release --input release.json: requestId, reservationId, generation.
 - receipt --request REQUEST_ID: observe the same persisted operation after a lost response or while running.
 
-Each mutation requires a unique requestId. Record it before dispatch. Reuse only the identical request; never create a replacement ID after a timeout. A running receipt does not grant access. Observe the original receipt until succeeded, failed, or unknown. Unknown effects retain the claim. JSON input files supply data, never interpolated shell arguments. The server derives the owner; omit owner, caller, and targetTabId. A changed execution or attempt cannot inherit a claim.
+Each mutation requires a unique requestId. Record it before dispatch. Reuse only the identical request; never create a replacement ID after a timeout. A running receipt does not grant access. Observe the original receipt until succeeded, failed, or unknown. Unknown effects retain the claim. For ssh.job, keep observing the original receipt: reconciliation records a verified result separately, and resolution records an explicit operator acknowledgement without changing the unknown outcome. JSON input files supply data, never interpolated shell arguments. The server derives the owner; omit owner, caller, and targetTabId. A changed execution or attempt cannot inherit a claim.
 
 ${releaseLifecycle}`;
 
@@ -38,9 +38,10 @@ const workflows = [
 4. Read items get again. Read the notes in full and verify suitability before validation or deployment. Release unsuitable hardware immediately. Continue with hardware-access only while this exact execution owns the active generation.`],
   ["hardware-access", "Run validation and deployment through managed SSH or UART access.", `1. Confirm this exact execution owns an active reservation. Reread the notes before the next work phase. Follow the setup and restrictions.
 2. Open managed access with the claim reference and unique requestId. Observe its receipt. A failed open does not authorize a different raw transport.
-3. Invoke an advertised operation: ssh.exec, ssh.upload, ssh.download, uart.read, uart.write, or uart.set-lines. Use bounded inputs. SSH scripts travel on stdin. Transfers require admitted local regular files and explicit remote paths. UART uses exact base64 bytes and explicit line endings; a prompt does not prove a shell exit code.
-4. Opening a UART can affect DTR/RTS; follow the board procedure. Track task-started background work. Killing local SSH does not prove remote descendants ended.
-5. Record actual outcomes. Stop after OWNER_CHANGED, STALE_RESERVATION, invalid phase, or unknown effects. Close and release through hardware-release when the work is settled.`],
+3. Invoke an advertised operation: ssh.exec, ssh.job, ssh.upload, ssh.download, uart.read, uart.write, or uart.set-lines. Use bounded inputs. SSH scripts travel on stdin. Transfers require admitted local regular files and explicit remote paths. UART uses exact base64 bytes and explicit line endings; a prompt does not prove a shell exit code.
+4. For durable SSH work use ssh.job with script, timeoutMs, maxOutputBytes and recovery: {interrupted: "manual"} or {interrupted: "restart_once"}. Declare restart_once only when repeating the script after a verified boot interruption is safe despite prior writes or external effects. Optional recovery.preparation requires checkScript, prepareScript and verifyScript; a nonzero check requests preparation, and preparation plus verification must exit zero. These are remote scripts for this exact job. Linux procfs, a stable /etc/machine-id, /usr/bin/python3 and private writable remote state are required. Do not launch detached work outside the managed script.
+5. Opening a UART can affect DTR/RTS; follow the board procedure. Track task-started background work. Killing local SSH does not prove remote descendants ended.
+6. Record actual outcomes. During automatic recovery use context/items get/receipt to observe Offline; waiting, Online; reconciling, Recovered; continued or Needs your decision. A still-running durable job is observed by its original identity, never replaced. Only already-declared ssh.job work may wait on the held claim; arbitrary shell/transfer operations are not replayed. Stop dispatching after OWNER_CHANGED, STALE_RESERVATION, invalid phase, or unknown effects; let the recorded recovery policy and scoped operator requests settle the original operation. Close and release through hardware-release when the work is settled.`],
   ["hardware-release", "Close managed hardware access and confirm release without discarding uncertainty.", `1. Stop and account for task-started activity using the device procedure. Record validation or deployment outcomes, including failure.
 2. Close managed access with the exact held generation and a unique requestId. Observe the original receipt. Close can settle handles in recovery, but cannot erase unknown external effects.
 3. Release with the same reservationId and generation and a new unique requestId. Observe the release receipt until success. Only a successful release proves the resource is free.

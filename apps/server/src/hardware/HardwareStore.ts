@@ -2,13 +2,24 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { hardwareId, hardwareInteger, hardwareRecord, hardwareText, parseHardwareItem, parseHardwareOwner, validateHardwareJson, validateHardwareStatusValue, type CapabilityTag, type HardwareCheckHold, type HardwareHistoryEntry, type HardwareHoldRef, type HardwareItem, type HardwareOwner, type HardwareReservationRecord, type OperationReceipt, type PhysicalResource, type StatusDefinition, type StatusObservation } from "@cloudx/shared";
+import { hardwareId, hardwareInteger, hardwareRecord, hardwareText, parseHardwareItem, parseHardwareJobPolicy, parseHardwareOwner, validateHardwareJson, validateHardwareStatusValue, type CapabilityTag, type HardwareCheckHold, type HardwareHistoryEntry, type HardwareHoldRef, type HardwareItem, type HardwareJobIdentity, type JsonObject, type HardwareOwner, type HardwareReservationRecord, type OperationReceipt, type PhysicalResource, type StatusDefinition, type StatusObservation } from "@cloudx/shared";
 import { requireSafeDirectory } from "../jsonStateFile.js";
 import { HardwareError, requireHardware } from "./HardwareError.js";
 import { HardwareWriterLease } from "./HardwareWriterLease.js";
 import { HARDWARE_STATE_BYTES } from "./HardwareCapacity.js";
 
-export interface StoredHardwareReceipt { owner: HardwareOwner; action: string; digest: string; receipt: OperationReceipt; finalCleanupTarget?: HardwareHoldRef }
+export interface StoredHardwareJob {
+  identity: HardwareJobIdentity;
+  input: JsonObject;
+  stage: "original" | "check" | "prepare" | "verify" | "restart";
+  resume: "original" | "restart";
+  dispatched: boolean;
+  settled: boolean;
+  machineId?: string;
+  environment?: { machineId: string; bootId: string };
+  preparationAttempt?: number;
+}
+export interface StoredHardwareReceipt { owner: HardwareOwner; action: string; digest: string; receipt: OperationReceipt; finalCleanupTarget?: HardwareHoldRef; job?: StoredHardwareJob }
 export interface HardwareStoredState {
   schemaVersion: 1;
   revision: number;
@@ -274,6 +285,26 @@ export function validateHardwareState(value: unknown): HardwareStoredState {
       requireHardware(hold.acquiredItem.id === item.id && hold.acquiredItem.physicalResourceId === item.physicalResourceId && ["preparing", "active", "releasing", "recovery_required"].includes(hold.state) && Array.isArray(hold.activeOperationIds) && hold.activeOperationIds.length <= 10000 && new Set(hold.activeOperationIds).size === hold.activeOperationIds.length && ["active", "confirmed_ended", "unknown"].includes(hold.lastOwnerObservation) && (hold.accessState === undefined || ["closed", "opening", "open", "closing", "unknown"].includes(hold.accessState)), "STORE_UNAVAILABLE", "Invalid reservation state.");
       for (const runId of [...hold.activeOperationIds, hold.preparationRunId, hold.releaseRunId]) if (runId !== undefined) hardwareId(runId, "Reservation operation ID");
       if (hold.lastOwnerObservedAt !== undefined) timestamp(hold.lastOwnerObservedAt);
+      if (hold.lastContactAt !== undefined) timestamp(hold.lastContactAt);
+      if (hold.recovery !== undefined) {
+        const recovery = hardwareRecord(hold.recovery, "Recovery progress");
+        requireHardware(Object.keys(recovery).every(key => ["phase", "originalRunId", "reason", "attempts", "updatedAt", "lastContactAt", "nextCheckAt", "evidence", "blockedRunId", "waitingRunIds", "authorizedWaitingRunIds"].includes(key)) && ["waiting", "checking", "reconciling", "continued", "decision"].includes(String(recovery.phase)), "STORE_UNAVAILABLE", "Invalid recovery progress.");
+        hardwareId(recovery.originalRunId, "Recovery operation ID");
+        const linked = (id: unknown) => state.receipts.find(record => record.receipt.runId === id && record.receipt.reservation?.reservationId === hold.reservationId && record.receipt.reservation.generation <= hold.generation);
+        if (recovery.blockedRunId !== undefined) { hardwareId(recovery.blockedRunId, "Blocked operation ID"); requireHardware(linked(recovery.blockedRunId), "STORE_UNAVAILABLE", "The blocked operation must belong to this reservation."); }
+        for (const key of ["waitingRunIds", "authorizedWaitingRunIds"]) if (recovery[key] !== undefined) {
+          const ids = recovery[key];
+          requireHardware(Array.isArray(ids) && ids.length <= 32 && new Set(ids).size === ids.length, "STORE_UNAVAILABLE", "Recovery continuation scope must be a bounded list of unique operations.");
+          for (const id of ids as unknown[]) {
+            hardwareId(id, "Waiting operation ID");
+            const operation = linked(id);
+            requireHardware(operation && (key === "authorizedWaitingRunIds" || id !== recovery.blockedRunId && (recovery.phase !== "decision" || operation.job && !operation.job.settled)), "STORE_UNAVAILABLE", "Recovery waiting scope must name this reservation's distinct unsettled jobs.");
+          }
+        } hardwareText(recovery.reason, "Recovery reason", 4096); hardwareInteger(recovery.attempts, "Recovery attempts", 0, 1_000_000); timestamp(recovery.updatedAt);
+        for (const at of [recovery.lastContactAt, recovery.nextCheckAt]) if (at !== undefined) timestamp(at);
+        if (recovery.evidence !== undefined) { hardwareRecord(recovery.evidence); validateHardwareJson(recovery.evidence); requireHardware(Buffer.byteLength(JSON.stringify(recovery.evidence)) <= 64 * 1024, "STORE_UNAVAILABLE", "Recovery evidence exceeds its bound."); }
+        requireHardware(state.receipts.some(record => record.receipt.runId === recovery.originalRunId && record.receipt.reservation?.reservationId === hold.reservationId && record.receipt.reservation.generation <= hold.generation), "STORE_UNAVAILABLE", "Recovery must link an original operation on this reservation.");
+      }
     } else {
       timestamp(hold.startedAt);
       const connection = hold.connectionCheck === undefined ? undefined : hardwareRecord(hold.connectionCheck, "Connection-check identity");
@@ -294,7 +325,34 @@ export function validateHardwareState(value: unknown): HardwareStoredState {
     requireHardware(receipt.state === "running" ? receipt.finishedAt === undefined : receipt.finishedAt !== undefined, "STORE_UNAVAILABLE", "Receipt completion requires a saved completion time.");
     if (receipt.reservation) { hardwareId(receipt.reservation.reservationId, "Receipt reservation ID"); hardwareInteger(receipt.reservation.generation, "Receipt generation"); }
     if (receipt.result !== undefined) validateHardwareJson(receipt.result);
-    if (receipt.outputPruned) { timestamp(receipt.outputPruned.at); requireHardware(["age", "count", "budget"].includes(receipt.outputPruned.reason) && ["succeeded", "failed"].includes(receipt.state) && receipt.result === undefined, "STORE_UNAVAILABLE", "Only completed receipt output can be pruned."); }
+    if (receipt.reconciliation !== undefined) {
+      const reconciliation = hardwareRecord(receipt.reconciliation, "Reconciliation evidence");
+      requireHardware(Object.keys(reconciliation).every(key => ["at", "state", "evidence", "result"].includes(key)) && reconciliation.state === "completed", "STORE_UNAVAILABLE", "Invalid reconciliation evidence.");
+      timestamp(reconciliation.at); hardwareRecord(reconciliation.evidence); validateHardwareJson(reconciliation.evidence);
+      if (reconciliation.result !== undefined) validateHardwareJson(reconciliation.result);
+    }
+    if (receipt.resolution !== undefined) {
+      const resolution = hardwareRecord(receipt.resolution, "Unknown operation acknowledgement");
+      requireHardware(Object.keys(resolution).length === 4 && resolution.kind === "user_acknowledged" && receipt.state === "unknown" && !receipt.reconciliation, "STORE_UNAVAILABLE", "Acknowledgement must preserve the original unknown outcome.");
+      timestamp(resolution.at); hardwareId(resolution.requestId, "Acknowledgement request ID"); hardwareText(resolution.reason, "Acknowledgement reason", 2000);
+    }
+    if (stored.job !== undefined) {
+      const job = hardwareRecord(stored.job, "Durable job"), identity = hardwareRecord(job.identity, "Durable job identity"), input = hardwareRecord(job.input, "Durable job input");
+      requireHardware(Object.keys(job).every(key => ["identity", "input", "stage", "resume", "dispatched", "settled", "machineId", "environment", "preparationAttempt"].includes(key)) && Object.keys(identity).length === 2 && identity.id === receipt.runId && identity.binding === `${receipt.reservation?.reservationId}:${receipt.reservation?.generation}` && stored.action === "hardware.access.invoke" && receipt.reservation !== undefined, "STORE_UNAVAILABLE", "Durable job identity must match its receipt and reservation.");
+      requireHardware(["original", "check", "prepare", "verify", "restart"].includes(String(job.stage)) && ["original", "restart"].includes(String(job.resume)) && typeof job.dispatched === "boolean" && typeof job.settled === "boolean", "STORE_UNAVAILABLE", "Invalid durable job stage.");
+      const policy = parseHardwareJobPolicy(input.recovery);
+      requireHardware(["original", "restart"].includes(String(job.stage)) || policy.preparation !== undefined, "STORE_UNAVAILABLE", "Preparation stages require declared scripts.");
+      hardwareText(input.script, "Durable job script", 1024 * 1024); hardwareInteger(input.timeoutMs, "Durable job deadline", 1, 3_600_000); hardwareInteger(input.maxOutputBytes, "Durable job output", 1, 1024 * 1024);
+      validateHardwareJson(input);
+      if (job.preparationAttempt !== undefined) hardwareInteger(job.preparationAttempt, "Preparation attempt", 1, 8);
+      if (job.machineId !== undefined) hardwareText(job.machineId, "Durable machine identity", 256);
+      if (job.environment !== undefined) {
+        const environment = hardwareRecord(job.environment, "Prepared environment");
+        requireHardware(Object.keys(environment).length === 2, "STORE_UNAVAILABLE", "A prepared environment requires machine and boot identity.");
+        hardwareText(environment.machineId, "Prepared machine identity", 256); hardwareText(environment.bootId, "Prepared boot identity", 256);
+      }
+    }
+    if (receipt.outputPruned) { timestamp(receipt.outputPruned.at); requireHardware(["age", "count", "budget"].includes(receipt.outputPruned.reason) && (["succeeded", "failed"].includes(receipt.state) || !!receipt.reconciliation) && receipt.result === undefined && receipt.reconciliation?.result === undefined, "STORE_UNAVAILABLE", "Only completed receipt output can be pruned."); }
     if (stored.finalCleanupTarget !== undefined) {
       const target = hardwareRecord(stored.finalCleanupTarget, "Final cleanup target");
       requireHardware(stored.action === "hardware.forceRelease" && ["reservation", "system_check"].includes(String(target.kind)) && Object.keys(target).length === 3, "STORE_UNAVAILABLE", "Only an acknowledged override can reserve final cleanup capacity.");

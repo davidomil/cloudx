@@ -145,6 +145,92 @@ const checkedConnection = {
   expiresAt: "2026-11-15T22:02:00.000Z",
 };
 
+describe("Hardware owner-scoped recovery transport", () => {
+  const recovery = {
+    phase: "waiting",
+    originalRunId: "original-run",
+    reason: "The node is offline.",
+    attempts: 2,
+    updatedAt: "2026-11-27T21:14:46Z",
+    lastContactAt: "2026-11-27T21:10:00Z",
+    nextCheckAt: "2026-11-27T21:15:46Z",
+    blockedRunId: "blocked-run",
+    waitingRunIds: ["queued-run"],
+  };
+  const recoveringSnapshot = (value: unknown) => {
+    const state = connectionSnapshot(checkedConnection);
+    return {
+      ...state,
+      reservations: [{ recovery: value }],
+      items: [{ ...state.items[0], reservation: { recovery: value } }],
+    };
+  };
+
+  it("retains the exact original operation and bounded owner-scoped recovery progress", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(response(recoveringSnapshot(recovery))),
+    );
+    await expect(getHardwareState()).resolves.toMatchObject({
+      reservations: [{ recovery }],
+      items: [{ reservation: { recovery } }],
+    });
+  });
+
+  it.each([
+    { phase: "online" },
+    { attempts: -1 },
+    { attempts: 0.5 },
+    { originalRunId: "" },
+    { blockedRunId: "" },
+    { blockedRunId: 4 },
+    { waitingRunIds: "queued-run" },
+    { waitingRunIds: [null] },
+    { waitingRunIds: [""] },
+    { waitingRunIds: ["same-run", "same-run"] },
+    {
+      waitingRunIds: Array.from(
+        { length: 33 },
+        (_, index) => `queued-${index}`,
+      ),
+    },
+    { updatedAt: "invalid" },
+    { nextCheckAt: "invalid" },
+    { lastContactAt: 123 },
+    { evidence: "unstructured" },
+  ])(
+    "rejects malformed recovery progress %j before displaying it",
+    async (invalid) => {
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValue(
+            response(recoveringSnapshot({ ...recovery, ...invalid })),
+          ),
+      );
+      await expect(getHardwareState()).rejects.toMatchObject({
+        code: "INVALID_RESPONSE",
+      });
+    },
+  );
+
+  it("validates the summary recovery even when no top-level reservation is retained", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        response({
+          ...recoveringSnapshot({ ...recovery, phase: "invented" }),
+          reservations: [],
+        }),
+      ),
+    );
+    await expect(getHardwareState()).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    });
+  });
+});
+
 describe("Hardware storage recovery transport", () => {
   const readiness = {
     state: "unavailable",

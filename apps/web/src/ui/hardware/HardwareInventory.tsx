@@ -23,8 +23,13 @@ import {
   StatusInput,
   type HardwareRun,
 } from "./HardwareControls.js";
-import { matchesHardware, sameOwner } from "./hardwareModel.js";
+import {
+  matchesHardware,
+  reservationStateLabel,
+  sameOwner,
+} from "./hardwareModel.js";
 import { HardwareOwnerView, type HardwareOwnerProps } from "./HardwareOwner.js";
+import { HardwareNodeRecovery } from "./HardwareNodeRecovery.js";
 
 export function HardwareInventory({
   state,
@@ -355,7 +360,7 @@ export function HardwareInventory({
                         className={`hardware-badge state-${summary.reservation?.state ?? summary.checkHold?.state ?? summary.availability}`}
                       >
                         {summary.reservation
-                          ? summary.reservation.state.replaceAll("_", " ")
+                          ? reservationStateLabel(summary.reservation)
                           : summary.checkHold
                             ? "System check"
                             : summary.availability === "ineligible"
@@ -517,6 +522,15 @@ function HardwareInspector({
             <>
               <div className="hardware-card">
                 <SshConnectionStatus summary={summary} detailed />
+                {reservation ? (
+                  <HardwareNodeRecovery
+                    reservation={reservation}
+                    state={state}
+                    tabs={tabs}
+                    windows={windows}
+                    onOpenOwner={onOpenOwner}
+                  />
+                ) : null}
                 <dl>
                   <dt>Physical group</dt>
                   <dd>
@@ -572,7 +586,7 @@ function HardwareInspector({
                       className={`hardware-badge state-${reservation?.state ?? summary.availability}`}
                     >
                       {reservation
-                        ? reservation.state.replaceAll("_", " ")
+                        ? reservationStateLabel(reservation)
                         : summary.checkHold
                           ? summary.checkHold.state
                           : summary.availability}

@@ -30,7 +30,10 @@ export interface ProcessCommand {
   stderrMarker?: string;
   captureDiagnostics?: boolean;
   inspectDiagnostics?: (result: ProcessResult, text: string, truncated: boolean) => void;
+  inspectOutput?: (stdout: Buffer, stderr: Buffer, truncated: boolean, decode: ProcessOutputDecoder) => void;
 }
+
+export type ProcessOutputDecoder = (stdout: Buffer, stderr: Buffer, limit: number, capturedPrefix: boolean) => { stdout: string; stderr: string; truncated: boolean };
 
 export class BoundedProcessSet {
   private readonly jobs = new Set<{ abort(): void; done: Promise<ProcessResult> }>();
@@ -74,6 +77,7 @@ export class BoundedProcessSet {
         clearTimeout(expiry);
         signal.removeEventListener("abort", stop);
         collect(stderr, stderrTail);
+        command.inspectOutput?.(Buffer.concat(stdout), Buffer.concat(stderr), truncated, (out, err, limit, capturedPrefix) => decodeOutput([out], [err], limit, command.secrets ?? [], capturedPrefix));
         const output = decodeOutput(stdout, stderr, command.maxOutputBytes, command.secrets ?? [], truncated);
         const diagnosticOutput = decodeOutput(diagnostics, [], 64 * 1024, command.secrets ?? [], diagnosticsTruncated);
         const result: ProcessResult = { state, exitCode, signal: exitSignal, ...output, truncated: truncated || output.truncated, durationMs: Date.now() - startedAt, interrupted, ...(stderrMarker ? { stderrMarkerSeen } : {}), ...(command.captureDiagnostics ? { diagnosticOutput: diagnosticOutput.stdout, diagnosticsTruncated: diagnosticsTruncated || diagnosticOutput.truncated } : {}) };
@@ -157,7 +161,7 @@ export class BoundedProcessSet {
   }
 }
 
-function decodeOutput(stdout: Buffer[], stderr: Buffer[], limit: number, secrets: string[], capturedPrefix: boolean): { stdout: string; stderr: string; truncated: boolean } {
+export function decodeOutput(stdout: Buffer[], stderr: Buffer[], limit: number, secrets: string[], capturedPrefix: boolean): { stdout: string; stderr: string; truncated: boolean } {
   let remaining = limit;
   let truncated = false;
   const decode = (chunks: Buffer[]) => {

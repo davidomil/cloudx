@@ -2520,12 +2520,19 @@ test("routes plain and OSC 8 destinations to a browser confirmation or originati
   await expect(destination).toContainText("Line 2, column 2");
 });
 
-test("provides a stable touch-friendly text selection mode while output streams", async ({
+test("keeps healthy terminal text selection visible, copies the selected text and closes while output streams", async ({
   page,
   context,
-}) => {
+}, testInfo) => {
+  await page.setViewportSize({
+    width: page.viewportSize()!.width,
+    height: 600,
+  });
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   const stream = await terminalStream(page);
+  const terminal = page.locator(".terminal-panel");
+  await expect(page.locator(".codex-native-work")).toHaveCount(0);
+  await expect(page.locator(".hardware-workflow-recovery")).toHaveCount(0);
   stream.screen("First selected line\r\nCafé 界 selected line");
   await expect(page.locator(".xterm-rows")).toContainText(
     "Café 界 selected line",
@@ -2537,17 +2544,89 @@ test("provides a stable touch-friendly text selection mode while output streams"
     name: "Visible terminal text",
     exact: true,
   });
-  await expect(preview).toContainText("First selected line");
+  await expect(preview).toHaveValue(/First selected line/u);
+  const visiblePreviewHeight = () =>
+    preview.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      let top = Math.max(0, bounds.top);
+      let bottom = Math.min(window.innerHeight, bounds.bottom);
+      for (
+        let parent = element.parentElement;
+        parent;
+        parent = parent.parentElement
+      ) {
+        if (getComputedStyle(parent).overflowY === "visible") continue;
+        const clip = parent.getBoundingClientRect();
+        top = Math.max(top, clip.top);
+        bottom = Math.min(bottom, clip.bottom);
+      }
+      return Math.max(0, bottom - top);
+    });
+  await testInfo.attach("text-selector-visible-height", {
+    body: JSON.stringify({ visibleHeight: await visiblePreviewHeight() }),
+    contentType: "application/json",
+  });
+  await page.screenshot({
+    path: testInfo.outputPath("terminal-text-selector.png"),
+  });
+  await expect.poll(visiblePreviewHeight).toBeGreaterThanOrEqual(120);
+  expect((await terminal.boundingBox())!.height).toBeGreaterThanOrEqual(180);
   stream.screen("New streamed frame");
-  await expect(preview).toContainText("First selected line");
-  await page
-    .getByRole("button", { name: "Copy selected visible text" })
-    .click();
+  await expect(terminal.locator(".xterm-rows")).toContainText(
+    "New streamed frame",
+  );
+  await expect(preview).toHaveValue(/First selected line/u);
+  const copy = page.getByRole("button", { name: "Copy selected visible text" });
+  await copy.scrollIntoViewIfNeeded();
+  await expect(copy).toBeInViewport();
+  await copy.click();
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
     .toContain("Café 界 selected line");
-  await page.getByRole("button", { name: "Close text selection" }).click();
+  await preview.scrollIntoViewIfNeeded();
+  const word = await preview.evaluate((element) => {
+    const style = getComputedStyle(element);
+    const bounds = element.getBoundingClientRect();
+    const measure = document.createElement("canvas").getContext("2d")!;
+    measure.font = style.font;
+    return {
+      x:
+        bounds.x +
+        parseFloat(style.paddingLeft) +
+        measure.measureText("First se").width,
+      y:
+        bounds.y +
+        parseFloat(style.paddingTop) +
+        parseFloat(style.fontSize) / 2,
+    };
+  });
+  await page.mouse.dblclick(word.x, word.y);
+  await expect
+    .poll(() =>
+      preview.evaluate((element: HTMLTextAreaElement) =>
+        element.value.slice(element.selectionStart, element.selectionEnd),
+      ),
+    )
+    .toBe("selected");
+  await copy.scrollIntoViewIfNeeded();
+  await expect(copy).toBeInViewport();
+  await copy.click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("selected");
+  const close = page.getByRole("button", { name: "Close text selection" });
+  await expect(close).toBeInViewport();
+  await close.click();
   await expect(preview).toBeHidden();
+  await terminal.locator(".xterm-helper-textarea").focus();
+  await page.keyboard.type("terminal remains usable");
+  await expect
+    .poll(() => stream.input.join(""))
+    .toBe("terminal remains usable");
+  stream.data("\r\nInput received after text selection");
+  await expect(terminal.locator(".xterm-rows")).toContainText(
+    "Input received after text selection",
+  );
 });
 
 test("does not poll unsupported command capture and refreshes capability after a tab switch", async ({

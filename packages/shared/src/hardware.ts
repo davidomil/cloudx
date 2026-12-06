@@ -90,6 +90,37 @@ export interface ReservationRef {
   generation: number;
 }
 
+export interface HardwareRecovery {
+  phase: "waiting" | "checking" | "reconciling" | "continued" | "decision";
+  originalRunId: string;
+  reason: string;
+  attempts: number;
+  updatedAt: string;
+  lastContactAt?: string;
+  nextCheckAt?: string;
+  evidence?: JsonObject;
+  blockedRunId?: string;
+  waitingRunIds?: string[];
+  authorizedWaitingRunIds?: string[];
+}
+
+export interface HardwareEnvironmentIdentity { machineId: string; bootId: string }
+export interface HardwareJobIdentity { id: string; binding: string; expectedMachineId?: string; expectedBootId?: string }
+export interface HardwareJobEvidence {
+  state: "running" | "completed" | "interrupted" | "unknown";
+  bootId: string;
+  machineId: string;
+  jobBootId?: string;
+  result?: JsonObject;
+  reason?: string;
+  job?: { id: string; binding: string; scriptDigest: string; jobDigest: string };
+  outputDigests?: { stdout: string; stderr: string };
+}
+export interface HardwareJobPolicy {
+  interrupted: "manual" | "restart_once";
+  preparation?: { checkScript: string; prepareScript: string; verifyScript: string };
+}
+
 export interface HardwareReservation extends ReservationRef {
   revision: number;
   hardwareId: string;
@@ -106,6 +137,8 @@ export interface HardwareReservation extends ReservationRef {
   activeOperationIds: string[];
   recoveryReason?: string;
   accessState?: "closed" | "opening" | "open" | "closing" | "unknown";
+  recovery?: HardwareRecovery;
+  lastContactAt?: string;
 }
 
 // Server-only retained acquisition data. Public responses use HardwareReservation.
@@ -266,6 +299,8 @@ export interface OperationReceipt {
   startedAt: string;
   finishedAt?: string;
   outputPruned?: { at: string; reason: "age" | "count" | "budget" };
+  reconciliation?: { at: string; state: "completed"; evidence: HardwareJobEvidence | { accessRestored: true }; result?: JsonObject };
+  resolution?: { kind: "user_acknowledged"; at: string; requestId: string; reason: string };
 }
 
 export interface HardwareHistoryEntry {
@@ -387,6 +422,18 @@ export function hardwareId(value: unknown, label = "Hardware ID"): string {
 export function hardwareInteger(value: unknown, label: string, minimum = 1, maximum = Number.MAX_SAFE_INTEGER): number {
   if (!Number.isSafeInteger(value) || Number(value) < minimum || Number(value) > maximum) throw new Error(`${label} must be an integer from ${minimum} to ${maximum}.`);
   return Number(value);
+}
+
+export function parseHardwareJobPolicy(value: unknown): HardwareJobPolicy {
+  const policy = hardwareRecord(value, "Job recovery policy");
+  if (Object.keys(policy).some(key => !["interrupted", "preparation"].includes(key)) || !["manual", "restart_once"].includes(String(policy.interrupted))) throw new Error("Declare manual or restart_once recovery for an SSH job.");
+  let preparation: HardwareJobPolicy["preparation"];
+  if (policy.preparation !== undefined) {
+    const scripts = hardwareRecord(policy.preparation, "Job preparation");
+    if (Object.keys(scripts).length !== 3 || Object.keys(scripts).some(key => !["checkScript", "prepareScript", "verifyScript"].includes(key))) throw new Error("Preparation requires check, prepare and verification scripts.");
+    preparation = { checkScript: hardwareText(scripts.checkScript, "Preparation check", 64 * 1024), prepareScript: hardwareText(scripts.prepareScript, "Preparation script", 64 * 1024), verifyScript: hardwareText(scripts.verifyScript, "Preparation verification", 64 * 1024) };
+  }
+  return { interrupted: policy.interrupted as HardwareJobPolicy["interrupted"], ...(preparation ? { preparation } : {}) };
 }
 
 export function parseHardwareConnectionObservation(value: unknown): HardwareConnectionObservation {

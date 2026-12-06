@@ -13,8 +13,9 @@ import {
   ReceiptView,
   type HardwareRun,
 } from "./HardwareControls.js";
-import { sameOwner } from "./hardwareModel.js";
+import { reservationStateLabel, sameOwner } from "./hardwareModel.js";
 import { HardwareOwnerView, type HardwareOwnerProps } from "./HardwareOwner.js";
+import { HardwareNodeRecovery } from "./HardwareNodeRecovery.js";
 
 type Hold = HardwareReservation | HardwareCheckHold;
 const isCheck = (hold: Hold): hold is HardwareCheckHold => "runId" in hold;
@@ -162,7 +163,9 @@ export function HardwareReservations({
                   <td>{isCheck(hold) ? "Status observation" : hold.purpose}</td>
                   <td>
                     <span className={`hardware-badge state-${hold.state}`}>
-                      {hold.state.replaceAll("_", " ")}
+                      {isCheck(hold)
+                        ? hold.state.replaceAll("_", " ")
+                        : reservationStateLabel(hold)}
                     </span>
                   </td>
                   <td>
@@ -221,7 +224,11 @@ export function HardwareReservations({
                 {selected.generation} / {selected.revision}
               </dd>
               <dt>State</dt>
-              <dd>{selected.state}</dd>
+              <dd>
+                {isCheck(selected)
+                  ? selected.state
+                  : reservationStateLabel(selected)}
+              </dd>
               <dt>Owner</dt>
               <dd>
                 {isCheck(selected) ? (
@@ -261,6 +268,15 @@ export function HardwareReservations({
                 </>
               ) : null}
             </dl>
+            {!isCheck(selected) ? (
+              <HardwareNodeRecovery
+                reservation={selected}
+                state={state}
+                tabs={tabs}
+                windows={windows}
+                onOpenOwner={onOpenOwner}
+              />
+            ) : null}
             <p className="hardware-notes">
               {
                 state.items.find(
