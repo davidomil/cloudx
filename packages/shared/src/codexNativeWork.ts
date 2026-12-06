@@ -28,6 +28,7 @@ export interface CodexNativeWork {
   turnStatus?: "running" | "completed" | "interrupted" | "failed";
   goalStatus?: "active" | "paused" | "blocked" | "usageLimited" | "budgetLimited" | "complete";
   lastError?: CodexNativeError;
+  attachmentRejection?: { id: string; encodedBytes: number; maxEncodedBytes: number };
   recoveryStatus?: "awaiting_goal_resume" | "awaiting_turn" | "running" | "succeeded" | "failed";
   /** A clean observed native turn resolved the incident; diagnostics and attempt outcomes remain history. */
   incidentResolvedByTurnId?: string;
@@ -44,6 +45,10 @@ export function isCodexNativeWork(value: unknown): value is CodexNativeWork {
       !member(value.turnStatus, ["running", "completed", "interrupted", "failed"]) ||
       !member(value.goalStatus, ["active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"]) ||
       !member(value.recoveryStatus, ["awaiting_goal_resume", "awaiting_turn", "running", "succeeded", "failed"])) return false;
+  const rejection = value.attachmentRejection;
+  if (rejection !== undefined && (!isRecord(rejection) || !identity(rejection.id) ||
+      !Number.isSafeInteger(rejection.encodedBytes) || !Number.isSafeInteger(rejection.maxEncodedBytes) ||
+      (rejection.maxEncodedBytes as number) <= 0 || (rejection.encodedBytes as number) <= (rejection.maxEncodedBytes as number))) return false;
   return value.lastError === undefined || isCodexNativeError(value.lastError);
 }
 
@@ -69,6 +74,9 @@ export function parseCodexNativeWork(value: unknown): CodexNativeWork {
     ...(value.goalStatus === undefined ? {} : { goalStatus: value.goalStatus }),
     ...(value.recoveryStatus === undefined ? {} : { recoveryStatus: value.recoveryStatus }),
     ...(value.incidentResolvedByTurnId === undefined ? {} : { incidentResolvedByTurnId: value.incidentResolvedByTurnId }),
+    ...(value.attachmentRejection === undefined ? {} : { attachmentRejection: {
+      id: value.attachmentRejection.id, encodedBytes: value.attachmentRejection.encodedBytes, maxEncodedBytes: value.attachmentRejection.maxEncodedBytes
+    } }),
     ...(value.lastError === undefined ? {} : { lastError: parseCodexNativeError(value.lastError) })
   };
 }

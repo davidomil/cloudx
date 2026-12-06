@@ -47,6 +47,22 @@ session’s rules, skills, and Codex settings.
     `.cloudx/pasted-images/` in the tab directory and inserts an `@`
     file reference.
 
+## Goal images
+
+Goal attachment uploads support complete requests up to 32 MiB after base64
+encoding, including JSON and file-path overhead. Images upload individually;
+the limit applies to each request. The bridge pauses incoming traffic while
+native stdin drains and bounds pending input to 64 MiB and 64 queued messages.
+
+If CloudX shows an attachment-size error, keep the client open. Press **Up**
+in the terminal to recall the editable goal draft. Resize or remove the image,
+then submit the goal again. The alert clears when a native turn starts.
+
+Oversized uploads are validated and discarded as they arrive. CloudX returns
+the attachment-size error without buffering the whole request or closing the
+client, including uploads larger than the former 128 MiB transport ceiling.
+The same draft recovery works before a new conversation has a saved transcript.
+
 ## Resume and lifecycle
 
 Choose **Resume picker** to select a saved conversation, **Resume last**
