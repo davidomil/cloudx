@@ -384,6 +384,81 @@ test("rebuilds only the web mirror from the browser while the native terminal ke
   await expect(rows.nth(4)).toHaveText("FOOTER");
 });
 
+test("reattaches after a mirror error while a browser rebuild is pending", async ({
+  page,
+}) => {
+  await openFixtureTerminal(page);
+  const identity = await readTerminalIdentity(page);
+  const beforeInput = await fs.readFile(path.join(root, "input.bin"));
+  const requested = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/tabs/*/terminal-mirror/rebuild", async (route) => {
+    requested.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  try {
+    await page.getByText("Terminal connection", { exact: true }).click();
+    await page
+      .getByRole("button", { name: "Rebuild terminal mirror", exact: true })
+      .click();
+    await requested.promise;
+    await page.evaluate(() => {
+      const socket = (
+        window as unknown as { terminalTestSockets: WebSocket[] }
+      ).terminalTestSockets.at(-1)!;
+      socket.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "terminal-error",
+            message:
+              "The pending attachment was replaced. Rebuild this terminal mirror.",
+          }),
+        }),
+      );
+    });
+    await expect(
+      page.getByRole("heading", { name: "Terminal recovery", exact: true }),
+    ).toBeVisible();
+    await expect(page.locator(".xterm-rows")).toHaveCount(0);
+    release.resolve();
+    await expect(
+      page.getByText(
+        "Terminal mirror rebuilt. The native session keeps running.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Terminal recovery", exact: true }),
+    ).toHaveCount(0);
+    await expect(page.locator(".xterm-rows")).toContainText("READY");
+    expect(await readTerminalIdentity(page)).toEqual(identity);
+    expect(await fs.readFile(path.join(root, "input.bin"))).toEqual(
+      beforeInput,
+    );
+    expect(
+      await page.evaluate(
+        () =>
+          (window as unknown as { terminalTestSockets: WebSocket[] })
+            .terminalTestSockets.length,
+      ),
+    ).toBe(2);
+    expect(
+      await page.evaluate(
+        () =>
+          (
+            window as unknown as { terminalTestSockets: WebSocket[] }
+          ).terminalTestSockets.filter(
+            (socket) => socket.readyState === WebSocket.OPEN,
+          ).length,
+      ),
+    ).toBe(1);
+  } finally {
+    release.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+});
+
 for (const recovery of [
   "socket reconnect",
   "web-server restoration",

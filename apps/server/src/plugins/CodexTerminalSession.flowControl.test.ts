@@ -9,7 +9,7 @@ import { CodexTerminalPlugin, CodexTerminalSession } from "./CodexTerminalPlugin
 import { DurableTerminalProcessFactory } from "../terminal/DurableTerminalProcess.js";
 import { NodePtyTerminalProcessFactory } from "../terminal/NodePtyTerminalProcess.js";
 import type { TerminalProducer } from "../terminal/TerminalProcess.js";
-import { TerminalScreen } from "../terminal/TerminalScreen.js";
+import { TerminalScreen, type TerminalScreenSnapshot } from "../terminal/TerminalScreen.js";
 import { retainTerminalDiagnostics } from "../terminal/testing/TerminalDiagnostics.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -208,6 +208,96 @@ describe("directly owned terminal output", () => {
   });
 });
 
+describe("broker mirror recovery flow control", () => {
+  it.each([
+    { size: "above the resume watermark", cols: 100, pairs: 12, pausedAtHandoff: false },
+    { size: "above the pause watermark", cols: 300, pairs: 50, pausedAtHandoff: true },
+  ])("bounds sustained output after rebuilding a paused mirror from a screen $size", async ({ cols, pairs, pausedAtHandoff }) => {
+    const authoritative = new TerminalScreen(cols, 30);
+    const rendered = new TerminalScreen(cols, 30);
+    const initial = "\x1b[?2004h" + Array.from({ length: 900 }, (_, index) => `${index}: ${"界🙂".repeat(pairs)}\r\n`).join("");
+    authoritative.write(initial);
+    const snapshot = await authoritative.snapshot();
+    expect(Buffer.byteLength(snapshot.data)).toBeGreaterThan(64 * 1024);
+    const terminal = new RecoveringProducer(snapshot);
+    const session = new CodexTerminalSession(tab, terminal, undefined, { closeOnExit: false, replayBytes: 1024 });
+    const received: string[] = [];
+    const attached = await session.attachTerminal(data => { received.push(data); rendered.write(data); }, screen => rendered.restore(screen));
+    const oldParser = ((session as unknown as { screen: TerminalScreen }).screen as unknown as { terminal: Terminal }).terminal;
+    vi.spyOn(oldParser, "write").mockImplementationOnce(() => undefined);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    vi.useFakeTimers();
+    try {
+      terminal.data("stalled".repeat(40 * 1024));
+      expect(terminal.pauseOutput).toHaveBeenCalledOnce();
+      expect(terminal.paused).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(oldParser.write).toHaveBeenCalledOnce();
+      terminal.afterRestore = () => {
+        const parser = ((session as unknown as { screen: TerminalScreen }).screen as unknown as { terminal: Terminal }).terminal;
+        const write = parser.write.bind(parser);
+        vi.spyOn(parser, "write").mockImplementation((data, callback) => write(data, () => { setTimeout(() => callback?.(), 10); }));
+      };
+      let delivered = 0;
+      let deliveredAtRecoveryCompletion = -1;
+      const rebuilding = session.rebuildTerminalMirror().then(() => { deliveredAtRecoveryCompletion = delivered; });
+      const pausedAtReplacement = terminal.paused;
+      const pausesAtReplacement = terminal.pauseOutput.mock.calls.length;
+      const chunks = Array.from({ length: 128 }, (_, index) => {
+        const prefix = `\x1b[31mLIVE_${index}_界🙂\x1b[0m `;
+        return prefix + ".".repeat(32 * 1024 - Buffer.byteLength(prefix) - 2) + "\r\n";
+      });
+      let pauseStateMismatches = 0;
+      let maxPendingBytes = session.terminalDiagnostics().screen.pendingBytes;
+      timer = setInterval(() => {
+        if (!terminal.paused && delivered < chunks.length) terminal.data(chunks[delivered++]!);
+        maxPendingBytes = Math.max(maxPendingBytes, session.terminalDiagnostics().screen.pendingBytes);
+        if ((session as unknown as { outputPaused: boolean }).outputPaused !== terminal.paused) pauseStateMismatches++;
+        if (delivered === chunks.length) clearInterval(timer);
+      }, 1);
+      await vi.advanceTimersByTimeAsync(2000);
+      await rebuilding;
+      console.info("MIRROR_RECOVERY_FLOW_CONTROL " + JSON.stringify({ snapshotBytes: Buffer.byteLength(snapshot.data),
+        deliveredChunks: delivered, deliveredAtRecoveryCompletion, deliveredBytes: delivered * 32 * 1024, maxPendingBytes, pauseStateMismatches,
+        pausedAtReplacement, pausesAtReplacement, pauses: terminal.pauseOutput.mock.calls.length, resumes: terminal.resumeOutput.mock.calls.length,
+        diagnostics: session.terminalDiagnostics().screen }));
+      expect(pausedAtReplacement).toBe(pausedAtHandoff);
+      expect(pausesAtReplacement).toBe(pausedAtHandoff ? 2 : 1);
+      expect(pauseStateMismatches).toBe(0);
+      expect(terminal.pauseOutput.mock.calls.length).toBeGreaterThan(1);
+      expect(maxPendingBytes).toBeLessThanOrEqual(Math.max(Buffer.byteLength(snapshot.data) + 2, 256 * 1024 + 32 * 1024 - 1));
+      expect(delivered).toBe(chunks.length);
+      expect(deliveredAtRecoveryCompletion).toBeLessThan(delivered);
+      authoritative.write(chunks.join(""));
+      const expected = authoritative.snapshot();
+      const actual = session.attachTerminal(() => undefined);
+      const browser = rendered.snapshot();
+      await vi.advanceTimersByTimeAsync(1000);
+      const current = await actual;
+      expect(current.screen).toEqual(await expected);
+      expect(await browser).toEqual(current.screen);
+      expect(received.join("")).toBe(chunks.join(""));
+      expect(session.terminalDiagnostics().screen).toMatchObject({ pendingBytes: 0, pendingChunks: 0 });
+      expect(session.terminalDiagnostics().screen.failure).toBeUndefined();
+      expect(terminal.paused).toBe(false);
+      expect((session as unknown as { outputPaused: boolean }).outputPaused).toBe(terminal.paused);
+      expect(session.snapshot().status).toBe("running");
+      expect(terminal.write).not.toHaveBeenCalled();
+      expect(terminal.kill).not.toHaveBeenCalled();
+      expect(terminal.terminate).not.toHaveBeenCalled();
+      current.dispose();
+    } finally {
+      if (timer) clearInterval(timer);
+      attached.dispose();
+      (session as unknown as { screen: TerminalScreen }).screen.discard();
+      authoritative.discard();
+      rendered.discard();
+      vi.useRealTimers();
+      await session.terminate();
+    }
+  });
+});
+
 describe.skipIf(process.platform !== "linux")("native Forge-owned terminal output", () => {
   it("delivers a 64 MiB burst with 1024 replay bytes, snapshots, subsequent input, and confirmed termination", async context => {
     const diagnostics = retainTerminalDiagnostics(context, "native-owned-output-burst");
@@ -302,4 +392,20 @@ class TestProducer implements TerminalProducer {
 
   data(data: string) { for (const listener of this.dataListeners) listener(data); }
   exit() { for (const listener of this.exitListeners) listener({ exitCode: 0 }); }
+}
+
+class RecoveringProducer extends TestProducer {
+  paused = false;
+  afterRestore?: () => void;
+  override readonly pauseOutput = vi.fn(() => { this.paused = true; });
+  override readonly resumeOutput = vi.fn(() => { this.paused = false; });
+  readonly canRecoverScreen = () => true;
+
+  constructor(private readonly recoveryScreen: TerminalScreenSnapshot) { super(""); }
+
+  async recoverScreen(restore: (screen: TerminalScreenSnapshot) => void): Promise<void> {
+    this.resumeOutput();
+    restore(this.recoveryScreen);
+    this.afterRestore?.();
+  }
 }

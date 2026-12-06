@@ -129,7 +129,7 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
     if (!recoveryEnabled || tab.status !== "running" || tab.recovery) return;
     if (view?.terminal.options.disableStdin || view?.connectionError && view.connectionError.tabUpdatedAt !== tab.updatedAt) disposeTerminalViewInternal(tab.id);
     setConnectionError(undefined);
-  }, [tab.id, tab.status, tab.recovery, tab.updatedAt, recoveryEnabled]);
+  }, [tab.id, tab.pluginId, tab.nativeWork?.executionId, tab.status, tab.recovery, tab.updatedAt, recoveryEnabled]);
 
   useEffect(() => {
     if (needsRecovery) {
@@ -215,9 +215,12 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
       disposed: view.disposed
     }, shortcut, readTerminalPreferences().shiftEnter);
   }} />;
-  const mirrorControls = <TerminalMirrorControls key={tab.id} tabId={tab.id} active={active && !starting} onRebuilt={() => {
-    if (connectionError) {
-      disposeTerminalViewInternal(tab.id);
+  const mirrorControls = <TerminalMirrorControls key={JSON.stringify([tab.id, tab.pluginId, tab.nativeWork?.executionId])} tabId={tab.id} active={active && !starting} onRebuilt={() => {
+    const currentTab = tabRef.current;
+    if (currentTab.id !== tab.id || currentTab.pluginId !== tab.pluginId || currentTab.nativeWork?.executionId !== tab.nativeWork?.executionId || currentTab.status !== "running" || currentTab.recovery) return;
+    const view = terminalViews.get(currentTab.id);
+    if (!view || view.connectionError) {
+      disposeTerminalViewInternal(currentTab.id);
       setConnectionError(undefined);
       setRuntimeRevision(value => value + 1);
     }

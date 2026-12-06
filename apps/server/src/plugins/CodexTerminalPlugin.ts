@@ -1264,6 +1264,8 @@ export class CodexTerminalSession implements PluginSession {
       this.mirrorFailure = undefined;
       this.screen.restore(snapshot);
       if (this.mirrorResize && this.mirrorResize !== resizeAtRequest) this.screen.resize(this.mirrorResize.cols, this.mirrorResize.rows);
+      // Broker recovery resumes reads before delivering its snapshot boundary.
+      this.outputPaused = false;
       this.installScreenProgress();
       previous.discard();
       this.mirrorRebuilds += 1;
@@ -1498,17 +1500,22 @@ export class CodexTerminalSession implements PluginSession {
 
   private installScreenProgress(): void {
     this.releaseScreenProgress?.();
-    this.releaseScreenProgress = this.screen.onProgress(({ pendingBytes, pendingChunks, failure }) => {
-      if (failure) { this.failScreen(new Error(failure)); return; }
-      if (this.outputPaused && !this.terminalClosed && pendingBytes <= RESUME_SCREEN_OUTPUT_BYTES && pendingChunks <= RESUME_SCREEN_OUTPUT_CHUNKS) {
-        this.outputPaused = false;
-        try { this.producer?.resumeOutput(); } catch (error) { this.failScreen(error); }
-      }
+    this.releaseScreenProgress = this.screen.onProgress(diagnostics => {
+      if (diagnostics.failure) { this.failScreen(new Error(diagnostics.failure)); return; }
+      try { this.updateScreenFlowControl(diagnostics); } catch (error) { this.failScreen(error); }
     });
-    const { pendingBytes, pendingChunks } = this.screen.diagnostics();
-    if (this.outputPaused && !this.terminalClosed && pendingBytes <= RESUME_SCREEN_OUTPUT_BYTES && pendingChunks <= RESUME_SCREEN_OUTPUT_CHUNKS) {
+    this.updateScreenFlowControl();
+  }
+
+  private updateScreenFlowControl({ pendingBytes, pendingChunks } = this.screen.diagnostics()): void {
+    if (!this.producer || this.terminalClosed) return;
+    if (this.outputPaused) {
+      if (pendingBytes > RESUME_SCREEN_OUTPUT_BYTES || pendingChunks > RESUME_SCREEN_OUTPUT_CHUNKS) return;
       this.outputPaused = false;
-      this.producer?.resumeOutput();
+      this.producer.resumeOutput();
+    } else if (pendingBytes >= PAUSE_SCREEN_OUTPUT_BYTES || pendingChunks >= PAUSE_SCREEN_OUTPUT_CHUNKS) {
+      this.outputPaused = true;
+      this.producer.pauseOutput();
     }
   }
 
@@ -1516,10 +1523,7 @@ export class CodexTerminalSession implements PluginSession {
     if (this.mirrorFailure) return;
     try {
       this.screen.write(data);
-      const { pendingBytes, pendingChunks } = this.screen.diagnostics();
-      if (!this.producer || this.outputPaused || pendingBytes < PAUSE_SCREEN_OUTPUT_BYTES && pendingChunks < PAUSE_SCREEN_OUTPUT_CHUNKS) return;
-      this.outputPaused = true;
-      this.producer.pauseOutput();
+      this.updateScreenFlowControl();
     } catch (error) { this.failScreen(error); }
   }
 
