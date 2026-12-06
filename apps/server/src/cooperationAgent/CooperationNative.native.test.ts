@@ -34,36 +34,48 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
   let imagePath: string | undefined;
   let requestedImage = false;
   let receivedImage = false;
-  const provider = createServer(async (request, response) => {
-    let raw = "";
-    for await (const chunk of request) raw += chunk;
-    response.setHeader("content-type", "application/json");
-    if (request.url?.includes("count_tokens")) { response.end('{"input_tokens":10}'); return; }
-    if (!request.url?.includes("/messages")) { response.end("{}"); return; }
-    const input = JSON.parse(raw);
-    requests.push(input);
-    const latest = input.messages?.at(-1);
-    if (latest?.role === "user" && Array.isArray(latest.content) && latest.content.some((block: { type: string; tool_use_id?: string }) => block.type === "tool_result" && block.tool_use_id === "image-read"))
-      receivedImage = JSON.stringify(latest.content).includes('"type":"image"');
-    const readImage = Boolean(imagePath && !requestedImage && JSON.stringify(latest).includes("event-image"));
-    if (readImage) requestedImage = true;
-    const text = JSON.stringify(input.messages).includes("CLOUDX_COOPERATION_EVENTS:") ? "Synthetic board feedback answer" : "Synthetic board initial answer";
-    response.setHeader("content-type", "text/event-stream");
-    const emit = (type: string, value: unknown) => response.write(`event: ${type}\ndata: ${JSON.stringify(value)}\n\n`);
-    emit("message_start", { type: "message_start", message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model: input.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 5 } } });
-    emit("content_block_start", { type: "content_block_start", index: 0, content_block: readImage ? { type: "tool_use", id: "image-read", name: "Read", input: {} } : { type: "text", text: "" } });
-    emit("content_block_delta", { type: "content_block_delta", index: 0, delta: readImage
-      ? { type: "input_json_delta", partial_json: JSON.stringify({ file_path: imagePath }) }
-      : { type: "text_delta", text } });
-    emit("content_block_stop", { type: "content_block_stop", index: 0 });
-    emit("message_delta", { type: "message_delta", delta: { stop_reason: readImage ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } });
-    emit("message_stop", { type: "message_stop" });
-    response.end();
+  const draft = "USER_DRAFT_MUST_SURVIVE";
+  const activeFeedback = new HeldNativeResponse();
+  const queuedDraft = new HeldNativeResponse();
+  const providerResponses: Promise<void>[] = [];
+  const provider = createServer((request, response) => {
+    const handling = (async () => {
+      let raw = "";
+      for await (const chunk of request) raw += chunk;
+      response.setHeader("content-type", "application/json");
+      if (request.url?.includes("count_tokens")) { response.end('{"input_tokens":10}'); return; }
+      if (!request.url?.includes("/messages")) { response.end("{}"); return; }
+      const input = JSON.parse(raw);
+      requests.push(input);
+      const latest = input.messages?.at(-1);
+      if (latest?.role === "user" && Array.isArray(latest.content) && latest.content.some((block: { type: string; tool_use_id?: string }) => block.type === "tool_result" && block.tool_use_id === "image-read"))
+        receivedImage = JSON.stringify(latest.content).includes('"type":"image"');
+      const readImage = Boolean(imagePath && !requestedImage && JSON.stringify(latest).includes("event-image"));
+      if (readImage) requestedImage = true;
+      const text = JSON.stringify(input.messages).includes("CLOUDX_COOPERATION_EVENTS:") ? "Synthetic board feedback answer" : "Synthetic board initial answer";
+      response.setHeader("content-type", "text/event-stream");
+      const emit = (type: string, value: unknown) => response.write(`event: ${type}\ndata: ${JSON.stringify(value)}\n\n`);
+      emit("message_start", { type: "message_start", message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model: input.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 5 } } });
+      emit("content_block_start", { type: "content_block_start", index: 0, content_block: readImage ? { type: "tool_use", id: "image-read", name: "Read", input: {} } : { type: "text", text: "" } });
+      emit("content_block_delta", { type: "content_block_delta", index: 0, delta: readImage
+        ? { type: "input_json_delta", partial_json: JSON.stringify({ file_path: imagePath }) }
+        : { type: "text_delta", text } });
+      const latestText = JSON.stringify(latest?.content);
+      if (latestText?.includes(draft)) await queuedDraft.hold();
+      else if (latestText?.includes("CLOUDX_COOPERATION_EVENTS:event-native")) await activeFeedback.hold();
+      emit("content_block_stop", { type: "content_block_stop", index: 0 });
+      emit("message_delta", { type: "message_delta", delta: { stop_reason: readImage ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } });
+      emit("message_stop", { type: "message_stop" });
+      response.end();
+    })();
+    providerResponses.push(handling);
+    void handling.catch(error => response.destroy(error));
   });
   await new Promise<void>(resolve => provider.listen(0, "127.0.0.1", resolve));
   const port = (provider.address() as { port: number }).port;
   let session: PluginSession | undefined;
   let native: NativeAgentFeedbackPort | undefined;
+  let primaryFailure = false;
   try {
     await fs.mkdir(home, { recursive: true });
     if (inbound !== "default") {
@@ -110,7 +122,6 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
     const identityPath = path.join(dataDir, "claude-launches", tab.id, ".cloudx-conversation.json");
     const originalIdentity = await probe.bindOriginal();
     await probe.waitForStartup();
-    const draft = "USER_DRAFT_MUST_SURVIVE";
     terminal.write?.(draft);
     native = new NativeAgentFeedbackPort({ contexts });
     probe.admission = { state: "submitting" };
@@ -122,23 +133,68 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
       expect(visible(terminal.snapshot().recentOutput)).toContain(draft);
       return;
     }
-    await expect.poll(() => visible(terminal.snapshot().recentOutput), { timeout: 10000 }).toContain("Syntheticboardfeedbackanswer");
+    await expect.poll(() => activeFeedback.held, { timeout: 10000 }).toBe(true);
     expect(JSON.parse(await fs.readFile(identityPath, "utf8")).sessionId).toBe(originalIdentity.sessionId);
     expect(visible(terminal.snapshot().recentOutput)).toContain(draft);
     const feedbackRequest = requests.find(request => JSON.stringify(request).includes("event-native"));
     expect(feedbackRequest).toBeDefined();
     expect(JSON.stringify(feedbackRequest)).not.toContain(draft);
+    const readTranscript = async () => (await fs.readFile(originalIdentity.transcriptPath, "utf8"))
+      .split("\n").slice(0, -1).filter(Boolean).map(line => JSON.parse(line));
+    const readTurn = async () => JSON.parse(await fs.readFile(path.join(probePaths.launchDir, ".cloudx-turn.json"), "utf8"));
+    const activeStopExists = async (promptId: string) => {
+      const files = (await fs.readdir(probePaths.launchDir)).filter(name => /^\.cloudx-turn-stop\.[a-f0-9-]+\.json$/u.test(name));
+      const stops = await Promise.all(files.map(async name => {
+        try { return JSON.parse(await fs.readFile(path.join(probePaths.launchDir, name), "utf8")); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+      }));
+      return stops.some(stop => stop?.payload?.prompt_id === promptId);
+    };
+    const beforeQueue = await readTurn();
+    expect(beforeQueue.status).toBe("running");
+    expect(beforeQueue.turnId).not.toBe(probe.original?.turnId);
+    const activePromptId = beforeQueue.turnId;
+    const beforeRecords = await readTranscript();
+    const summariesBeforeQueue = beforeRecords.filter(record => record.type === "system" && record.subtype === "stop_hook_summary").length;
+
+    // Enter queues the draft while the preceding response cannot reach Stop.
     terminal.write?.("\r");
-    await expect.poll(() => requests.some(request => {
-      const messages = request.messages as Array<{ role: string; content: unknown }>;
-      return messages?.at(-1)?.role === "user" && JSON.stringify(messages.at(-1)?.content).includes(draft);
-    }), { timeout: 10000 }).toBe(true);
     await expect.poll(async () => {
-      const records = (await fs.readFile(originalIdentity.transcriptPath, "utf8")).split("\n").slice(0, -1).filter(Boolean).map(line => JSON.parse(line));
-      const submittedDraft = records.find(record => record.type === "user" && record.message?.content === draft);
+      const receipt = await readTurn();
+      return { running: receipt.status === "running", precedingNativeId: receipt.turnId === activePromptId,
+        submitted: receipt.promptGeneration !== beforeQueue.promptGeneration };
+    }, { timeout: 10000 }).toEqual({ running: true, precedingNativeId: true, submitted: true });
+    // Check native identity after Enter. Transcript flush is not a submission precondition.
+    await expect.poll(async () => (await readTranscript()).some(record => record.type === "user" &&
+      record.promptId === activePromptId && JSON.stringify(record.message?.content).includes("CLOUDX_COOPERATION_EVENTS:event-native")),
+    { timeout: 10000 }).toBe(true);
+    expect(activeFeedback.held).toBe(true);
+    expect(await activeStopExists(activePromptId)).toBe(false);
+    expect((await readTranscript()).filter(record => record.type === "system" && record.subtype === "stop_hook_summary")).toHaveLength(summariesBeforeQueue);
+
+    activeFeedback.release();
+    await expect.poll(() => queuedDraft.held, { timeout: 10000 }).toBe(true);
+    await expect.poll(async () => {
+      const records = await readTranscript();
+      return { summaryWritten: records.filter(record => record.type === "system" && record.subtype === "stop_hook_summary").length > summariesBeforeQueue,
+        precedingStopCleaned: !await activeStopExists(activePromptId) };
+    }, { timeout: 10000 }).toEqual({ summaryWritten: true, precedingStopCleaned: true });
+    const submittedDraft = (await readTranscript()).find(record => record.type === "user" && record.message?.content === draft);
+    expect(submittedDraft?.promptId).toBeTypeOf("string");
+    expect(submittedDraft.promptId).not.toBe(activePromptId);
+    await expect.poll(async () => {
       const currentTurn = JSON.parse(await fs.readFile(nativePath, "utf8")).currentTurn;
-      return { status: currentTurn?.status, matchesSubmittedDraft: Boolean(submittedDraft?.promptId && currentTurn?.providerTurnId === submittedDraft.promptId) };
-    }, { timeout: 10000 }).toEqual({ status: "completed", matchesSubmittedDraft: true });
+      return { status: currentTurn?.status, exactDraft: currentTurn?.providerTurnId === submittedDraft.promptId };
+    }, { timeout: 10000 }).toEqual({ status: "running", exactDraft: true });
+    expect(await readTurn()).toMatchObject({ status: "running" });
+
+    queuedDraft.release();
+    await expect.poll(async () => {
+      const currentTurn = JSON.parse(await fs.readFile(nativePath, "utf8")).currentTurn;
+      const receipt = await readTurn();
+      return { native: currentTurn?.status, receipt: receipt.status,
+        exactDraft: currentTurn?.providerTurnId === submittedDraft.promptId && receipt.turnId === submittedDraft.promptId };
+    }, { timeout: 10000 }).toEqual({ native: "completed", receipt: "completed", exactDraft: true });
     const originalImage = await fs.readFile("docs/design/cooperation/examples/assets/reference.png");
     const sourceImagePath = path.join(root, "original-board.png");
     await fs.writeFile(sourceImagePath, originalImage);
@@ -150,19 +206,49 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
     await expect.poll(async () => JSON.parse(await fs.readFile(nativePath, "utf8")).deliveries.find((entry: { eventIds: string[] }) => entry.eventIds.includes("event-image"))?.state,
       { timeout: 10000 }).toBe("nativeAccepted");
     await expect.poll(() => receivedImage, { timeout: 10000 }).toBe(true);
+    await expect.poll(async () => {
+      const records = (await fs.readFile(originalIdentity.transcriptPath, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
+      const imagePrompt = records.find(record => record.type === "user" && record.promptId &&
+        JSON.stringify(record.message?.content).includes("CLOUDX_COOPERATION_EVENTS:event-image"));
+      const currentTurn = JSON.parse(await fs.readFile(nativePath, "utf8")).currentTurn;
+      const receipt = JSON.parse(await fs.readFile(path.join(probePaths.launchDir, ".cloudx-turn.json"), "utf8"));
+      return { native: currentTurn?.status, receipt: receipt.status,
+        exactPrompt: Boolean(imagePrompt?.promptId && currentTurn?.providerTurnId === imagePrompt.promptId && receipt.turnId === imagePrompt.promptId) };
+    }, { timeout: 10000 }).toEqual({ native: "completed", receipt: "completed", exactPrompt: true });
     const transcript = await fs.readFile(originalIdentity.transcriptPath, "utf8");
     expect(transcript).toContain('"operation":"enqueue"');
     expect(transcript).toContain("CLOUDX_COOPERATION_EVENTS:event-native");
   } catch (error) {
+    primaryFailure = true;
     await probe.fail(error, {
       directory: process.env.CLOUDX_COOPERATION_NATIVE_DIAGNOSTICS_DIR, inbound,
       terminal: stripVTControlCharacters(session?.snapshot().recentOutput ?? "")
     });
   } finally {
-    native?.close();
-    await session?.terminate?.();
+    activeFeedback.release();
+    queuedDraft.release();
+    const sessionCleanup = await Promise.allSettled([Promise.resolve().then(async () => {
+      native?.close();
+      await session?.terminate?.();
+    })]);
+    const closed = new Promise<void>(resolve => provider.close(() => resolve()));
     provider.closeAllConnections();
-    await new Promise<void>(resolve => provider.close(() => resolve()));
-    await fs.rm(root, { recursive: true, force: true });
+    const responseCleanup = await Promise.allSettled(providerResponses);
+    await closed;
+    const directoryCleanup = await Promise.allSettled([fs.rm(root, { recursive: true, force: true })]);
+    if (!primaryFailure) {
+      const failed = [...sessionCleanup, ...responseCleanup, ...directoryCleanup].find(result => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    }
   }
 }, 45000);
+
+// Hold the provider stream before end_turn, so Claude cannot run its Stop yet.
+class HeldNativeResponse {
+  held = false;
+  private finish!: () => void;
+  private readonly released = new Promise<void>(resolve => { this.finish = resolve; });
+
+  async hold() { this.held = true; await this.released; }
+  release() { this.held = false; this.finish(); }
+}
