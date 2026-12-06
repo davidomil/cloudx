@@ -42,6 +42,15 @@ If the five-second drain bound expires, it retains the root and records active
 work. Cleanup errors remain separate from the original test failure. Failure
 summaries are bounded for the collector's 64 KiB per-file limit.
 
+`ForgeLifecycle.integration.test.ts` exports failure-only phase reports through
+the same fixture channel before teardown removes its temporary data. Reports
+use monotonic elapsed time and allowlisted worker, attempt, and completion state.
+They exclude raw errors, terminal output, credentials, and conversations. Body
+failure snapshots remain separate from cleanup results; a hook cancellation
+also saves the active cleanup phase. `scripts/ci/forge-lifecycle-reports.test.mjs`
+exercises actual fixture timeouts and collector export without changing existing
+test deadlines or the separate terminal and Gate-B report limits.
+
 Browser setup is defined in `playwright.config.ts`; service setup is described
 in `docs/SETUP.md`. Missing environments and skipped checks are verification gaps,
 not passes. Actual supported-host checks are needed for platform-specific claims.
