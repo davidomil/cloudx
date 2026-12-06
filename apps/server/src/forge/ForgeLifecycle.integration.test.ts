@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type TestContext } from "vitest";
 import { PluginSessionOwnershipError } from "@cloudx/plugin-api";
 import type {
   ForgeChangeRequest,
@@ -47,6 +47,7 @@ import { ForgeSettingsService } from "./ForgeSettingsService.js";
 import { ForgeWorkflowService, type ForgeSettings, type ForgeWorkflowDependencies } from "./ForgeWorkflowService.js";
 import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 import { ForgeRequestFailures } from "./providers/ForgeRequestFailures.js";
+import { ForgeLifecycleDiagnostics } from "./fixtures/ForgeLifecycleDiagnostics.js";
 import { ForgeProviderUnavailableError, type ForgeProvider } from "./providers/ForgeProvider.js";
 // @ts-expect-error The standalone update coordinator intentionally has no built-package dependency.
 import { assertTerminalMigrationSafe } from "../../../../scripts/terminal-upgrade-recovery.mjs";
@@ -59,10 +60,17 @@ const repository: ForgeRepository = {
   projectPath: "fixture/cloudx",
 };
 const fixtures: LifecycleFixture[] = [];
+let testContext: TestContext;
+beforeEach(context => { testContext = context; });
 
 afterEach(async () => {
   try {
-    for (const fixture of fixtures.splice(0)) await fixture.dispose();
+    const failures: unknown[] = [];
+    for (const fixture of fixtures.splice(0)) {
+      try { await fixture.dispose(); }
+      catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new AggregateError(failures, "Forge lifecycle fixture cleanup failed.");
   } finally {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
@@ -2693,6 +2701,62 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
   }, 30_000);
 });
 
+// The collector regression launches this opt-in test in a separate Vitest run.
+// Its failures and deadlines must reach the real afterEach hook.
+if (process.env.CLOUDX_FORGE_LIFECYCLE_PROBE) {
+  it("Forge lifecycle diagnostic probe", async ({ signal }) => {
+    const scenario = process.env.CLOUDX_FORGE_LIFECYCLE_PROBE;
+    const fixture = await LifecycleFixture.create();
+    const evidence = path.resolve(process.env.CLOUDX_FORGE_LIFECYCLE_REPORTS!, "..", "probe.json");
+    await fs.writeFile(evidence, JSON.stringify({ root: fixture.root }));
+    const remove = fs.rm.bind(fs);
+    vi.spyOn(fs, "rm").mockImplementation(async (file, options) => {
+      if (file === fixture.root) {
+        let beforeRemoval;
+        try { beforeRemoval = JSON.parse(await fs.readFile(fixture.diagnostics.file, "utf8")); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        await fs.writeFile(evidence, JSON.stringify({ root: fixture.root, beforeRemoval }));
+      }
+      return remove(file, options);
+    });
+    if (scenario === "launch") {
+      vi.spyOn(OwnedAppServerTransport, "create").mockImplementation(async (_launch, operationSignal) => {
+        await new Promise<void>(resolve => operationSignal!.addEventListener("abort", () => resolve(), { once: true }));
+        throw new Error("Controlled launch released by shutdown.");
+      });
+      await fixture.workflow.startIssue(repository, 1, fixture.placement);
+      return;
+    }
+    if (scenario === "cleanup-timeout") {
+      const dispose = fixture.workflow.dispose.bind(fixture.workflow);
+      vi.spyOn(fixture.workflow, "dispose").mockImplementation(async () => {
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+        await dispose();
+      });
+      return;
+    }
+    if (scenario === "completion") vi.stubEnv("FORGE_FIXTURE_HOLD_COMPLETION", "true");
+    const started = await fixture.workflow.startIssue(repository, 1, fixture.placement);
+    if (scenario === "completion") {
+      // Keep the real report and assistant alive while native completion stalls.
+      // The fixture's wall clock must not affect diagnostic elapsed durations.
+      fixture.advanceTime(3_600_000);
+      await fixture.completedAssistantTurn(started);
+      return;
+    }
+    await fixture.completedAssistantTurn(started);
+    if (scenario === "body-and-cleanup") {
+      const dispose = fixture.workflow.dispose.bind(fixture.workflow);
+      vi.spyOn(fixture.workflow, "dispose").mockImplementation(async () => {
+        await dispose();
+        throw new Error("private cleanup detail: " + sourceAuth);
+      });
+      throw new Error("private body detail: " + sourceAuth);
+    }
+    if (scenario !== "pass") throw new Error("Unknown Forge diagnostic probe.");
+  });
+}
+
 interface AssistantReceipt {
   pid: number;
   ownedChildPid?: number;
@@ -2729,7 +2793,10 @@ class LifecycleFixture {
   readonly dataDir: string;
   readonly codexHome: string;
   readonly provider: LocalForgeProvider;
+  private readonly testContext = testContext;
+  readonly diagnostics = new ForgeLifecycleDiagnostics(process.env.CLOUDX_FORGE_LIFECYCLE_REPORTS);
   readonly factory = new RecordingTerminalFactory();
+  private observedWorkers: ForgeWorker[] = [];
   readonly notifications = new NotificationsPlugin();
   readonly providerRoles: ForgeCredentialRole[] = [];
   readonly gitAccessRoles: ForgeCredentialRole[] = [];
@@ -2784,7 +2851,9 @@ class LifecycleFixture {
         return executeGit(cwd, args.map((argument) => argument === "https://github.com/fixture/cloudx.git" && ["fetch", "push", "ls-remote"].includes(args[0]!) ? this.origin : argument), environment);
       },
     };
-    const runtime = new ForgeRuntime(this.runtimeDependencies);
+    const spawn = this.factory.spawn.bind(this.factory);
+    this.factory.spawn = (...args) => this.diagnostics.phase("launch.terminal", () => spawn(...args), args[2].execution?.owner);
+    const runtime = this.createRuntime();
     this.provider = new LocalForgeProvider(this.origin);
     this.store = new ForgeWorkflowStore(new PluginDataStore(this.dataDir));
     this.reports = new ForgeWorkerReports(this.dataDir);
@@ -2797,20 +2866,13 @@ class LifecycleFixture {
       settings: () => ({ repository, baseBranch: "main", workerTemplateId: "fixture-worker", reviewTemplateId: "fixture-review", ...this.models, maxRunMinutes: 1 }),
       notify: (title, body) => { this.notifications.send({ title, body }); },
     };
-    this.workflow = new ForgeWorkflowService(this.workflowDependencies);
+    this.workflow = this.observeWorkflow(new ForgeWorkflowService(this.workflowDependencies));
   }
 
   static async create({ largeOutput = false, autoReview = false, approveFirst = false } = {}): Promise<LifecycleFixture> {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-forge-lifecycle-"));
     const codexHome = path.join(root, "codex-home");
-    const imagegen = path.join(codexHome, "skills", ".system", "imagegen");
-    await fs.mkdir(imagegen, { recursive: true });
-    await fs.writeFile(path.join(imagegen, "SKILL.md"), "---\nname: imagegen\ndescription: Fixture image skill\n---\nFixture only.\n");
-    await fs.writeFile(path.join(codexHome, "config.toml"), sourceConfig);
-    await fs.writeFile(path.join(codexHome, "auth.json"), sourceAuth, { mode: 0o600 });
     const assistant = path.join(root, "fixture-assistant.mjs");
-    await fs.writeFile(assistant, fakeAssistant, { mode: 0o700 });
-    await fs.mkdir(path.join(root, "receipts"));
     vi.stubEnv("CODEX_HOME", codexHome);
     vi.stubEnv("CODEX_SQLITE_HOME", codexHome);
     vi.stubEnv("CLOUDX_ASSISTANT_BIN", assistant);
@@ -2821,23 +2883,64 @@ class LifecycleFixture {
     vi.stubEnv("FORGE_FIXTURE_APPROVE_FIRST", String(approveFirst));
     const fixture = new LifecycleFixture(root);
     fixtures.push(fixture);
-    await fixture.config.update({ plugins: { forge: { ...repository } } });
-    await fs.mkdir(fixture.repositoryPath);
-    await git(root, "init", "--bare", fixture.origin);
-    await git(fixture.repositoryPath, "init", "-b", "main");
-    await git(fixture.repositoryPath, "config", "user.name", "Forge Fixture");
-    await git(fixture.repositoryPath, "config", "user.email", "forge-fixture@example.invalid");
-    await fs.writeFile(path.join(fixture.repositoryPath, "README.md"), "Fixture project\n");
-    await git(fixture.repositoryPath, "add", "README.md");
-    await git(fixture.repositoryPath, "commit", "-m", "TEST: fixture project");
-    await git(fixture.repositoryPath, "remote", "add", "origin", fixture.origin);
-    await git(fixture.repositoryPath, "push", "origin", "main");
-    for (const [id, skillId] of [["fixture-worker", "fixture-implementation"], ["fixture-review", "fixture-reviewing"]]) {
-      await fixture.catalog.saveSkill({ id: skillId, name: skillId, description: "Fixture skill", instructions: "Complete only the fixture task." });
-      await fixture.catalog.saveTemplate({ id, name: id, color: "green", ruleIds: [], skillIds: [skillId] });
-    }
-    await fs.rm(fixture.repositoryPath, { recursive: true });
-    return fixture;
+    return fixture.diagnostics.phase("setup", async () => {
+      const imagegen = path.join(codexHome, "skills", ".system", "imagegen");
+      await fs.mkdir(imagegen, { recursive: true });
+      await fs.writeFile(path.join(imagegen, "SKILL.md"), "---\nname: imagegen\ndescription: Fixture image skill\n---\nFixture only.\n");
+      await fs.writeFile(path.join(codexHome, "config.toml"), sourceConfig);
+      await fs.writeFile(path.join(codexHome, "auth.json"), sourceAuth, { mode: 0o600 });
+      await fs.writeFile(assistant, fakeAssistant, { mode: 0o700 });
+      await fs.mkdir(path.join(root, "receipts"));
+      await fixture.config.update({ plugins: { forge: { ...repository } } });
+      await fs.mkdir(fixture.repositoryPath);
+      await git(root, "init", "--bare", fixture.origin);
+      await git(fixture.repositoryPath, "init", "-b", "main");
+      await git(fixture.repositoryPath, "config", "user.name", "Forge Fixture");
+      await git(fixture.repositoryPath, "config", "user.email", "forge-fixture@example.invalid");
+      await fs.writeFile(path.join(fixture.repositoryPath, "README.md"), "Fixture project\n");
+      await git(fixture.repositoryPath, "add", "README.md");
+      await git(fixture.repositoryPath, "commit", "-m", "TEST: fixture project");
+      await git(fixture.repositoryPath, "remote", "add", "origin", fixture.origin);
+      await git(fixture.repositoryPath, "push", "origin", "main");
+      for (const [id, skillId] of [["fixture-worker", "fixture-implementation"], ["fixture-review", "fixture-reviewing"]]) {
+        await fixture.catalog.saveSkill({ id: skillId, name: skillId, description: "Fixture skill", instructions: "Complete only the fixture task." });
+        await fixture.catalog.saveTemplate({ id, name: id, color: "green", ruleIds: [], skillIds: [skillId] });
+      }
+      await fs.rm(fixture.repositoryPath, { recursive: true });
+      return fixture;
+    });
+  }
+
+  private createRuntime(): ForgeRuntime {
+    const runtime = new ForgeRuntime(this.runtimeDependencies);
+    const launch = runtime.launch.bind(runtime);
+    runtime.launch = (input, signal) => this.diagnostics.phase("launch.readiness", () => launch(input, signal), { workerId: input.id, attemptId: input.attemptId });
+    const prepare = runtime.prepareWorkspace.bind(runtime);
+    runtime.prepareWorkspace = (input, signal) => this.diagnostics.phase(input.review ? "review.prepare" : "launch.checkout", () => prepare(input, signal), { workerId: input.id });
+    const rebase = runtime.prepareIssueRebase.bind(runtime);
+    runtime.prepareIssueRebase = (...args) => this.diagnostics.phase("rebase.prepare", () => rebase(...args), { workerId: args[0].id });
+    const update = runtime.updateIssueBranch.bind(runtime);
+    runtime.updateIssueBranch = (...args) => this.diagnostics.phase("rebase.update", () => update(...args), { workerId: args[0].id });
+    const review = runtime.prepareReviewScope.bind(runtime);
+    runtime.prepareReviewScope = (...args) => this.diagnostics.phase("review.scope", () => review(...args), { workerId: args[0].id });
+    return runtime;
+  }
+
+  private observeWorkflow(workflow: ForgeWorkflowService): ForgeWorkflowService {
+    workflow.onStateChange(workers => { this.observedWorkers = workers; });
+    const startIssue = workflow.startIssue.bind(workflow);
+    workflow.startIssue = (...args) => this.diagnostics.phase("issue.start", () => startIssue(...args));
+    const startReview = workflow.startReview.bind(workflow);
+    workflow.startReview = (...args) => this.diagnostics.phase("review.start", () => startReview(...args));
+    const resume = workflow.resume.bind(workflow);
+    workflow.resume = (...args) => this.diagnostics.phase("worker.resume", () => resume(...args), { workerId: args[0] });
+    const pause = workflow.pause.bind(workflow);
+    workflow.pause = (...args) => this.diagnostics.phase("worker.pause", () => pause(...args), { workerId: args[0] });
+    const stop = workflow.stop.bind(workflow);
+    workflow.stop = (...args) => this.diagnostics.phase("worker.stop", () => stop(...args), { workerId: args[0] });
+    const poll = workflow.poll.bind(workflow);
+    workflow.poll = () => this.diagnostics.phase("workflow.poll", poll);
+    return workflow;
   }
 
   get placement() {
@@ -2851,7 +2954,7 @@ class LifecycleFixture {
   }
 
   async runningWorker(kind: ForgeWorker["kind"]): Promise<ForgeWorker> {
-    return vi.waitFor(async () => {
+    return this.diagnostics.phase("worker.readiness", () => vi.waitFor(async () => {
       const running = () => this.workflow.dashboard().then(({ workers }) => workers.find(worker => worker.kind === kind && worker.status === "running"));
       const existing = await running();
       if (existing) return existing;
@@ -2860,7 +2963,7 @@ class LifecycleFixture {
       const started = await running();
       expect(started, JSON.stringify((await this.workflow.dashboard()).workers)).toBeDefined();
       return started!;
-    }, { timeout: 2_000, interval: 20 });
+    }, { timeout: 2_000, interval: 20 }));
   }
 
   advanceCleanupInterval(): void {
@@ -2900,18 +3003,20 @@ class LifecycleFixture {
     this.sessions = new SessionStore(this.plugins, new PathPolicy([this.root]), new TabContextService(this.dataDir), undefined, this.workspace, this.catalog);
     this.runtimeDependencies.sessions = this.sessions;
     this.runtimeDependencies.workspaceCommands = new WorkspaceCommandService(this.sessions, this.workspace);
-    this.workflow = new ForgeWorkflowService({ ...this.workflowDependencies, runtime: new ForgeRuntime(this.runtimeDependencies) });
+    this.workflow = this.observeWorkflow(new ForgeWorkflowService({ ...this.workflowDependencies, runtime: this.createRuntime() }));
     await this.workflow.dashboard();
   }
 
   async restartWorkflow(): Promise<void> {
-    await this.workflow.dispose();
-    await this.sessions.dispose();
-    this.sessions = new SessionStore(this.plugins, new PathPolicy([this.root]), new TabContextService(this.dataDir), undefined, this.workspace, this.catalog);
-    this.runtimeDependencies.sessions = this.sessions;
-    this.runtimeDependencies.workspaceCommands = new WorkspaceCommandService(this.sessions, this.workspace);
-    this.workflow = new ForgeWorkflowService({ ...this.workflowDependencies, runtime: new ForgeRuntime(this.runtimeDependencies) });
-    await this.workflow.dashboard();
+    return this.diagnostics.phase("restart", async () => {
+      await this.diagnostics.phase("restart.workflow-stop", () => this.workflow.dispose());
+      await this.diagnostics.phase("restart.sessions-stop", () => this.sessions.dispose());
+      this.sessions = new SessionStore(this.plugins, new PathPolicy([this.root]), new TabContextService(this.dataDir), undefined, this.workspace, this.catalog);
+      this.runtimeDependencies.sessions = this.sessions;
+      this.runtimeDependencies.workspaceCommands = new WorkspaceCommandService(this.sessions, this.workspace);
+      this.workflow = this.observeWorkflow(new ForgeWorkflowService({ ...this.workflowDependencies, runtime: this.createRuntime() }));
+      await this.diagnostics.phase("restart.recover", () => this.workflow.dashboard());
+    });
   }
 
   async startAwaitingPublication() {
@@ -2935,51 +3040,53 @@ class LifecycleFixture {
   async completedAssistantTurn(worker: ForgeWorker, waitForCompletion = true): Promise<AssistantReceipt> {
     expect(worker, worker.error).toMatchObject({ status: "running", tabId: expect.any(String), attemptId: expect.any(String) });
     const receiptPath = path.join(this.root, "receipts", `${worker.attemptId}.json`);
-    await vi.waitFor(async () => {
+    await this.diagnostics.phase("completion.report", () => vi.waitFor(async () => {
       const report = await this.reports.read(worker.attemptId!);
       if (!report) {
         const session = this.sessions.listTabs().find((tab) => tab.id === worker.tabId);
         const output = session ? this.sessions.getSession(session.id).snapshot().recentOutput : "The terminal closed.";
         throw new Error(`Waiting for fixture completion report: ${output}`);
       }
-    }, { timeout: 8_000, interval: 20 });
-    await vi.waitFor(async () => {
+    }, { timeout: 8_000, interval: 20 }), { workerId: worker.id, attemptId: worker.attemptId });
+    await this.diagnostics.phase("completion.native-turn", () => vi.waitFor(async () => {
       expect(await this.workflowDependencies.runtime.readTurnCompletion(worker.id, worker.attemptId!)).toMatchObject({ workerId: worker.id, attemptId: worker.attemptId, ...(waitForCompletion ? { status: "completed" } : {}) });
-    }, { timeout: 8_000, interval: 20 });
-    const receipt = JSON.parse(await fs.readFile(receiptPath, "utf8")) as AssistantReceipt;
-    receipt.tabContextPath = this.sessions.getTab(worker.tabId!).contextPath!;
-    expect(this.sessions.getTab(worker.tabId!).pluginMetadata?.["rules-skills"]?.selectedTemplateId).toBe(receipt.templateId);
-    expect(receipt.args.filter((argument) => argument.includes("forge-report.mjs"))).toHaveLength(1);
-    expect(receipt.trustedProjectPath).toBe(await fs.realpath(worker.worktreePath!));
-    expect(receipt.sessionId).toMatch(/^[a-f0-9-]{36}$/);
-    expect(receipt.resumedSessionId).toBe(receipt.sessionId);
-    expect(receipt.args.slice(receipt.args.indexOf("resume"), -1)).toEqual(["resume", receipt.sessionId, "--"]);
-    expect(receipt.previousMessages).toEqual(expect.any(Array));
-    const setup = receipt.previousMessages![0]!;
-    expect(setup).toEqual({ role: "user", content: expect.stringContaining(JSON.stringify(worker.worktreePath)) });
-    expect(setup.content).toContain(worker.kind === "review" ? "Wait for the review request before starting work." : "Wait for the batch request before starting work.");
-    expect(await this.workspaceRecord(worker.id)).toMatchObject({
-      [worker.kind === "review" ? "reviewConversation" : "batchConversation"]: {
-        creating: false, threadId: receipt.sessionId,
-        source: { sourceId: "shared", home: this.codexHome },
-      },
-    });
-    expect((await this.sessionRequests("thread/inject_items")).filter(request => request.threadId === receipt.sessionId)).toEqual([{
-      threadId: receipt.sessionId,
-      items: [{ type: "message", role: "user", content: [{ type: "input_text", text: setup.content }] }],
-    }]);
-    if (worker.kind === "review") {
-      expect(receipt.context.item).not.toHaveProperty("diff");
-      expect(receipt.localReview).toMatchObject({ baseSha: receipt.context.item.baseSha, headSha: worker.headSha });
-      expect(receipt.localReview!.mergeBaseSha).toMatch(/^[a-f0-9]{40,64}$/);
-    }
-    expect(await fs.readFile(path.join(receipt.codexHome, "auth.json"), "utf8")).toBe(sourceAuth);
-    expect(await fs.readFile(path.join(this.codexHome, "config.toml"), "utf8")).toBe(sourceConfig);
-    const state = await this.workspace.state(() => ({ tabs: this.sessions.listTabs(), activeTabId: this.sessions.getActiveTabId() }));
-    expect(state.tabs.find(tab => tab.id === worker.tabId)).toMatchObject({ ownerPluginId: "forge" });
-    expect(state.windows[0]!.layout.root).toMatchObject({ type: "pane", pane: { tabIds: [] } });
-    expect(this.sessions.getActiveTabId()).toBeUndefined();
-    return receipt;
+    }, { timeout: 8_000, interval: 20 }), { workerId: worker.id, attemptId: worker.attemptId });
+    return this.diagnostics.phase("completion.receipt", async () => {
+      const receipt = JSON.parse(await fs.readFile(receiptPath, "utf8")) as AssistantReceipt;
+      receipt.tabContextPath = this.sessions.getTab(worker.tabId!).contextPath!;
+      expect(this.sessions.getTab(worker.tabId!).pluginMetadata?.["rules-skills"]?.selectedTemplateId).toBe(receipt.templateId);
+      expect(receipt.args.filter((argument) => argument.includes("forge-report.mjs"))).toHaveLength(1);
+      expect(receipt.trustedProjectPath).toBe(await fs.realpath(worker.worktreePath!));
+      expect(receipt.sessionId).toMatch(/^[a-f0-9-]{36}$/);
+      expect(receipt.resumedSessionId).toBe(receipt.sessionId);
+      expect(receipt.args.slice(receipt.args.indexOf("resume"), -1)).toEqual(["resume", receipt.sessionId, "--"]);
+      expect(receipt.previousMessages).toEqual(expect.any(Array));
+      const setup = receipt.previousMessages![0]!;
+      expect(setup).toEqual({ role: "user", content: expect.stringContaining(JSON.stringify(worker.worktreePath)) });
+      expect(setup.content).toContain(worker.kind === "review" ? "Wait for the review request before starting work." : "Wait for the batch request before starting work.");
+      expect(await this.workspaceRecord(worker.id)).toMatchObject({
+        [worker.kind === "review" ? "reviewConversation" : "batchConversation"]: {
+          creating: false, threadId: receipt.sessionId,
+          source: { sourceId: "shared", home: this.codexHome },
+        },
+      });
+      expect((await this.sessionRequests("thread/inject_items")).filter(request => request.threadId === receipt.sessionId)).toEqual([{
+        threadId: receipt.sessionId,
+        items: [{ type: "message", role: "user", content: [{ type: "input_text", text: setup.content }] }],
+      }]);
+      if (worker.kind === "review") {
+        expect(receipt.context.item).not.toHaveProperty("diff");
+        expect(receipt.localReview).toMatchObject({ baseSha: receipt.context.item.baseSha, headSha: worker.headSha });
+        expect(receipt.localReview!.mergeBaseSha).toMatch(/^[a-f0-9]{40,64}$/);
+      }
+      expect(await fs.readFile(path.join(receipt.codexHome, "auth.json"), "utf8")).toBe(sourceAuth);
+      expect(await fs.readFile(path.join(this.codexHome, "config.toml"), "utf8")).toBe(sourceConfig);
+      const state = await this.workspace.state(() => ({ tabs: this.sessions.listTabs(), activeTabId: this.sessions.getActiveTabId() }));
+      expect(state.tabs.find(tab => tab.id === worker.tabId)).toMatchObject({ ownerPluginId: "forge" });
+      expect(state.windows[0]!.layout.root).toMatchObject({ type: "pane", pane: { tabIds: [] } });
+      expect(this.sessions.getActiveTabId()).toBeUndefined();
+      return receipt;
+    }, { workerId: worker.id, attemptId: worker.attemptId });
   }
 
   async seedReview(content = "A public return value\n"): Promise<string> {
@@ -3010,23 +3117,25 @@ class LifecycleFixture {
   }
 
   async conflictMainWithIssue(): Promise<string> {
-    await git(this.root, "clone", "--branch", "main", this.origin, this.repositoryPath);
-    await git(this.repositoryPath, "config", "user.name", "Forge Fixture");
-    await git(this.repositoryPath, "config", "user.email", "forge-fixture@example.invalid");
-    await fs.writeFile(path.join(this.repositoryPath, "solution.txt"), "Target behavior preserved\n");
-    await fs.writeFile(path.join(this.repositoryPath, "rebase-resolution.test.mjs"), `import assert from "node:assert/strict";
+    return this.diagnostics.phase("rebase.target-conflict", async () => {
+      await git(this.root, "clone", "--branch", "main", this.origin, this.repositoryPath);
+      await git(this.repositoryPath, "config", "user.name", "Forge Fixture");
+      await git(this.repositoryPath, "config", "user.email", "forge-fixture@example.invalid");
+      await fs.writeFile(path.join(this.repositoryPath, "solution.txt"), "Target behavior preserved\n");
+      await fs.writeFile(path.join(this.repositoryPath, "rebase-resolution.test.mjs"), `import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 test("retains the target behavior and issue fix", () => {
   assert.equal(fs.readFileSync("solution.txt", "utf8"), "Target behavior preserved\\nIssue resolved\\n");
 });
 `);
-    await git(this.repositoryPath, "add", "--", "solution.txt", "rebase-resolution.test.mjs");
-    await git(this.repositoryPath, "commit", "-m", "TEST: conflict with the issue fix");
-    await git(this.repositoryPath, "push", "origin", "main");
-    const headSha = await git(this.repositoryPath, "rev-parse", "HEAD");
-    await fs.rm(this.repositoryPath, { recursive: true });
-    return headSha;
+      await git(this.repositoryPath, "add", "--", "solution.txt", "rebase-resolution.test.mjs");
+      await git(this.repositoryPath, "commit", "-m", "TEST: conflict with the issue fix");
+      await git(this.repositoryPath, "push", "origin", "main");
+      const headSha = await git(this.repositoryPath, "rev-parse", "HEAD");
+      await fs.rm(this.repositoryPath, { recursive: true });
+      return headSha;
+    });
   }
 
   async advanceReview(content: string, file = "review.txt"): Promise<string> {
@@ -3092,15 +3201,23 @@ test("retains the target behavior and issue fix", () => {
   }
 
   async dispose(): Promise<void> {
-    try {
-      await this.workflow.dispose();
-    } finally {
-      await Promise.all(this.factory.processes.map((terminal) => terminal.terminate()));
-      await this.sessions.dispose();
-      for (const sessions of this.lostSessions) await sessions.dispose();
-      await this.sources.dispose();
-      await fs.rm(this.root, { recursive: true, force: true });
-    }
+    await this.diagnostics.teardown({
+      name: this.testContext.task.name,
+      failed: this.testContext.task.result?.state === "fail",
+      signal: this.testContext.signal,
+    }, { workers: this.observedWorkers, terminalCount: this.factory.processes.length }, async () => {
+      try {
+        await this.diagnostics.phase("teardown.workflow", () => this.workflow.dispose());
+      } finally {
+        await this.diagnostics.phase("teardown.terminals", () => Promise.all(this.factory.processes.map(terminal => terminal.terminate())));
+        await this.diagnostics.phase("teardown.sessions", async () => {
+          await this.sessions.dispose();
+          for (const sessions of this.lostSessions) await sessions.dispose();
+        });
+        await this.diagnostics.phase("teardown.sources", () => this.sources.dispose());
+        await this.diagnostics.phase("teardown.remove", () => fs.rm(this.root, { recursive: true, force: true }));
+      }
+    });
   }
 }
 
