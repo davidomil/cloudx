@@ -8121,6 +8121,27 @@ describe("Forge issue auto review", () => {
     return f;
   }
 
+  it("publishes completed feedback and continues the original issue with unclassified CI retained", async () => {
+    const f = await automaticIssue();
+    f.codingReport(); await f.poll();
+    const reviewer = f.currentReview();
+    const diagnostic = failedCi(f, { state: "blocked", reason: "The failing leaf cannot be classified.", jobs: [] });
+    f.report({ kind: "review", headSha: f.change.headSha, event: "request_changes", body: "Fix null input", comments: [{ body: "Handle null input", path: "src/a.ts", line: 2 }] });
+    await f.poll();
+    const repair = structuredClone(f.currentIssue().ciRepair);
+    expect(f.currentIssue()).toMatchObject({ status: "paused", ciRepair: { phase: "blocked", attempts: 0, attemptedHeads: [], diagnostic } });
+    expect(f.provider.postReview).not.toHaveBeenCalled();
+    await f.service.submitReview(reviewer.id, f.currentReview().draft!.id);
+    await f.service.resume(f.issue.id, placement);
+    expect(f.provider.postReview).toHaveBeenCalledExactlyOnceWith(f.change.number, expect.objectContaining({ event: "request_changes", headSha: diagnostic.sourceHeadSha }));
+    expect(f.currentReview()).toMatchObject({ id: reviewer.id, draft: { status: "posted" } });
+    expect(f.currentIssue()).toMatchObject({ id: f.issue.id, status: "running", autoReview: { enabled: true, phase: "implementing" } });
+    expect(f.currentIssue().ciRepair).toEqual(repair);
+    expect(f.provider.getCiFailure).toHaveBeenCalledOnce();
+    expect(f.runtime.launch.mock.calls.at(-1)![0]).toMatchObject({ id: f.issue.id });
+    expect(f.provider.merge).not.toHaveBeenCalled();
+  });
+
   it("reserves final preparation across two production issue loops while the first candidate waits for CI", async () => {
     const first = await approvedIssue();
     const second = await approvedIssue(2);
@@ -11154,6 +11175,158 @@ describe("Forge worker diagnostics", () => {
     expect(worker.status).toBe("running");
     await expect(f.service.stop(worker.id)).resolves.toMatchObject({ status: "stopped" });
     expect(f.runtime.pause).toHaveBeenCalledWith("tab-1");
+  });
+});
+
+describe("Queued Forge control admission", () => {
+  async function completedReview() {
+    const f = fixture();
+    const repository = f.deps.settings().repository;
+    const issue = await f.service.startIssue(repository, 1, placement);
+    f.reports.read.mockResolvedValue({ kind: "issue", title: "Fix", body: "Tested" });
+    await f.service.poll();
+    const review = await f.service.startReview(repository, 7, false, placement);
+    f.reports.read.mockResolvedValue({ kind: "review", headSha: f.change.headSha, event: "request_changes", body: "Fix the null input", comments: [] });
+    await f.service.poll();
+    const admission = f.service as unknown as {
+      workers: ForgeWorker[];
+      reservations: Map<string, unknown>;
+      requestedActions: Map<string, unknown>;
+      exclusive<T>(operation: () => Promise<T>): Promise<T>;
+      forWorker<T>(worker: ForgeWorker, operation: () => Promise<T>): Promise<T>;
+      waitForWorkerIO<T>(worker: ForgeWorker, phase: string, operation: () => Promise<T>): Promise<T>;
+      repairFailedCi(worker: ForgeWorker, context: { issue: ForgeIssueDetail; change: ForgeChangeRequest }): Promise<boolean>;
+    };
+    const parent = admission.workers.find(worker => worker.id === issue.id)!;
+    const reviewer = admission.workers.find(worker => worker.id === review.id)!;
+    await f.service.setAutoReview(issue.id, true, placement);
+    parent.ciRepair = { phase: "blocked", attempts: 0, attemptedHeads: [] };
+    f.change.checks = { state: "failed", url: `${f.change.url}/checks` };
+    const entered = deferred<void>();
+    const beginDiagnosis = deferred<void>();
+    const diagnostic = deferred<ForgeCiDiagnostic>();
+    f.provider.getCiFailure.mockImplementationOnce(() => { entered.resolve(); return diagnostic.promise; });
+    const backlogEntered = deferred<void>();
+    const background = admission.exclusive(async () => {
+      backlogEntered.resolve();
+      await beginDiagnosis.promise;
+      await admission.forWorker(parent, () => admission.repairFailedCi(parent, { issue: { ...f.issue, state: "open", url: "https://github.com/a/b/issues/1", labels: [], author: "bot", updatedAt: "" }, change: f.change }));
+    });
+    await backlogEntered.promise;
+    const release = () => diagnostic.resolve({ repository, changeNumber: 7, sourceHeadSha: f.change.headSha,
+      targetHeadSha: f.change.targetHeadSha!, failureKey: "unknown-leaf", state: "blocked", reason: "CI leaf cannot be classified", jobs: [] });
+    onTestFinished(async () => { beginDiagnosis.resolve(); release(); await background.catch(() => {}); await f.service.dispose(); });
+    return { ...f, issue, reviewer, parent, admission, beginDiagnosis, entered, background, release };
+  }
+
+  it("waits for related CI diagnosis after admission and publishes the original completed review once", async () => {
+    const f = await completedReview();
+    const draft = structuredClone(f.reviewer.draft!);
+    const submission = f.service.submitReview(f.reviewer.id, draft.id);
+    const outcome = submission.catch(error => error);
+    f.beginDiagnosis.resolve();
+    await f.entered.promise;
+    try {
+      await expect(f.service.submitReview(f.reviewer.id, draft.id)).rejects.toThrow(/already pending|already in progress/);
+      const dashboard = await f.service.dashboard();
+      expect(dashboard.workers.find(worker => worker.id === f.reviewer.id)?.activity?.phase).toContain("Submitting review");
+      expect(f.admission.requestedActions.has(f.reviewer.id)).toBe(true);
+      expect(f.provider.postReview).not.toHaveBeenCalled();
+      expect(f.reviewer.draft).toEqual(draft);
+      // An unrelated state operation can finish while both owners wait outside the queue.
+      await expect(f.admission.exclusive(async () => "unrelated progress")).resolves.toBe("unrelated progress");
+    } finally { f.release(); await f.background; }
+    expect(await outcome).toMatchObject({ id: f.reviewer.id, draft: { id: draft.id, status: "posted" } });
+    expect(f.provider.postReview).toHaveBeenCalledExactlyOnceWith(7, expect.objectContaining({ event: "request_changes", headSha: draft.headSha }));
+    expect(f.parent).toMatchObject({ autoReview: { enabled: true }, ciRepair: { attempts: 0, attemptedHeads: [], diagnostic: { failureKey: "unknown-leaf" } } });
+    expect(f.provider.merge).not.toHaveBeenCalled();
+    expect(f.admission.reservations.size).toBe(0);
+    expect(f.admission.requestedActions.size).toBe(0);
+  });
+
+  it.each(["head", "draft", "uncertain publication"])("revalidates a changed %s after the intervening reservation settles", async change => {
+    const f = await completedReview();
+    const submission = f.service.submitReview(f.reviewer.id, f.reviewer.draft!.id).catch(error => error);
+    f.beginDiagnosis.resolve();
+    await f.entered.promise;
+    await f.admission.exclusive(async () => {});
+    if (change === "head") f.change.headSha = "c".repeat(40);
+    else if (change === "draft") f.reviewer.draft!.id = randomUUID();
+    else f.reviewer.draft!.status = "post_failed";
+    f.release();
+    await f.background;
+    expect(await submission).toMatchObject({ statusCode: 409, message: expect.stringMatching(change === "head" ? /head changed/ : change === "draft" ? /current review changed/ : /reconciled/) });
+    expect(f.provider.postReview).not.toHaveBeenCalled();
+    expect(f.parent.ciRepair).toMatchObject({ attempts: 0, attemptedHeads: [] });
+    expect(f.admission.reservations.size).toBe(0);
+    expect(f.admission.requestedActions.size).toBe(0);
+  });
+
+  it("rechecks a second reservation acquired before the waiting control reacquires the queue", async () => {
+    const f = await completedReview();
+    const submission = f.service.submitReview(f.reviewer.id, f.reviewer.draft!.id).catch(error => error);
+    f.beginDiagnosis.resolve();
+    await f.entered.promise;
+    await f.admission.exclusive(async () => {});
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    let second: Promise<void> | undefined;
+    const save = f.deps.store.write;
+    f.deps.store.write = async workers => {
+      await save(workers);
+      if (!second && workers.some(worker => worker.id === f.parent.id && worker.status === "paused"))
+        second = f.admission.exclusive(() => f.admission.forWorker(f.parent, () =>
+          f.admission.waitForWorkerIO(f.parent, "Checking diagnostic ownership", async () => { entered.resolve(); await release.promise; })));
+    };
+    try {
+      f.release();
+      await entered.promise;
+      await f.admission.exclusive(async () => {});
+      expect(f.provider.postReview).not.toHaveBeenCalled();
+      expect(f.admission.requestedActions.has(f.reviewer.id)).toBe(true);
+      expect((await f.service.dashboard()).workers.find(worker => worker.id === f.reviewer.id)?.activity?.phase).toContain("Checking diagnostic ownership");
+    } finally { release.resolve(); await f.background; await second; }
+    expect(await submission).toMatchObject({ draft: { status: "posted" } });
+    expect(f.provider.postReview).toHaveBeenCalledOnce();
+    expect(f.admission.reservations.size).toBe(0);
+  });
+
+  it.each([
+    { action: "stop", target: "review" }, { action: "pause", target: "review" },
+    { action: "stop", target: "issue" }, { action: "pause", target: "issue" },
+    { action: "shutdown", target: "issue" },
+  ] as const)("cancels an admitted review during $action of the $target without dropping its draft", async ({ action, target }) => {
+    const f = await completedReview();
+    const draft = structuredClone(f.reviewer.draft!);
+    const submission = f.service.submitReview(f.reviewer.id, draft.id).catch(error => error);
+    f.beginDiagnosis.resolve();
+    await f.entered.promise;
+    await f.admission.exclusive(async () => {});
+    const control = action === "shutdown" ? f.service.dispose() : f.service[action](target === "issue" ? f.parent.id : f.reviewer.id);
+    f.release();
+    const [background] = await Promise.all([f.background.catch(error => error), control]);
+    if (action === "shutdown") expect(background).toMatchObject({ message: "CloudX is shutting down." });
+    else if (target === "issue") expect(background).toMatchObject({ message: `Worker ${action === "stop" ? "stopped" : "paused"} by user.` });
+    else expect(background).toBeUndefined();
+    expect(await submission).toBeInstanceOf(Error);
+    expect(f.provider.postReview).not.toHaveBeenCalled();
+    expect(f.reviewer.draft).toEqual(draft);
+    expect(f.admission.reservations.size).toBe(0);
+    expect(f.admission.requestedActions.size).toBe(0);
+  });
+
+  it("rejects admission immediately when diagnosis already owns the related issue", async () => {
+    const f = await completedReview();
+    f.beginDiagnosis.resolve();
+    await f.entered.promise;
+    await expect(f.service.submitReview(f.reviewer.id, f.reviewer.draft!.id)).rejects.toMatchObject({
+      statusCode: 409, message: expect.stringContaining("Collecting CI failure diagnostics"),
+    });
+    expect(f.admission.requestedActions.size).toBe(0);
+    f.release();
+    await f.background;
+    await f.service.submitReview(f.reviewer.id, f.reviewer.draft!.id);
+    expect(f.provider.postReview).toHaveBeenCalledOnce();
   });
 });
 

@@ -314,6 +314,15 @@ interface WorkerContext {
   localReview?: { workerId: string; draft: ForgeReviewDraft; revision: ForgeReviewRevision };
 }
 
+export class ForgeWorkerConflictError extends Error {
+  readonly statusCode = 409;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ForgeWorkerConflictError";
+  }
+}
+
 interface WorkerReservation {
   owner: object;
   kind: "mutation" | "resource-admission";
@@ -343,7 +352,7 @@ export class ForgeWorkflowService {
   private readonly pollJobs = new Map<string, Promise<void>>();
   private readonly nativeObservations = new Set<ForgeWorker>();
   private readonly pendingControls = new Set<ForgeWorker[]>();
-  private readonly requestedActions = new Map<string, { phase: string; queuedAt: number; startedAt?: number }>();
+  private readonly requestedActions = new Map<string, { phase: string; queuedAt: number; startedAt?: number; cancelled?: boolean }>();
   private readonly completionChecks = new AbortController();
   private readonly operations = new Map<string, AbortController>();
   private readonly ciFailureOperations = new Set<string>();
@@ -1025,6 +1034,12 @@ export class ForgeWorkflowService {
   ): Promise<ForgeWorker> {
     const group = this.controlGroup(id);
     this.pendingControls.add(group);
+    for (const worker of group) {
+      for (const member of this.relatedWorkers(worker)) {
+        const requested = this.requestedActions.get(member.id);
+        if (requested && requested.startedAt === undefined) requested.cancelled = true;
+      }
+    }
     for (const current of group) this.operations.get(current.id)?.abort(new Error(`Worker ${status} by user.`));
     try {
       for (const current of group) {
@@ -1860,7 +1875,7 @@ export class ForgeWorkflowService {
   }
   private requireCurrentReview(worker: ForgeWorker, draftId: string): void {
     if (!worker.draft || typeof draftId !== "string" || worker.draft.id !== draftId)
-      throw new Error("The current review changed. Refresh before editing or submitting it.");
+      throw new ForgeWorkerConflictError("The current review changed. Refresh before editing or submitting it.");
   }
   async markReview(
     repository: ForgeRepository,
@@ -3000,7 +3015,8 @@ export class ForgeWorkflowService {
       await this.startRebaseRecovery(worker, loop.placement);
       return;
     }
-    if (await this.repairFailedCi(worker, context)) return;
+    const publishedChanges = review?.draft?.event === "request_changes" && review.draft.status === "posted";
+    if (!publishedChanges && await this.repairFailedCi(worker, context)) return;
     if (!context.change.reviewReady) {
       await this.waitForAutoReview(worker, "Waiting for the provider to finish preparing this commit for review.");
       return;
@@ -4800,7 +4816,7 @@ export class ForgeWorkflowService {
   private async postDraft(worker: ForgeWorker): Promise<void> {
     const draft = worker.draft;
     if (!draft || draft.status !== "draft" || !worker.changeNumber)
-      throw new Error(
+      throw new ForgeWorkerConflictError(
         "No unsubmitted review draft is available. A failed submission must be reconciled with the provider before another review.",
       );
     const submission = reviewSubmission(draft);
@@ -4809,9 +4825,9 @@ export class ForgeWorkflowService {
     const provider = this.providerFor(worker, "reviewer");
     const change = await provider.getChangeRequest(worker.changeNumber);
     if (change.state !== "open" || change.merged)
-      throw new Error("Only open change requests can receive reviews.");
+      throw new ForgeWorkerConflictError("Only open change requests can receive reviews.");
     if (change.headSha !== draft.headSha)
-      throw new Error(
+      throw new ForgeWorkerConflictError(
         "The request head changed. Run a new review before posting.",
       );
     const parent = this.autoReviewParent(worker);
@@ -4819,7 +4835,7 @@ export class ForgeWorkflowService {
     if (parent) {
       const issue = await this.providerFor(parent).getIssue(parent.number);
       if (!change.reviewReady || worker.feedbackDigest !== feedbackDigest({ item: issue, issues: await this.batchIssues(parent), change }))
-        throw new Error("The review input changed or is still processing. Run a fresh review before posting.");
+        throw new ForgeWorkerConflictError("The review input changed or is still processing. Run a fresh review before posting.");
     }
     signal?.throwIfAborted();
     draft.status = "posting";
@@ -4934,11 +4950,16 @@ export class ForgeWorkflowService {
       try { this.assertAvailable(worker); } catch (error) { return Promise.reject(error); }
     }
     if (related.some(member => this.requestedActions.has(member)))
-      return Promise.reject(new Error("An action for this worker is already pending. Refresh before trying again."));
-    const requested = { phase, queuedAt: Date.now(), startedAt: undefined as number | undefined };
+      return Promise.reject(new ForgeWorkerConflictError("An action for this worker is already pending. Refresh before trying again."));
+    const requested = { phase, queuedAt: Date.now(), startedAt: undefined as number | undefined, cancelled: false };
     this.requestedActions.set(id, requested);
     return this.exclusive(async () => {
+      // Admission survives a background reservation acquired while this action was queued.
+      // Yield until its owner settles, then revalidate the current worker in this lease.
+      await this.waitForWorkerAction(id);
       if (this.disposed) throw new Error("Forge Workers is shutting down.");
+      if (requested.cancelled)
+        throw new ForgeWorkerConflictError("This worker was paused or stopped while its action waited. Refresh before trying again.");
       this.reserveWorker(this.requireWorker(id), kind);
       requested.startedAt = Date.now();
       return operation();
@@ -4965,7 +4986,7 @@ export class ForgeWorkflowService {
   private assertAvailable(worker: ForgeWorker): void {
     if (!this.isReserved(worker)) return;
     const reservation = this.reservationFor(worker)!;
-    throw new Error(`${reservation.phase} (${Math.floor((Date.now() - reservation.since) / 1000)}s). This worker's action is already in progress; refresh before trying again.`);
+    throw new ForgeWorkerConflictError(`${reservation.phase} (${Math.floor((Date.now() - reservation.since) / 1000)}s). This worker's action is already in progress; refresh before trying again.`);
   }
   private reserveWorker(worker: ForgeWorker, kind: WorkerReservation["kind"] = "mutation"): void {
     this.assertAvailable(worker);
@@ -5026,7 +5047,10 @@ export class ForgeWorkflowService {
         queueDelayMs: Math.max(0, (requested.startedAt ?? Date.now()) - requested.queuedAt),
       };
       const reservation = this.reservationFor(worker);
-      if (reservation) snapshot.activity = {
+      if (reservation) snapshot.activity = requested && requested.startedAt === undefined ? {
+        phase: `Waiting for ${reservation.phase}: ${requested.phase}`, since: new Date(requested.queuedAt).toISOString(),
+        elapsedMs: Math.max(0, Date.now() - requested.queuedAt), queueDelayMs: Math.max(0, Date.now() - requested.queuedAt),
+      } : {
         phase: reservation.phase, since: new Date(reservation.since).toISOString(),
         elapsedMs: Math.max(0, Date.now() - reservation.since),
         queueDelayMs: Math.max(0, reservation.startedAt - reservation.queuedAt),
