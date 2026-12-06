@@ -300,25 +300,54 @@ describe("installed Settings updater", () => {
   });
 
   it.each([
-    ["other checkout", { WorkingDirectory: "/tmp" }],
+    ["other checkout", { WorkingDirectory: "/tmp" }, "belongs to another checkout"],
     [
       "custom environment",
       { EnvironmentFiles: "/tmp/custom.env (ignore_errors=no)" },
+      "does not match the standard Cloudx unit and environment file",
     ],
-    ["custom unit", { FragmentPath: "/tmp/custom.service" }],
-    ["drop-ins", { DropInPaths: "/tmp/custom.conf" }],
-    ["unloaded unit", { LoadState: "not-found" }],
-    ["unconfirmed unit", { NeedDaemonReload: "yes" }],
-    ["different cgroup", { ControlGroup: "/user.slice/other.service" }],
-    ["inactive web service", { ActiveState: "inactive" }],
-  ])("disables %s without launching anything", (_name, service) => {
+    ["custom unit", { FragmentPath: "/tmp/custom.service" }, "does not match the standard Cloudx unit and environment file"],
+    ["drop-ins", { DropInPaths: "/tmp/custom.conf" }, "does not match the standard Cloudx unit and environment file"],
+    ["unloaded unit", { LoadState: "not-found" }, "must be an existing, loaded user service"],
+    ["unconfirmed unit", { NeedDaemonReload: "yes" }, "has an unconfirmed service definition"],
+    ["different cgroup", { ControlGroup: "/user.slice/other.service" }, "standard installed"],
+    ["inactive web service", { ActiveState: "inactive" }, "standard installed"],
+  ])("disables %s without launching anything", (_name, service, reason) => {
     const { updater, host, calls } = installation();
     host.service = service;
     expect(updater.start(TARGET_COMMIT)).toMatchObject({
       available: false,
-      unavailableReason: expect.stringContaining("standard installed"),
+      unavailableReason: expect.stringContaining(reason),
     });
     expect(calls.every(([command]) => command === "systemctl")).toBe(true);
+  });
+
+  it("does not disclose untrusted service properties in a known checkout refusal", () => {
+    const { updater, host, calls } = installation();
+    host.service = { WorkingDirectory: "/private/SECRET_TOKEN=private\nprivate command output" };
+    const status = updater.start(TARGET_COMMIT);
+    expect(status).toMatchObject({ available: false, unavailableReason: expect.stringContaining("cloudx-asr.service belongs to another checkout.") });
+    expect(JSON.stringify(status)).not.toMatch(/SECRET_TOKEN|private/);
+    expect(calls.some(([command]) => command === "systemd-run")).toBe(false);
+    expect(host.staged).toEqual([]);
+  });
+
+  it("reports a missing saved configuration without disclosing its private path", () => {
+    const { updater, envPath, calls, host } = installation();
+    fs.unlinkSync(envPath);
+    const status = updater.start(TARGET_COMMIT);
+    expect(status).toMatchObject({ available: false, unavailableReason: expect.stringContaining("Saved Cloudx configuration is missing.") });
+    expect(status.unavailableReason).not.toContain(envPath);
+    expect(calls.some(([command]) => command === "systemd-run")).toBe(false);
+    expect(host.staged).toEqual([]);
+  });
+
+  it("bounds a custom service refusal without echoing its selected name", () => {
+    const { options, host } = installation();
+    const service = `${"a".repeat(1000)}.service`;
+    host.service = { LoadState: "loaded", NeedDaemonReload: "yes" };
+    const updater = new SettingsUpdater({ ...options, service, port: 3443 });
+    expect(updater.preflight()).toBe("The selected user service has an unconfirmed service definition. Run systemctl --user daemon-reload and inspect the service before updating.");
   });
 
   it("allows a missing terminal unit while rejecting a mismatched persisted data directory", () => {

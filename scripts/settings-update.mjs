@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   inspectUpdateTarget,
   SERVICE_NAMES,
+  UpdateAdmissionError,
   updateCommit,
 } from "./install-update.mjs";
 import { bundleCoordinator, syncDirectory, verifySnapshot, writeUpdateJson, publicUpdateCapacity } from "./managed-update-store.mjs";
@@ -154,8 +155,8 @@ export class SettingsUpdater {
         )
       ))
         throw new Error();
-    } catch {
-      return UNSUPPORTED;
+    } catch (error) {
+      return error instanceof UpdateAdmissionError ? error.publicMessage : UNSUPPORTED;
     }
     return undefined;
   }

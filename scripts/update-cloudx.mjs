@@ -84,13 +84,28 @@ export async function launchManagedUpdate(options = {}) {
         restoreSnapshotRunId: status.confirmation.restoreSnapshotRunId });
     } finally { prompt.close(); }
   }
-  console.log(JSON.stringify(status, null, 2));
-  if (status.run?.id) {
-    const entry = path.join(updater.stateDir, status.run.id, 'coordinator/scripts/update-cloudx.mjs');
-    const command = [process.execPath, entry, '--checkout', repoRoot].map(shellQuote).join(' ');
-    console.log(`Update ${status.run.id}: the coordinator continues if this terminal disconnects. Retain these commands; they work after checkout replacement:\n${command} --status\n${command} --resume ${status.run.id}`);
+  const run = status.run;
+  const applicableRun = status.available && !status.confirmation && !status.forgeBlocker
+    && run?.targetCommit === target && (!options.resumeRunId || run.id === options.resumeRunId);
+  const output = { requestedTargetCommit: target, ...status };
+  if (run && !applicableRun) {
+    delete output.run;
+    output.retainedRun = run;
   }
-  if (!status.available || status.confirmation) process.exitCode = 1;
+  console.log(JSON.stringify(output, null, 2));
+  if (applicableRun && run?.id) {
+    const entry = path.join(updater.stateDir, run.id, 'coordinator/scripts/update-cloudx.mjs');
+    const command = [process.execPath, entry, '--checkout', repoRoot].map(shellQuote).join(' ');
+    if (run.state === 'running') {
+      let unit;
+      try { unit = updater.unit(); } catch { /* No live coordinator claim without service evidence. */ }
+      if (unit?.running && unit.id === run.id)
+        console.log(`Update ${run.id}: the coordinator continues if this terminal disconnects. Retain this status command; it works after checkout replacement:\n${command} --status`);
+    } else if (run.resumable && ['failed', 'prepared'].includes(run.state)) {
+      console.log(`Update ${run.id} is ${run.state} and can be resumed. Retain these commands; they work after checkout replacement:\n${command} --status\n${command} --resume ${run.id}`);
+    }
+  }
+  if (!status.available || status.confirmation || status.forgeBlocker || run && !applicableRun) process.exitCode = 1;
   return status;
 }
 

@@ -11,6 +11,13 @@ export const UPDATE_SERVICE_NAMES = [
 export const TERMINAL_SERVICE_NAME = "cloudx-terminal.service";
 export const SERVICE_NAMES = [...UPDATE_SERVICE_NAMES, TERMINAL_SERVICE_NAME];
 
+export class UpdateAdmissionError extends Error {
+  constructor(message, publicMessage = message) {
+    super(message);
+    this.publicMessage = publicMessage;
+  }
+}
+
 export function updateCommit(value) {
   if (typeof value !== "string" || !/^[0-9a-f]{40}$/.test(value)) {
     throw new Error(
@@ -70,6 +77,7 @@ function samePath(actual, expected) {
 }
 
 function inspectService(commands, name, root, allowMissing = false) {
+  const label = SERVICE_NAMES.includes(name) ? name : "The selected user service";
   const output = commands.inspect("systemctl", [
     "--user",
     "show",
@@ -87,18 +95,21 @@ function inspectService(commands, name, root, allowMissing = false) {
   );
   if (allowMissing && properties.LoadState === "not-found") return undefined;
   if (properties.LoadState !== "loaded") {
-    throw new Error(
+    throw new UpdateAdmissionError(
       `${name} must be an existing, loaded user service before updating.`,
+      `${label} must be an existing, loaded user service before updating.`,
     );
   }
   if (properties.NeedDaemonReload !== "no") {
-    throw new Error(
+    throw new UpdateAdmissionError(
       `${name} has an unconfirmed service definition. Run systemctl --user daemon-reload and inspect the service before updating.`,
+      `${label} has an unconfirmed service definition. Run systemctl --user daemon-reload and inspect the service before updating.`,
     );
   }
   if (!samePath(properties.WorkingDirectory ?? "", root)) {
-    throw new Error(
+    throw new UpdateAdmissionError(
       `${name} belongs to another checkout (${properties.WorkingDirectory || "no WorkingDirectory"}). Run the updater from that checkout, or explicitly select this checkout's web service with --service and --port.`,
+      `${label} belongs to another checkout. Run the updater from that checkout, or explicitly select this checkout's web service with --service and --port.`,
     );
   }
   return properties;
@@ -126,8 +137,9 @@ export function inspectUpdateTarget({ paths, commands, service, port, host }) {
   if (port !== undefined || host !== undefined)
     throw new Error("--port and --host require --service for an update.");
   if (!fs.existsSync(paths.envPath)) {
-    throw new Error(
+    throw new UpdateAdmissionError(
       `Saved Cloudx configuration is missing: ${paths.envPath}. Run the installer first, or use --service and --port for an existing custom web service.`,
+      "Saved Cloudx configuration is missing. Run the installer first, or use --service and --port for an existing custom web service.",
     );
   }
   const installed = [];
@@ -152,7 +164,7 @@ export function inspectUpdateTarget({ paths, commands, service, port, host }) {
       ) ||
       !samePath(environmentFile, paths.envPath)
     ) {
-      throw new Error(
+      throw new UpdateAdmissionError(
         `${name} does not match the standard Cloudx unit and environment file. Use --service and --port to preserve a custom web service definition.`,
       );
     }
