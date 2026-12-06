@@ -47,7 +47,7 @@ import type {
   WorkspaceStateResponse,
   WorkspaceTab
 } from "@cloudx/shared";
-import { parseTerminalCapabilities, type TerminalCapabilities, parseTerminalMemoryStatus, parseCodexCommandDetailsSnapshot, parseCreateTabResponse, parseVoiceExecutionResult } from "@cloudx/shared";
+import { parseTerminalCapabilities, parseTerminalMirrorDiagnostics, parseTerminalResourceSample, type TerminalCapabilities, parseTerminalMemoryStatus, parseCodexCommandDetailsSnapshot, parseCreateTabResponse, parseVoiceExecutionResult } from "@cloudx/shared";
 
 export interface HealthResponse {
   status: string;
@@ -1088,4 +1088,19 @@ export async function readTerminalCapabilities(tabId: string, signal?: AbortSign
   const capabilities = parseTerminalCapabilities(await fetchJson(`/api/tabs/${encodeURIComponent(tabId)}/terminal-capabilities`, { signal, cache: "no-store" }));
   if (capabilities.tabId !== tabId) throw new Error("Terminal capabilities belong to another tab.");
   return capabilities;
+}
+
+export async function rebuildTerminalMirror(tabId: string, signal?: AbortSignal): Promise<void> {
+  const result = await fetchJson(`/api/tabs/${encodeURIComponent(tabId)}/terminal-mirror/rebuild`, { method: "POST", body: "{}", signal });
+  if (!isRecord(result) || result.rebuilt !== true || result.tabId !== tabId) throw new Error("The terminal mirror rebuild was not confirmed.");
+}
+
+export async function readTerminalDiagnostics(tabId: string, signal?: AbortSignal) {
+  const result = parseTerminalMirrorDiagnostics(await fetchJson(`/api/tabs/${encodeURIComponent(tabId)}/terminal-diagnostics`, { signal, cache: "no-store" }));
+  if (result.tabId !== tabId) throw new Error("Terminal diagnostics belong to another tab.");
+  return result;
+}
+
+export async function readTerminalPressure(signal?: AbortSignal) {
+  return parseTerminalResourceSample(await fetchJson("/api/terminal-pressure", { signal, cache: "no-store" }));
 }

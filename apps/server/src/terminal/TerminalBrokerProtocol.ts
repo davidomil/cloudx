@@ -13,14 +13,18 @@ export const TERMINAL_REPLAY_BYTES = 1024 * 1024;
 export type TerminalRequest =
   | { type: "spawn"; sessionId: string; command: string; args: string[]; options: TerminalSpawnOptions }
   | { type: "attach"; sessionId: string }
+  | { type: "recover-screen"; recoveryId: number }
   | { type: "write"; data: string }
   | { type: "resize"; cols: number; rows: number }
   | { type: "kill" | "terminate" };
 
 export type TerminalResponse =
-  | { type: "ready" | "terminated" | "missing" }
+  | { type: "ready"; screenRecovery?: boolean }
+  | { type: "terminated" | "missing" }
   | { type: "data"; data: string }
-  | { type: "screen"; data: string; cols: number; rows: number; complete: boolean }
+  | { type: "screen"; data: string; cols: number; rows: number; complete: boolean; recoveryId?: number }
+  | { type: "recovered"; recoveryId: number }
+  | { type: "recovery-failed"; recoveryId: number; message: string }
   | { type: "exit"; event: TerminalExit }
   | { type: "error" | "termination-failed"; message: string };
 
@@ -75,6 +79,7 @@ export function isTerminalRequest(value: unknown): value is TerminalRequest {
   if (!isRecord(value)) return false;
   switch (value.type) {
     case "attach": return isSessionId(value.sessionId);
+    case "recover-screen": return isRecoveryId(value.recoveryId);
     case "spawn": return isSessionId(value.sessionId) && isText(value.command, 16_384) && value.command.length > 0
       && Array.isArray(value.args) && value.args.length <= 4096 && value.args.every((arg) => isText(arg, 128 * 1024))
       && isRecord(value.options) && isText(value.options.cwd, 16_384) && path.isAbsolute(value.options.cwd)
@@ -90,9 +95,13 @@ export function isTerminalRequest(value: unknown): value is TerminalRequest {
 export function isTerminalResponse(value: unknown): value is TerminalResponse {
   if (!isRecord(value)) return false;
   switch (value.type) {
-    case "ready": case "terminated": case "missing": return true;
+    case "ready": return value.screenRecovery === undefined || typeof value.screenRecovery === "boolean";
+    case "terminated": case "missing": return true;
     case "data": return typeof value.data === "string";
-    case "screen": return typeof value.data === "string" && isDimension(value.cols) && isDimension(value.rows) && typeof value.complete === "boolean";
+    case "screen": return typeof value.data === "string" && isDimension(value.cols) && isDimension(value.rows) && typeof value.complete === "boolean"
+      && (value.recoveryId === undefined || isRecoveryId(value.recoveryId));
+    case "recovered": return isRecoveryId(value.recoveryId);
+    case "recovery-failed": return isRecoveryId(value.recoveryId) && typeof value.message === "string";
     case "error": case "termination-failed": return typeof value.message === "string";
     case "exit": return isRecord(value.event) && Number.isInteger(value.event.exitCode)
       && Number(value.event.exitCode) >= 0 && Number(value.event.exitCode) <= 255
@@ -116,4 +125,8 @@ function isSessionId(value: unknown): value is string {
 
 function isDimension(value: unknown): value is number {
   return Number.isInteger(value) && Number(value) > 0 && Number(value) <= 10_000;
+}
+
+function isRecoveryId(value: unknown): value is number {
+  return Number.isSafeInteger(value) && Number(value) > 0;
 }

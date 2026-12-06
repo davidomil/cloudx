@@ -15,6 +15,11 @@ export interface TerminalProcess {
   onDisconnect?(listener: (error: Error) => void): () => void;
   /** Synchronously supplies the initial screen, including all output delivered before this subscription. */
   onScreen?(listener: (screen: TerminalScreenSnapshot) => void): () => void;
+  /** Restores only the web mirror at a broker snapshot/live output boundary. */
+  recoverScreen?(restore: (screen: TerminalScreenSnapshot) => void): Promise<void>;
+  canRecoverScreen?(): boolean;
+  pauseOutput?(): void;
+  resumeOutput?(): void;
 }
 
 export interface TerminalSpawnOptions {

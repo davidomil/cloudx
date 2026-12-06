@@ -8,11 +8,112 @@ import { startTerminalBroker } from "../../../../scripts/test-terminal-broker.mj
 import { DurableTerminalProcessFactory } from "./DurableTerminalProcess.js";
 import { NodePtyTerminalProcessFactory } from "./NodePtyTerminalProcess.js";
 import { TerminalBroker } from "./TerminalBroker.js";
+import { TerminalScreen } from "./TerminalScreen.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 describe.skipIf(process.platform !== "linux")("broker-owned terminal processes", () => {
+  it("rebuilds a stalled web mirror under CPU pressure while the broker keeps the same native PID and another tab running", async () => {
+    const directory = await temporaryDirectory();
+    const socketPath = path.join(directory, "broker.sock");
+    const brokerScript = path.join(directory, "rebuild-broker.mjs");
+    await fs.writeFile(brokerScript, `
+      import { TerminalBroker } from ${moduleUrl("TerminalBroker")};
+      import { NodePtyTerminalProcessFactory } from ${moduleUrl("NodePtyTerminalProcess")};
+      const broker = new TerminalBroker(${JSON.stringify(socketPath)}, new NodePtyTerminalProcessFactory());
+      await broker.start();
+      process.on('SIGTERM', () => void broker.stop());
+      process.send({ type: 'ready' });
+    `);
+    await startOwner(brokerScript);
+    const command = path.join(directory, "active-output.mjs");
+    const unexpectedInput = path.join(directory, "unexpected-input");
+    await fs.writeFile(command, `
+      import fs from 'node:fs';
+      console.log('NATIVE_PID=' + process.pid);
+      process.stdin.on('data', () => fs.writeFileSync(${JSON.stringify(unexpectedInput)}, 'input received'));
+      let tick = 0;
+      const timer = setInterval(() => {
+        console.log('ACTIVE_' + (++tick) + '_' + process.pid + '_界🙂');
+        if (tick === 300) { clearInterval(timer); console.log('OUTPUT_DONE=' + process.pid); }
+      }, 3);
+      setInterval(() => {}, 1000);
+    `);
+    const factory = new DurableTerminalProcessFactory(socketPath, new NodePtyTerminalProcessFactory());
+    const terminal = await factory.spawn(process.execPath, [command], {
+      cwd: directory, env: process.env, cols: 100, rows: 30, sessionId: "rebuild-active"
+    });
+    const sibling = await factory.spawn(process.execPath, [command], {
+      cwd: directory, env: process.env, cols: 100, rows: 30, sessionId: "rebuild-parallel"
+    });
+    const disconnected = vi.fn();
+    terminal.onDisconnect!(disconnected);
+    sibling.onDisconnect!(disconnected);
+    let raw = "";
+    let siblingOutput = "";
+    let mirror = new TerminalScreen();
+    const screens = [mirror];
+    cleanups.push(async () => { for (const screen of screens) screen.discard(); });
+    terminal.onScreen!((screen) => mirror.restore(screen));
+    sibling.onScreen!(() => {});
+    const parser = (mirror as unknown as { terminal: { write(data: string, callback: () => void): void } }).terminal;
+    vi.spyOn(parser, "write").mockImplementationOnce(() => {});
+    terminal.onData((data) => { raw += data; mirror.write(data); });
+    sibling.onData((data) => { siblingOutput += data; });
+    await vi.waitFor(() => expect(raw).toMatch(/ACTIVE_\d+_(\d+)_界🙂/u));
+    const pid = Number(/ACTIVE_\d+_(\d+)_界🙂/u.exec(raw)![1]);
+    await vi.waitFor(() => expect(siblingOutput).toMatch(/ACTIVE_\d+_(\d+)_界🙂/u));
+    const siblingPid = Number(/ACTIVE_\d+_(\d+)_界🙂/u.exec(siblingOutput)![1]);
+    const pendingAttach = mirror.attach(() => {});
+    const cancelled = expect(pendingAttach).rejects.toThrow("disposed");
+    terminal.pauseOutput!();
+    const pressure = setInterval(() => {
+      const until = performance.now() + 8;
+      while (performance.now() < until) { /* Reproduce local event-loop CPU pressure. */ }
+    }, 16);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const before = mirror.diagnostics();
+    const started = performance.now();
+    let firstScreenMs = 0;
+    let firstScreen: Promise<void> | undefined;
+    try {
+      await terminal.recoverScreen!((screen) => {
+        const previous = mirror;
+        mirror = new TerminalScreen(screen.cols, screen.rows);
+        screens.push(mirror);
+        mirror.restore(screen);
+        firstScreen = mirror.snapshot().then(() => { firstScreenMs = performance.now() - started; });
+        previous.discard();
+      });
+      await firstScreen;
+      await cancelled;
+      await vi.waitFor(() => expect(raw).toContain(`OUTPUT_DONE=${pid}`), { timeout: 10_000 });
+      await vi.waitFor(() => expect(siblingOutput).toContain(`OUTPUT_DONE=${siblingPid}`), { timeout: 10_000 });
+    } finally { clearInterval(pressure); }
+    expect(firstScreenMs).toBeLessThan(5_000);
+    expect(before.pendingBytes).toBeGreaterThan(0);
+    const restored = await factory.attach("rebuild-active");
+    const authoritative = new TerminalScreen();
+    screens.push(authoritative);
+    restored.onScreen!((screen) => authoritative.restore(screen));
+    restored.onData(() => {});
+    expect(await mirror.snapshot()).toEqual(await authoritative.snapshot());
+    expect((raw.match(/ACTIVE_\d+_\d+_界🙂/gu) ?? []).length).toBe(300);
+    expect((siblingOutput.match(/ACTIVE_\d+_\d+_界🙂/gu) ?? []).length).toBe(300);
+    expect(await running(pid)).toBe(true);
+    expect(siblingPid).not.toBe(pid);
+    expect(await running(siblingPid)).toBe(true);
+    expect(await exists(unexpectedInput)).toBe(false);
+    expect(disconnected).not.toHaveBeenCalled();
+    console.info("TERMINAL_MIRROR_RECOVERY " + JSON.stringify({ firstScreenMs, before, after: mirror.diagnostics(), sameNativePid: pid }));
+    restored.detach!();
+    await terminal.terminate();
+    expect(await running(pid)).toBe(false);
+    expect(await running(siblingPid)).toBe(true);
+    await sibling.terminate();
+  }, 20_000);
+
   it("keeps a 64 MiB printable burst recoverable with subsequent input and the same shell PID", async () => {
     const directory = await temporaryDirectory();
     const socketPath = path.join(directory, "broker.sock");

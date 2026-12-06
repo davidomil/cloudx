@@ -612,13 +612,65 @@ describe("TerminalPanel", () => {
     expect(TestWebSocket.instances).toHaveLength(1);
   });
 
+  it("reports an open blank terminal after its first-screen deadline without native recovery", () => {
+    vi.useFakeTimers();
+    const recover = vi.fn();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1, onRecover: recover })));
+    const socket = TestWebSocket.latest!;
+    act(() => socket.open());
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(host!.textContent).toContain("supplied no screen within 10 seconds");
+    expect(host!.textContent).toContain("Rebuild terminal mirror");
+    expect(recover).not.toHaveBeenCalled();
+    expect(inputMessages(socket)).toEqual([]);
+  });
+
+  it("closes a stale blank socket before reconnecting after a native observation update", () => {
+    vi.useFakeTimers();
+    const render = (current: WorkspaceTab) => act(() => root!.render(createElement(TerminalPanel, { tab: current, active: true, uiScale: 1 })));
+    render(tab);
+    const original = TestWebSocket.latest!;
+    act(() => original.open());
+    render({ ...tab, updatedAt: new Date(1000).toISOString() });
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(original.readyState).toBe(TestWebSocket.CLOSED);
+    expect(TestWebSocket.instances).toHaveLength(2);
+    act(() => { TestWebSocket.latest!.open(); TestWebSocket.latest!.screen("CURRENT"); });
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(TestWebSocket.instances.filter(socket => socket.readyState !== TestWebSocket.CLOSED)).toHaveLength(1);
+    expect(TestWebSocket.instances.flatMap(inputMessages)).toEqual([]);
+  });
+
+  it("cancels the blank-screen deadline when the first coherent screen arrives", () => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const socket = TestWebSocket.latest!;
+    act(() => { socket.open(); socket.screen("CURRENT_SCREEN"); });
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(host!.textContent).not.toContain("supplied no screen");
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toContain("\x1bcCURRENT_SCREEN");
+    expect(socket.readyState).toBe(TestWebSocket.OPEN);
+  });
+
+  it("preserves an actionable mirror failure through the socket rejection", () => {
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1, onRecover: vi.fn() })));
+    const socket = TestWebSocket.latest!;
+    act(() => {
+      socket.open();
+      socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "terminal-error", message: "Use Rebuild terminal mirror to restore this screen." }) }));
+      socket.close(1008);
+    });
+    expect(host!.textContent).toContain("Use Rebuild terminal mirror to restore this screen.");
+    expect(inputMessages(socket)).toEqual([]);
+  });
+
   it("replaces a code 1008 dead end with a connection check and reconnects after recovery", async () => {
     const recover = vi.fn().mockResolvedValue(undefined);
     act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1, onRecover: recover })));
     act(() => TestWebSocket.latest!.close(1008));
     expect(host!.textContent).toContain("The terminal connection was rejected.");
     expect(terminalPanelMocks.terminals[0]!.disposed).toBe(true);
-    const button = host!.querySelector<HTMLButtonElement>("button")!;
+    const button = host!.querySelector<HTMLButtonElement>(".workspace-recovery-panel button")!;
     expect(button.textContent).toBe("Check connection");
     await act(async () => button.click());
     expect(recover).toHaveBeenCalledExactlyOnceWith({ action: "reconnect" });

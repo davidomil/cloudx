@@ -1,0 +1,39 @@
+.terminal-mirror-controls {
+  position: relative;
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  font-size: var(--font-size-xs);
+}
+
+.terminal-mirror-controls > summary {
+  cursor: pointer;
+}
+
+.terminal-mirror-popover {
+  position: absolute;
+  inset: 100% 0 auto;
+  z-index: 20;
+  max-height: min(65dvh, 36rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background);
+  color: var(--color-foreground);
+  box-shadow: 0 8px 24px #0006;
+}
+
+.terminal-mirror-popover p,
+.terminal-mirror-popover small {
+  overflow-wrap: anywhere;
+}
+
+.terminal-mirror-popover button {
+  margin: 0 8px 8px 0;
+}
+
+.terminal-mirror-popover th,
+.terminal-mirror-popover td {
+  padding: 4px 8px;
+  text-align: left;
+}

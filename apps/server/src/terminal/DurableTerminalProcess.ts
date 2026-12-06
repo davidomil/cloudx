@@ -13,6 +13,18 @@ import { TerminalReplayBuffer } from "./TerminalReplayBuffer.js";
 
 export { terminalSocketPath } from "./TerminalBrokerProtocol.js";
 
+const SCREEN_RECOVERY_TIMEOUT_MS = 10_000;
+
+interface ScreenRecovery {
+  id: number;
+  screen?: TerminalScreenSnapshot;
+  bytes: number;
+  complete: boolean;
+  restore: (screen: TerminalScreenSnapshot) => void;
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
+
 export class DurableTerminalProcessFactory implements TerminalProcessFactory {
   constructor(
     private readonly socketPath: string,
@@ -53,6 +65,9 @@ class DurableTerminalProcess implements TerminalProcess {
   private opened?: { resolve: () => void; reject: (error: Error) => void };
   private termination?: Promise<void>;
   private terminating?: { resolve: () => void; reject: (error: Error) => void };
+  private recovery?: ScreenRecovery;
+  private nextRecoveryId = 1;
+  private screenRecovery = false;
 
   constructor(private readonly socket: Socket, replayBytes: number) {
     this.output = new TerminalReplayBuffer(replayBytes);
@@ -114,6 +129,44 @@ class DurableTerminalProcess implements TerminalProcess {
     return () => { this.disconnectListeners.delete(listener); };
   }
 
+  pauseOutput(): void {
+    if (!this.recovery) this.socket.pause();
+  }
+
+  resumeOutput(): void { this.socket.resume(); }
+
+  canRecoverScreen(): boolean {
+    return this.screenRecovery && !this.disconnected && !this.detached && !this.terminated && !this.exit;
+  }
+
+  recoverScreen(restore: (screen: TerminalScreenSnapshot) => void): Promise<void> {
+    if (this.recovery) return Promise.reject(new Error("The terminal mirror is already rebuilding."));
+    if (this.disconnected || this.detached || this.terminated || this.exit) {
+      return Promise.reject(new Error("The terminal mirror cannot rebuild because its broker attachment is no longer active."));
+    }
+    if (!this.screenRecovery) {
+      return Promise.reject(new Error("This running terminal broker does not support mirror rebuilding. Update the broker after its native work has finished; the running terminal was left unchanged."));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const id = this.nextRecoveryId++;
+      const timer = setTimeout(() => recovery.reject(new Error("The terminal broker did not supply a mirror snapshot before the 10-second deadline. Retry Rebuild terminal mirror; the native process was not restarted.")), SCREEN_RECOVERY_TIMEOUT_MS);
+      const finish = () => {
+        clearTimeout(timer);
+        if (this.recovery === recovery) this.recovery = undefined;
+      };
+      const recovery: ScreenRecovery = {
+        id, bytes: 0, complete: false, restore,
+        resolve: () => { finish(); resolve(); },
+        reject: (error) => { finish(); reject(error); }
+      };
+      this.recovery = recovery;
+      // A stalled mirror may have stopped reading. Recovery must reach its fence.
+      this.socket.resume();
+      try { sendTerminalMessage(this.socket, { type: "recover-screen", recoveryId: id }); }
+      catch (error) { recovery.reject(error as Error); }
+    });
+  }
+
   write(data: string): void {
     const messages: TerminalRequest[] = [];
     let encodedBytes = 0;
@@ -153,6 +206,7 @@ class DurableTerminalProcess implements TerminalProcess {
 
   detach(): void {
     this.detached = true;
+    this.recovery?.reject(new Error("The terminal was detached before its mirror rebuilt."));
     this.terminating?.reject(new Error("The terminal was detached before shutdown was confirmed."));
     this.socket.destroy();
   }
@@ -161,27 +215,50 @@ class DurableTerminalProcess implements TerminalProcess {
     switch (response.type) {
       case "ready":
         if (this.screen && !this.screenComplete) return this.invalidScreen();
+        this.screenRecovery = response.screenRecovery === true;
         this.opened?.resolve();
         this.opened = undefined;
         break;
       case "data":
-        if (this.screen && !this.screenComplete) return this.invalidScreen();
+        if (this.screen && !this.screenComplete || this.recovery?.screen) return this.invalidScreen();
         if (!this.outputAttached) this.output.append(response.data);
         if (this.screen) this.appendScreen(response.data);
         for (const listener of this.dataListeners) listener(response.data);
         break;
       case "screen":
+        if (response.recoveryId !== undefined) {
+          this.receiveRecoveryScreen(response);
+          break;
+        }
         if (!this.opened || this.screenComplete || this.screen && (this.screen.cols !== response.cols || this.screen.rows !== response.rows)) return this.invalidScreen();
         this.screen ??= { data: "", cols: response.cols, rows: response.rows };
         this.appendScreen(response.data);
         this.screenComplete = response.complete;
         break;
+      case "recovered": {
+        const recovery = this.recovery;
+        if (!recovery || response.recoveryId !== recovery.id) break;
+        if (!recovery.screen || !recovery.complete) return this.invalidScreen();
+        // Restore runs in this message callback before any subsequent live frame.
+        this.recovery = undefined;
+        try { recovery.restore(recovery.screen); recovery.resolve(); }
+        catch (error) { recovery.reject(error instanceof Error ? error : new Error(String(error))); }
+        break;
+      }
+      case "recovery-failed":
+        if (this.recovery?.id === response.recoveryId) this.recovery.reject(new Error(response.message));
+        break;
       case "exit":
+        this.recovery?.reject(new Error("The terminal exited before its mirror rebuilt."));
         this.exit = response.event;
         for (const listener of this.exitListeners) listener(response.event);
         this.exitListeners.clear();
         break;
-      case "terminated": this.terminated = true; this.terminating?.resolve(); break;
+      case "terminated":
+        this.terminated = true;
+        this.recovery?.reject(new Error("The terminal stopped before its mirror rebuilt."));
+        this.terminating?.resolve();
+        break;
       case "termination-failed": this.terminating?.reject(new Error(response.message)); break;
       case "missing":
         this.disconnect(new PluginSessionMissingError("The running terminal is unavailable in the terminal broker. It was not restarted."));
@@ -194,6 +271,20 @@ class DurableTerminalProcess implements TerminalProcess {
   private invalidScreen(): void {
     this.disconnect(new Error("The terminal broker returned an incomplete or inconsistent screen snapshot."));
     this.socket.destroy();
+  }
+
+  private receiveRecoveryScreen(response: Extract<TerminalResponse, { type: "screen" }>): void {
+    const recovery = this.recovery;
+    if (!recovery || response.recoveryId !== recovery.id) return;
+    if (recovery.complete || recovery.screen && (recovery.screen.cols !== response.cols || recovery.screen.rows !== response.rows)) return this.invalidScreen();
+    recovery.bytes += Buffer.byteLength(response.data);
+    if (recovery.bytes > MAX_TERMINAL_SCREEN_BYTES) {
+      recovery.reject(new Error("The terminal broker recovery screen exceeded its byte limit."));
+      return;
+    }
+    recovery.screen ??= { data: "", cols: response.cols, rows: response.rows };
+    recovery.screen.data += response.data;
+    recovery.complete = response.complete;
   }
 
   private appendScreen(data: string): void {
@@ -210,6 +301,7 @@ class DurableTerminalProcess implements TerminalProcess {
     if (this.disconnected || this.detached || this.terminated) return;
     this.disconnected = error;
     this.opened?.reject(error);
+    this.recovery?.reject(error);
     this.terminating?.reject(error);
     for (const listener of this.disconnectListeners) listener(error);
     this.disconnectListeners.clear();

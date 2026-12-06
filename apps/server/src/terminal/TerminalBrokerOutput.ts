@@ -34,8 +34,8 @@ export class TerminalBrokerOutput {
     this.enqueue(outputMessages(output), 0);
   }
 
-  screen(screen: TerminalScreenSnapshot): void {
-    this.enqueue(screenMessages(screen), 0);
+  screen(screen: TerminalScreenSnapshot, recoveryId?: number): void {
+    this.enqueue(screenMessages(screen, recoveryId), 0);
   }
 
   data(output: string): void {
@@ -83,13 +83,13 @@ function* outputMessages(output: string): Generator<TerminalResponse> {
   for (const data of outputChunks(output)) yield { type: "data", data };
 }
 
-function* screenMessages(screen: TerminalScreenSnapshot): Generator<TerminalResponse> {
+function* screenMessages(screen: TerminalScreenSnapshot, recoveryId?: number): Generator<TerminalResponse> {
   let length = 0;
   for (const data of outputChunks(screen.data)) {
     length += data.length;
-    yield { type: "screen", data, cols: screen.cols, rows: screen.rows, complete: length === screen.data.length };
+    yield { type: "screen", data, cols: screen.cols, rows: screen.rows, complete: length === screen.data.length, recoveryId };
   }
-  if (!screen.data) yield { type: "screen", ...screen, complete: true };
+  if (!screen.data) yield { type: "screen", ...screen, complete: true, recoveryId };
 }
 
 function* outputChunks(output: string): Generator<string> {

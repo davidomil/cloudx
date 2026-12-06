@@ -1,7 +1,7 @@
 import { Terminal } from "@xterm/headless";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { TerminalScreen } from "./TerminalScreen.js";
+import { TERMINAL_SCREEN_BATCH_CHARS, TerminalScreen } from "./TerminalScreen.js";
 
 describe("terminal screen recovery", () => {
   it.each([
@@ -285,6 +285,203 @@ describe("terminal screen recovery", () => {
     expect(snapshot.data).toContain("\x1b[?2004h");
     original.dispose();
     replacement.dispose();
+  });
+});
+
+describe("bounded terminal screen parsing", () => {
+  it("batches 5,000 tiny chunks like the same combined bytes", async () => {
+    const tiny = new TerminalScreen();
+    const combined = new TerminalScreen();
+    const chunks = Array.from({ length: 5000 }, (_, index) => index % 2 ? "a\r\n" : "b\r\n");
+    const live: string[] = [];
+    const subscription = await tiny.attach(data => live.push(data));
+    try {
+      for (const chunk of chunks) tiny.write(chunk);
+      expect(tiny.diagnostics()).toMatchObject({ pendingBytes: 15_000, pendingChunks: 5000, pendingOperations: 1 });
+      combined.write(chunks.join(""));
+      expect(await tiny.snapshot()).toEqual(await combined.snapshot());
+      expect(live.join("")).toBe(chunks.join(""));
+      expect(tiny.diagnostics()).toMatchObject({ pendingBytes: 0, pendingChunks: 0, parsedBytes: 15_000, parsedBatches: 1 });
+      expect(combined.diagnostics().parsedBatches).toBe(1);
+    } finally {
+      subscription.dispose();
+      await tiny.dispose();
+      await combined.dispose();
+    }
+  });
+
+  it("slices a completed long VT sequence without losing Unicode or retaining input fragments", async () => {
+    const screen = new TerminalScreen();
+    const terminal = (screen as unknown as { terminal: Terminal }).terminal;
+    const writes = vi.spyOn(terminal, "write");
+    const live: string[] = [];
+    const subscription = await screen.attach(data => live.push(data));
+    const incomplete = "\x1b]2;" + "x".repeat(TERMINAL_SCREEN_BATCH_CHARS * 3) + "\ud83d";
+    try {
+      screen.write(incomplete);
+      await screen.flush();
+      expect(screen.diagnostics().incompleteSequenceBytes).toBe(Buffer.byteLength(incomplete));
+      expect(writes).not.toHaveBeenCalled();
+      screen.write("\ude42\x07漢字");
+      const snapshot = await screen.snapshot();
+      expect(snapshot.data).toContain("漢字");
+      expect(live.join("")).toBe(incomplete + "\ude42\x07漢字");
+      expect(writes.mock.calls.length).toBeGreaterThan(1);
+      for (const [data] of writes.mock.calls) expect(data.length).toBeLessThanOrEqual(TERMINAL_SCREEN_BATCH_CHARS);
+      expect(screen.diagnostics()).toMatchObject({ pendingBytes: 0, pendingChunks: 0, incompleteSequenceBytes: 0 });
+    } finally {
+      subscription.dispose();
+      await screen.dispose();
+    }
+  });
+
+  it("keeps surrogate pairs and byte accounting intact at a full batch boundary", async () => {
+    const screen = new TerminalScreen();
+    const live: string[] = [];
+    await screen.attach(data => live.push(data));
+    const output = "a".repeat(TERMINAL_SCREEN_BATCH_CHARS - 1) + "🙂" + "b".repeat(TERMINAL_SCREEN_BATCH_CHARS);
+    try {
+      screen.write(output);
+      await screen.flush();
+      expect(live.join("")).toBe(output);
+      expect(screen.diagnostics()).toMatchObject({ pendingBytes: 0, pendingChunks: 0, parsedBytes: Buffer.byteLength(output) });
+    } finally { await screen.dispose(); }
+  });
+
+  it("does not wait for output queued after an attachment barrier", async () => {
+    const screen = new TerminalScreen();
+    const live: string[] = [];
+    try {
+      screen.write("BEFORE");
+      const attachment = screen.attach(data => live.push(data));
+      for (let index = 0; index < 5000; index++) screen.write("AFTER");
+      const { screen: snapshot, dispose } = await attachment;
+      expect(snapshot.data).toBe("BEFORE");
+      await screen.flush();
+      expect(live.join("")).toBe("AFTER".repeat(5000));
+      dispose();
+    } finally { await screen.dispose(); }
+  });
+
+  it("runs the snapshot handoff before subscribing to subsequent output", async () => {
+    const screen = new TerminalScreen();
+    const events: string[] = [];
+    try {
+      screen.write("BEFORE");
+      const attachment = screen.attach(data => events.push(data), snapshot => {
+        events.push(snapshot.data);
+        screen.write("DURING_HANDOFF");
+      });
+      screen.write("AFTER");
+      const attached = await attachment;
+      await screen.flush();
+      expect(events[0]).toBe("BEFORE");
+      expect(events.slice(1).join("")).toBe("AFTERDURING_HANDOFF");
+      attached.dispose();
+    } finally { await screen.dispose(); }
+  });
+
+  it("does not leak a live subscriber when its snapshot handoff fails", async () => {
+    const screen = new TerminalScreen();
+    const listener = vi.fn();
+    try {
+      screen.write("BEFORE");
+      await expect(screen.attach(listener, () => { throw new Error("handoff failed"); })).rejects.toThrow("handoff failed");
+      screen.write("AFTER");
+      await screen.flush();
+      expect(listener).not.toHaveBeenCalled();
+      expect((await screen.snapshot()).data).toBe("BEFOREAFTER");
+    } finally { await screen.dispose(); }
+  });
+
+  it("cancels an attachment without registering a late live subscriber", async () => {
+    const screen = new TerminalScreen();
+    const controller = new AbortController();
+    const listener = vi.fn();
+    try {
+      screen.write("BEFORE");
+      const attachment = screen.attach(listener, undefined, { signal: controller.signal });
+      controller.abort();
+      await expect(attachment).rejects.toThrow("cancelled");
+      screen.write("AFTER");
+      await screen.flush();
+      expect(listener).not.toHaveBeenCalled();
+    } finally { await screen.dispose(); }
+  });
+
+  it("rejects stalled attachment by its deadline and records bounded failure diagnostics", async () => {
+    vi.useFakeTimers();
+    const screen = new TerminalScreen();
+    const terminal = (screen as unknown as { terminal: Terminal }).terminal;
+    vi.spyOn(terminal, "write").mockImplementationOnce(() => undefined);
+    try {
+      screen.write("STALLED");
+      const attachment = screen.attach(() => undefined, undefined, { timeoutMs: 20 });
+      const rejection = expect(attachment).rejects.toThrow("Rebuild this terminal mirror from the broker");
+      await vi.advanceTimersByTimeAsync(20);
+      await rejection;
+      expect(screen.diagnostics()).toMatchObject({ pendingBytes: 7, pendingChunks: 1, parsedBatches: 0, attachTimeouts: 1 });
+      const progress = vi.fn();
+      screen.onProgress(progress);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(progress).toHaveBeenCalledWith(expect.objectContaining({ failure: expect.stringContaining("Rebuild this terminal mirror") }));
+      await expect(screen.snapshot()).rejects.toThrow("no progress");
+      expect(screen.diagnostics()).toMatchObject({ pendingBytes: 0, pendingChunks: 0, pendingOperations: 0 });
+    } finally {
+      screen.discard();
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects an expired backlog before starting its parse", async () => {
+    vi.useFakeTimers();
+    const screen = new TerminalScreen();
+    try {
+      screen.write("OLD");
+      const snapshot = screen.snapshot();
+      const rejection = expect(snapshot).rejects.toThrow("queue age limit");
+      vi.setSystemTime(Date.now() + 10_001);
+      await vi.advanceTimersByTimeAsync(0);
+      await rejection;
+      expect(screen.diagnostics()).toMatchObject({ parsedBatches: 0, pendingOperations: 0 });
+    } finally {
+      screen.discard();
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds tiny input chunk growth before allocating one callback per input", async () => {
+    const screen = new TerminalScreen();
+    try {
+      for (let index = 0; index < 128 * 1024; index++) screen.write("x");
+      expect(screen.diagnostics()).toMatchObject({ pendingChunks: 128 * 1024, pendingOperations: 4 });
+      expect(() => screen.write("x")).toThrow("pending chunk limit");
+      await expect(screen.snapshot()).rejects.toThrow("pending chunk limit");
+      expect(screen.diagnostics()).toMatchObject({ pendingBytes: 0, pendingChunks: 0, pendingOperations: 0 });
+    } finally { screen.discard(); }
+  });
+
+  it("bounds pending capture operations and rejects the whole failed queue", async () => {
+    const screen = new TerminalScreen();
+    try {
+      const captures = Array.from({ length: 4097 }, () => screen.flush());
+      const results = await Promise.allSettled(captures);
+      expect(results.every(result => result.status === "rejected" && String(result.reason).includes("pending operation limit"))).toBe(true);
+      expect(screen.diagnostics()).toMatchObject({ pendingOperations: 0, pendingBytes: 0, pendingChunks: 0 });
+    } finally { screen.discard(); }
+  });
+
+  it("discards a replaced stalled parser and rejects every pending capture", async () => {
+    const screen = new TerminalScreen();
+    const terminal = (screen as unknown as { terminal: Terminal }).terminal;
+    vi.spyOn(terminal, "write").mockImplementationOnce(() => undefined);
+    screen.write("OLD");
+    const snapshot = screen.snapshot();
+    const attachment = screen.attach(() => undefined);
+    screen.discard();
+    await expect(snapshot).rejects.toThrow("disposed");
+    await expect(attachment).rejects.toThrow("disposed");
+    expect(screen.diagnostics()).toMatchObject({ pendingBytes: 0, pendingChunks: 0, pendingOperations: 0 });
   });
 });
 

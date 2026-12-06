@@ -25,6 +25,7 @@ export interface HardwareServiceOptions {
 }
 interface Endpoint { provider?: HardwareTypeProvider<unknown>; config?: unknown; inspection: HardwareEndpointInspection }
 interface Inventory { endpoints: Map<string, Endpoint>; groupKeys: Map<string, string[]>; conflictingGroups: Set<string> }
+type InventoryState = Pick<HardwareStoredState, "items" | "groups" | "endpointKeys">;
 interface Task { ref?: ReservationRef; hardwareId: string; controller: AbortController; promise: Promise<void> }
 interface Access { generation: number; connection?: HardwareConnection; cleanup: Array<(signal: AbortSignal) => Promise<ProviderOutcome<null>>> }
 interface ConnectionCheckWork { runId: string; generation: number; item: HardwareItem; candidate: HardwareItem; resourceKeys: string[]; draft: boolean; scheduled: boolean; keySetup?: { credentialRefId: string; timeoutMs: number } }
@@ -125,9 +126,7 @@ export class HardwareService {
 
   async snapshot(candidate: HardwareOwner): Promise<HardwareStateView> {
     const owner = hardwareInput(() => parseHardwareOwner(candidate));
-    if (this.ready && !this.unavailableReason && !this.stopping) {
-      try { this.store.assertHeld(); } catch (error) { this.suspendAdmission(error, "writer_assert"); }
-    }
+    this.readiness();
     const state = clone(this.state);
     const inventory = await this.inspectInventory(state);
     const visible = state.receipts.filter(record => owner.kind === "user" || sameOwner(record.owner, owner));
@@ -140,7 +139,8 @@ export class HardwareService {
   async execute(action: string, candidate: unknown, candidateOwner: HardwareOwner): Promise<unknown> {
     const owner = hardwareInput(() => parseHardwareOwner(candidateOwner));
     const input = hardwareInput(() => hardwareRecord(candidate));
-    if (action === "hardware.state" || action === "hardware.readiness") return this.snapshot(owner);
+    if (action === "hardware.state") return this.snapshot(owner);
+    if (action === "hardware.readiness") return { readiness: this.readiness() };
     if (action === "hardware.diagnostics") {
       requireHardware(owner.kind === "user", "FORBIDDEN", "Hardware evidence export belongs to the user.");
       fields(input, []);
@@ -173,7 +173,10 @@ export class HardwareService {
     throw new HardwareError("INVALID_INPUT", `Unknown hardware action: ${action}`);
   }
 
-  private readiness(): HardwareStateView["readiness"] {
+  readiness(): HardwareStateView["readiness"] {
+    if (this.ready && !this.stopping && !this.unavailableReason) {
+      try { this.store.assertHeld(); } catch (error) { this.suspendAdmission(error, "writer_assert"); }
+    }
     if (this.ready && !this.stopping && !this.unavailableReason) return { state: "ready" };
     return { state: "unavailable", reason: this.unavailableReason ?? (this.stopping ? "Hardware is shutting down." : "Hardware inventory has not finished loading."), ...(this.storageRecovery ? { recovery: clone(this.storageRecovery) } : {}) };
   }
@@ -1251,7 +1254,7 @@ export class HardwareService {
     next.history = next.history.filter(event => keep.has(event) || protectedHistory(event));
   }
 
-  private async inspectInventory(state: HardwareStoredState): Promise<Inventory> {
+  private async inspectInventory(state: InventoryState): Promise<Inventory> {
     const endpoints = new Map<string, Endpoint>();
     const groupKeys = new Map(state.groups.map(group => [group.id, [`physical:${group.id}`]]));
     for (const item of state.items) {
@@ -1459,12 +1462,13 @@ export class HardwareService {
         const expired = this.state.receipts.some(({ receipt }) => ["succeeded", "failed"].includes(receipt.state) && receipt.result !== undefined && Date.parse(receipt.finishedAt!) < cutoff) || this.state.history.some(event => Date.parse(event.at) < cutoff && !(event.reservationId && held.has(event.reservationId) || event.runId && unresolved.has(event.runId)));
         if (expired) await this.change(() => undefined);
       }
-      if (!this.capacity.canSchedule(this.state)) return;
-      const state = clone(this.state), inventory = await this.inspectInventory(state);
+      const state = clone({ items: this.state.items, groups: this.state.groups, endpointKeys: this.state.endpointKeys, observations: this.state.observations,
+        heldKeys: [...this.state.reservations, ...this.state.checkHolds].map(hold => hold.resourceKeys) });
+      const inventory = await this.inspectInventory(state);
       const checks: ScheduledCheck[] = [];
       for (const item of state.items) {
         const keys = inventory.groupKeys.get(item.physicalResourceId)!;
-        if (!item.enabled || !inventory.endpoints.get(item.id)?.inspection.ready || inventory.conflictingGroups.has(item.physicalResourceId) || [...state.reservations, ...state.checkHolds].some(hold => hold.resourceKeys.some(key => keys.includes(key)))) continue;
+        if (!item.enabled || !inventory.endpoints.get(item.id)?.inspection.ready || inventory.conflictingGroups.has(item.physicalResourceId) || state.heldKeys.some(held => held.some(key => keys.includes(key)))) continue;
         const due = item.statuses.filter(binding => binding.source === "command" && binding.intervalMs !== null && (!state.observations[item.id]?.some(observation => observation.definitionId === binding.definitionId && observation.bindingRevision === binding.revision && Date.parse(observation.observedAt) + binding.intervalMs! > Date.now())));
         const interval = item.typeId === "hardware.ssh" ? (item.config as unknown as SshConfig).onlineCheckIntervalMs : null;
         const connection = this.connectionChecks.get(item.id);
@@ -1477,6 +1481,7 @@ export class HardwareService {
         if (connectionDue) checks.push({ kind: "connection", item, resourceKeys: keys, observedAt: lastConnectionCheck });
         if (due.length) checks.push({ kind: "statuses", item, resourceKeys: keys, observedAt: lastStatusCheck, statusIds: due.map(binding => binding.definitionId) });
       }
+      if (!checks.length || !this.capacity.canSchedule(this.state)) return;
       checks.sort((a, b) => {
         if (a.observedAt !== b.observedAt) return a.observedAt < b.observedAt ? -1 : 1;
         if (a.kind !== b.kind) return a.kind === "connection" ? -1 : 1;

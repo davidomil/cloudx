@@ -3,6 +3,7 @@ import {
   UI_RENDERER_STATUS_DOT,
   type AgentSwitchRequest,
   type CodexNativeWork,
+  type TerminalMirrorDiagnostics,
   type RecoverTabRequest,
   type ConfigFieldDescriptor,
   type ConfigValue,
@@ -142,6 +143,8 @@ export interface PluginSession {
   terminate?(): Promise<void>;
   detach?(): void;
   hasExited?(): boolean;
+  terminalDiagnostics?(): TerminalMirrorDiagnostics;
+  rebuildTerminalMirror?(): Promise<void>;
   restoreInput?(): Record<string, unknown> | undefined;
   nativeWork?(): CodexNativeWork | undefined;
   onNativeWorkChange?(listener: (state: CodexNativeWork | undefined) => void): () => void;
@@ -150,7 +153,7 @@ export interface PluginSession {
   voiceContext(): Promise<PluginVoiceContext> | PluginVoiceContext;
   handleAction(action: string, input: Record<string, unknown>, context?: PluginActionContext): Promise<Record<string, unknown>> | Record<string, unknown>;
   onData?(listener: (data: string) => void): () => void;
-  attachTerminal?(listener: (data: string) => void): Promise<{
+  attachTerminal?(listener: (data: string) => void, onScreen?: (screen: { data: string; cols: number; rows: number }) => void): Promise<{
     screen: { data: string; cols: number; rows: number };
     dispose: () => void;
   }>;

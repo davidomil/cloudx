@@ -50,6 +50,7 @@ import { SessionStore } from "./sessionStore.js";
 import { NodePtyTerminalProcessFactory } from "./terminal/NodePtyTerminalProcess.js";
 import { DurableTerminalProcessFactory, terminalSocketPath } from "./terminal/DurableTerminalProcess.js";
 import { TerminalBroker } from "./terminal/TerminalBroker.js";
+import { TerminalScreen } from "./terminal/TerminalScreen.js";
 import type { TerminalSpawnOptions } from "./terminal/TerminalProcess.js";
 import { VoiceController } from "./voice/VoiceController.js";
 import type { VoicePlanner } from "./voice/VoicePlanner.js";
@@ -6065,6 +6066,162 @@ describe("buildServer", () => {
       wsServer.close();
       await new Promise<void>((resolve) => localServer.close(() => resolve()));
     }
+  });
+
+  it.skipIf(process.platform !== "linux")("rebuilds a stalled broker-backed web mirror through the production WebSocket while native work and another tab continue", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-ws-mirror-recovery-"));
+    const socketPath = path.join(root, "broker.sock");
+    const nativeFactory = new NodePtyTerminalProcessFactory();
+    const broker = new TerminalBroker(socketPath, nativeFactory);
+    await broker.start();
+    const factory = new DurableTerminalProcessFactory(socketPath, nativeFactory);
+    const command = path.join(root, "continuous-output.mjs");
+    const unexpectedInput = path.join(root, "unexpected-input");
+    await fs.writeFile(command, `
+      import fs from 'node:fs';
+      console.log('NATIVE_PID=' + process.pid);
+      process.stdin.on('data', () => fs.writeFileSync(${JSON.stringify(unexpectedInput)}, 'unexpected input'));
+      let tick = 0;
+      setInterval(() => console.log('LIVE_' + (++tick) + '=' + process.pid + '_界🙂'), 10);
+    `);
+    const launch = (id: string) => factory.spawn(process.execPath, [command], { cwd: root, env: process.env, cols: 100, rows: 30, sessionId: id });
+    const terminal = await launch("active-native-work");
+    const otherTerminal = await launch("parallel-native-work");
+    const now = new Date().toISOString();
+    const tab = { id: "tab-1", pluginId: "codex-terminal", title: "Active worker", cwd: root, status: "running" as const,
+      indicator: { color: "green" as const, label: "Running", updatedAt: now }, createdAt: now, updatedAt: now };
+    const nativeWork = { version: 1 as const, tabId: tab.id, executionId: "native-execution", threadId: "exact-thread", turnId: "active-turn",
+      turnStatus: "running" as const, goalStatus: "active" as const, updatedAt: now };
+    const stopObserving = vi.fn();
+    const session = new CodexTerminalSession(tab, terminal, undefined, { closeOnExit: false, initialNativeWork: nativeWork,
+      observeConversation: () => stopObserving, restoreInput: () => ({ threadId: "exact-thread", accountId: "exact-account", cwd: root }) });
+    const parallel = new CodexTerminalSession({ ...tab, id: "parallel" }, otherTerminal);
+    const services = terminalRouteTestServices(root, session);
+    vi.spyOn(services.sessions, "getSession").mockImplementation((id) => id === "parallel" ? parallel : session);
+    const app = await buildServer(testConfig(root), services);
+    const clients: WebSocket[] = [];
+    const rendered = new TerminalScreen();
+    const frames: Array<{ type: string; data: string; cols?: number; rows?: number }> = [];
+    const parallelFrames: typeof frames = [];
+    const write = vi.spyOn(terminal, "write");
+    const kill = vi.spyOn(terminal, "kill");
+    const terminate = vi.spyOn(terminal, "terminate");
+    let pressure: ReturnType<typeof setInterval> | undefined;
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const address = app.server.address() as { port: number };
+      const connect = (id: string, receive: (frame: typeof frames[number]) => void) => {
+        const client = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal/${id}`, { headers: { host: "localhost" } });
+        clients.push(client);
+        client.on("message", (raw) => receive(JSON.parse(raw.toString())));
+        return client;
+      };
+      const client = connect(tab.id, (frame) => {
+        frames.push(frame);
+        if (frame.type === "screen") rendered.restore({ data: frame.data, cols: frame.cols!, rows: frame.rows! });
+        else rendered.write(frame.data);
+      });
+      const otherClient = connect("parallel", (frame) => { parallelFrames.push(frame); });
+      await Promise.all([waitForWebSocketOpen(client), waitForWebSocketOpen(otherClient)]);
+      await vi.waitFor(() => expect(frames[0]).toMatchObject({ type: "screen" }));
+      await vi.waitFor(() => expect(frames.map((frame) => frame.data).join("")).toMatch(/NATIVE_PID=(\d+)/u));
+      const pid = Number(/NATIVE_PID=(\d+)/u.exec(frames.map((frame) => frame.data).join(""))![1]);
+      const restoreIdentity = session.restoreInput();
+      const mirror = (session as unknown as { screen: TerminalScreen }).screen;
+      await mirror.flush();
+      const parser = (mirror as unknown as { terminal: { write(data: string, callback: () => void): void } }).terminal;
+      vi.spyOn(parser, "write").mockImplementationOnce(() => {});
+      await vi.waitFor(() => expect(mirror.diagnostics().pendingBytes).toBeGreaterThan(0));
+      const blankFrames: typeof frames = [];
+      const blankClient = connect(tab.id, (frame) => { blankFrames.push(frame); });
+      const blankClosed = readWebSocketClose(blankClient);
+      await waitForWebSocketOpen(blankClient);
+      pressure = setInterval(() => { const until = performance.now() + 8; while (performance.now() < until) { /* Active web CPU pressure. */ } }, 16);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const before = mirror.diagnostics();
+      const diagnosticsSource = session.terminalDiagnostics.bind(session);
+      const diagnosticsSpy = vi.spyOn(session, "terminalDiagnostics").mockImplementation(() => ({
+        ...diagnosticsSource(), output: "private conversation body", native: { ...diagnosticsSource().native, message: "private credentials" }
+      }));
+      const diagnosticsBefore = await app.inject({ method: "GET", url: `/api/tabs/${tab.id}/terminal-diagnostics` });
+      expect(diagnosticsBefore.statusCode).toBe(200);
+      expect(diagnosticsBefore.headers["cache-control"]).toBe("no-store");
+      expect(diagnosticsBefore.json()).toMatchObject({ tabId: tab.id, recoverable: true, native: { turnStatus: "running", goalStatus: "active" } });
+      expect(diagnosticsBefore.json().screen.pendingBytes).toBeGreaterThan(0);
+      expect(diagnosticsBefore.body).not.toContain("exact-account");
+      expect(diagnosticsBefore.body).not.toContain("exact-thread");
+      expect(diagnosticsBefore.body).not.toContain("LIVE_");
+      expect(diagnosticsBefore.body).not.toContain("private");
+      diagnosticsSpy.mockReturnValueOnce({ ...diagnosticsSource(), tabId: "different-tab" });
+      expect((await app.inject({ method: "GET", url: `/api/tabs/${tab.id}/terminal-diagnostics` })).statusCode).toBe(500);
+      diagnosticsSpy.mockRestore();
+      expect(blankFrames).toEqual([]);
+      const oldParallelFrames = parallelFrames.length;
+      const started = performance.now();
+      const rebuilt = await app.inject({ method: "POST", url: `/api/tabs/${tab.id}/terminal-mirror/rebuild`, headers: { origin: "http://localhost" }, payload: {} });
+      expect(rebuilt.statusCode).toBe(200);
+      expect(rebuilt.json()).toEqual({ rebuilt: true, tabId: tab.id });
+      await vi.waitFor(() => expect(frames.filter((frame) => frame.type === "screen")).toHaveLength(2));
+      const replacementMs = performance.now() - started;
+      await expect(blankClosed).resolves.toEqual({ code: 1008, reason: "Rebuild terminal mirror." });
+      const replacementAt = frames.reduce((last, frame, index) => frame.type === "screen" ? index : last, -1);
+      await vi.waitFor(() => expect(frames.slice(replacementAt + 1).some((frame) => frame.type === "data" && frame.data.includes(`=${pid}_界🙂`))).toBe(true));
+      expect((await rendered.snapshot()).data).toContain(`=${pid}_界🙂`);
+      await vi.waitFor(() => expect(parallelFrames.length).toBeGreaterThan(oldParallelFrames));
+      const reconnectedAt = performance.now();
+      let firstFrameMs = 0;
+      const reconnected = connect(tab.id, () => { if (!firstFrameMs) firstFrameMs = performance.now() - reconnectedAt; });
+      const first = readWebSocketJsonFrame(reconnected, 5_000);
+      await waitForWebSocketOpen(reconnected);
+      expect((await first).message).toMatchObject({ type: "screen" });
+      expect(replacementMs).toBeLessThan(5_000);
+      expect(firstFrameMs).toBeLessThan(5_000);
+      expect(session.nativeWork()).toBe(nativeWork);
+      expect(session.restoreInput()).toEqual(restoreIdentity);
+      expect(session.tab).toBe(tab);
+      expect(session.hasExited()).toBe(false);
+      expect(write).not.toHaveBeenCalled();
+      expect(kill).not.toHaveBeenCalled();
+      expect(terminate).not.toHaveBeenCalled();
+      expect(stopObserving).not.toHaveBeenCalled();
+      expect(await fs.access(`/proc/${pid}`).then(() => true, () => false)).toBe(true);
+      expect(await fs.access(unexpectedInput).then(() => true, () => false)).toBe(false);
+      expect(client.readyState).toBe(WebSocket.OPEN);
+      expect(otherClient.readyState).toBe(WebSocket.OPEN);
+      console.info("TERMINAL_WS_MIRROR_RECOVERY " + JSON.stringify({ replacementMs, firstFrameMs, before, after: session.terminalDiagnostics().screen, nativePid: pid }));
+    } finally {
+      if (pressure) clearInterval(pressure);
+      for (const client of clients) client.terminate();
+      session.detach();
+      parallel.detach();
+      rendered.discard();
+      await app.close();
+      await broker.stop();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("protects mirror rebuild requests from untrusted origins, input injection, and unsupported sessions", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-rebuild-contract-"));
+    const rebuildTerminalMirror = vi.fn(async () => {});
+    const session = { snapshot: () => ({ recentOutput: "" }), rebuildTerminalMirror };
+    const services = terminalRouteTestServices(root, session);
+    const app = await buildServer(testConfig(root), services);
+    const url = "/api/tabs/tab-1/terminal-mirror/rebuild";
+    try {
+      for (const origin of [undefined, "https://untrusted.example"]) {
+        const response = await app.inject({ method: "POST", url, headers: origin ? { origin } : {}, payload: {} });
+        expect(response.statusCode).toBe(403);
+      }
+      for (const payload of [{ input: "restart native turn" }, { threadId: "another-thread" }, []]) {
+        expect((await app.inject({ method: "POST", url, headers: { origin: "http://localhost" }, payload })).statusCode).toBe(400);
+      }
+      expect((await app.inject({ method: "POST", url, headers: { origin: "http://localhost" }, payload: { data: "x".repeat(1025) } })).statusCode).toBe(413);
+      expect(rebuildTerminalMirror).not.toHaveBeenCalled();
+      vi.spyOn(services.sessions, "getSession").mockReturnValue({ snapshot: session.snapshot } as unknown as ReturnType<SessionStore["getSession"]>);
+      expect((await app.inject({ method: "POST", url, headers: { origin: "http://localhost" }, payload: {} })).statusCode).toBe(409);
+      expect((await app.inject({ method: "GET", url: "/api/tabs/tab-1/terminal-diagnostics" })).statusCode).toBe(409);
+    } finally { await app.close(); await fs.rm(root, { recursive: true, force: true }); }
   });
 
   it.each([
