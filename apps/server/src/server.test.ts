@@ -1440,7 +1440,9 @@ describe("buildServer", () => {
     const window = services.workspace!.getActiveWindow();
     const apply = vi
       .spyOn(services.workspaceCommands!, "applyLayoutTemplate")
-      .mockResolvedValue({ window });
+      .mockResolvedValue({ window, workspace: await services.workspace!.state(() => ({
+        tabs: services.sessions.listTabs(), activeTabId: services.sessions.getActiveTabId()
+      })) });
     const app = await buildServer(config, services);
     try {
       const direct = await app.inject({

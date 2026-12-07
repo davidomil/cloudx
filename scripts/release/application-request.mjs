@@ -3,15 +3,44 @@ import { assert, canonicalJson } from "./manifest.mjs";
 export const applicationRequestHeader = "x-cloudx-ingress-request";
 
 export function readApplicationCompletion(value, action) {
+  const ordinary = value?.producer === "ordinary-application";
   assert(value && typeof value === "object" && !Array.isArray(value) &&
-    Object.keys(value).sort().join() === (action === "prepare" ? "binding,challenge" : "binding,challenge,offerId,producer") &&
+    Object.keys(value).sort().join() === (action === "prepare" ? "binding,challenge" : ordinary ? "binding,challenge,consumers,offerId,producer" : "binding,challenge,offerId,producer") &&
     typeof value.challenge === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.challenge),
   "A bounded original application completion challenge is required.");
   readApplicationRequest([applicationRequestHeader, Buffer.from(canonicalJson(value.binding)).toString("base64url")]);
-  if (action === "ack") assert(value.producer === "workspace-persist" &&
+  if (action === "ack") assert(["workspace-persist", "ordinary-application"].includes(value.producer) &&
     typeof value.offerId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.offerId),
-  "The original workspace completion offer is required.");
+  "The original application completion offer is required.");
+  if (action === "ack" && ordinary) readConsumers(value.consumers);
   return value;
+}
+
+function readConsumers(consumers) {
+  const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+  assert(Array.isArray(consumers) && consumers.length <= 64 && consumers.every(consumer =>
+    consumer && Object.keys(consumer).sort().join() === "allocationId,kind,leaseId,ownerInstanceId" &&
+    ["session", "socket"].includes(consumer.kind) &&
+    [consumer.ownerInstanceId, consumer.allocationId].every(id => typeof id === "string" && uuid.test(id)) &&
+    consumer.leaseId === `${consumer.kind === "session" ? "application-session" : "ingress"}:${consumer.allocationId}`) &&
+    new Set(consumers.map(consumer => consumer.leaseId)).size === consumers.length,
+  "Bounded original application receiving allocations are required.");
+}
+
+/** Receiving roots must already exist in the same writer transaction as retirement. */
+export function assertApplicationConsumers(state, consumers, components) {
+  readConsumers(consumers);
+  assert(Array.isArray(components) && components.length > 0 && components.length <= 256,
+    "The original application dependency roots are required.");
+  for (const consumer of consumers) {
+    const lease = state.leases[consumer.leaseId];
+    const identity = consumer.kind === "session" ? lease?.consumer : lease?.applicationReceiver;
+    assert(lease?.kind === (consumer.kind === "session" ? "application-consumer" : "ingress") &&
+      identity?.kind === consumer.kind && identity.ownerInstanceId === consumer.ownerInstanceId &&
+      identity.allocationId === consumer.allocationId &&
+      Array.isArray(lease.components) && components.every(root => lease.components.includes(root)),
+    "Original application receiving custody changed or has incomplete dependency roots.");
+  }
 }
 
 /** Correlation on the trusted private transport, never an application settlement receipt. */

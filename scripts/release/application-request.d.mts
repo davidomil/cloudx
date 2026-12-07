@@ -1,6 +1,10 @@
-import type { ReleaseJournal } from "./journal.mjs";
+import type { ReleaseJournal, InstallationState } from "./journal.mjs";
 export const applicationRequestHeader: string;
-export interface ApplicationCompletion { binding: Readonly<ApplicationRequestBinding>; challenge: string; offerId: string; producer: "workspace-persist" }
+export interface ApplicationConsumerReference { kind: "session" | "socket"; leaseId: string; ownerInstanceId: string; allocationId: string }
+export type ApplicationCompletion = { binding: Readonly<ApplicationRequestBinding>; challenge: string; offerId: string } & (
+  { producer: "workspace-persist" } | { producer: "ordinary-application"; consumers: readonly ApplicationConsumerReference[] }
+);
+export function assertApplicationConsumers(state: InstallationState, consumers: readonly ApplicationConsumerReference[], components: readonly string[]): void;
 export function readApplicationCompletion(value: unknown, action: "prepare" | "ack"): ApplicationCompletion;
 export interface ApplicationRequestBinding {
   requestId: string; nonce: string; ingressInstanceId: string; hostInstanceId: string;

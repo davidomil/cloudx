@@ -27,6 +27,7 @@ import type {
   AutomationTestCase,
   SearchWorkspaceWindowsRequest,
   StatePersistenceStatus,
+  TerminalOutputBinding,
   TabLayoutNode,
   WorkspaceStateResponse,
   UpdateWorkspaceLayoutTemplateRequest,
@@ -291,6 +292,8 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   if (lifecycle) {
     services.workspace.setLifecycleAdmission(lifecycle.domain("workspace"), lifecycle.applicationRequests);
     services.workspaceCommands.setLifecycleAdmission(lifecycle);
+    if (lifecycle.applicationRequests && services.sessions instanceof SessionStore)
+      services.sessions.setApplicationRequests(lifecycle.applicationRequests);
   }
   services.pluginData ??= new PluginDataStore(config.dataDir);
   services.installedPlugins ??= new InstalledPluginService(config.dataDir, { logger: app.log });
@@ -728,7 +731,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     const body = applyLayoutTemplateBody(request.body);
     const result = await services.workspaceCommands!.applyLayoutTemplate(request.params.templateId, body);
     reply.code(201);
-    return { window: result.window, workspace: await workspaceState(services) };
+    return { window: result.window, workspace: { ...result.workspace, persistence: persistenceStatuses(services) } };
   });
 
   app.patch<{ Params: { templateId: string }; Body: unknown }>("/api/layout-templates/:templateId", async (request) => {
@@ -1088,11 +1091,13 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     });
 
     localWebRoutes.get<{ Params: { tabId: string } }>("/api/local-web/:tabId/proxy-ws/", { websocket: true }, (socket, request) => {
-      localWebProxy.handleWebSocket(request.params.tabId, "", request.raw.url, parseWebSocketProtocols(request.headers["sec-websocket-protocol"]), socket as WebSocket);
+      const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, socket);
+      localWebProxy.handleWebSocket(request.params.tabId, "", request.raw.url, parseWebSocketProtocols(request.headers["sec-websocket-protocol"]), socket as WebSocket, custody);
     });
 
     localWebRoutes.get<{ Params: { tabId: string; "*": string } }>("/api/local-web/:tabId/proxy-ws/*", { websocket: true }, (socket, request) => {
-      localWebProxy.handleWebSocket(request.params.tabId, request.params["*"], request.raw.url, parseWebSocketProtocols(request.headers["sec-websocket-protocol"]), socket as WebSocket);
+      const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, socket);
+      localWebProxy.handleWebSocket(request.params.tabId, request.params["*"], request.raw.url, parseWebSocketProtocols(request.headers["sec-websocket-protocol"]), socket as WebSocket, custody);
     });
 
     localWebRoutes.route<{ Params: { tabId: string }; Body: Buffer }>({
@@ -1231,6 +1236,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     },
   }, (socket, request) => {
     const ws = socket as WebSocket;
+    const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, ws);
     const controller = new AbortController();
     const chunks = new AudioChunkQueue();
     const filename = request.query.filename ?? "voice.webm";
@@ -1253,9 +1259,21 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     });
 
     const send = (payload: unknown) => {
-      sendWebSocketJson(ws, payload, (error) => request.log.debug({ err: serializeError(error) }, "voice audio websocket send failed"));
+      const work = custody.run(() => new Promise<void>((resolve, reject) => {
+        if (!sendWebSocketJson(ws, payload, reject, TERMINAL_WS_MAX_BUFFERED_BYTES, "Voice output", resolve))
+          reject(new Error("Original voice output was not sent."));
+      }));
+      void work.catch(error => {
+        custody.fail(error);
+        controller.abort(error);
+        chunks.fail(error);
+        request.log.debug({ err: serializeError(error) }, "voice audio websocket send failed");
+        closeWebSocketSafely(ws, 1011, "Voice output failed.");
+      });
+      return work;
     };
-    const failStream = (error: Error) => {
+    const failStream = (error: unknown) => {
+      custody.fail(error);
       if (!startResolved) {
         startResolved = true;
         resolveStart();
@@ -1287,15 +1305,17 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       }
       audioBytes = nextAudioBytes;
       audioChunks += 1;
-      chunks.push(chunk);
+      try { chunks.push(chunk); } catch (error) { failStream(error); }
     };
 
-    void (async () => {
+    void custody.run(async () => {
       try {
+        ApplicationRequests.retain("asr");
         assertAiControlEnabled(services.config!);
         assertVoiceCommandsEnabled(services.config!);
         assertMicrophoneEnabled(services.config!);
         await started;
+        controller.signal.throwIfAborted();
         request.log.info(
           {
             event: "voice_audio_ws_started",
@@ -1363,9 +1383,10 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
           },
           "voice audio websocket completed"
         );
-        send({ type: "result", result });
+        await send({ type: "result", result });
         ws.close();
       } catch (error) {
+        custody.fail(error);
         finished = true;
         request.log.error(
           {
@@ -1379,12 +1400,13 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
           },
           "voice audio websocket failed"
         );
-        send({ type: "error", message: error instanceof Error ? error.message : String(error) });
+        if (!clientClosed) await send({ type: "error", message: error instanceof Error ? error.message : String(error) }).catch(() => {});
         ws.close();
       }
-    })();
+    }).catch(error => { custody.fail(error); });
 
-    ws.on("message", (raw, isBinary) => {
+    const receiveAudio = (raw: RawData, isBinary: boolean) => {
+      if (clientClosed) return;
       if (!isBinary) {
         const message = parseVoiceAudioControlMessage(raw);
         if (!message) {
@@ -1466,6 +1488,10 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
         return;
       }
       pushAudioChunk(Buffer.from(raw as ArrayBuffer));
+    };
+    ws.on("message", (raw, isBinary) => {
+      void custody.run(async () => { receiveAudio(raw, isBinary); })
+        .catch(error => { failStream(error); closeWebSocketSafely(ws, 1011, "Voice input failed."); });
     });
     ws.on("close", () => {
       clientClosed = true;
@@ -1492,73 +1518,51 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
 
   app.get("/ws/workspace", { websocket: true }, (socket, request) => {
     const ws = socket as WebSocket;
-    const custody = lifecycle?.applicationRequests
-      ? new ApplicationWebSocket(lifecycle.applicationRequests, request.raw, ws)
-      : undefined;
+    const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, ws);
     const send = (payload: unknown) => {
-      if (custody) {
-        void custody.run(() => new Promise<void>((resolve, reject) => {
-          if (!sendWebSocketJson(ws, payload, reject, Number.POSITIVE_INFINITY, "Workspace output", resolve))
-            reject(new Error("Original browser output was not sent."));
-        })).catch(error => request.log.debug({ err: serializeError(error) }, "workspace websocket send failed"));
-        return;
-      }
-      sendWebSocketJson(ws, payload, (error) => request.log.debug({ err: serializeError(error) }, "workspace websocket send failed"));
+      const work = custody.run(() => new Promise<void>((resolve, reject) => {
+        if (!sendWebSocketJson(ws, payload, reject, TERMINAL_WS_MAX_BUFFERED_BYTES, "Workspace output", resolve))
+          reject(new Error("Original browser output was not sent."));
+      }));
+      void work.catch(error => request.log.debug({ err: serializeError(error) }, "workspace websocket send failed"));
+      return work;
     };
     const sendWorkspace = () => {
-      const work = custody ? custody.run(() => workspaceState(services)) : workspaceState(services);
-      void work
-        .then((state) => send({ type: "workspace", ...state }))
-        .catch((error) => request.log.debug({ err: serializeError(error) }, "workspace websocket state failed"));
+      const work = custody.enqueue(async () => {
+        const state = await workspaceState(services);
+        await send({ type: "workspace", ...state });
+      }, 0);
+      void work.catch(error => request.log.debug({ err: serializeError(error) }, "workspace websocket state failed"));
+      return work;
     };
+    const sendUpdate = (payload: unknown) => custody.enqueue(() => send(payload), 0);
     sendWorkspace();
-    const subscribe = (register: () => () => void) => {
-      if (custody) { custody.subscribe(register); return () => {}; }
-      return register();
-    };
-    const disposeTabs = subscribe(() => services.sessions.onTabsChange(sendWorkspace));
-    const disposeWorkspace = subscribe(() => services.workspace!.onChange(sendWorkspace));
-    const disposeNotifications = subscribe(() => services.notifications?.onNotification((notification) => send({ type: "notification", notification })) ?? (() => undefined));
-    const disposeAutomationRuns = subscribe(() => services.automation?.onRunsChange((runs) => send({ type: "automation-runs", runs })) ?? (() => undefined));
-    const disposeAutomationUi = subscribe(() => services.automation?.onUiInstruction((instruction) => send({ type: "ui-instruction", instruction })) ?? (() => undefined));
-    ws.on("close", () => {
-      if (custody) return;
-      disposeTabs();
-      disposeWorkspace();
-      disposeNotifications();
-      disposeAutomationRuns();
-      disposeAutomationUi();
-    });
+    custody.subscribe(() => services.sessions.onTabsChange(sendWorkspace));
+    custody.subscribe(() => services.workspace!.onChange(sendWorkspace));
+    custody.subscribe(() => services.notifications?.onNotification((notification) => sendUpdate({ type: "notification", notification })) ?? (() => undefined));
+    custody.subscribe(() => services.automation?.onRunsChange((runs) => sendUpdate({ type: "automation-runs", runs })) ?? (() => undefined));
+    custody.subscribe(() => services.automation?.onUiInstruction((instruction) => sendUpdate({ type: "ui-instruction", instruction })) ?? (() => undefined));
   });
 
   app.get("/ws/terminal/:tabId", { websocket: true }, (socket, request) => {
     const tabId = (request.params as { tabId: string }).tabId;
     const ws = socket as WebSocket;
-    let session: ReturnType<SessionStore["getSession"]>;
-    try {
-      session = services.sessions.getSession(tabId);
-    } catch (error) {
-      request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket session not found");
-      closeWebSocketSafely(ws, 1008, "Unknown terminal tab.");
-      return;
-    }
+    const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, ws);
+    let session: ReturnType<SessionStore["getSession"]> | undefined;
+    let resolveSession!: (session: ReturnType<SessionStore["getSession"]>) => void, rejectSession!: (reason: unknown) => void;
+    const preparedSession = new Promise<ReturnType<SessionStore["getSession"]>>((resolve, reject) => { resolveSession = resolve; rejectSession = reject; });
+    void preparedSession.catch(() => {});
     let disposed = false;
-    let disposeData: (() => void) | undefined;
     const cleanup = () => {
       if (disposed) {
         return;
       }
       disposed = true;
       sender.invalidate();
-      const currentDispose = disposeData;
-      disposeData = undefined;
-      try {
-        currentDispose?.();
-      } catch (error) {
-        request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket listener cleanup failed");
-      }
+      void custody.close().catch(error => request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket listener cleanup failed"));
     };
-    const failSend = (error: Error) => {
+    const failSend = (error: unknown) => {
+      custody.fail(error);
       if (disposed) {
         return;
       }
@@ -1566,23 +1570,23 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       cleanup();
       closeWebSocketSafely(ws, 1011, "Terminal websocket send failed.");
     };
-    const sender = new TerminalWebSocketSender(ws, config.terminalReplayBytes, failSend);
-    const handleControl = (message: TerminalControlMessage) => {
+    const sender = new TerminalWebSocketSender(ws, config.terminalReplayBytes, failSend, custody);
+    const handleControl = (message: TerminalControlMessage, target: ReturnType<SessionStore["getSession"]>) => {
       try {
         if (message.type === "input") {
           // Input during an agent switch could start a turn the switch then ends.
-          services.sessions.writeInput(tabId, message.data, session);
+          services.sessions.writeInput(tabId, message.data, target);
         }
         if (message.type === "resize") {
-          session.resize?.(message.cols, message.rows);
+          services.sessions.resizeTerminal(tabId, message.cols, message.rows, target);
         }
       } catch (error) {
+        custody.fail(error);
         request.log.warn({ tabId, command: message.type, err: serializeError(error) }, "terminal websocket command failed");
         cleanup();
         closeWebSocketSafely(ws, 1011, "Terminal command failed.");
       }
     };
-    let controls = Promise.resolve();
     let pendingControls = 0;
     ws.on("message", (raw, isBinary) => {
       if (disposed) return;
@@ -1592,59 +1596,69 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
         closeWebSocketSafely(ws, 1003, "Invalid terminal message.");
         return;
       }
-      if (!lifecycle) {
-        handleControl(message);
-        return;
-      }
       ws.pause();
       pendingControls++;
-      controls = controls.then(async () => {
+      void custody.enqueue(async () => {
         if (disposed) return;
         try {
-          await lifecycle.admit();
-          if (!disposed) handleControl(message);
-        } catch {
+          const target = await preparedSession;
+          await lifecycle?.admit();
+          if (!disposed) handleControl(message, target);
+        } catch (error) {
+          custody.fail(error);
           cleanup();
           closeWebSocketSafely(ws, 1013, "Lifecycle admission is closed.");
         }
+      }, rawDataByteLength(raw)).catch(error => {
+        custody.fail(error); cleanup(); closeWebSocketSafely(ws, 1013, "Terminal control admission failed.");
       }).finally(() => {
-        if (--pendingControls === 0) ws.resume();
+        if (--pendingControls === 0 && !disposed) ws.resume();
       });
     });
     ws.on("close", cleanup);
-    ws.on("error", cleanup);
+    ws.on("error", error => { custody.fail(error); cleanup(); });
 
-    if (session.attachTerminal) {
+    void custody.setup(async () => {
+      const target = await services.sessions.prepareApplicationSession(tabId);
+      session = target;
+      resolveSession(target);
+      if (disposed) return () => {};
       const live: string[] = [];
-      let attached = false;
-      void services.sessions.attachTerminal(tabId, session, (data) => {
-        if (attached) sender.sendLive(data); else live.push(data);
-      }).then(({ screen, dispose }) => {
-        if (disposed) { dispose(); return; }
-        disposeData = dispose;
-        if (!sender.sendReplay(screen.data, screen) || disposed) return;
-        attached = true;
-        for (const data of live) sender.sendLive(data);
-      }).catch((error: unknown) => {
-        request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket attachment failed");
-        failSend(error instanceof Error ? error : new Error(String(error)));
-      });
-      return;
-    }
-    const snapshot = session.snapshot();
-    if (!sender.sendReplay(snapshot.recentOutput ?? "") || disposed) {
-      return;
-    }
-    const registeredDispose = services.sessions.subscribeTerminalOutput(tabId, session, (data) => {
-      sender.sendLive(data);
-    });
-    if (registeredDispose) {
-      if (disposed) {
-        registeredDispose();
-      } else {
-        disposeData = registeredDispose;
+      let liveBytes = 0, attached = false;
+      const receive = (data: string) => {
+        if (disposed) return;
+        if (attached) { sender.sendLive(data); return; }
+        const bytes = Buffer.byteLength(data, "utf8");
+        if (live.length >= 1024 || liveBytes + bytes > TERMINAL_WS_MAX_BUFFERED_BYTES) {
+          failSend(new Error("Original terminal attachment output budget is exhausted.")); return;
+        }
+        live.push(data); liveBytes += bytes;
+      };
+      const attachment = target.attachTerminal
+        ? await services.sessions.attachTerminal(tabId, target, receive)
+        : services.sessions.subscribeTerminalOutput(tabId, target, receive);
+      if (!attachment) throw new Error("The original terminal output attachment is unavailable.");
+      const dispose = typeof attachment === "function" ? attachment : attachment.dispose;
+      if (disposed) return dispose;
+      custody.assertReceiving();
+      const binding = { tabId, sessionAllocationId: attachment.sessionAllocationId, attachmentId: attachment.attachmentId, connectionId: custody.connectionId };
+      if (!sender.sendAttached(binding)) return dispose;
+      const screen = typeof attachment === "function" ? undefined : attachment.screen;
+      const replay = screen?.data ?? target.snapshot().recentOutput ?? "";
+      if (!sender.sendReplay(replay, screen) || disposed) return dispose;
+      attached = true;
+      for (const data of live) { if (!sender.sendLive(data)) break; }
+      return dispose;
+    }).then(() => {
+      if (!session) rejectSession(new Error("Original terminal setup closed before session preparation."));
+    }).catch(error => {
+      rejectSession(error);
+      request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket attachment failed");
+      if (!session) {
+        custody.fail(error); cleanup(); closeWebSocketSafely(ws, 1008, "Unknown terminal tab."); return;
       }
-    }
+      failSend(error);
+    });
   });
 
   if (!lifecycle && fs.existsSync(config.webDistDir)) {
@@ -2671,12 +2685,35 @@ export class TerminalWebSocketSender {
   private replayState: "available" | "pending" | "settled" | "invalidated" = "available";
   private replayDebt = 0;
   private pendingLiveBytes = 0;
+  private binding?: Readonly<TerminalOutputBinding>;
+  private sequence = 0;
 
   constructor(
     private readonly ws: WebSocket,
     private readonly rawReplayByteLimit: number,
-    private readonly onError: (error: Error) => void,
+    private readonly onError: (error: unknown) => void,
+    private readonly custody?: ApplicationWebSocket,
   ) {}
+
+  sendAttached(binding: TerminalOutputBinding): boolean {
+    if (this.binding || this.isInvalidated()) return false;
+    this.binding = Object.freeze({ ...binding });
+    const payload = { type: "attached", ...this.binding, sequence: 0 };
+    const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8"), wireBytes = terminalFrameWireBytes(bytes);
+    if (Math.max(this.pendingLiveBytes, this.ws.bufferedAmount) + bytes > TERMINAL_WS_MAX_BUFFERED_BYTES) {
+      this.fail(new Error(`Terminal websocket buffered output exceeded the ${TERMINAL_WS_MAX_BUFFERED_BYTES} byte limit.`));
+      return false;
+    }
+    this.pendingLiveBytes += wireBytes;
+    const send = () => new Promise<void>((resolve, reject) => {
+      if (this.isInvalidated()) throw new Error("Original terminal connection closed before attachment was sent.");
+      if (!sendWebSocketJson(this.ws, payload, reject, TERMINAL_WS_MAX_BUFFERED_BYTES, "Terminal attachment", resolve))
+        reject(new Error("Original terminal attachment was not sent."));
+    });
+    const release = () => { if (!this.isInvalidated()) this.pendingLiveBytes -= wireBytes; };
+    void (this.custody ? this.custody.run(send) : send()).then(release, error => { release(); this.fail(error); });
+    return true;
+  }
 
   invalidate(): void {
     this.replayState = "invalidated";
@@ -2705,7 +2742,8 @@ export class TerminalWebSocketSender {
       return;
     }
     this.invalidate();
-    this.onError(error instanceof Error ? error : new Error(String(error)));
+    this.custody?.fail(error);
+    this.onError(error);
   }
 
   private send(data: string, replay: boolean, screen?: { cols: number; rows: number }): boolean {
@@ -2716,11 +2754,12 @@ export class TerminalWebSocketSender {
     // cannot settle another send or revive a disconnected connection.
     let pending = true;
     let wireBytes = 0;
+    let finishLocal: ((error?: unknown) => void) | undefined;
     const complete = (error?: Error) => {
-      if (!pending || this.replayState === "invalidated") {
-        return;
-      }
+      if (!pending) return;
       pending = false;
+      finishLocal?.(error);
+      if (this.replayState === "invalidated") return;
       if (error) {
         this.fail(error);
       } else if (replay) {
@@ -2735,7 +2774,7 @@ export class TerminalWebSocketSender {
         throw new Error("Terminal websocket is not open.");
       }
       const replayLimit = screen ? MAX_TERMINAL_SCREEN_BYTES : this.rawReplayByteLimit;
-      const limit = replay ? terminalReplaySerializedByteLimit(replayLimit) : TERMINAL_WS_MAX_BUFFERED_BYTES;
+      let limit = replay ? terminalReplaySerializedByteLimit(replayLimit) : TERMINAL_WS_MAX_BUFFERED_BYTES;
       if (replay && Buffer.byteLength(data, "utf8") > replayLimit) {
         throw new Error(`Terminal replay raw output exceeded the ${replayLimit} byte limit.`);
       }
@@ -2743,7 +2782,11 @@ export class TerminalWebSocketSender {
         complete();
         return true;
       }
-      const serialized = JSON.stringify(screen ? { type: "screen", data, cols: screen.cols, rows: screen.rows } : { type: "data", data });
+      const output = screen ? { type: "screen", data, cols: screen.cols, rows: screen.rows } : { type: "data", data };
+      const plain = JSON.stringify(output);
+      if (this.binding && !Number.isSafeInteger(this.sequence + 1)) throw new Error("Original terminal output sequence is exhausted.");
+      const serialized = this.binding ? JSON.stringify({ ...output, ...this.binding, sequence: ++this.sequence }) : plain;
+      if (replay) limit += Buffer.byteLength(serialized, "utf8") - Buffer.byteLength(plain, "utf8");
       const payloadBytes = Buffer.byteLength(serialized, "utf8");
       wireBytes = terminalFrameWireBytes(payloadBytes);
       const bufferedBefore = this.ws.bufferedAmount;
@@ -2757,12 +2800,22 @@ export class TerminalWebSocketSender {
       if (!replay) {
         this.pendingLiveBytes += wireBytes;
       }
-      this.ws.send(serialized, complete);
-      if (replay && pending && this.replayState === "pending") {
-        // Credit only bytes observed from this actual replay send, never its
-        // configured ceiling. A synchronous completion installs no debt.
-        this.replayDebt = Math.min(wireBytes, Math.max(0, this.ws.bufferedAmount - bufferedBefore));
-      }
+      const transmit = () => {
+        if (this.isInvalidated()) throw new Error("Original terminal connection closed before output was sent.");
+        const beforeSend = this.ws.bufferedAmount;
+        this.ws.send(serialized, complete);
+        if (replay && pending && this.replayState === "pending") {
+          // Credit only bytes observed from this actual replay send, never its
+          // configured ceiling. A synchronous completion installs no debt.
+          this.replayDebt = Math.min(wireBytes, Math.max(0, this.ws.bufferedAmount - beforeSend));
+        }
+      };
+      if (this.custody) {
+        void this.custody.run(() => new Promise<void>((resolve, reject) => {
+          finishLocal = error => error === undefined ? resolve() : reject(error);
+          try { transmit(); } catch (error) { pending = false; reject(error); }
+        })).catch(error => this.fail(error));
+      } else transmit();
       return !this.isInvalidated();
     } catch (error) {
       if (pending) {
@@ -2777,7 +2830,7 @@ export class TerminalWebSocketSender {
 function sendWebSocketJson(
   ws: WebSocket,
   payload: unknown,
-  onError: (error: Error) => void,
+  onError: (error: unknown) => void,
   maxBufferedBytes = Number.POSITIVE_INFINITY,
   label = "Websocket output",
   onComplete?: () => void,
@@ -2786,12 +2839,15 @@ function sendWebSocketJson(
     return false;
   }
   try {
+    let pending = true;
     const serialized = JSON.stringify(payload);
     if (ws.bufferedAmount + Buffer.byteLength(serialized, "utf8") > maxBufferedBytes) {
       onError(new Error(`${label} exceeded the ${maxBufferedBytes} byte limit.`));
       return false;
     }
     ws.send(serialized, (error) => {
+      if (!pending) return;
+      pending = false;
       if (error) {
         onError(error);
         return;
@@ -2799,12 +2855,12 @@ function sendWebSocketJson(
       try {
         onComplete?.();
       } catch (completionError) {
-        onError(completionError instanceof Error ? completionError : new Error(String(completionError)));
+        onError(completionError);
       }
     });
     return true;
   } catch (error) {
-    onError(error instanceof Error ? error : new Error(String(error)));
+    onError(error);
     return false;
   }
 }

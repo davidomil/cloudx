@@ -103,7 +103,7 @@ export class LifecycleDomainAdmission {
             Promise.resolve().then(operation),
           )
         : participants[index]!.context.run(call, () => enter(index + 1));
-    const result = ApplicationRequests.track(() => enter(0));
+    const result = ApplicationRequests.trackDomains(participants, () => enter(0));
     for (const domain of participants) domain.pending.add(result);
     const settled = () => {
       call.active = false;

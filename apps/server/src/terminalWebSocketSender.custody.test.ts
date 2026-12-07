@@ -1,0 +1,45 @@
+import { EventEmitter } from "node:events";
+import type { IncomingMessage } from "node:http";
+import type { WebSocket } from "ws";
+import { expect, it, vi } from "vitest";
+vi.mock("sharp", () => ({ default: () => { throw new Error("No native image actor in sender source cases."); } }));
+vi.mock("serialport", () => ({ SerialPort: class { constructor() { throw new Error("No serial actor in sender source cases."); } } }));
+vi.mock("./system/RuntimeBuild.js", () => ({ runtimeBuild: { identity: { verification: "unverified", reason: "Inert sender source cases." } } }));
+import { TerminalWebSocketSender, TERMINAL_WS_MAX_BUFFERED_BYTES } from "./server.js";
+import { ApplicationWebSocket } from "./lifecycle/ApplicationWebSocket.js";
+
+const binding = { tabId: "tab", sessionAllocationId: "session", attachmentId: "attachment", connectionId: "connection" };
+function fixture() {
+  const sends: Array<{ data: string; done: (error?: Error) => void }> = [];
+  const socket = Object.assign(new EventEmitter(), { readyState: 1, bufferedAmount: 0,
+    send(data: string, done: (error?: Error) => void) { sends.push({ data, done }); } });
+  const owner = new ApplicationWebSocket(undefined, {} as IncomingMessage, socket), failed = vi.fn();
+  const sender = new TerminalWebSocketSender(socket as unknown as WebSocket, 1024, failed, owner);
+  const empty = JSON.stringify({ type: "data", data: "", ...binding, sequence: 1 });
+  const full = "x".repeat(TERMINAL_WS_MAX_BUFFERED_BYTES - Buffer.byteLength(empty));
+  return { sends, owner, failed, sender, full };
+}
+
+it("counts the complete attached frame while its callback waits even after wire bytes drain", async () => {
+  const f = fixture();
+  expect(f.sender.sendAttached(binding)).toBe(true);
+  expect(f.sender.sendLive(f.full)).toBe(false);
+  expect(f.failed).toHaveBeenCalledOnce();
+  await expect(f.owner.close()).rejects.toThrow(/buffered output.*byte limit/);
+  expect(f.sends).toEqual([]);
+});
+
+it("returns the attached frame reservation only after its original send callback", async () => {
+  const f = fixture();
+  expect(f.sender.sendAttached(binding)).toBe(true);
+  await vi.waitFor(() => expect(f.sends).toHaveLength(1));
+  expect(JSON.parse(f.sends[0]!.data)).toMatchObject({ type: "attached", sequence: 0, ...binding });
+  f.sends[0]!.done();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(f.sender.sendLive(f.full)).toBe(true);
+  await vi.waitFor(() => expect(f.sends).toHaveLength(2));
+  expect(Buffer.byteLength(f.sends[1]!.data)).toBe(TERMINAL_WS_MAX_BUFFERED_BYTES);
+  f.sends[1]!.done();
+  await f.owner.close();
+  expect(f.failed).not.toHaveBeenCalled();
+});

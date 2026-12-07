@@ -9,6 +9,7 @@ import type { WorkspaceTab } from "@cloudx/shared";
 import { appendTextFileNoFollow, openOwnedDirectoryNoFollow, openOwnedRegularFileNoFollow, openOwnedTextFileNoFollow, readTextFileNoFollow, requireRegularFile, requireSafeDirectory, writeTextFileAtomic, type OwnedDirectory, type OwnedDirectoryIdentity } from "../jsonStateFile.js";
 import { isDirectChildPath } from "../pathBoundary.js";
 import { isCapacityStateWriteError } from "../statePersistence.js";
+import { ApplicationRequests } from "../lifecycle/ApplicationRequests.js";
 
 const MAX_CONTEXT_BYTES = 64_000;
 const MAX_CONTEXT_ENTRY_BYTES = 12_000;
@@ -116,6 +117,8 @@ export class TabContextService {
     // Only the latest bounded tail survives overload, matching on-disk retention.
     const pending = this.pendingBatches.get(contextPath);
     if (pending) {
+      const observed = ApplicationRequests.observePromise(pending.written);
+      if (observed !== pending.written) return observed;
       pending.text = boundedPendingContext(pending.text + entry);
       if (kind !== "terminal-output") pending.flush();
       return pending.written;
@@ -138,6 +141,12 @@ export class TabContextService {
       await this.append(contextPath, owned, batch.text);
     });
     this.pendingBatches.set(contextPath, batch);
+    void batch.written.then(undefined, () => {
+      if (this.pendingBatches.get(contextPath) === batch) {
+        this.pendingBatches.delete(contextPath);
+        batch.flush();
+      }
+    });
     if (kind === "terminal-output") timer = setTimeout(batch.flush, TERMINAL_OUTPUT_WINDOW_MS);
     else batch.flush();
     return batch.written;
@@ -294,7 +303,7 @@ export class TabContextService {
 
   private enqueue<T>(contextPath: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.writeQueues.get(contextPath) ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(operation);
+    const current = ApplicationRequests.track(() => previous.catch(() => undefined).then(operation));
     let settled: Promise<void>;
     settled = current
       .catch(() => undefined)

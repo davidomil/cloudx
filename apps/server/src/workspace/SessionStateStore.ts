@@ -1,6 +1,7 @@
 import { isCompleteWorkspaceTab, isRecord, type WorkspaceTab } from "@cloudx/shared";
 
 import { JsonStateFile } from "../jsonStateFile.js";
+import { ApplicationRequests } from "../lifecycle/ApplicationRequests.js";
 
 export interface SavedSession {
   tab: WorkspaceTab;
@@ -37,7 +38,8 @@ export class SessionStateStore {
 
   save(state: SavedSessions): Promise<void> {
     const snapshot = structuredClone(state);
-    const write = this.pendingWrite.then(() => this.file.write(snapshot));
+    const previous = this.pendingWrite;
+    const write = ApplicationRequests.track(() => previous.then(() => this.file.write(snapshot)));
     this.pendingWrite = write.then(() => { this.writeError = undefined; }, error => { this.writeError = error; });
     return write;
   }

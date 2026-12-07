@@ -279,7 +279,7 @@ reasons. Journal, binding, ownership, private transport and ACK failures remain
 errors; they are not converted to request-local refusals.
 
 This remains a partial application completion-or-transfer protocol.
-Independent session/browser/remote producers, crash reconciliation and
+Independent native session/browser/remote settlement, remaining unconverted producers, crash reconciliation and
 an authoritative complete writer handoff still need implementation. The bounded
 retained allocations can exhaust admission; no timer or local response clears
 them. `LifecycleRuntime.fence` still refuses unavailable writer authority. Managed
@@ -291,6 +291,48 @@ is authoritative for listener and transport events. The installed Fastify 5.12.5
 source (`lib/reply.js`) confirms that `onSend` runs before stream piping. The
 [Fastify hook reference](https://fastify.dev/docs/latest/Reference/Hooks/)
 places `onResponse` after sending. These API facts do not prove remote receipt.
+
+## Ordinary request completion and receiving custody
+
+The existing `ApplicationRequests` owner now binds the actual
+`WorkspaceCommandService` and `SessionStore` classes before startup. It calls
+captured owner methods. Replacement methods cannot provide a completion offer.
+Create, template application, action, window update and tab close keep their
+existing command queue, publication, rollback and cleanup promises.
+`SessionStateStore` reserves each actual saved-session write before enqueueing.
+`TabContextService` reserves new writes and output batches before their effects.
+Repeated callers join the same batch promise once per original request.
+
+`SessionStore` reserves an allocation before directory, context or plugin factory
+work. Its receiving dependency lease contains every component from the original
+request. The actual session object, allocation, tab and lifecycle domains identify
+the receiver. Receiving roots exist before publication or request retirement.
+Dispatched, closed and uncertain allocations remain held when independent native
+settlement is unavailable. The store admits at most512 such allocations. A
+never-dispatched allocation can return capacity only after its actual local
+cleanup and dependency cancellation complete.
+
+The coordinated private completion envelope adds `ordinary-application` and a
+bounded list of actual session or socket receiving allocations. The existing
+`workspace-persist` envelope is unchanged. Prepare and ACK validate the live
+original owner; ingress validates the complete receiving roots inside both
+checkpoint and retirement transactions. Missing, partial, changed or lost ACK
+keeps the original roots. There is no replay, compatibility reader or migration.
+
+`ApplicationWebSocket` owns local setup, bounded ordered controls, sends and
+subscription disposal. Terminal input and resize validate the exact original
+session. Output begins with an attached envelope and carries session allocation,
+attachment, connection and sequence identities. Browser receivers reject stale
+or discontinuous output and do not replay accepted input. Audio and local-web
+continuations retain their independent ASR and upstream obligations. A local
+send callback or socket close does not release browser or remote custody.
+
+This source path still lacks an original browser document/lazy-asset retention
+and routing contract. `WebGeneration` serves its configured asset root; it does
+not allocate a document owner or route reconnects to an older manifest. Those
+roots and the independent native, ASR, upstream, writer and global lifecycle
+requirements remain open. Unit tests with DOM and inert transport collaborators
+do not establish actual browser, native or platform continuity.
 
 ## Trustworthy writer settlement remains a separate gate
 

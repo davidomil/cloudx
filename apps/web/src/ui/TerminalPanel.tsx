@@ -3,7 +3,7 @@ import { Info } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 
-import { isAgentTab, terminalInputMessages, agentProviderLabel, type TerminalCapabilities, type RecoverTabRequest, type TabRecovery, type WorkspaceTab } from "@cloudx/shared";
+import { isAgentTab, terminalInputMessages, parseTerminalOutputMessage, agentProviderLabel, type TerminalCapabilities, type TerminalOutputBinding, type RecoverTabRequest, type TabRecovery, type WorkspaceTab } from "@cloudx/shared";
 import { installTerminalMobileScroller } from "./terminalMobileScroll.js";
 import { bottomRevealScrollDelta, rowsFittingTerminalViewport, shouldFocusTerminalAfterFit, visualViewportBottomInset } from "./terminalSizing.js";
 import { readTerminalColorTheme } from "./theme.js";
@@ -32,6 +32,7 @@ interface TerminalView {
   terminal: Terminal;
   fit: FitAddon;
   socket: WebSocket;
+  outputBinding?: TerminalOutputBinding;
   reconnectTimer?: number;
   reconnectAttempt: number;
   disposed: boolean;
@@ -320,25 +321,45 @@ function subscribeTerminalSocket(view: TerminalView): void {
   const socket = view.socket;
   const tabUpdatedAt = view.tabUpdatedAt;
   const isCurrentSocket = () => !view.disposed && view.socket === socket;
+  let attachment: TerminalOutputBinding | undefined;
+  let sequence = 0;
+  let rejected = false;
+  const rejectOutput = () => {
+    rejected = true;
+    view.onConnectionChange?.(false);
+    socket.close(1003, "Invalid terminal output attachment or sequence.");
+  };
 
   socket.addEventListener("message", (event) => {
-    if (!isCurrentSocket() || socket.readyState !== WebSocket.OPEN) return;
-    const message = parseTerminalSocketMessage(event.data);
-    if (!message) {
+    if (!isCurrentSocket() || rejected || socket.readyState !== WebSocket.OPEN) return;
+    const message = parseTerminalOutputMessage(event.data);
+    if (!message) { rejectOutput(); return; }
+    if (message.type === "attached") {
+      const previous = view.outputBinding;
+      if (attachment || message.tabId !== view.tabId || previous && (
+        previous.sessionAllocationId !== message.sessionAllocationId ||
+        previous.attachmentId === message.attachmentId || previous.connectionId === message.connectionId
+      )) { rejectOutput(); return; }
+      attachment = { tabId: message.tabId, sessionAllocationId: message.sessionAllocationId, attachmentId: message.attachmentId, connectionId: message.connectionId };
+      view.outputBinding = attachment;
       return;
     }
-    if (message.type === "screen" && message.data !== undefined && message.cols && message.rows) {
+    if (!attachment || message.tabId !== attachment.tabId || message.sessionAllocationId !== attachment.sessionAllocationId ||
+      message.attachmentId !== attachment.attachmentId || message.connectionId !== attachment.connectionId ||
+      message.sequence !== sequence + 1) { rejectOutput(); return; }
+    sequence = message.sequence;
+    if (message.type === "screen") {
       view.selectionCopy?.preserveBeforeRedraw();
       view.terminal.resize(message.cols, message.rows);
       view.terminal.write(`${TERMINAL_RESET_SEQUENCE}${message.data}`, () => {
         if (isCurrentSocket()) fitAndResize(view);
       });
-    } else if (message.type === "data" && message.data) {
+    } else if (message.data) {
       view.terminal.write(message.data);
     }
   });
   socket.addEventListener("open", () => {
-    if (!isCurrentSocket()) return;
+    if (!isCurrentSocket() || rejected) return;
     view.reconnectAttempt = 0;
     view.onConnectionChange?.(true);
     view.onReconnect?.();
@@ -347,7 +368,7 @@ function subscribeTerminalSocket(view: TerminalView): void {
   socket.addEventListener("close", (event) => {
     if (!isCurrentSocket()) return;
     view.onConnectionChange?.(false);
-    if (view.terminal.options.disableStdin) return;
+    if (rejected || view.terminal.options.disableStdin) return;
     if (event.code === 1008) {
       view.connectionError = {
         tabUpdatedAt,
@@ -369,30 +390,6 @@ function subscribeTerminalSocket(view: TerminalView): void {
 function reconnectTerminalSocket(view: TerminalView): void {
   view.socket = createTerminalSocket(view.tabId);
   subscribeTerminalSocket(view);
-}
-
-function parseTerminalSocketMessage(data: unknown): { type?: string; data?: string; cols?: number; rows?: number } | undefined {
-  if (typeof data !== "string") {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(data) as unknown;
-    if (!isRecord(parsed)) {
-      return undefined;
-    }
-    return {
-      type: typeof parsed.type === "string" ? parsed.type : undefined,
-      data: typeof parsed.data === "string" ? parsed.data : undefined,
-      cols: Number.isInteger(parsed.cols) && Number(parsed.cols) > 0 && Number(parsed.cols) <= 10_000 ? Number(parsed.cols) : undefined,
-      rows: Number.isInteger(parsed.rows) && Number(parsed.rows) > 0 && Number(parsed.rows) <= 10_000 ? Number(parsed.rows) : undefined
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function attachTerminalView(view: TerminalView, container: HTMLDivElement): void {

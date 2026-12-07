@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { descriptorFromPlugin, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
 
 const roleTransport = vi.hoisted(() => ({ child: undefined as any, identity: "" }));
 vi.mock("node:child_process", async original => ({
@@ -50,6 +51,12 @@ import { forwardWebHeaders } from "./lifecycle/WebGeneration.js";
 import { WorkspaceLayoutStore } from "./workspace/WorkspaceLayoutStore.js";
 import { JsonStateFile } from "./jsonStateFile.js";
 import { PathPolicy } from "./pathPolicy.js";
+import { PluginRegistry } from "./pluginRegistry.js";
+import { SessionStore } from "./sessionStore.js";
+import { SessionStateStore } from "./workspace/SessionStateStore.js";
+import { WorkspaceCommandService } from "./workspace/WorkspaceCommandService.js";
+import { TabContextService } from "./context/TabContextService.js";
+import { ownedContextFiles } from "./fixtures/OwnedContextFiles.js";
 
 const web = { generation: "2", manifestDigest: "b".repeat(64) };
 const deferred = () => {
@@ -57,8 +64,10 @@ const deferred = () => {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 };
+let sharedOrdinaryFixture = false;
 beforeEach(() => {
   transport.received.clear(); transport.beforeAdmission = undefined;
+  if (sharedOrdinaryFixture) return;
   const read = fs.readFileSync, link = fs.readlinkSync;
   vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
     if (file === `/proc/${process.pid}/stat`) return `1 (inert application) ${Array(20).fill("1").join(" ")}`;
@@ -68,9 +77,10 @@ beforeEach(() => {
   vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
     file === "/proc/self/ns/pid" ? "pid:[304]" : Reflect.apply(link, fs, [file, ...args])) as typeof link);
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { if (!sharedOrdinaryFixture) vi.restoreAllMocks(); });
 
-async function fixture(memoryJournal = false) {
+async function fixture(memoryJournal = false, withSessions = false) {
+  const boundedTelemetry = memoryJournal && withSessions;
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "workspace-completion-"));
   const source = lockActor();
   const { ReleaseJournal } = await source.source("journal.mjs");
@@ -124,11 +134,12 @@ async function fixture(memoryJournal = false) {
     }) });
   const policy = new PathPolicy([root]);
   const workspace = new WorkspaceLayoutStore(path.join(root, "data"), policy);
+  const ordinary = withSessions ? ordinaryOwners(root, policy, workspace) : undefined;
   const hooks = new HookRegistry();
   const services = {
-    plugins: { list: () => [], values: () => [] },
-    sessions: { listTabs: () => [], getActiveTabId: () => undefined, setLifecycleAdmission: () => {} },
-    pathPolicy: policy, workspace, workspaceCommands: { setLifecycleAdmission: () => {} },
+    plugins: ordinary?.plugins ?? { list: () => [], values: () => [] },
+    sessions: ordinary?.sessions ?? { listTabs: () => [], getActiveTabId: () => undefined, setLifecycleAdmission: () => {} },
+    pathPolicy: policy, workspace, workspaceCommands: ordinary?.commands ?? { setLifecycleAdmission: () => {} },
     hooks, triggers: {}, automation: { beginShutdown: () => {}, dispose: async () => {}, persistenceStatus: () => undefined, onPersistenceStatusChange: () => () => {} },
     config: { getVoiceModel: () => "inert", isAiControlEnabled: () => true }, voice: {}, asr: {},
   } as unknown as AppServices;
@@ -177,6 +188,7 @@ async function fixture(memoryJournal = false) {
   vi.spyOn(fsp, "readlink").mockImplementation((async (file: any, ...args: any[]) =>
     file === `/proc/${process.pid}/ns/pid` ? "pid:[304]" : file === `/proc/${process.pid}/fd/4` ? "socket:[99]" : Reflect.apply(readlink, fsp, [file, ...args])) as any);
   const calls: { path: string; body: any; status?: number; result?: any; responseEnded?: boolean }[] = [];
+  const metrics = { publicRequests: 0, preparedResponses: 0, acknowledgedResponses: 0 };
   const dispatches = new Set<Promise<void>>();
   let intercept: undefined | ((phase: string, body: any) => void | Promise<void>);
   let afterControl: undefined | ((phase: string, result: any) => void | Promise<void>);
@@ -192,7 +204,11 @@ async function fixture(memoryJournal = false) {
         for (let i = 0; i < raw.length; i += 2) headers[String(raw[i])] = String(raw[i + 1]);
         const bytes = Buffer.concat(chunks);
         const call = { path: options.path, body: isControl ? JSON.parse(bytes.toString()) : undefined };
-        if (options.path !== "/internal/lifecycle") calls.push(call);
+        if (options.path !== "/internal/lifecycle") {
+          calls.push(call);
+          if (boundedTelemetry && calls.length > 64) calls.shift();
+        }
+        if (!options.path.startsWith("/internal/")) metrics.publicRequests++;
         const dispatch = (async () => {
           if (isControl) await intercept?.(options.path, call.body);
           const substitute = isControl ? substituteControl?.(options.path, call.body) : undefined;
@@ -201,7 +217,11 @@ async function fixture(memoryJournal = false) {
           Object.assign(call, { status: result.statusCode, result: isControl ? result.json() : undefined });
           if (isControl) await afterControl?.(options.path, result.json());
           const response = Object.assign(new PassThrough(), { statusCode: result.statusCode, rawHeaders: [], complete: true });
-          response.once("end", () => Object.assign(call, { responseEnded: true }));
+          response.once("end", () => {
+            Object.assign(call, { responseEnded: true });
+            if (options.path.endsWith("/requests/prepare")) metrics.preparedResponses++;
+            if (options.path.endsWith("/requests/ack") && result.statusCode === 200) metrics.acknowledgedResponses++;
+          });
           receive(response); response.end(result.rawPayload);
         })().catch(error => { upload.destroy(error); });
         dispatches.add(dispatch);
@@ -231,25 +251,70 @@ async function fixture(memoryJournal = false) {
     snapshot.leases = Object.fromEntries(Object.entries(snapshot.leases).filter(([, lease]: any) => lease.kind === "ingress"));
     return snapshot;
   });
-  const retired = async () => vi.waitFor(() => {
-    expect(Object.keys(state().leases), JSON.stringify({ calls, observed: runtime.applicationRequests!.observe() })).toHaveLength(0);
-    expect(state().handoffs["original-ingress-allocations"].count).toBe(0);
-    expect(runtime.applicationRequests!.observe()).toEqual([]);
-  }, { interval: 1, timeout: 5000 });
-  const completionProcessed = async () => {
-    await vi.waitFor(() => expect(calls.some(call => call.path.endsWith("/prepare") && call.responseEnded)).toBe(true));
-    // Observation I/O is inert and immediately resolved; drain its HTTP dispatches too.
+  const drainDispatches = async () => {
     do {
       await Promise.all([...dispatches]);
       await new Promise<void>(resolve => setImmediate(resolve));
     } while (dispatches.size);
   };
-  return { root, journal, app, runtime, workspace, ingress, calls, state, send, retired, completionProcessed,
+  const retired = async () => {
+    if (boundedTelemetry) await drainDispatches();
+    await vi.waitFor(() => {
+      const snapshot = state(), observed = runtime.applicationRequests!.observe();
+      expect(Object.keys(snapshot.leases), boundedTelemetry ? undefined : JSON.stringify({ calls, observed })).toHaveLength(0);
+      expect(snapshot.handoffs["original-ingress-allocations"].count).toBe(0);
+      expect(observed).toEqual([]);
+    }, { interval: 1, timeout: 5000 });
+  };
+  const completionProcessed = async () => {
+    await vi.waitFor(() => expect(metrics.preparedResponses).toBeGreaterThan(0));
+    // Observation I/O is inert and immediately resolved; drain its HTTP dispatches too.
+    await drainDispatches();
+  };
+  const consumers = () => journal.readExisting((state: any) => Object.fromEntries(Object.entries(state.leases)
+    .filter(([, lease]: any) => lease.kind === "application-consumer")
+    .map(([id, lease]) => [id, JSON.parse(JSON.stringify(lease))])));
+  return { root, journal, app, runtime, workspace, ingress, calls, metrics, state, send, retired, completionProcessed, ordinary, consumers,
     rebindEndpoint: () => { endpointInode++; },
     intercept: (action: typeof intercept) => { intercept = action; },
     afterControl: (action: typeof afterControl) => { afterControl = action; },
     substituteControl: (action: typeof substituteControl) => { substituteControl = action; },
     close: async () => { await ingress.close().catch(() => {}); await app.close(); await fsp.rm(root, { recursive: true }); } };
+}
+
+function ordinaryOwners(root: string, policy: PathPolicy, workspace: WorkspaceLayoutStore) {
+  const created: PluginSession[] = [];
+  const plugin: WorkspacePlugin = {
+    id: "ordinary-terminal", acronym: "ORD", displayName: "Ordinary terminal", description: "Process-free HTTP workflow fixture.",
+    panelKind: "terminal", creatable: true, requiresDirectory: true,
+    actions: [{ name: "echo", description: "Record original text.", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false } }],
+    descriptor() { return descriptorFromPlugin(this); },
+    createSession(input) {
+      const session: PluginSession = {
+        tab: input.tab,
+        snapshot: () => ({ tabId: input.tab.id, pluginId: input.tab.pluginId, title: input.tab.title, cwd: input.cwd, status: "running" }),
+        voiceContext: () => ({ kind: "ordinary", cwd: input.cwd, summary: "Original ordinary session" }),
+        handleAction: vi.fn(async (_action, actionInput) => ({ text: actionInput.text })),
+        write: vi.fn(), resize: vi.fn(), stop: vi.fn(), onData: () => () => {},
+      };
+      created.push(session);
+      return session;
+    },
+  };
+  const plugins = new PluginRegistry(); plugins.register(plugin);
+  const dataDir = path.join(root, "data"), saved = new SessionStateStore(dataDir);
+  const context = new TabContextService(dataDir, ownedContextFiles(root));
+  const sessions = new SessionStore(plugins, policy, context, undefined, workspace, undefined, undefined, saved);
+  return { plugin, plugins, sessions, saved, context, created, commands: new WorkspaceCommandService(sessions, workspace) };
+}
+
+async function createOrdinaryTab(f: Awaited<ReturnType<typeof fixture>>, title = "Original HTTP tab") {
+  const window = f.workspace.getActiveWindow();
+  const response = await f.send("/api/tabs", "POST", JSON.stringify({
+    pluginId: f.ordinary!.plugin.id, cwd: f.root, title, windowId: window.id, paneId: window.layout.activePaneId,
+  }));
+  expect(response.status, response.body).toBe(201);
+  return JSON.parse(response.body).tab as { id: string; title: string; contextPath: string };
 }
 
 it("retires a genuine real-route workspace write only after its nonempty producer and original ingress checkpoints", async () => {
@@ -706,4 +771,242 @@ it.each(["method", "path"] as const)("rejects current %s owner drift on a held u
   } finally {
     Object.assign(f.workspace, { persistDurably: originalMethod, workspacePath: originalPath }); await f.close();
   }
+});
+
+it("reserves the actual session's full roots before a real create acknowledgement can retire ingress", async () => {
+  const f = await fixture(false, true), acknowledgement = deferred(), release = deferred();
+  f.intercept(async phase => {
+    if (!phase.endsWith("/ack")) return;
+    acknowledgement.resolve(); await release.promise;
+  });
+  try {
+    const tab = await createOrdinaryTab(f);
+    await acknowledgement.promise;
+    const session = f.ordinary!.sessions.getSession(tab.id);
+    const receiver = f.ordinary!.sessions.applicationReceiver(session)!;
+    expect(f.consumers()[receiver.leaseId]).toMatchObject({ kind: "application-consumer", components: [`sha256:${"d".repeat(64)}`], consumer: {
+      kind: "session", tabId: tab.id, ownerInstanceId: f.ordinary!.sessions.applicationOwnerId(), allocationId: receiver.allocationId,
+    } });
+    expect(Object.values(f.state().leases)[0]).toMatchObject({ applicationCompletion: { producer: "ordinary-application", consumers: [{
+      kind: "session", leaseId: receiver.leaseId, allocationId: receiver.allocationId,
+    }] } });
+    expect(f.runtime.applicationRequests!.observe()).toHaveLength(1);
+    release.resolve(); await f.retired();
+    expect(f.consumers()[receiver.leaseId].components).toEqual([`sha256:${"d".repeat(64)}`]);
+    expect((await f.ordinary!.saved.read())!.sessions.map(saved => saved.tab.id)).toEqual([tab.id]);
+  } finally { release.resolve(); await f.close(); }
+});
+
+it("completes real create, action, window update, template application and close routes through their original owners", async () => {
+  const f = await fixture(false, true);
+  try {
+    const tab = await createOrdinaryTab(f); await f.retired();
+    const original = f.ordinary!.created[0]!;
+    const originalReceiver = f.ordinary!.sessions.applicationReceiver(original)!;
+    const action = await f.send(`/api/tabs/${tab.id}/actions`, "POST", JSON.stringify({ action: "echo", input: { text: "original HTTP action" } }));
+    expect(action.status, action.body).toBe(200); await f.retired();
+    expect(JSON.parse(action.body)).toEqual({ result: { text: "original HTTP action" } });
+    expect(original.handleAction).toHaveBeenCalledExactlyOnceWith("echo", { text: "original HTTP action" }, expect.objectContaining({ caller: { kind: "ui" } }));
+    expect(await fsp.readFile(tab.contextPath, "utf8")).toContain("original HTTP action");
+
+    const window = f.workspace.getActiveWindow();
+    const update = await f.send(`/api/windows/${window.id}`, "PATCH", JSON.stringify({ name: "Updated through HTTP" }));
+    expect(update.status, update.body).toBe(200); await f.retired();
+    expect(JSON.parse(await fsp.readFile(f.workspace.workspacePath, "utf8")).windows.find((candidate: any) => candidate.id === window.id).name).toBe("Updated through HTTP");
+
+    const template = await f.workspace.createTemplate({ name: "Original session template", basePath: f.root, windowId: window.id }, [{ tab: f.ordinary!.sessions.getTab(tab.id) }]);
+    const apply = await f.send(`/api/layout-templates/${template.id}/apply`, "POST", JSON.stringify({ projectPath: f.root, name: "Applied through HTTP" }));
+    expect(apply.status, apply.body).toBe(201); await f.retired();
+    const applied = JSON.parse(apply.body);
+    expect(applied.workspace.tabs).toHaveLength(2);
+    expect(applied.window.name).toBe("Applied through HTTP");
+    expect(f.ordinary!.created).toHaveLength(2);
+    expect(Object.keys(f.consumers())).toHaveLength(2);
+
+    const close = await f.send(`/api/tabs/${tab.id}`, "DELETE");
+    expect(close.status, close.body).toBe(200); await f.retired();
+    expect(original.stop).toHaveBeenCalledOnce();
+    expect(f.ordinary!.sessions.listTabs().map(current => current.id)).not.toContain(tab.id);
+    expect((await f.ordinary!.saved.read())!.sessions).toHaveLength(1);
+    expect(f.ordinary!.sessions.applicationReceiver(original)).toBeUndefined();
+    expect(f.consumers()[originalReceiver.leaseId]).toMatchObject({ components: [`sha256:${"d".repeat(64)}`], consumer: {
+      kind: "session", tabId: tab.id, allocationId: originalReceiver.allocationId,
+    } });
+  } finally { await f.close(); }
+});
+
+it("discards the actual prepared session when its workspace placement write fails and retains its dispatched roots", async () => {
+  const f = await fixture(false, true), failure = new Error("Original workspace placement write failed.");
+  try {
+    const existing = await createOrdinaryTab(f); await f.retired();
+    const prior = await fsp.readFile(f.workspace.workspacePath);
+    expect(JSON.parse(prior.toString()).windows[0].layout.root.pane.tabIds).toEqual([existing.id]);
+    const window = f.workspace.getActiveWindow(), write = JsonStateFile.prototype.write;
+    let rejected = false;
+    vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(value) {
+      if (!rejected && this.filePath === f.workspace.workspacePath) { rejected = true; throw failure; }
+      return write.call(this, value);
+    });
+    const response = await f.send("/api/tabs", "POST", JSON.stringify({ pluginId: f.ordinary!.plugin.id, cwd: f.root,
+      title: "Unpublished original session", windowId: window.id, paneId: window.layout.activePaneId }));
+    expect(response.status, response.body).toBe(500);
+    expect(JSON.parse(response.body).message).toBe(failure.message);
+    await f.completionProcessed();
+    expect(rejected).toBe(true);
+    expect(f.ordinary!.created).toHaveLength(2);
+    const discarded = f.ordinary!.created[1]!;
+    expect(discarded.stop).toHaveBeenCalledOnce();
+    expect(f.ordinary!.created[0]!.stop).not.toHaveBeenCalled();
+    expect(f.ordinary!.sessions.listTabs().map(tab => tab.id)).toEqual([existing.id]);
+    expect(() => f.ordinary!.sessions.getTab(discarded.tab.id)).toThrow();
+    expect(() => f.ordinary!.sessions.getSession(discarded.tab.id)).toThrow();
+    expect(f.ordinary!.sessions.applicationReceiver(discarded)).toBeUndefined();
+    expect(await fsp.readFile(f.workspace.workspacePath)).toEqual(prior);
+    expect(f.workspace.tabIdsForWindow(window.id)).toEqual([existing.id]);
+    await expect(fsp.stat(discarded.tab.contextPath!)).rejects.toMatchObject({ code: "ENOENT" });
+    const dispatchedRoot = Object.values(f.consumers()).find((lease: any) => lease.consumer.tabId === discarded.tab.id);
+    expect(dispatchedRoot).toMatchObject({ kind: "application-consumer", components: [`sha256:${"d".repeat(64)}`], consumer: {
+      kind: "session", tabId: discarded.tab.id,
+    } });
+    expect(Object.values(f.state().leases)).toEqual([expect.objectContaining({ components: [`sha256:${"d".repeat(64)}`] })]);
+    expect(f.runtime.applicationRequests!.observe()).toEqual([expect.objectContaining({ local: "unknown", application: "retained" })]);
+  } finally { await f.close(); }
+});
+
+it("retains the published replacement and both original receiver roots when stopping a replaced session fails", async () => {
+  const f = await fixture(false, true), failure = new Error("Original replaced session did not stop.");
+  try {
+    const replaced = await createOrdinaryTab(f); await f.retired();
+    const original = f.ordinary!.created[0]!, originalReceiver = f.ordinary!.sessions.applicationReceiver(original)!;
+    const target = f.workspace.getActiveWindow();
+    const template = await f.workspace.createTemplate({ name: "Replace original session", basePath: f.root, windowId: target.id }, [{ tab: f.ordinary!.sessions.getTab(replaced.id) }]);
+    const otherWindow = await f.workspace.createWindow({ name: "Unrelated original window", defaultCwd: f.root });
+    const unrelated = await createOrdinaryTab(f, "Unrelated original session"); await f.retired();
+    const unrelatedSession = f.ordinary!.created[1]!;
+    vi.mocked(original.stop!).mockImplementationOnce(() => { throw failure; });
+    const before = await fsp.readFile(f.workspace.workspacePath);
+    const response = await f.send(`/api/layout-templates/${template.id}/apply`, "POST", JSON.stringify({
+      projectPath: f.root, windowId: target.id, name: "Published before stop failure",
+    }));
+    expect(response.status, response.body).toBe(500);
+    expect(JSON.parse(response.body).message).toBe(failure.message);
+    await f.completionProcessed();
+    expect(f.ordinary!.created).toHaveLength(3);
+    const published = f.ordinary!.created[2]!, publishedReceiver = f.ordinary!.sessions.applicationReceiver(published)!;
+    expect(original.stop).toHaveBeenCalledOnce();
+    expect(unrelatedSession.stop).not.toHaveBeenCalled();
+    expect(published.stop).not.toHaveBeenCalled();
+    expect(f.ordinary!.sessions.getSession(replaced.id)).toBe(original);
+    expect(f.ordinary!.sessions.getTab(replaced.id)).toMatchObject({ status: "failed", statusMessage: expect.stringContaining(failure.message) });
+    expect(f.ordinary!.sessions.getSession(published.tab.id)).toBe(published);
+    expect(f.ordinary!.sessions.getSession(unrelated.id)).toBe(unrelatedSession);
+    expect(f.workspace.tabIdsForWindow(target.id)).toEqual([published.tab.id]);
+    expect(f.workspace.tabIdsForWindow(otherWindow.id)).toEqual([unrelated.id]);
+    const persisted = await fsp.readFile(f.workspace.workspacePath);
+    expect(persisted).not.toEqual(before);
+    expect(JSON.parse(persisted.toString()).windows.find((window: any) => window.id === target.id)).toMatchObject({
+      name: "Published before stop failure", layout: { root: { type: "pane", pane: { tabIds: [published.tab.id] } } },
+    });
+    const saved = (await f.ordinary!.saved.read())!.sessions;
+    expect(saved.map(session => session.tab.id).sort()).toEqual([replaced.id, unrelated.id, published.tab.id].sort());
+    expect(saved.find(session => session.tab.id === replaced.id)!.tab.status).toBe("failed");
+    for (const receiver of [originalReceiver, publishedReceiver]) expect(f.consumers()[receiver.leaseId]).toMatchObject({
+      components: [`sha256:${"d".repeat(64)}`], consumer: { kind: "session", allocationId: receiver.allocationId },
+    });
+    expect(Object.values(f.state().leases)).toEqual([expect.objectContaining({ components: [`sha256:${"d".repeat(64)}`] })]);
+    expect(f.runtime.applicationRequests!.observe()).toEqual([expect.objectContaining({ local: "unknown", application: "retained" })]);
+  } finally { await f.close(); }
+});
+
+it.each(["saved-session", "context"] as const)("keeps original ingress pending while the real %s write is delayed", async kind => {
+  const f = await fixture(false, true), started = deferred(), release = deferred();
+  let tab: Awaited<ReturnType<typeof createOrdinaryTab>> | undefined;
+  let response: Awaited<ReturnType<typeof f.send>> | undefined;
+  try {
+    if (kind === "context") { tab = await createOrdinaryTab(f); await f.retired(); }
+    if (kind === "saved-session") {
+      const write = JsonStateFile.prototype.write;
+      vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(value) {
+        if (this.filePath === path.join(f.root, "data", "sessions.json")) { started.resolve(); await release.promise; }
+        return write.call(this, value);
+      });
+    } else {
+      const append = fsp.appendFile;
+      vi.spyOn(fsp, "appendFile").mockImplementation((async (file: any, ...args: any[]) => {
+        if (file === tab!.contextPath) { started.resolve(); await release.promise; }
+        return Reflect.apply(append, fsp, [file, ...args]);
+      }) as typeof append);
+    }
+    const pending = kind === "saved-session"
+      ? createOrdinaryTab(f).then(created => { tab = created; })
+      : f.send(`/api/tabs/${tab!.id}/actions`, "POST", JSON.stringify({ action: "echo", input: { text: "delayed original context" } })).then(value => { response = value; });
+    await started.promise;
+    expect(f.runtime.applicationRequests!.observe()).toEqual([expect.objectContaining({ local: "pending", application: "retained" })]);
+    expect(Object.values(f.state().leases)).toEqual([expect.objectContaining({ components: [`sha256:${"d".repeat(64)}`] })]);
+    expect(Object.values(f.consumers())).toEqual([expect.objectContaining({ components: [`sha256:${"d".repeat(64)}`] })]);
+    release.resolve(); await pending; await f.retired();
+    expect((await f.ordinary!.saved.read())!.sessions[0]!.tab.id).toBe(tab!.id);
+    if (kind === "context") {
+      expect(response!.status).toBe(200);
+      expect(await fsp.readFile(tab!.contextPath, "utf8")).toContain("delayed original context");
+    }
+  } finally { release.resolve(); await f.close(); }
+});
+
+it.each(["lost", "replaced receiver"] as const)("holds original source and receiver roots after an ordinary action's %s acknowledgement", async kind => {
+  const f = await fixture(false, true), failure = new Error("Original ordinary acknowledgement transport was lost.");
+  try {
+    const tab = await createOrdinaryTab(f); await f.retired();
+    const original = f.ordinary!.sessions.getSession(tab.id), receiver = f.ordinary!.sessions.applicationReceiver(original)!;
+    const acknowledgements = f.calls.filter(call => call.path.endsWith("/ack")).length;
+    f.intercept(async phase => {
+      if (!phase.endsWith("/ack")) return;
+      if (kind === "lost") throw failure;
+      await f.ordinary!.sessions.restartTab(tab.id);
+    });
+    const result = await f.send(`/api/tabs/${tab.id}/actions`, "POST", JSON.stringify({ action: "echo", input: { text: "accepted before lost acknowledgement" } }));
+    expect(result.status, result.body).toBe(200);
+    await f.completionProcessed();
+    await expect(f.ingress.close()).rejects.toThrow(kind === "lost" ? failure.message : /completion response/);
+    expect(f.calls.filter(call => call.path.endsWith("/ack"))).toHaveLength(acknowledgements + 1);
+    expect(Object.values(f.state().leases)[0]).toMatchObject({ components: [`sha256:${"d".repeat(64)}`], applicationCompletion: {
+      producer: "ordinary-application", consumers: [{ leaseId: receiver.leaseId, allocationId: receiver.allocationId }],
+    } });
+    expect(f.consumers()[receiver.leaseId].components).toEqual([`sha256:${"d".repeat(64)}`]);
+    expect(f.runtime.applicationRequests!.observe()).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+describe.each(["action", "update"] as const)("sustained ordinary %s requests", operation => {
+  describe.sequential("eleven bounded batches through one original owner", () => {
+    let f: Awaited<ReturnType<typeof fixture>> | undefined;
+    let tab: Awaited<ReturnType<typeof createOrdinaryTab>>;
+    let operations = 0;
+    beforeEach(async () => {
+      if (f) return;
+      f = await fixture(true, true); sharedOrdinaryFixture = true;
+      tab = await createOrdinaryTab(f); await f.retired();
+    });
+    afterAll(async () => {
+      try { await f?.close(); }
+      finally { sharedOrdinaryFixture = false; vi.restoreAllMocks(); }
+    });
+    for (let batch = 0; batch < 11; batch++) it(`retires batch ${batch + 1} while the original receiving roots stay held`, async () => {
+      const current = f!, window = current.workspace.getActiveWindow();
+      for (let index = 0; index < 100; index++) {
+        const text = `${operation}-${operations++}`;
+        const response = operation === "action"
+          ? await current.send(`/api/tabs/${tab.id}/actions`, "POST", JSON.stringify({ action: "echo", input: { text } }))
+          : await current.send(`/api/windows/${window.id}`, "PATCH", JSON.stringify({ name: text }));
+        expect(response.status, response.body).toBe(200);
+        await current.retired();
+      }
+      expect(current.ordinary!.created).toHaveLength(1);
+      expect(current.metrics).toEqual({ publicRequests: operations + 1, preparedResponses: operations + 1, acknowledgedResponses: operations + 1 });
+      expect(current.calls.length).toBeLessThanOrEqual(64);
+      expect(Object.values(current.consumers())).toEqual([expect.objectContaining({ components: [`sha256:${"d".repeat(64)}`] })]);
+      expect(current.runtime.applicationRequests!.observe()).toEqual([]);
+      if (batch === 10) expect(operations).toBe(1100);
+    }, 10_000);
+  });
 });
