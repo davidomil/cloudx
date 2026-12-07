@@ -16,6 +16,7 @@ interface AcceptedRequest {
   pending: Set<Promise<unknown>>;
   retained: Set<string>;
   failure?: { reason: unknown };
+  workspaceOwnerFault?: Error;
   joined?: Promise<void>;
   completion?: Promise<void>;
   owner: ApplicationRequests;
@@ -95,14 +96,15 @@ export class ApplicationRequests {
   persistWorkspace(owner: WorkspaceLayoutStore): Promise<void> {
     const call = ApplicationRequests.context.getStore(), workspace = this.workspace;
     if (!call?.active || call.request.owner !== this || !workspace || workspace.owner !== owner ||
-      owner.persistDurably !== workspace.persist || owner.workspacePath !== workspace.path || call.request.workspace ||
+      call.request.workspace ||
       call.request.binding.method !== "POST" || call.request.binding.target !== "/api/workspace/persist")
       throw new Error("The original workspace persistence invocation is required.");
+    this.assertWorkspaceOwner(call.request);
     workspace.domain.assertOpen();
     return ApplicationRequests.context.run({ ...call, workspace: owner }, () => ApplicationRequests.track(async () => {
+      this.assertWorkspaceOwner(call.request);
       await workspace.persist.call(owner);
-      if (owner.workspacePath !== workspace.path || owner.persistDurably !== workspace.persist)
-        throw new Error("Original workspace persistence owner changed during its write.");
+      this.assertWorkspaceOwner(call.request);
       call.request.workspace = owner;
     }));
   }
@@ -113,12 +115,20 @@ export class ApplicationRequests {
     accepted.prepared = true;
     await this.join(accepted);
     this.requireBinding(binding);
+    this.assertWorkspaceOwner(accepted);
     if (accepted.failure || !accepted.workspace || accepted.workspace !== this.workspace?.owner || accepted.unconverted || accepted.retained.size)
       return null;
-    if (this.workspace.owner.workspacePath !== this.workspace.path || this.workspace.owner.persistDurably !== this.workspace.persist)
-      throw new Error("Original workspace persistence owner changed before completion.");
     accepted.offer = Object.freeze({ binding: accepted.binding, challenge, offerId: randomUUID(), producer: "workspace-persist" });
     return accepted.offer;
+  }
+
+  private assertWorkspaceOwner(accepted: AcceptedRequest): void {
+    if (accepted.workspaceOwnerFault) throw accepted.workspaceOwnerFault;
+    const workspace = this.workspace;
+    if (workspace && (workspace.owner.workspacePath !== workspace.path || workspace.owner.persistDurably !== workspace.persist)) {
+      accepted.workspaceOwnerFault = new Error("Original workspace persistence owner changed.");
+      throw accepted.workspaceOwnerFault;
+    }
   }
 
   acknowledgeCompletion(completion: ApplicationCompletion): Readonly<ApplicationCompletion> {

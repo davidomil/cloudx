@@ -572,3 +572,138 @@ it.each(["checkpoint", "retirement"])("revalidates the original role inside the 
     expect(f.runtime.applicationRequests!.observe()).toHaveLength(phase === "checkpoint" ? 1 : 0);
   } finally { await f.close(); }
 });
+
+
+const detectedOwnerFaults = (["method", "path"] as const).flatMap(identity =>
+  (["before invocation", "before dispatch", "after write"] as const).flatMap(phase =>
+    [false, true].map(restored => ({ identity, phase, restored }))));
+it.each(detectedOwnerFaults)("keeps $identity owner drift $phase fatal (restored=$restored)", async ({ identity, phase, restored }) => {
+  const f = await fixture();
+  const originalMethod = f.workspace.persistDurably, originalPath = f.workspace.workspacePath;
+  const replacement = vi.fn(async () => {});
+  const changeOwner = () => {
+    if (identity === "method") f.workspace.persistDurably = replacement;
+    else Object.assign(f.workspace, { workspacePath: path.join(f.root, "replacement-workspace.json") });
+  };
+  const restoreOwner = () => Object.assign(f.workspace, { persistDurably: originalMethod, workspacePath: originalPath });
+  const write = JsonStateFile.prototype.write;
+  const writes = vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(value) {
+    await write.call(this, value);
+    if (phase === "after write") changeOwner();
+  });
+  if (phase === "before invocation") transport.beforeAdmission = request => {
+    if (request.url === "/api/workspace/persist") changeOwner();
+  };
+  if (phase === "before dispatch") {
+    const track = ApplicationRequests.track;
+    vi.spyOn(ApplicationRequests, "track").mockImplementationOnce((operation => {
+      const pending = track.call(ApplicationRequests, operation);
+      changeOwner(); return pending;
+    }) as typeof track);
+  }
+  f.intercept(control => { if (restored && control.endsWith("/prepare")) restoreOwner(); });
+  try {
+    expect((await f.send()).status).toBe(500);
+    await f.completionProcessed();
+    expect(writes).toHaveBeenCalledTimes(phase === "after write" ? 1 : 0);
+    if (phase === "after write") expect(JSON.parse(await fsp.readFile(originalPath, "utf8"))).toBeDefined();
+    expect(replacement).not.toHaveBeenCalled();
+    expect(f.calls.find(call => call.path.endsWith("/prepare"))?.status).toBe(500);
+    expect(f.calls.some(call => call.path.endsWith("/ack"))).toBe(false);
+    expect(Object.values(f.state().leases)).toHaveLength(1);
+    expect(Object.values(f.state().leases)[0]).toMatchObject({ transport: "complete", components: [`sha256:${"d".repeat(64)}`] });
+    expect(Object.values(f.state().leases)[0]).not.toHaveProperty("applicationCompletion");
+    expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+    expect(f.runtime.applicationRequests!.observe()).toHaveLength(1);
+    expect((await f.send("/api/workspace", "GET")).status).toBe(503);
+    await expect(f.ingress.close()).rejects.toThrow(/completion response/);
+  } finally {
+    restoreOwner(); transport.beforeAdmission = undefined; await f.close();
+  }
+});
+
+const ownerDriftBeforePrepare = (["method", "path"] as const).flatMap(identity =>
+  (["write failure", "completed write"] as const).map(producer => ({ identity, producer })));
+it.each(ownerDriftBeforePrepare)("checks current $identity owner before prepare after $producer", async ({ identity, producer }) => {
+  const f = await fixture(), originalMethod = f.workspace.persistDurably, originalPath = f.workspace.workspacePath;
+  const failure = Object.assign(new Error("Owned workspace write failed."), { code: "ENOSPC" });
+  const writes = vi.spyOn(JsonStateFile.prototype, "write");
+  if (producer === "write failure") writes.mockRejectedValueOnce(failure);
+  f.intercept(control => {
+    if (!control.endsWith("/prepare")) return;
+    if (identity === "method") f.workspace.persistDurably = async () => {};
+    else Object.assign(f.workspace, { workspacePath: path.join(f.root, "replacement-workspace.json") });
+  });
+  try {
+    expect((await f.send()).status).toBe(producer === "write failure" ? 500 : 200);
+    await f.completionProcessed();
+    expect(writes).toHaveBeenCalledOnce();
+    if (producer === "write failure") {
+      const original = transport.received.get("/api/workspace/persist")!.request.raw;
+      await expect(f.runtime.applicationRequests!.finish(original)).rejects.toBe(failure);
+    }
+    if (producer === "completed write") expect(JSON.parse(await fsp.readFile(originalPath, "utf8"))).toBeDefined();
+    expect(f.calls.find(call => call.path.endsWith("/prepare"))?.status).toBe(500);
+    expect(f.calls.some(call => call.path.endsWith("/ack"))).toBe(false);
+    expect(Object.values(f.state().leases)[0]).not.toHaveProperty("applicationCompletion");
+    expect(Object.values(f.state().leases)[0].components).toEqual([`sha256:${"d".repeat(64)}`]);
+    expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+    await expect(f.ingress.close()).rejects.toThrow(/completion response/);
+  } finally {
+    Object.assign(f.workspace, { persistDurably: originalMethod, workspacePath: originalPath }); await f.close();
+  }
+});
+
+const cancelledOwnerFaults = (["method", "path"] as const).flatMap(identity =>
+  [undefined, false, 0].map(reason => ({ identity, reason })));
+it.each(cancelledOwnerFaults)("preserves first cancellation $reason while a restored $identity owner fault stays fatal", async ({ identity, reason }) => {
+  const f = await fixture(), originalMethod = f.workspace.persistDurably, originalPath = f.workspace.workspacePath;
+  const write = JsonStateFile.prototype.write;
+  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(value) {
+    await write.call(this, value);
+    const original = transport.received.get("/api/workspace/persist")!.request.raw;
+    f.runtime.applicationRequests!.cancel(original, reason);
+    if (identity === "method") f.workspace.persistDurably = async () => {};
+    else Object.assign(f.workspace, { workspacePath: path.join(f.root, "replacement-workspace.json") });
+  });
+  f.intercept(control => {
+    if (control.endsWith("/prepare")) Object.assign(f.workspace, { persistDurably: originalMethod, workspacePath: originalPath });
+  });
+  try {
+    expect((await f.send()).status).toBe(500);
+    await f.completionProcessed();
+    const original = transport.received.get("/api/workspace/persist")!.request.raw;
+    await expect(f.runtime.applicationRequests!.finish(original)).rejects.toBe(reason);
+    expect(f.calls.find(call => call.path.endsWith("/prepare"))?.status).toBe(500);
+    expect(f.calls.some(call => call.path.endsWith("/ack"))).toBe(false);
+    expect(Object.values(f.state().leases)[0]).not.toHaveProperty("applicationCompletion");
+    expect(Object.values(f.state().leases)[0].components).toEqual([`sha256:${"d".repeat(64)}`]);
+    expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+    await expect(f.ingress.close()).rejects.toThrow(/completion response/);
+  } finally {
+    Object.assign(f.workspace, { persistDurably: originalMethod, workspacePath: originalPath }); await f.close();
+  }
+});
+
+
+it.each(["method", "path"] as const)("rejects current %s owner drift on a held unconverted real read", async identity => {
+  const f = await fixture(), originalMethod = f.workspace.persistDurably, originalPath = f.workspace.workspacePath;
+  try {
+    expect((await f.send("/api/workspace", "GET")).status).toBe(200);
+    await expect(f.ingress.close()).rejects.toThrow(/unsettled/);
+    if (identity === "method") f.workspace.persistDurably = async () => {};
+    else Object.assign(f.workspace, { workspacePath: path.join(f.root, "replacement-workspace.json") });
+    const binding = Object.values(f.state().leases)[0]!.consumer.application;
+    const prepare = await f.app.inject({ method: "POST", url: "/internal/lifecycle/requests/prepare",
+      headers: { host: "localhost:3001" }, payload: { binding, challenge: randomUUID() } });
+    expect(prepare.statusCode).toBe(500);
+    expect(prepare.json().message).toMatch(/workspace persistence owner changed/);
+    expect(f.calls).toHaveLength(1);
+    expect(Object.values(f.state().leases)[0]).not.toHaveProperty("applicationCompletion");
+    expect(Object.values(f.state().leases)[0].components).toEqual([`sha256:${"d".repeat(64)}`]);
+    expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+    expect(f.runtime.applicationRequests!.observe()).toHaveLength(1);
+  } finally {
+    Object.assign(f.workspace, { persistDurably: originalMethod, workspacePath: originalPath }); await f.close();
+  }
+});
