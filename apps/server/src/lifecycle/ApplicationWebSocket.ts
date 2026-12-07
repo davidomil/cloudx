@@ -44,12 +44,13 @@ export class ApplicationWebSocket {
     this.requests?.cancel(this.request, this.failure.reason);
   }
 
-  run<T>(operation: () => Promise<T>): Promise<T> {
+  run<T>(operation: (assertCurrent: () => void) => Promise<T>): Promise<T> {
     if (this.closed) return Promise.reject(new Error("Original browser attachment is closed."));
     try {
       this.assertReceiving();
       if (this.pending.size >= 1024) throw new Error("Original browser producer budget is exhausted.");
-      const work = this.requests ? this.requests.receiveSocket(this, operation) : Promise.resolve().then(operation);
+      const work = this.requests ? this.requests.receiveSocket(this, operation)
+        : Promise.resolve().then(() => operation(() => this.assertReceiving()));
       this.pending.add(work);
       void work.then(() => this.pending.delete(work), reason => { this.pending.delete(work); this.fail(reason); });
       return work;

@@ -112,7 +112,9 @@ describe("buildServer", () => {
     const handleAction = vi.fn();
     let capabilities = { tabId: "agent-capability", providerId: "claude", executionId: "claude-execution", commandCapture: false };
     const snapshot = vi.fn(() => ({ state: { terminalCapabilities: capabilities } }));
-    vi.spyOn(services.sessions, "getSession").mockReturnValue({ tab: { id: "agent-capability", pluginId: "codex-terminal" }, snapshot, handleAction } as unknown as ReturnType<SessionStore["getSession"]>);
+    const session = { tab: { id: "agent-capability", pluginId: "codex-terminal" }, snapshot, handleAction } as unknown as ReturnType<SessionStore["getSession"]>;
+    vi.spyOn(services.sessions, "getSession").mockReturnValue(session);
+    vi.spyOn(services.sessions, "prepareApplicationSession").mockResolvedValue(session);
     const app = await buildServer(config, services);
     try {
       const read = () => app.inject({ method: "GET", url: "/api/tabs/agent-capability/terminal-capabilities" });
@@ -144,6 +146,7 @@ describe("buildServer", () => {
       handleAction
     };
     vi.spyOn(services.sessions, "getSession").mockReturnValue(session as unknown as ReturnType<SessionStore["getSession"]>);
+    vi.spyOn(services.sessions, "prepareApplicationSession").mockResolvedValue(session as unknown as ReturnType<SessionStore["getSession"]>);
     const execute = vi.spyOn(services.sessions, "executePluginAction");
     const record = vi.spyOn(TabContextService.prototype, "record");
     const app = await buildServer(config, services);

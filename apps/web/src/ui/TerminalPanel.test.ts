@@ -9,7 +9,7 @@ const terminalPanelMocks = vi.hoisted(() => ({
   fitCalls: [] as unknown[],
   installMobileScroller: vi.fn(),
   releaseMobileScroller: vi.fn(),
-  terminals: [] as Array<{ disposed: boolean; element?: HTMLElement; options: Record<string, unknown>; modes: { applicationCursorKeysMode: boolean }; input: (data: string, wasUserInput?: boolean) => void; focus: () => void; writelnCalls: string[]; writeCalls: string[]; inputHandlers: Array<(data: string) => void> }>,
+  terminals: [] as Array<{ disposed: boolean; element?: HTMLElement; options: Record<string, unknown>; modes: { applicationCursorKeysMode: boolean }; input: (data: string, wasUserInput?: boolean) => void; paste: (data: string) => void; keyHandler?: (event: KeyboardEvent) => boolean; focus: () => void; writelnCalls: string[]; writeCalls: string[]; inputHandlers: Array<(data: string) => void> }>,
   uploadFileBrowserFile: vi.fn(),
   readCodexCommandDetails: vi.fn(),
   readTerminalCapabilities: vi.fn()
@@ -246,6 +246,62 @@ describe("TerminalPanel", () => {
     expect(inputMessages(socket)).toEqual([]);
   });
 
+  it.each(["initial", "reconnected"])("drops every outbound control until the %s socket attachment is accepted", async connection => {
+    vi.useFakeTimers();
+    await act(async () => root!.render(createElement(TerminalPanel, { tab: { ...tab, pluginId: "codex-terminal" }, active: true, uiScale: 1 })));
+    const terminal = terminalPanelMocks.terminals[0]!;
+    const button = () => host!.querySelector<HTMLButtonElement>('[aria-label="Send Escape"]')!;
+    if (connection === "reconnected") {
+      act(() => TestWebSocket.latest!.open());
+      act(() => TestWebSocket.latest!.close(1001));
+      act(() => vi.advanceTimersByTime(500));
+    }
+    const socket = TestWebSocket.latest!;
+    act(() => socket.open(false));
+    act(() => {
+      terminal.input("unvalidated raw input\r", true);
+      terminal.paste("unvalidated paste");
+      terminal.keyHandler!(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, cancelable: true }));
+      button().click();
+      window.dispatchEvent(new Event("resize"));
+      terminal.element!.dispatchEvent(pasteImageEvent(new File([new Uint8Array([1])], "unvalidated.png", { type: "image/png" }), "unvalidated caption"));
+    });
+    await flushAsyncWork();
+
+    expect({ shortcutDisabled: button().disabled, controls: socket.sent, uploads: terminalPanelMocks.uploadFileBrowserFile.mock.calls }).toEqual({
+      shortcutDisabled: true, controls: [], uploads: []
+    });
+
+    act(() => socket.frame({ ...socket.binding, type: "attached", sequence: 0 }));
+    expect(button().disabled).toBe(false);
+    expect(socket.sent.map(data => JSON.parse(data))).toEqual([{ type: "resize", cols: 80, rows: 24 }]);
+    expect(inputMessages(socket)).toEqual([]);
+    act(() => {
+      terminal.input("validated raw input\r", true);
+      terminal.paste("validated paste");
+      terminal.keyHandler!(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, cancelable: true }));
+      button().click();
+    });
+    expect(inputMessages(socket).map(message => message.data)).toEqual([
+      "validated raw input\r", "\x1b[200~validated paste\x1b[201~", "\x1b[13;2u", "\x1b"
+    ]);
+  });
+
+  it("keeps a cached open socket disconnected until its attachment is accepted", () => {
+    const render = () => act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    render();
+    const socket = TestWebSocket.latest!;
+    act(() => socket.open(false));
+    act(() => root!.render(null));
+    render();
+    const button = host!.querySelector<HTMLButtonElement>('[aria-label="Send Escape"]')!;
+    act(() => button.click());
+    expect(button.disabled).toBe(true);
+    expect(socket.sent).toEqual([]);
+    act(() => socket.frame({ ...socket.binding, type: "attached", sequence: 0 }));
+    expect(button.disabled).toBe(false);
+  });
+
   it("keeps retained failed output read-only and does not refocus from touch shortcuts", () => {
     const render = (currentTab: WorkspaceTab) => act(() => root!.render(createElement(TerminalPanel, { tab: currentTab, active: true, uiScale: 1, onRecover: vi.fn() })));
     const codexTab = { ...tab, pluginId: "codex-terminal" };
@@ -423,12 +479,15 @@ describe("TerminalPanel", () => {
     vi.advanceTimersByTime(500);
     const replacement = TestWebSocket.latest!;
     replacement.open(false);
+    terminal.inputHandlers.forEach(handler => handler("must not reach the replacement\r"));
+    const sentBeforeValidation = [...replacement.sent];
     replacement.frame({ ...replacement.binding, sessionAllocationId: "replacement-session", type: "attached", sequence: 0 });
     replacement.output("replacement session output");
     vi.advanceTimersByTime(10_000);
 
     expect(terminal.writeCalls).toEqual(["\x1bcoriginal session output"]);
     expect(inputMessages(original)).toEqual([{ type: "input", data: "accepted command\r" }]);
+    expect(sentBeforeValidation).toEqual([]);
     expect(inputMessages(replacement)).toEqual([]);
     expect(replacement.closeCode).toBe(1003);
     expect(TestWebSocket.instances).toHaveLength(2);

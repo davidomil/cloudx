@@ -19,12 +19,25 @@ export function readApplicationCompletion(value, action) {
 function readConsumers(consumers) {
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
   assert(Array.isArray(consumers) && consumers.length <= 64 && consumers.every(consumer =>
-    consumer && Object.keys(consumer).sort().join() === "allocationId,kind,leaseId,ownerInstanceId" &&
+    consumer && Object.keys(consumer).sort().join() === (consumer.kind === "session"
+      ? "allocationId,domains,kind,leaseId,ownerInstanceId,tabId" : "allocationId,kind,leaseId,ownerInstanceId") &&
     ["session", "socket"].includes(consumer.kind) &&
     [consumer.ownerInstanceId, consumer.allocationId].every(id => typeof id === "string" && uuid.test(id)) &&
-    consumer.leaseId === `${consumer.kind === "session" ? "application-session" : "ingress"}:${consumer.allocationId}`) &&
+    consumer.leaseId === `${consumer.kind === "session" ? "application-session" : "ingress"}:${consumer.allocationId}` &&
+    (consumer.kind === "socket" || hasSessionIdentity(consumer))) &&
     new Set(consumers.map(consumer => consumer.leaseId)).size === consumers.length,
   "Bounded original application receiving allocations are required.");
+}
+
+function hasSessionIdentity(consumer) {
+  const bounded = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value);
+  const domains = consumer.domains;
+  return typeof consumer.tabId === "string" && consumer.tabId.length <= 4096 && /^[A-Za-z0-9_-]+$/.test(consumer.tabId) &&
+    Array.isArray(domains) && domains.length === 2 && domains.every(domain =>
+      domain && Object.keys(domain).sort().join() === "domainId,generation,ownerInstanceId" &&
+      ["sessions", "workspace"].includes(domain.domainId) && bounded(domain.ownerInstanceId) && bounded(domain.generation)) &&
+    new Set(domains.map(domain => domain.domainId)).size === 2 &&
+    domains.every(domain => domain.ownerInstanceId === domains[0].ownerInstanceId && domain.generation === domains[0].generation);
 }
 
 /** Receiving roots must already exist in the same writer transaction as retirement. */
@@ -35,9 +48,10 @@ export function assertApplicationConsumers(state, consumers, components) {
   for (const consumer of consumers) {
     const lease = state.leases[consumer.leaseId];
     const identity = consumer.kind === "session" ? lease?.consumer : lease?.applicationReceiver;
+    const { leaseId: _leaseId, ...expectedIdentity } = consumer;
     assert(lease?.kind === (consumer.kind === "session" ? "application-consumer" : "ingress") &&
-      identity?.kind === consumer.kind && identity.ownerInstanceId === consumer.ownerInstanceId &&
-      identity.allocationId === consumer.allocationId &&
+      identity?.kind === consumer.kind &&
+      canonicalJson(identity) === canonicalJson(expectedIdentity) &&
       Array.isArray(lease.components) && components.every(root => lease.components.includes(root)),
     "Original application receiving custody changed or has incomplete dependency roots.");
   }

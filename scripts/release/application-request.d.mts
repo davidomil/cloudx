@@ -1,6 +1,10 @@
 import type { ReleaseJournal, InstallationState } from "./journal.mjs";
 export const applicationRequestHeader: string;
-export interface ApplicationConsumerReference { kind: "session" | "socket"; leaseId: string; ownerInstanceId: string; allocationId: string }
+interface ApplicationConsumerAllocation { leaseId: string; ownerInstanceId: string; allocationId: string }
+export interface ApplicationDomainReference { domainId: string; ownerInstanceId: string; generation: string }
+export type ApplicationConsumerReference = ApplicationConsumerAllocation & (
+  { kind: "socket" } | { kind: "session"; tabId: string; domains: readonly Readonly<ApplicationDomainReference>[] }
+);
 export type ApplicationCompletion = { binding: Readonly<ApplicationRequestBinding>; challenge: string; offerId: string } & (
   { producer: "workspace-persist" } | { producer: "ordinary-application"; consumers: readonly ApplicationConsumerReference[] }
 );

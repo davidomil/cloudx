@@ -318,6 +318,11 @@ bounded list of actual session or socket receiving allocations. The existing
 original owner; ingress validates the complete receiving roots inside both
 checkpoint and retirement transactions. Missing, partial, changed or lost ACK
 keeps the original roots. There is no replay, compatibility reader or migration.
+Session receiving references also carry the original tab and both lifecycle
+domain owner/generation identities. All completion stages compare that complete
+identity with the current durable lease; genuine additive root extension stays
+allowed. This is a coordinated private wire change, with no older session-reference
+reader.
 
 `ApplicationWebSocket` owns local setup, bounded ordered controls, sends and
 subscription disposal. Terminal input and resize validate the exact original
@@ -326,6 +331,15 @@ attachment, connection and sequence identities. Browser receivers reject stale
 or discontinuous output and do not replay accepted input. Audio and local-web
 continuations retain their independent ASR and upstream obligations. A local
 send callback or socket close does not release browser or remote custody.
+The terminal sender reserves each frame before it enters one ordered transmission
+queue. After a preceding callback completes, it rechecks that frame's original
+request, receiving identity and full roots before sending. Browser controls and
+connected state require the current socket's validated attachment. Unvalidated
+input is dropped. Terminal setup registers an acquired subscription's disposer
+before replay preparation can fail. Voice failure handling joins one bounded
+error notification inside its original operation while ordinary admission stays
+failed. Restored direct readers prepare the actual session receiver before use;
+those unconverted reads and their independent remote obligations remain held.
 
 This source path still lacks an original browser document/lazy-asset retention
 and routing contract. `WebGeneration` serves its configured asset root; it does

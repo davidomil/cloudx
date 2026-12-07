@@ -216,11 +216,7 @@ export class ApplicationRequests {
     let components!: string[];
     await this.write(state => {
       const source = this.requestLease(accepted, state);
-      const consumer = { kind: "session", ownerInstanceId: owner.applicationOwnerId(), allocationId, tabId,
-        domains: [...this.sessions!.domains].map(domain => {
-          const { domainId, ownerInstanceId, generation } = domain.snapshot();
-          return { domainId, ownerInstanceId, generation };
-        }) };
+      const consumer = this.sessionConsumer(owner, tabId, allocationId);
       const existing = state.leases[leaseId];
       if (existing && (existing.kind !== "application-consumer" || !isDeepStrictEqual(existing.consumer, consumer)))
         throw new Error("Original session receiving allocation changed.");
@@ -292,7 +288,7 @@ export class ApplicationRequests {
     this.sockets.set(socket, accepted);
   }
 
-  receiveSocket<T>(socket: ApplicationWebSocket, operation: () => Promise<T>): Promise<T> {
+  receiveSocket<T>(socket: ApplicationWebSocket, operation: (assertCurrent: () => void) => Promise<T>): Promise<T> {
     const receiver = this.sockets.get(socket), sender = ApplicationRequests.context.getStore(), callback = ApplicationRequests.callbacks.getStore();
     if (!receiver || receiver.owner !== this) return Promise.reject(new Error("The original socket receiver is required."));
     socket.assertReceiving();
@@ -304,6 +300,31 @@ export class ApplicationRequests {
       sender.request.failure ??= { reason };
       return Promise.reject(reason);
     }
+    const assertCurrent = () => {
+      socket.assertReceiving();
+      if (receiver.failure) throw receiver.failure.reason;
+      if (sender?.request.failure) throw sender.request.failure.reason;
+      if (!receiver.root.active)
+        throw new Error("Original application notification custody expired.");
+      this.requireBinding(receiver.binding);
+      if (sender) this.requireBinding(sender.request.binding);
+      if (callback) {
+        if (callback.owner !== this || this.sessions?.owner !== callback.store)
+          throw new Error("Original session notification owner changed.");
+        this.assertBoundOwner(this.sessions);
+        callback.store.assertApplicationReceiver(callback.receiver);
+      }
+      this.journal.readExisting(state => {
+        const target = this.requestLease(receiver, state);
+        const components = sender ? this.requestLease(sender.request, state).components : callback?.receiver.components;
+        if (callback) this.assertSessionLease(callback.receiver, callback.receiver.components, state);
+        if (components && !components.every((root: string) => target.components.includes(root)))
+          throw new Error("Original notification receiving dependencies changed.");
+        if (components && (sender && sender.request !== receiver || callback))
+          assertApplicationConsumers(state, [{ kind: "socket", leaseId: `ingress:${receiver.binding.requestId}`,
+            ownerInstanceId: socket.connectionId, allocationId: receiver.binding.requestId }], components);
+      });
+    };
     const work = ApplicationRequests.context.run({ ...receiver.root }, () => ApplicationRequests.track(async () => {
       if (sender && sender.request !== receiver || callback) {
         if (sender && (!sender.active || sender.request.owner !== this)) throw new Error("Original notification scope expired.");
@@ -329,7 +350,7 @@ export class ApplicationRequests {
         if (callback) callback.store.assertApplicationReceiver(callback.receiver);
         if (sender && sender.request !== receiver) this.rememberReceiver(sender.request, socket, { socket, request: receiver });
       }
-      return operation();
+      return operation(assertCurrent);
     }));
     if (sender && sender.request !== receiver)
       ApplicationRequests.context.run(sender, () => ApplicationRequests.observePromise(work));
@@ -357,11 +378,20 @@ export class ApplicationRequests {
 
   private assertSessionLease(receiver: SessionApplicationReceiver, components: readonly string[], state: any): void {
     const lease = state.leases[receiver.leaseId];
-    if (lease?.kind !== "application-consumer" || lease.consumer.kind !== "session" ||
-      lease.consumer.ownerInstanceId !== receiver.ownerInstanceId || lease.consumer.allocationId !== receiver.allocationId ||
-      lease.consumer.tabId !== receiver.tabId || !isDeepStrictEqual(lease.components, receiver.components) ||
+    if (lease?.kind !== "application-consumer" || !this.sessions ||
+      !isDeepStrictEqual(lease.consumer, this.sessionConsumer(this.sessions.owner, receiver.tabId, receiver.allocationId)) ||
+      !isDeepStrictEqual(lease.components, receiver.components) ||
       !components.every(root => lease.components.includes(root)))
-      throw new Error("Original session consumer dependencies changed or are incomplete.");
+      throw new Error("Original session consumer identity or dependencies changed or are incomplete.");
+  }
+
+  private sessionConsumer(owner: SessionStore, tabId: string, allocationId: string) {
+    if (this.sessions?.owner !== owner) throw new Error("Original session receiving owner changed.");
+    const domains = Object.freeze([...this.sessions.domains].map(domain => {
+      const { domainId, ownerInstanceId, generation } = domain.snapshot();
+      return Object.freeze({ domainId, ownerInstanceId, generation });
+    }));
+    return { kind: "session" as const, ownerInstanceId: owner.applicationOwnerId(), allocationId, tabId, domains };
   }
 
   private async write(reduce: (state: any) => void): Promise<void> {
@@ -424,7 +454,7 @@ export class ApplicationRequests {
         if (this.sessions?.owner !== receiver.store) throw new Error("Original session receiving owner changed.");
         this.assertBoundOwner(this.sessions);
         receiver.store.assertApplicationReceiver(receiver.session);
-        references.push({ kind: "session", leaseId: receiver.session.leaseId, ownerInstanceId: receiver.session.ownerInstanceId, allocationId: receiver.session.allocationId });
+        references.push({ ...this.sessionConsumer(receiver.store, receiver.session.tabId, receiver.session.allocationId), leaseId: receiver.session.leaseId });
       } else {
         if (this.sockets.get(receiver.socket) !== receiver.request || !receiver.request.root.active || receiver.request.failure ||
           receiver.socket.assertReceiving !== ApplicationWebSocket.prototype.assertReceiving)

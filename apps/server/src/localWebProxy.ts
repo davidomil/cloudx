@@ -64,6 +64,7 @@ export class LocalWebProxy {
 
   async handle(tabId: string, proxiedPath: string | undefined, requestUrl: string | undefined, reply: FastifyReply, request: LocalWebProxyRequest = {}): Promise<void> {
     reply.header("content-security-policy", LOCAL_WEB_PROXY_SANDBOX);
+    await ApplicationRequests.track(() => this.sessions.prepareApplicationSession(tabId));
     const targetBaseUrl = this.readTargetUrl(tabId);
     let targetUrl = resolveTargetUrl(targetBaseUrl, proxiedPath ?? "", requestUrl ?? "");
     let response: Response;

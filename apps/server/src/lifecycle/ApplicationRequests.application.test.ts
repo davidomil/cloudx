@@ -15,7 +15,7 @@ import { TabContextService } from "../context/TabContextService.js";
 import { ownedContextFiles } from "../fixtures/OwnedContextFiles.js";
 import { PathPolicy } from "../pathPolicy.js";
 import { PluginRegistry } from "../pluginRegistry.js";
-import type { ApplicationCompletion } from "../../../../scripts/release/application-request.mjs";
+import { readApplicationCompletion, type ApplicationCompletion } from "../../../../scripts/release/application-request.mjs";
 
 const deferred = () => {
   let resolve!: () => void;
@@ -78,7 +78,7 @@ async function fixture() {
   async function checkpoint(source: ReturnType<typeof original>, completion: ApplicationCompletion) {
     await journal.withTransaction(value => { value.leases[`ingress:${source.binding.requestId}`].applicationCompletion = completion; });
   }
-  return { root, state, requests, sessions, created, original, enter, checkpoint,
+  return { root, state, journal, requests, sessions, created, original, enter, checkpoint,
     holdTransaction() {
       const started = deferred(), release = deferred();
       beforeTransaction = async () => { started.resolve(); await release.promise; };
@@ -104,6 +104,61 @@ it("retains complete roots in the actual SessionStore allocation before offering
     expect(f.state.leases[receiver.leaseId].components).toEqual(source.components);
   } finally { await f.close(); }
 });
+
+it("requires the actual immutable tab and both domain identities on the same-version completion wire", async () => {
+  const f = await fixture(), source = f.original();
+  try {
+    await f.enter(source, () => f.sessions.createTab({ pluginId: "recording", cwd: f.root }));
+    const completion = await f.requests.prepareCompletion(source.binding as any, randomUUID());
+    expect(completion?.producer).toBe("ordinary-application");
+    if (completion?.producer !== "ordinary-application") throw new Error("The actual session completion is required.");
+    const receiver = completion.consumers[0]!;
+    expect(receiver).toEqual({ leaseId: receiver.leaseId, ...f.state.leases[receiver.leaseId].consumer });
+    if (receiver.kind !== "session") throw new Error("The actual session receiver is required.");
+    expect(Object.isFrozen(receiver.domains)).toBe(true);
+    expect(receiver.domains.every(Object.isFrozen)).toBe(true);
+    expect(readApplicationCompletion(JSON.parse(JSON.stringify(completion)), "ack")).toEqual(completion);
+    const malformed: Record<string, (consumer: any) => void> = {
+      "missing tab": consumer => { delete consumer.tabId; },
+      "invalid tab": consumer => { consumer.tabId = "../changed"; },
+      "oversized tab": consumer => { consumer.tabId = "a".repeat(4097); },
+      "missing domains": consumer => { delete consumer.domains; },
+      "empty domains": consumer => { consumer.domains = []; },
+      "extra domain": consumer => { consumer.domains.push({ ...consumer.domains[0] }); },
+      "duplicate domain": consumer => { consumer.domains[1] = { ...consumer.domains[0] }; },
+      "unknown domain": consumer => { consumer.domains[0].domainId = "changed-domain"; },
+      "invalid owner": consumer => { consumer.domains[0].ownerInstanceId = ""; },
+      "invalid generation": consumer => { consumer.domains[0].generation = "?"; },
+      "mixed owners": consumer => { consumer.domains[0].ownerInstanceId = randomUUID(); },
+      "mixed generations": consumer => { consumer.domains[0].generation = "changed"; },
+      "extra domain field": consumer => { consumer.domains[0].extra = true; },
+      "old session reference": consumer => { delete consumer.tabId; delete consumer.domains; },
+      "socket with session identity": consumer => { consumer.kind = "socket"; },
+    };
+    for (const [name, change] of Object.entries(malformed)) {
+      const value = JSON.parse(JSON.stringify(completion));
+      change(value.consumers[0]);
+      expect(() => readApplicationCompletion(value, "ack"), name).toThrow(/receiving allocations/);
+    }
+  } finally { await f.close(); }
+});
+
+it.each(["domainId", "ownerInstanceId", "generation"] as const)(
+  "refuses an actual session callback after its durable %s changes", async field => {
+    const f = await fixture(), source = f.original(), callback = vi.fn();
+    try {
+      await f.enter(source, () => f.sessions.createTab({ pluginId: "recording", cwd: f.root }));
+      const session = f.created[0]!, receiver = f.sessions.applicationReceiver(session)!;
+      await f.journal.withTransaction(state => { state.leases[receiver.leaseId].consumer.domains[0][field] = "changed"; });
+      expect(() => f.requests.runSessionCallback(f.sessions, session, callback)).toThrow(/consumer identity/);
+      expect(callback).not.toHaveBeenCalled();
+      expect(f.sessions.applicationReceiver(session)).toBe(receiver);
+      expect(f.state.leases[receiver.leaseId].components).toEqual(source.components);
+      expect(f.state.leases[`ingress:${source.binding.requestId}`].components).toEqual(source.components);
+      expect(f.requests.observe()).toHaveLength(1);
+    } finally { await f.close(); }
+  },
+);
 
 it("keeps both original allocations when a receiving checkpoint loses a dependency", async () => {
   const f = await fixture(), source = f.original();

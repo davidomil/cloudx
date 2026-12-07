@@ -719,7 +719,8 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     for (const tabId of services.workspace!.tabIdsForWindow(window.id)) {
       const tab = tabsById.get(tabId);
       if (!tab) continue;
-      const snapshot = services.sessions.getSession(tab.id).snapshot();
+      const session = await ApplicationRequests.track(() => services.sessions.prepareApplicationSession(tab.id));
+      const snapshot = session.snapshot();
       sources.push({ tab, initialInput: templateInitialInput(snapshot.state) });
     }
     const template = await services.workspace!.createTemplate(body, sources);
@@ -762,7 +763,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   });
 
   app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/terminal-capabilities", async (request, reply) => {
-    const session = services.sessions.getSession(request.params.tabId);
+    const session = await ApplicationRequests.track(() => services.sessions.prepareApplicationSession(request.params.tabId));
     reply.header("cache-control", "no-store");
     const capabilities = parseTerminalCapabilities(session.snapshot().state?.terminalCapabilities ?? { tabId: session.tab.id, commandCapture: false });
     if (capabilities.tabId !== request.params.tabId) throw new Error("Terminal capabilities belong to a different tab.");
@@ -770,7 +771,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   });
 
   app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/command-details", async (request, reply) => {
-    const session = services.sessions.getSession(request.params.tabId);
+    const session = await ApplicationRequests.track(() => services.sessions.prepareApplicationSession(request.params.tabId));
     if (!isAgentTab(session.tab)) throwBadRequest("Command details require a Codex tab.");
     reply.header("cache-control", "no-store");
     const snapshot = parseCodexCommandDetailsSnapshot(await session.handleAction("command_details", {}));
@@ -1252,6 +1253,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     let audioBytes = 0;
     let audioChunks = 0;
     let partialCount = 0;
+    let streamFailure: { reason: unknown } | undefined;
     const startedAt = Date.now();
     let resolveStart: () => void = () => undefined;
     const started = new Promise<void>((resolve) => {
@@ -1273,12 +1275,13 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       return work;
     };
     const failStream = (error: unknown) => {
-      custody.fail(error);
+      streamFailure ??= { reason: error };
+      custody.fail(streamFailure.reason);
       if (!startResolved) {
         startResolved = true;
         resolveStart();
       }
-      chunks.fail(error);
+      chunks.fail(streamFailure.reason);
     };
     const pushAudioChunk = (chunk: Buffer) => {
       if (audioLimitExceeded) {
@@ -1315,6 +1318,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
         assertVoiceCommandsEnabled(services.config!);
         assertMicrophoneEnabled(services.config!);
         await started;
+        if (streamFailure) throw streamFailure.reason;
         controller.signal.throwIfAborted();
         request.log.info(
           {
@@ -1328,6 +1332,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
         );
         send({ type: "status", status: "receiving", message: "Streaming microphone audio to Faster Whisper. Press the mic again to stop." });
         const transcript = await services.asr.transcribeStream(chunks, filename, (partial) => {
+          if (finished || streamFailure) return;
           partialCount += 1;
           request.log.info(
             {
@@ -1342,6 +1347,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
           );
           send({ type: "partial_transcript", transcript: partial.text });
         });
+        if (streamFailure) throw streamFailure.reason;
         if (clientClosed) {
           throw new Error("Voice audio websocket closed before a result was received.");
         }
@@ -1400,13 +1406,19 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
           },
           "voice audio websocket failed"
         );
-        if (!clientClosed) await send({ type: "error", message: error instanceof Error ? error.message : String(error) }).catch(() => {});
+        // This one failure notification belongs to the still-running original
+        // voice operation. Ordinary socket work remains closed after failure.
+        if (!clientClosed) await new Promise<void>((resolve, reject) => {
+          if (!sendWebSocketJson(ws, { type: "error", message: error instanceof Error ? error.message : String(error) },
+            reject, TERMINAL_WS_MAX_BUFFERED_BYTES, "Voice failure output", resolve))
+            reject(new Error("Original voice failure output was not sent."));
+        }).catch(reason => custody.fail(reason));
         ws.close();
       }
     }).catch(error => { custody.fail(error); });
 
     const receiveAudio = (raw: RawData, isBinary: boolean) => {
-      if (clientClosed) return;
+      if (clientClosed || finished || streamFailure) return;
       if (!isBinary) {
         const message = parseVoiceAudioControlMessage(raw);
         if (!message) {
@@ -1419,11 +1431,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
             },
             "voice audio websocket invalid control message"
           );
-          if (!startResolved) {
-            failStream(error);
-          } else {
-            chunks.fail(error);
-          }
+          failStream(error);
           return;
         }
         if (message.type === "start") {
@@ -1471,7 +1479,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
               },
               "voice audio websocket invalid audio"
             );
-            chunks.fail(error);
+            failStream(error);
             return;
           }
           send({ type: "status", status: "transcribing", message: "Transcribing with local Faster Whisper." });
@@ -1490,6 +1498,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       pushAudioChunk(Buffer.from(raw as ArrayBuffer));
     };
     ws.on("message", (raw, isBinary) => {
+      if (clientClosed || finished || streamFailure) return;
       void custody.run(async () => { receiveAudio(raw, isBinary); })
         .catch(error => { failStream(error); closeWebSocketSafely(ws, 1011, "Voice input failed."); });
     });
@@ -1640,15 +1649,16 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       if (!attachment) throw new Error("The original terminal output attachment is unavailable.");
       const dispose = typeof attachment === "function" ? attachment : attachment.dispose;
       if (disposed) return dispose;
+      custody.subscribe(() => dispose);
       custody.assertReceiving();
       const binding = { tabId, sessionAllocationId: attachment.sessionAllocationId, attachmentId: attachment.attachmentId, connectionId: custody.connectionId };
-      if (!sender.sendAttached(binding)) return dispose;
+      if (!sender.sendAttached(binding)) return () => {};
       const screen = typeof attachment === "function" ? undefined : attachment.screen;
       const replay = screen?.data ?? target.snapshot().recentOutput ?? "";
-      if (!sender.sendReplay(replay, screen) || disposed) return dispose;
+      if (!sender.sendReplay(replay, screen) || disposed) return () => {};
       attached = true;
       for (const data of live) { if (!sender.sendLive(data)) break; }
-      return dispose;
+      return () => {};
     }).then(() => {
       if (!session) rejectSession(new Error("Original terminal setup closed before session preparation."));
     }).catch(error => {
@@ -2687,6 +2697,7 @@ export class TerminalWebSocketSender {
   private pendingLiveBytes = 0;
   private binding?: Readonly<TerminalOutputBinding>;
   private sequence = 0;
+  private transmission = Promise.resolve();
 
   constructor(
     private readonly ws: WebSocket,
@@ -2711,7 +2722,7 @@ export class TerminalWebSocketSender {
         reject(new Error("Original terminal attachment was not sent."));
     });
     const release = () => { if (!this.isInvalidated()) this.pendingLiveBytes -= wireBytes; };
-    void (this.custody ? this.custody.run(send) : send()).then(release, error => { release(); this.fail(error); });
+    void this.transmitInOrder(send).then(release, error => { release(); this.fail(error); });
     return true;
   }
 
@@ -2735,6 +2746,18 @@ export class TerminalWebSocketSender {
 
   private isInvalidated(): boolean {
     return this.replayState === "invalidated";
+  }
+
+  private transmitInOrder(send: () => Promise<void>): Promise<void> {
+    if (!this.custody) return send();
+    const previous = this.transmission;
+    const work = this.custody.run(async assertCurrent => {
+      await previous;
+      assertCurrent();
+      await send();
+    });
+    this.transmission = work;
+    return work;
   }
 
   private fail(error: unknown): void {
@@ -2811,7 +2834,7 @@ export class TerminalWebSocketSender {
         }
       };
       if (this.custody) {
-        void this.custody.run(() => new Promise<void>((resolve, reject) => {
+        void this.transmitInOrder(() => new Promise<void>((resolve, reject) => {
           finishLocal = error => error === undefined ? resolve() : reject(error);
           try { transmit(); } catch (error) { pending = false; reject(error); }
         })).catch(error => this.fail(error));

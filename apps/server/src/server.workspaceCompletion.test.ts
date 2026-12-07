@@ -57,6 +57,7 @@ import { SessionStateStore } from "./workspace/SessionStateStore.js";
 import { WorkspaceCommandService } from "./workspace/WorkspaceCommandService.js";
 import { TabContextService } from "./context/TabContextService.js";
 import { ownedContextFiles } from "./fixtures/OwnedContextFiles.js";
+import { LocalWebPlugin } from "./plugins/LocalWebPlugin.js";
 
 const web = { generation: "2", manifestDigest: "b".repeat(64) };
 const deferred = () => {
@@ -79,7 +80,7 @@ beforeEach(() => {
 });
 afterEach(() => { if (!sharedOrdinaryFixture) vi.restoreAllMocks(); });
 
-async function fixture(memoryJournal = false, withSessions = false) {
+async function fixture(memoryJournal = false, withSessions = false, restoreLocalWeb = false) {
   const boundedTelemetry = memoryJournal && withSessions;
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "workspace-completion-"));
   const source = lockActor();
@@ -135,6 +136,12 @@ async function fixture(memoryJournal = false, withSessions = false) {
   const policy = new PathPolicy([root]);
   const workspace = new WorkspaceLayoutStore(path.join(root, "data"), policy);
   const ordinary = withSessions ? ordinaryOwners(root, policy, workspace) : undefined;
+  if (restoreLocalWeb) {
+    const tab = { id: "restored-local-web", pluginId: "local-web", title: "Restored local web", cwd: root, status: "running" as const,
+      indicator: { color: "green" as const, label: "OK", updatedAt: "2026-09-11T00:00:00Z" },
+      createdAt: "2026-09-11T00:00:00Z", updatedAt: "2026-09-11T00:00:00Z" };
+    await ordinary!.saved.save({ version: 1, activeTabId: tab.id, sessions: [{ tab, initialInput: { url: "http://localhost:4173/restored/" } }] });
+  }
   const hooks = new HookRegistry();
   const services = {
     plugins: ordinary?.plugins ?? { list: () => [], values: () => [] },
@@ -236,6 +243,10 @@ async function fixture(memoryJournal = false, withSessions = false) {
   const current = journal.readExisting((value: any) => structuredClone(value.active));
   await ingress.select(current, { launchRef: webRef, endpoint: "/inert/web.sock", generation: 2,
     manifestDigest: `sha256:${web.manifestDigest}` } as any, observation);
+  if (restoreLocalWeb) {
+    const window = workspace.getActiveWindow();
+    await workspace.placeTabAndPublish({ tabId: "restored-local-web", windowId: window.id, paneId: window.layout.activePaneId }, () => undefined);
+  }
   const send = async (target = "/api/workspace/persist", method = "POST", payload?: string) => {
     const request = Object.assign(new PassThrough(), { method, url: target, complete: true,
       rawHeaders: ["Host", "localhost:3001", "Origin", "http://localhost:3001", ...(payload === undefined ? [] : ["Content-Type", "application/json"])] });
@@ -301,7 +312,7 @@ function ordinaryOwners(root: string, policy: PathPolicy, workspace: WorkspaceLa
       return session;
     },
   };
-  const plugins = new PluginRegistry(); plugins.register(plugin);
+  const plugins = new PluginRegistry(); plugins.register(plugin); plugins.register(new LocalWebPlugin());
   const dataDir = path.join(root, "data"), saved = new SessionStateStore(dataDir);
   const context = new TabContextService(dataDir, ownedContextFiles(root));
   const sessions = new SessionStore(plugins, policy, context, undefined, workspace, undefined, undefined, saved);
@@ -316,6 +327,56 @@ async function createOrdinaryTab(f: Awaited<ReturnType<typeof fixture>>, title =
   expect(response.status, response.body).toBe(201);
   return JSON.parse(response.body).tab as { id: string; title: string; contextPath: string };
 }
+
+describe("startup-restored ordinary readers", () => {
+  it.each(["proxy", "capabilities", "command-details", "template"] as const)("prepares the original restored receiver before its first %s read", async reader => {
+    const f = await fixture(false, true, true), tabId = "restored-local-web";
+    const session = f.ordinary!.sessions.getSession(tabId);
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      expect(String(input)).toBe("http://localhost:4173/restored/");
+      const receiver = f.ordinary!.sessions.applicationReceiver(session);
+      expect(receiver).toBeDefined();
+      expect(f.consumers()[receiver!.leaseId]).toMatchObject({
+        components: [`sha256:${"d".repeat(64)}`],
+        consumer: { kind: "session", tabId, allocationId: receiver!.allocationId },
+      });
+      return new Response("restored upstream", { headers: { "content-type": "text/plain" } });
+    });
+    try {
+      expect(session.tab.pluginId).toBe("local-web");
+      expect(session.snapshot().state?.url).toBe("http://localhost:4173/restored/");
+      expect(f.ordinary!.sessions.applicationReceiver(session)).toBeUndefined();
+      expect(f.consumers()).toEqual({});
+      const target = reader === "proxy" ? `/api/local-web/${tabId}/proxy/` : reader === "template" ? "/api/layout-templates" : `/api/tabs/${tabId}/${reader === "capabilities" ? "terminal-capabilities" : reader}`;
+      const response = await f.send(target, reader === "template" ? "POST" : "GET", reader === "template"
+        ? JSON.stringify({ name: "Restored viewer", basePath: f.root, windowId: f.workspace.getActiveWindow().id }) : undefined);
+      expect(response.status, response.body).toBe(reader === "template" ? 201 : reader === "command-details" ? 400 : 200);
+      if (reader === "proxy") expect(response.body).toBe("restored upstream");
+      if (reader === "capabilities") expect(JSON.parse(response.body)).toEqual({ tabId, commandCapture: false });
+      if (reader === "command-details") expect(response.body).toContain("Command details require a Codex tab.");
+      if (reader === "template") expect(JSON.parse(response.body).template.tabs).toEqual([
+        expect.objectContaining({ pluginId: "local-web", initialInput: { url: "http://localhost:4173/restored/" } }),
+      ]);
+      expect(fetch).toHaveBeenCalledTimes(reader === "proxy" ? 1 : 0);
+      expect(f.ordinary!.sessions.getSession(tabId)).toBe(session);
+      const receiver = f.ordinary!.sessions.applicationReceiver(session)!;
+      expect(f.consumers()[receiver.leaseId]).toMatchObject({ consumer: { kind: "session", tabId, allocationId: receiver.allocationId } });
+      expect(Object.values(f.state().leases)).toEqual([
+        expect.objectContaining({ components: [`sha256:${"d".repeat(64)}`] }),
+      ]);
+      expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+      expect(f.calls.map(call => call.path)).toEqual([target]);
+      expect(f.runtime.applicationRequests!.observe()).toHaveLength(1);
+      const binding = Object.values(f.state().leases)[0]!.consumer.application;
+      const completion = await f.app.inject({ method: "POST", url: "/internal/lifecycle/requests/prepare", headers: { host: "localhost:3001" },
+        payload: { binding, challenge: randomUUID() } });
+      expect(completion.statusCode, completion.body).toBe(200);
+      expect(completion.json().completion).toBeNull();
+      expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+      await expect(f.ingress.close()).rejects.toThrow(/unsettled/);
+    } finally { await f.close(); }
+  });
+});
 
 it("retires a genuine real-route workspace write only after its nonempty producer and original ingress checkpoints", async () => {
   const f = await fixture(), gate = deferred();
@@ -795,6 +856,60 @@ it("reserves the actual session's full roots before a real create acknowledgemen
     expect(f.consumers()[receiver.leaseId].components).toEqual([`sha256:${"d".repeat(64)}`]);
     expect((await f.ordinary!.saved.read())!.sessions.map(saved => saved.tab.id)).toEqual([tab.id]);
   } finally { release.resolve(); await f.close(); }
+});
+
+describe("ordinary completion receiving identity", () => {
+  const changes = {
+    tab: (consumer: any) => { consumer.tabId = randomUUID(); },
+    domain: (consumer: any) => { consumer.domains[0].domainId = "changed-domain"; },
+    owner: (consumer: any) => { consumer.domains[0].ownerInstanceId = randomUUID(); },
+    generation: (consumer: any) => { consumer.domains[0].generation = "changed-generation"; },
+  };
+  it.each(Object.entries(changes).flatMap(([identity, change]) =>
+    ["prepare", "checkpoint", "ack", "retirement"].map(boundary => ({ identity, change, boundary }))))(
+    "retains the original request when receiving $identity changes before $boundary", async ({ change, boundary }) => {
+      const f = await fixture(false, true);
+      let original: PluginSession | undefined, receiver: ReturnType<SessionStore["applicationReceiver"]>, source: any, changedLease: any;
+      const drift = async () => {
+        original = f.ordinary!.created[0]!;
+        receiver = f.ordinary!.sessions.applicationReceiver(original)!;
+        source = Object.values(f.state().leases)[0];
+        await f.journal.withTransaction((state: any) => {
+          const lease = state.leases[receiver!.leaseId];
+          change(lease.consumer);
+          changedLease = JSON.parse(JSON.stringify(lease));
+        });
+      };
+      f.intercept(async phase => {
+        if (boundary === "prepare" && phase.endsWith("/prepare") || boundary === "ack" && phase.endsWith("/ack")) await drift();
+      });
+      f.afterControl(async phase => {
+        if (boundary === "checkpoint" && phase.endsWith("/prepare") || boundary === "retirement" && phase.endsWith("/ack")) await drift();
+      });
+      try {
+        const tab = await createOrdinaryTab(f);
+        await f.completionProcessed();
+        await expect(f.ingress.close()).rejects.toThrow(/completion|receiving|custody/i);
+        expect(original).toBe(f.ordinary!.created[0]);
+        expect(f.ordinary!.sessions.getSession(tab.id)).toBe(original);
+        expect(f.ordinary!.sessions.applicationReceiver(original!)).toBe(receiver);
+        expect(original!.stop).not.toHaveBeenCalled();
+        expect(f.consumers()[receiver!.leaseId]).toEqual(changedLease);
+        expect(receiver!.components).toEqual(source.components);
+        const held = f.state().leases[`ingress:${source.consumer.requestId}`];
+        expect(held.consumer).toEqual(source.consumer);
+        expect(held.components).toEqual(source.components);
+        expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+        expect(f.runtime.applicationRequests!.observe()).toHaveLength(boundary === "retirement" ? 0 : 1);
+        if (boundary === "prepare" || boundary === "checkpoint") {
+          expect(held).not.toHaveProperty("applicationCompletion");
+          expect(f.calls.some(call => call.path.endsWith("/ack"))).toBe(false);
+        } else expect(held).toHaveProperty("applicationCompletion");
+        if (boundary === "prepare" || boundary === "ack")
+          expect(f.calls.find(call => call.path.endsWith(`/${boundary}`))?.status).toBe(500);
+      } finally { await f.close(); }
+    },
+  );
 });
 
 it("completes real create, action, window update, template application and close routes through their original owners", async () => {
