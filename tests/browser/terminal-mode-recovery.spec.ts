@@ -327,6 +327,138 @@ test("preserves real xterm screen and input modes after replay truncation, recon
   await expect(page.locator(".xterm-rows")).not.toContainText("MODE-RECOVERED");
 });
 
+test("rebuilds only the web mirror from the browser while the native terminal keeps its identity and input modes", async ({
+  page,
+}) => {
+  await openFixtureTerminal(page);
+  await page.keyboard.type("s");
+  const rows = page.locator(".xterm-rows > div");
+  await expect(rows.nth(0)).toHaveText("HEADER");
+  await expect(rows.nth(4)).toHaveText("FOOTER");
+  const terminalRowsBefore = await rows.count();
+  const identity = await readTerminalIdentity(page);
+  const beforeInput = await fs.readFile(path.join(root, "input.bin"));
+  const socketsBefore = await page.evaluate(
+    () =>
+      (window as unknown as { terminalTestSockets: WebSocket[] })
+        .terminalTestSockets.length,
+  );
+  await page.getByText("Terminal connection", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "Read terminal diagnostics", exact: true })
+    .click();
+  await expect(page.getByText("Mirror queue:", { exact: false })).toBeVisible();
+  await expect(rows).toHaveCount(terminalRowsBefore);
+  const response = page.waitForResponse((value) =>
+    value.url().endsWith("/terminal-mirror/rebuild"),
+  );
+  await page
+    .getByRole("button", { name: "Rebuild terminal mirror", exact: true })
+    .click();
+  expect((await response).status()).toBe(200);
+  await expect(
+    page.getByText(
+      "Terminal mirror rebuilt. The native session keeps running.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(rows.nth(0)).toHaveText("HEADER");
+  await expect(rows.nth(4)).toHaveText("FOOTER");
+  await expect(rows).toHaveCount(terminalRowsBefore);
+  expect(await readTerminalIdentity(page)).toEqual(identity);
+  expect(await fs.readFile(path.join(root, "input.bin"))).toEqual(beforeInput);
+  expect(
+    await page.evaluate(
+      () =>
+        (window as unknown as { terminalTestSockets: WebSocket[] })
+          .terminalTestSockets.length,
+    ),
+  ).toBe(socketsBefore);
+  await page.screenshot({
+    path: `test-results/terminal-mirror/rebuilt-${page.viewportSize()!.width}.png`,
+  });
+  await page.getByText("Terminal connection", { exact: true }).click();
+  await page.locator(".xterm-helper-textarea").focus();
+  await page.keyboard.type("t");
+  await expect(rows.nth(3)).toHaveText("NEXT");
+  await expect(rows.nth(4)).toHaveText("FOOTER");
+});
+
+test("reattaches after a mirror error while a browser rebuild is pending", async ({
+  page,
+}) => {
+  await openFixtureTerminal(page);
+  const identity = await readTerminalIdentity(page);
+  const beforeInput = await fs.readFile(path.join(root, "input.bin"));
+  const requested = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/tabs/*/terminal-mirror/rebuild", async (route) => {
+    requested.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  try {
+    await page.getByText("Terminal connection", { exact: true }).click();
+    await page
+      .getByRole("button", { name: "Rebuild terminal mirror", exact: true })
+      .click();
+    await requested.promise;
+    await page.evaluate(() => {
+      const socket = (
+        window as unknown as { terminalTestSockets: WebSocket[] }
+      ).terminalTestSockets.at(-1)!;
+      socket.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "terminal-error",
+            message:
+              "The pending attachment was replaced. Rebuild this terminal mirror.",
+          }),
+        }),
+      );
+    });
+    await expect(
+      page.getByRole("heading", { name: "Terminal recovery", exact: true }),
+    ).toBeVisible();
+    await expect(page.locator(".xterm-rows")).toHaveCount(0);
+    release.resolve();
+    await expect(
+      page.getByText(
+        "Terminal mirror rebuilt. The native session keeps running.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Terminal recovery", exact: true }),
+    ).toHaveCount(0);
+    await expect(page.locator(".xterm-rows")).toContainText("READY");
+    expect(await readTerminalIdentity(page)).toEqual(identity);
+    expect(await fs.readFile(path.join(root, "input.bin"))).toEqual(
+      beforeInput,
+    );
+    expect(
+      await page.evaluate(
+        () =>
+          (window as unknown as { terminalTestSockets: WebSocket[] })
+            .terminalTestSockets.length,
+      ),
+    ).toBe(2);
+    expect(
+      await page.evaluate(
+        () =>
+          (
+            window as unknown as { terminalTestSockets: WebSocket[] }
+          ).terminalTestSockets.filter(
+            (socket) => socket.readyState === WebSocket.OPEN,
+          ).length,
+      ),
+    ).toBe(1);
+  } finally {
+    release.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+});
+
 for (const recovery of [
   "socket reconnect",
   "web-server restoration",

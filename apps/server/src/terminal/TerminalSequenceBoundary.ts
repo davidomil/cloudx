@@ -41,13 +41,19 @@ export class TerminalSequenceBoundary {
     }
     const remaining = chunk.slice(boundary, chunk.length - this.trailingSurrogate.length);
     if (remaining) {
-      this.fragments.push(remaining);
+      const last = this.fragments.length - 1;
+      if (last >= 0 && this.fragments[last]!.length + remaining.length <= 32 * 1024) this.fragments[last] += remaining;
+      else this.fragments.push(remaining);
       this.pendingBytes += Buffer.byteLength(remaining);
     }
     if (this.pendingBytes + Buffer.byteLength(this.trailingSurrogate) > this.byteLimit) {
       throw new Error("Incomplete terminal sequence exceeded its byte limit.");
     }
     return complete;
+  }
+
+  get pendingByteLength(): number {
+    return this.pendingBytes + this.trailingSurrogate.length * 3;
   }
 
   get pending(): string {

@@ -32,7 +32,8 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { CLOUDX_SYSTEM_RULES, CLOUDX_SYSTEM_SKILLS, cloudxSkillFilePath, cloudxSystemSkillFilePath, type ResolvedPersonalityTemplate } from "../rulesSkills/RulesSkillsCatalogService.js";
 import type { TerminalProcess, TerminalProcessFactory, TerminalProducer } from "../terminal/TerminalProcess.js";
-import { TerminalScreen } from "../terminal/TerminalScreen.js";
+import { TerminalScreen, type TerminalScreenSnapshot } from "../terminal/TerminalScreen.js";
+import type { TerminalMirrorDiagnostics } from "@cloudx/shared";
 import { buildEnforcedLoginShellLaunch, buildToolEnv, resolveAssistantCommand, type EnforcedEnv } from "../terminal/ShellLaunch.js";
 import type { AgentAccountStore } from "../agents/AgentAccountStore.js";
 import { prepareAgentSwitch } from "../agents/AgentSwitch.js";
@@ -68,6 +69,8 @@ export const CLOUDX_CODEX_DEFAULT_ARGS = ["--yolo", ...CLOUDX_CODEX_CONFIGURATIO
 const MAX_OSC_SEQUENCE_CHARS = 4096;
 const PAUSE_SCREEN_OUTPUT_BYTES = 256 * 1024;
 const RESUME_SCREEN_OUTPUT_BYTES = 64 * 1024;
+const PAUSE_SCREEN_OUTPUT_CHUNKS = 4096;
+const RESUME_SCREEN_OUTPUT_CHUNKS = 1024;
 
 export const TERMINAL_ACTIONS: PluginActionDefinition[] = terminalActions({
   enterTextDescription:
@@ -1057,9 +1060,19 @@ export class TerminalIntegrationParser {
 }
 
 export class CodexTerminalSession implements PluginSession {
-  private readonly screen = new TerminalScreen();
+  private screen = new TerminalScreen();
+  private mirrorRecovery?: Promise<void>;
+  private mirrorRebuilds = 0;
+  private mirrorFailure?: string;
+  private mirrorResize?: { cols: number; rows: number };
+  private readonly mirrorAttachments = new Set<{
+    listener: (data: string) => void;
+    onScreen?: (screen: TerminalScreenSnapshot) => void;
+    dispose: () => void;
+    active: boolean;
+  }>();
   private readonly producer?: TerminalProducer;
-  private pendingScreenBytes = 0;
+  private releaseScreenProgress: (() => void) | undefined;
   private outputPaused = false;
   private recentOutput = "";
   private failureOutput = "";
@@ -1105,6 +1118,7 @@ export class CodexTerminalSession implements PluginSession {
       && "resumeOutput" in terminalProcess && typeof terminalProcess.resumeOutput === "function") {
       this.producer = terminalProcess as TerminalProducer;
     }
+    this.installScreenProgress();
     let screenRestored = !this.terminalProcess.onScreen;
     this.terminalSubscriptions.push(this.terminalProcess.onData((data) => {
       if (screenRestored) this.writeScreen(data);
@@ -1209,8 +1223,67 @@ export class CodexTerminalSession implements PluginSession {
     return this.terminalClosed;
   }
 
-  attachTerminal(listener: (data: string) => void) {
-    return this.screen.attach(listener);
+  async attachTerminal(listener: (data: string) => void, onScreen?: (screen: TerminalScreenSnapshot) => void) {
+    if (this.mirrorFailure) throw new Error(this.mirrorFailure);
+    const screen = this.screen;
+    const attached = await screen.attach(listener);
+    if (screen !== this.screen) {
+      attached.dispose();
+      throw new Error("The terminal mirror changed during attachment. Reconnect to load its current screen.");
+    }
+    const attachment = { listener, onScreen, dispose: attached.dispose, active: true };
+    this.mirrorAttachments.add(attachment);
+    return { screen: attached.screen, dispose: () => {
+      attachment.active = false;
+      attachment.dispose();
+      this.mirrorAttachments.delete(attachment);
+    } };
+  }
+
+  terminalDiagnostics(): TerminalMirrorDiagnostics {
+    const work = this.nativeWorkState;
+    const error = work?.lastError;
+    const errorState = !error ? "none" : work?.incidentResolvedByTurnId ? "resolved"
+      : work?.turnStatus === "completed" || error.turnId && error.turnId !== work?.turnId ? "historical"
+      : error.kind === "retry" && work?.turnStatus === "running" ? "retrying" : "unresolved";
+    return { tabId: this.tab.id, recoverable: Boolean(this.terminalProcess.recoverScreen) && this.terminalProcess.canRecoverScreen?.() === true && !this.terminalClosed,
+      recovering: Boolean(this.mirrorRecovery), rebuilds: this.mirrorRebuilds, screen: { ...this.screen.diagnostics(), ...(this.mirrorFailure ? { failure: this.mirrorFailure } : {}) },
+      native: { turnStatus: work?.turnStatus ?? null, goalStatus: work?.goalStatus ?? null,
+        errorState, errorCode: error?.code ?? null, errorKind: error?.kind ?? null } };
+  }
+
+  rebuildTerminalMirror(): Promise<void> {
+    if (this.mirrorRecovery) return this.mirrorRecovery;
+    if (this.terminalClosed || !this.terminalProcess.recoverScreen) return Promise.reject(new Error("This terminal has no running broker mirror to rebuild."));
+    const resizeAtRequest = this.mirrorResize;
+    const restored: Promise<unknown>[] = [];
+    this.mirrorRecovery = this.terminalProcess.recoverScreen(snapshot => {
+      if (this.terminalClosed) throw new Error("The terminal closed during mirror recovery.");
+      const previous = this.screen;
+      this.screen = new TerminalScreen(snapshot.cols, snapshot.rows);
+      this.mirrorFailure = undefined;
+      this.screen.restore(snapshot);
+      if (this.mirrorResize && this.mirrorResize !== resizeAtRequest) this.screen.resize(this.mirrorResize.cols, this.mirrorResize.rows);
+      // Broker recovery resumes reads before delivering its snapshot boundary.
+      this.outputPaused = false;
+      this.installScreenProgress();
+      previous.discard();
+      this.mirrorRebuilds += 1;
+      for (const attachment of this.mirrorAttachments) {
+        attachment.dispose();
+        restored.push(this.screen.attach(attachment.listener, current => {
+          if (attachment.active) {
+            if (attachment.onScreen) attachment.onScreen(current);
+            else attachment.listener(`\x1bc${current.data}`);
+          }
+        }).then(next => {
+          if (attachment.active) attachment.dispose = next.dispose;
+          else next.dispose();
+        }).catch(error => { attachment.active = false; this.mirrorAttachments.delete(attachment); throw error; }));
+      }
+      restored.push(this.screen.flush());
+    }).then(() => Promise.all(restored)).then(() => undefined).finally(() => { this.mirrorRecovery = undefined; });
+    return this.mirrorRecovery;
   }
 
   write(data: string): void {
@@ -1220,6 +1293,7 @@ export class CodexTerminalSession implements PluginSession {
   resize(cols: number, rows: number): void {
     const dimensions = [requireTerminalDimension(cols, "cols"), requireTerminalDimension(rows, "rows")] as const;
     if (!this.terminalClosed) {
+      this.mirrorResize = { cols: dimensions[0], rows: dimensions[1] };
       this.screen.resize(...dimensions);
       this.terminalProcess.resize(...dimensions);
     }
@@ -1424,30 +1498,42 @@ export class CodexTerminalSession implements PluginSession {
     throw new Error(`Unsupported Codex terminal action: ${action}`);
   }
 
+  private installScreenProgress(): void {
+    this.releaseScreenProgress?.();
+    this.releaseScreenProgress = this.screen.onProgress(diagnostics => {
+      if (diagnostics.failure) { this.failScreen(new Error(diagnostics.failure)); return; }
+      try { this.updateScreenFlowControl(diagnostics); } catch (error) { this.failScreen(error); }
+    });
+    this.updateScreenFlowControl();
+  }
+
+  private updateScreenFlowControl({ pendingBytes, pendingChunks } = this.screen.diagnostics()): void {
+    if (!this.producer || this.terminalClosed) return;
+    if (this.outputPaused) {
+      if (pendingBytes > RESUME_SCREEN_OUTPUT_BYTES || pendingChunks > RESUME_SCREEN_OUTPUT_CHUNKS) return;
+      this.outputPaused = false;
+      this.producer.resumeOutput();
+    } else if (pendingBytes >= PAUSE_SCREEN_OUTPUT_BYTES || pendingChunks >= PAUSE_SCREEN_OUTPUT_CHUNKS) {
+      this.outputPaused = true;
+      this.producer.pauseOutput();
+    }
+  }
+
   private writeScreen(data: string): void {
+    if (this.mirrorFailure) return;
     try {
       this.screen.write(data);
-      if (!this.producer) return;
-      const bytes = Buffer.byteLength(data);
-      this.pendingScreenBytes += bytes;
-      void this.screen.flush().then(() => {
-        this.pendingScreenBytes -= bytes;
-        if (this.outputPaused && !this.terminalClosed && this.pendingScreenBytes <= RESUME_SCREEN_OUTPUT_BYTES) {
-          this.outputPaused = false;
-          this.producer!.resumeOutput();
-        }
-      }).catch((error: unknown) => this.failScreen(error));
-      if (!this.outputPaused && this.pendingScreenBytes >= PAUSE_SCREEN_OUTPUT_BYTES) {
-        this.outputPaused = true;
-        this.producer.pauseOutput();
-      }
+      this.updateScreenFlowControl();
     } catch (error) { this.failScreen(error); }
   }
 
-  private failScreen(error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
-    this.setReadiness("closed", message);
-    this.setStatus("failed", message);
+  private failScreen(_error: unknown): void {
+    // The mirror does not own native turn, goal or process lifecycle.
+    this.mirrorFailure = "Terminal mirror parsing or flow control failed. Rebuild this terminal mirror from the broker.";
+    if (this.outputPaused && !this.terminalClosed) {
+      this.outputPaused = false;
+      try { this.producer?.resumeOutput(); } catch { /* Recovery must explicitly resume the broker stream. */ }
+    }
   }
 
   private setStatus(status: WorkspaceTab["status"], message?: string): void {

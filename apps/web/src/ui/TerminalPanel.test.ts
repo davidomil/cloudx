@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { WorkspaceTab } from "@cloudx/shared";
+import type { TerminalMirrorDiagnostics, TerminalResourceSample, WorkspaceTab } from "@cloudx/shared";
 
 const terminalPanelMocks = vi.hoisted(() => ({
   fitCalls: [] as unknown[],
@@ -12,7 +12,10 @@ const terminalPanelMocks = vi.hoisted(() => ({
   terminals: [] as Array<{ disposed: boolean; element?: HTMLElement; options: Record<string, unknown>; modes: { applicationCursorKeysMode: boolean }; input: (data: string, wasUserInput?: boolean) => void; focus: () => void; writelnCalls: string[]; writeCalls: string[]; inputHandlers: Array<(data: string) => void> }>,
   uploadFileBrowserFile: vi.fn(),
   readCodexCommandDetails: vi.fn(),
-  readTerminalCapabilities: vi.fn()
+  readTerminalCapabilities: vi.fn(),
+  readTerminalDiagnostics: vi.fn(),
+  readTerminalPressure: vi.fn(),
+  rebuildTerminalMirror: vi.fn()
 }));
 
 vi.mock("@xterm/addon-fit", () => ({
@@ -122,7 +125,10 @@ vi.mock("./terminalMobileScroll.js", async (importOriginal) => {
 vi.mock("../api.js", () => ({
   uploadFileBrowserFile: terminalPanelMocks.uploadFileBrowserFile,
   readCodexCommandDetails: terminalPanelMocks.readCodexCommandDetails,
-  readTerminalCapabilities: terminalPanelMocks.readTerminalCapabilities
+  readTerminalCapabilities: terminalPanelMocks.readTerminalCapabilities,
+  readTerminalDiagnostics: terminalPanelMocks.readTerminalDiagnostics,
+  readTerminalPressure: terminalPanelMocks.readTerminalPressure,
+  rebuildTerminalMirror: terminalPanelMocks.rebuildTerminalMirror
 }));
 
 import { TerminalPanel } from "./TerminalPanel.js";
@@ -154,6 +160,17 @@ describe("TerminalPanel", () => {
     terminalPanelMocks.readCodexCommandDetails.mockReset();
     terminalPanelMocks.readTerminalCapabilities.mockReset();
     terminalPanelMocks.readTerminalCapabilities.mockImplementation(async (tabId: string) => ({ tabId, providerId: "codex", commandCapture: false }));
+    terminalPanelMocks.readTerminalDiagnostics.mockReset();
+    terminalPanelMocks.readTerminalDiagnostics.mockImplementation(async (tabId: string): Promise<TerminalMirrorDiagnostics> => ({ tabId, recoverable: true, recovering: false, rebuilds: 1,
+      screen: { pendingBytes: 0, pendingChunks: 0, pendingOperations: 0, oldestPendingMs: 0, incompleteSequenceBytes: 0, activeParseBytes: 0,
+        parsedBytes: 10, parsedBatches: 1, lastProgressAt: 1000, lastParseMs: 1, maxParseMs: 1, lastAttachMs: 1, maxAttachMs: 1, attachTimeouts: 0 },
+      native: { turnStatus: "running", goalStatus: "active", errorState: "none", errorCode: null, errorKind: null } }));
+    terminalPanelMocks.readTerminalPressure.mockReset();
+    terminalPanelMocks.readTerminalPressure.mockImplementation(async (): Promise<TerminalResourceSample> => ({ scope: "web-process-cgroup", sampledAt: 1000, intervalMs: null, eventLoopUtilization: null,
+      memoryPressure: { someAvg10: null, fullAvg10: null }, totals: { memoryHigh: null, socketThrottled: null, oom: null, oomKill: null, cpuThrottled: null },
+      deltas: { memoryHigh: null, socketThrottled: null, oom: null, oomKill: null, cpuThrottled: null } }));
+    terminalPanelMocks.rebuildTerminalMirror.mockReset();
+    terminalPanelMocks.rebuildTerminalMirror.mockResolvedValue(undefined);
     const preferences = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (key: string) => preferences.get(key) ?? null, setItem: (key: string, value: string) => preferences.set(key, value), removeItem: (key: string) => preferences.delete(key) });
     terminalPanelMocks.readCodexCommandDetails.mockImplementation(async (tabId: string) => ({ version: 1, tabId, executionId: "", status: "unavailable", commands: [] }));
@@ -612,13 +629,140 @@ describe("TerminalPanel", () => {
     expect(TestWebSocket.instances).toHaveLength(1);
   });
 
+  it("reports an open blank terminal after its first-screen deadline without native recovery", () => {
+    vi.useFakeTimers();
+    const recover = vi.fn();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1, onRecover: recover })));
+    const socket = TestWebSocket.latest!;
+    act(() => socket.open());
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(host!.textContent).toContain("supplied no screen within 10 seconds");
+    expect(host!.textContent).toContain("Rebuild terminal mirror");
+    expect(recover).not.toHaveBeenCalled();
+    expect(inputMessages(socket)).toEqual([]);
+  });
+
+  it("closes a stale blank socket before reconnecting after a native observation update", () => {
+    vi.useFakeTimers();
+    const render = (current: WorkspaceTab) => act(() => root!.render(createElement(TerminalPanel, { tab: current, active: true, uiScale: 1 })));
+    render(tab);
+    const original = TestWebSocket.latest!;
+    act(() => original.open());
+    render({ ...tab, updatedAt: new Date(1000).toISOString() });
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(original.readyState).toBe(TestWebSocket.CLOSED);
+    expect(TestWebSocket.instances).toHaveLength(2);
+    act(() => { TestWebSocket.latest!.open(); TestWebSocket.latest!.screen("CURRENT"); });
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(TestWebSocket.instances.filter(socket => socket.readyState !== TestWebSocket.CLOSED)).toHaveLength(1);
+    expect(TestWebSocket.instances.flatMap(inputMessages)).toEqual([]);
+  });
+
+  it("cancels the blank-screen deadline when the first coherent screen arrives", () => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const socket = TestWebSocket.latest!;
+    act(() => { socket.open(); socket.screen("CURRENT_SCREEN"); });
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(host!.textContent).not.toContain("supplied no screen");
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toContain("\x1bcCURRENT_SCREEN");
+    expect(socket.readyState).toBe(TestWebSocket.OPEN);
+  });
+
+  it("preserves an actionable mirror failure through the socket rejection", () => {
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1, onRecover: vi.fn() })));
+    const socket = TestWebSocket.latest!;
+    act(() => {
+      socket.open();
+      socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "terminal-error", message: "Use Rebuild terminal mirror to restore this screen." }) }));
+      socket.close(1008);
+    });
+    expect(host!.textContent).toContain("Use Rebuild terminal mirror to restore this screen.");
+    expect(inputMessages(socket)).toEqual([]);
+  });
+
+  it("reattaches the browser when attachment fails during a pending mirror rebuild", async () => {
+    const recover = vi.fn();
+    let completeRebuild!: () => void;
+    terminalPanelMocks.rebuildTerminalMirror.mockReturnValue(new Promise<void>(resolve => { completeRebuild = resolve; }));
+    const nativeWork = { version: 1 as const, tabId: tab.id, executionId: "running-execution", threadId: "exact-conversation", updatedAt: tab.updatedAt, turnStatus: "running" as const, goalStatus: "active" as const };
+    await act(async () => root!.render(createElement(TerminalPanel, { tab: { ...tab, pluginId: "codex-terminal", nativeWork }, active: true, uiScale: 1, onRecover: recover })));
+    const original = TestWebSocket.latest!, terminal = terminalPanelMocks.terminals[0]!;
+    act(() => original.open());
+    const rebuild = Array.from(host!.querySelectorAll("button")).find(button => button.textContent === "Rebuild terminal mirror")!;
+    await act(async () => rebuild.click());
+    expect(terminalPanelMocks.rebuildTerminalMirror).toHaveBeenCalledExactlyOnceWith(tab.id, expect.any(AbortSignal));
+    act(() => original.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "terminal-error", message: "The previous mirror was discarded while attachment was pending." }) })));
+    expect(host!.querySelector(".workspace-recovery-panel")).not.toBeNull();
+    expect(host!.querySelector(".terminal-panel")).toBeNull();
+    expect(terminal.disposed).toBe(true); expect(TestWebSocket.instances).toHaveLength(1);
+
+    await act(async () => completeRebuild());
+    expect(host!.textContent).toContain("Terminal mirror rebuilt. The native session keeps running.");
+    expect(host!.querySelector(".workspace-recovery-panel")).toBeNull();
+    expect(host!.querySelector(".terminal-panel")).not.toBeNull();
+    expect(TestWebSocket.instances).toHaveLength(2);
+    const replacement = TestWebSocket.latest!, restored = terminalPanelMocks.terminals[1]!;
+    expect(replacement.url).toBe(original.url);
+    act(() => { replacement.open(); replacement.screen("RESTORED_BROKER_SCREEN"); replacement.output("\r\nCONTINUING_NATIVE_OUTPUT"); });
+    expect(host!.querySelector(".terminal-panel")?.contains(restored.element!)).toBe(true);
+    expect(restored.writeCalls).toEqual(["\x1bcRESTORED_BROKER_SCREEN", "\r\nCONTINUING_NATIVE_OUTPUT"]);
+    expect(restored.disposed).toBe(false); expect(replacement.readyState).toBe(TestWebSocket.OPEN);
+    expect(nativeWork).toMatchObject({ executionId: "running-execution", threadId: "exact-conversation", turnStatus: "running", goalStatus: "active" });
+    expect(recover).not.toHaveBeenCalled(); expect(TestWebSocket.instances.flatMap(inputMessages)).toEqual([]);
+  });
+
+  it("keeps the healthy browser view and socket when a pending mirror rebuild completes", async () => {
+    const recover = vi.fn();
+    let completeRebuild!: () => void;
+    terminalPanelMocks.rebuildTerminalMirror.mockReturnValue(new Promise<void>(resolve => { completeRebuild = resolve; }));
+    await act(async () => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1, onRecover: recover })));
+    const original = TestWebSocket.latest!, terminal = terminalPanelMocks.terminals[0]!;
+    act(() => { original.open(); original.screen("ORIGINAL_BROKER_SCREEN"); });
+    await act(async () => Array.from(host!.querySelectorAll("button")).find(button => button.textContent === "Rebuild terminal mirror")!.click());
+    await act(async () => completeRebuild());
+    expect(TestWebSocket.instances).toEqual([original]);
+    expect(terminalPanelMocks.terminals).toEqual([terminal]); expect(terminal.disposed).toBe(false);
+    expect(host!.querySelector(".terminal-panel")?.contains(terminal.element!)).toBe(true);
+    act(() => { original.screen("REBUILT_BROKER_SCREEN"); original.output("\r\nCONTINUING_NATIVE_OUTPUT"); });
+    expect(terminal.writeCalls).toEqual(["\x1bcORIGINAL_BROKER_SCREEN", "\x1bcREBUILT_BROKER_SCREEN", "\r\nCONTINUING_NATIVE_OUTPUT"]);
+    expect(recover).not.toHaveBeenCalled(); expect(inputMessages(original)).toEqual([]);
+  });
+
+  it.each(["tab", "plugin", "execution"])("cancels a pending mirror rebuild when its %s identity changes", async scope => {
+    const recover = vi.fn();
+    let completeRebuild!: () => void;
+    terminalPanelMocks.rebuildTerminalMirror.mockReturnValue(new Promise<void>(resolve => { completeRebuild = resolve; }));
+    const current: WorkspaceTab = { ...tab, pluginId: "codex-terminal", nativeWork: { version: 1, tabId: tab.id, executionId: "original-execution", threadId: "exact-conversation", updatedAt: tab.updatedAt, turnStatus: "running", goalStatus: "active" } };
+    const render = (target: WorkspaceTab) => act(async () => root!.render(createElement(TerminalPanel, { tab: target, active: true, uiScale: 1, onRecover: recover })));
+    await render(current);
+    act(() => TestWebSocket.latest!.open());
+    await act(async () => Array.from(host!.querySelectorAll("button")).find(button => button.textContent === "Rebuild terminal mirror")!.click());
+    const signal = terminalPanelMocks.rebuildTerminalMirror.mock.calls[0][1] as AbortSignal;
+    const replacement = { ...current, ...(scope === "tab" ? { id: "tab/a b", nativeWork: { ...current.nativeWork!, tabId: "tab/a b" } }
+      : scope === "plugin" ? { pluginId: "standard-terminal" } : { nativeWork: { ...current.nativeWork!, executionId: "replacement-execution" } }) };
+    await render(replacement);
+    expect(signal.aborted).toBe(true);
+    const socket = TestWebSocket.latest!;
+    act(() => { socket.open(); socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "terminal-error", message: "Only the replacement mirror needs attention." }) })); });
+    const sockets = TestWebSocket.instances.length;
+    expect(host!.querySelector(".workspace-recovery-panel")).not.toBeNull();
+    await act(async () => completeRebuild());
+    expect(TestWebSocket.instances).toHaveLength(sockets);
+    expect(host!.textContent).toContain("Only the replacement mirror needs attention.");
+    expect(host!.textContent).not.toContain("Terminal mirror rebuilt.");
+    expect(host!.querySelector(".terminal-panel")).toBeNull();
+    expect(terminalPanelMocks.readTerminalDiagnostics).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled(); expect(TestWebSocket.instances.flatMap(inputMessages)).toEqual([]);
+  });
+
   it("replaces a code 1008 dead end with a connection check and reconnects after recovery", async () => {
     const recover = vi.fn().mockResolvedValue(undefined);
     act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1, onRecover: recover })));
     act(() => TestWebSocket.latest!.close(1008));
     expect(host!.textContent).toContain("The terminal connection was rejected.");
     expect(terminalPanelMocks.terminals[0]!.disposed).toBe(true);
-    const button = host!.querySelector<HTMLButtonElement>("button")!;
+    const button = host!.querySelector<HTMLButtonElement>(".workspace-recovery-panel button")!;
     expect(button.textContent).toBe("Check connection");
     await act(async () => button.click());
     expect(recover).toHaveBeenCalledExactlyOnceWith({ action: "reconnect" });

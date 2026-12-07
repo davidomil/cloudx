@@ -17,6 +17,8 @@ import { TerminalReplayBuffer } from "./TerminalReplayBuffer.js";
 
 const PAUSE_OUTPUT_BYTES = 256 * 1024;
 const RESUME_OUTPUT_BYTES = 64 * 1024;
+const PAUSE_OUTPUT_CHUNKS = 4096;
+const RESUME_OUTPUT_CHUNKS = 1024;
 
 interface OwnedTerminal {
   process: TerminalProducer;
@@ -78,8 +80,11 @@ export class TerminalBroker {
     let terminal: OwnedTerminal | undefined;
     let sessionId: string | undefined;
     let opening = false;
+    let recovering = false;
+    const attachment = new AbortController();
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {
+      attachment.abort();
       this.clients.delete(socket);
       terminal?.clients.get(socket)?.dispose();
       terminal?.clients.delete(socket);
@@ -107,13 +112,33 @@ export class TerminalBroker {
           attached = true;
           for (const data of live) output.data(data);
           if (owned.exit) output.send({ type: "exit", event: owned.exit });
-          output.send({ type: "ready" });
+          output.send({ type: "ready", screenRecovery: true });
         }).catch((error: unknown) => this.fail(output, error));
         return;
       }
       if (value.type === "spawn" || value.type === "attach") return socket.destroy();
       try {
         switch (value.type) {
+          case "recover-screen": {
+            if (recovering) {
+              output.send({ type: "recovery-failed", recoveryId: value.recoveryId, message: "The terminal mirror is already rebuilding." });
+              break;
+            }
+            recovering = true;
+            const owned = terminal;
+            void owned.screen.attach((data) => output.data(data), (screen) => {
+              // The old raw stream continues until this exact parser boundary.
+              owned.clients.get(socket)?.dispose();
+              output.screen(screen, value.recoveryId);
+              output.send({ type: "recovered", recoveryId: value.recoveryId });
+            }, { signal: attachment.signal }).then(({ dispose }) => {
+              if (socket.destroyed) dispose();
+              else owned.clients.set(socket, { output, dispose });
+            }).catch((error: unknown) => {
+              output.send({ type: "recovery-failed", recoveryId: value.recoveryId, message: error instanceof Error ? error.message : "The terminal broker could not capture its screen. The native process was not restarted." });
+            }).finally(() => { recovering = false; });
+            break;
+          }
           case "write": terminal.process.write(value.data); break;
           case "resize":
             terminal.screen.resize(value.cols, value.rows);
@@ -154,22 +179,20 @@ export class TerminalBroker {
     catch (error) { screen.dispose(); throw error; }
     const terminal: OwnedTerminal = { process, screen, output: new TerminalReplayBuffer(this.replayBytes), clients: new Map() };
     this.terminals.set(request.sessionId, terminal);
-    let pendingBytes = 0;
     let paused = false;
     let exited = false;
-    await screen.attach((data) => {
-      pendingBytes -= Buffer.byteLength(data);
-      terminal.output.append(data);
-      if (paused && !exited && pendingBytes <= RESUME_OUTPUT_BYTES) {
+    await screen.attach((data) => { terminal.output.append(data); });
+    screen.onProgress(({ pendingBytes, pendingChunks }) => {
+      if (paused && !exited && pendingBytes <= RESUME_OUTPUT_BYTES && pendingChunks <= RESUME_OUTPUT_CHUNKS) {
         paused = false;
         process.resumeOutput();
       }
     });
     process.onData((data) => {
       try {
-        pendingBytes += Buffer.byteLength(data);
         screen.write(data);
-        if (!paused && pendingBytes >= PAUSE_OUTPUT_BYTES) {
+        const { pendingBytes, pendingChunks } = screen.diagnostics();
+        if (!paused && (pendingBytes >= PAUSE_OUTPUT_BYTES || pendingChunks >= PAUSE_OUTPUT_CHUNKS)) {
           paused = true;
           process.pauseOutput();
         }

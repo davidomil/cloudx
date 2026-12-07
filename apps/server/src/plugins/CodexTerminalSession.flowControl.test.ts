@@ -1,13 +1,15 @@
 import fs from "node:fs/promises";
+import type { Terminal } from "@xterm/headless";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { WorkspaceTab } from "@cloudx/shared";
+import type { CodexNativeWork, WorkspaceTab } from "@cloudx/shared";
 
 import { CodexTerminalPlugin, CodexTerminalSession } from "./CodexTerminalPlugin.js";
 import { DurableTerminalProcessFactory } from "../terminal/DurableTerminalProcess.js";
 import { NodePtyTerminalProcessFactory } from "../terminal/NodePtyTerminalProcess.js";
 import type { TerminalProducer } from "../terminal/TerminalProcess.js";
+import { TerminalScreen, type TerminalScreenSnapshot } from "../terminal/TerminalScreen.js";
 import { retainTerminalDiagnostics } from "../terminal/testing/TerminalDiagnostics.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -41,6 +43,67 @@ describe("directly owned terminal output", () => {
     expect(terminal.pauseOutput).toHaveBeenCalledTimes(2);
     await vi.waitFor(() => expect(terminal.resumeOutput).toHaveBeenCalledTimes(2));
     expect(Buffer.byteLength(session.snapshot().recentOutput!)).toBeLessThanOrEqual(1024);
+  });
+
+  it("tracks 5,000 tiny chunks through shared parse progress without per-chunk flush barriers", async () => {
+    const { terminal, session } = fixture();
+    const flush = vi.spyOn(TerminalScreen.prototype, "flush");
+    const received: string[] = [];
+    const original = await session.attachTerminal(data => received.push(data));
+    const chunk = "x".repeat(64);
+    try {
+      for (let index = 0; index < 5000; index++) terminal.data(chunk);
+      expect(flush).not.toHaveBeenCalled();
+      expect(terminal.pauseOutput).toHaveBeenCalledOnce();
+      expect(session.terminalDiagnostics().screen).toMatchObject({ pendingBytes: 320_000, pendingChunks: 5000, pendingOperations: 10 });
+      const restored = await session.attachTerminal(() => undefined);
+      restored.dispose();
+      expect(terminal.resumeOutput).toHaveBeenCalledOnce();
+      expect(received.join("")).toBe(chunk.repeat(5000));
+      expect(session.terminalDiagnostics().screen).toMatchObject({ pendingBytes: 0, pendingChunks: 0, parsedBytes: 320_000, parsedBatches: 10 });
+    } finally {
+      flush.mockRestore();
+      original.dispose();
+    }
+  });
+
+  it("pauses one-byte chunks before they reach the pending chunk bound", async () => {
+    const { terminal, session } = fixture();
+    for (let index = 0; index < 4095; index++) terminal.data("x");
+    expect(terminal.pauseOutput).not.toHaveBeenCalled();
+    terminal.data("x");
+    expect(terminal.pauseOutput).toHaveBeenCalledOnce();
+    expect(session.terminalDiagnostics().screen.pendingBytes).toBe(4096);
+    const attached = await session.attachTerminal(() => {});
+    attached.dispose();
+    expect(terminal.resumeOutput).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { turnStatus: "running", kind: "retry", expected: "retrying" },
+    { turnStatus: "completed", kind: "retry", goalStatus: "blocked", expected: "historical" },
+    { turnStatus: "failed", kind: "terminal", expected: "unresolved" },
+    { turnStatus: "running", kind: "terminal", incidentResolvedByTurnId: "recovered-turn", expected: "resolved" },
+    { turnStatus: "running", kind: "retry", errorTurnId: "earlier-turn", expected: "historical" },
+    { turnStatus: "running", expected: "none" },
+  ] as const)("projects native error state $expected independently of the mirror queue", async example => {
+    const terminal = new TestProducer("");
+    const work: CodexNativeWork = { version: 1, tabId: tab.id, executionId: "execution", threadId: "private-thread", turnId: "turn",
+      updatedAt: new Date(0).toISOString(), turnStatus: example.turnStatus,
+      goalStatus: "goalStatus" in example ? example.goalStatus : "active",
+      ...("kind" in example && example.kind !== undefined ? { lastError: { message: "private native response and credentials", kind: example.kind, code: "serverOverloaded", turnId: "errorTurnId" in example ? example.errorTurnId : "turn" } } : {}),
+      ...("incidentResolvedByTurnId" in example ? { incidentResolvedByTurnId: example.incidentResolvedByTurnId } : {}) };
+    const session = new CodexTerminalSession(tab, terminal, undefined, { closeOnExit: false, initialNativeWork: work });
+    cleanups.push(() => session.terminate());
+    terminal.data("private conversation output");
+    const diagnostics = session.terminalDiagnostics();
+    expect(diagnostics.native.errorState).toBe(example.expected);
+    expect(diagnostics.screen.pendingBytes).toBeGreaterThan(0);
+    expect(JSON.stringify(diagnostics)).not.toMatch(/private|credentials/u);
+    expect(session.nativeWork()).toBe(work);
+    expect(session.snapshot().status).toBe("running");
+    expect(terminal.write).not.toHaveBeenCalled();
+    expect(terminal.kill).not.toHaveBeenCalled();
   });
 
   it("accounts for output delivered synchronously when the native consumer subscribes", async () => {
@@ -89,14 +152,149 @@ describe("directly owned terminal output", () => {
     }
   });
 
+  it("keeps native accounting and raw output alive after an asynchronous mirror parser failure", async () => {
+    const terminal = new TestProducer("");
+    const onEnded = vi.fn();
+    const session = new CodexTerminalSession(tab, terminal, undefined, { closeOnExit: false, onEnded });
+    cleanups.push(() => session.terminate());
+    const screen = (session as unknown as { screen: TerminalScreen }).screen;
+    const parser = (screen as unknown as { terminal: Terminal }).terminal;
+    vi.spyOn(parser, "write").mockImplementationOnce(() => { throw new Error("sensitive native output"); });
+    terminal.data("x".repeat(256 * 1024));
+    expect(terminal.pauseOutput).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(session.terminalDiagnostics().screen.failure).toContain("Rebuild this terminal mirror"));
+    expect(terminal.resumeOutput).toHaveBeenCalledOnce();
+    terminal.data("AFTER_MIRROR_FAILURE");
+    expect(session.snapshot().status).toBe("running");
+    expect(session.snapshot().recentOutput).toContain("AFTER_MIRROR_FAILURE");
+    expect(session.hasExited()).toBe(false);
+    expect(onEnded).not.toHaveBeenCalled();
+    expect(terminal.kill).not.toHaveBeenCalled();
+    expect(terminal.terminate).not.toHaveBeenCalled();
+    expect(terminal.write).not.toHaveBeenCalled();
+    expect(JSON.stringify(session.terminalDiagnostics())).not.toContain("sensitive native output");
+    await expect(session.attachTerminal(() => undefined)).rejects.toThrow("Rebuild this terminal mirror");
+  });
+
+  it("releases paused producer output when the mirror parser stops making progress", async () => {
+    vi.useFakeTimers();
+    const { terminal, session } = fixture();
+    const screen = (session as unknown as { screen: TerminalScreen }).screen;
+    const parser = (screen as unknown as { terminal: Terminal }).terminal;
+    vi.spyOn(parser, "write").mockImplementationOnce(() => undefined);
+    try {
+      terminal.data("x".repeat(256 * 1024));
+      expect(terminal.pauseOutput).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(terminal.resumeOutput).toHaveBeenCalledOnce();
+      expect(session.snapshot().status).toBe("running");
+      expect(session.hasExited()).toBe(false);
+      expect(session.terminalDiagnostics().screen.failure).toContain("Rebuild this terminal mirror");
+    } finally {
+      screen.discard();
+      vi.useRealTimers();
+    }
+  });
+
   it("reports a producer resume failure and still confirms explicit termination", async () => {
     const { terminal, session } = fixture();
     terminal.resumeOutput.mockImplementationOnce(() => { throw new Error("Native output resume failed."); });
     terminal.data("x".repeat(256 * 1024));
-    await vi.waitFor(() => expect(session.snapshot()).toMatchObject({ status: "failed", statusMessage: "Native output resume failed." }));
+    await vi.waitFor(() => expect(session.terminalDiagnostics().screen.failure).toContain("Rebuild this terminal mirror"));
+    expect(session.snapshot().status).toBe("running");
     await expect(session.handleAction("stop", {})).resolves.toEqual({ stopped: true });
     expect(terminal.terminate).toHaveBeenCalledOnce();
     expect(session.snapshot().status).toBe("stopped");
+  });
+});
+
+describe("broker mirror recovery flow control", () => {
+  it.each([
+    { size: "above the resume watermark", cols: 100, pairs: 12, pausedAtHandoff: false },
+    { size: "above the pause watermark", cols: 300, pairs: 50, pausedAtHandoff: true },
+  ])("bounds sustained output after rebuilding a paused mirror from a screen $size", async ({ cols, pairs, pausedAtHandoff }) => {
+    const authoritative = new TerminalScreen(cols, 30);
+    const rendered = new TerminalScreen(cols, 30);
+    const initial = "\x1b[?2004h" + Array.from({ length: 900 }, (_, index) => `${index}: ${"界🙂".repeat(pairs)}\r\n`).join("");
+    authoritative.write(initial);
+    const snapshot = await authoritative.snapshot();
+    expect(Buffer.byteLength(snapshot.data)).toBeGreaterThan(64 * 1024);
+    const terminal = new RecoveringProducer(snapshot);
+    const session = new CodexTerminalSession(tab, terminal, undefined, { closeOnExit: false, replayBytes: 1024 });
+    const received: string[] = [];
+    const attached = await session.attachTerminal(data => { received.push(data); rendered.write(data); }, screen => rendered.restore(screen));
+    const oldParser = ((session as unknown as { screen: TerminalScreen }).screen as unknown as { terminal: Terminal }).terminal;
+    vi.spyOn(oldParser, "write").mockImplementationOnce(() => undefined);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    vi.useFakeTimers();
+    try {
+      terminal.data("stalled".repeat(40 * 1024));
+      expect(terminal.pauseOutput).toHaveBeenCalledOnce();
+      expect(terminal.paused).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(oldParser.write).toHaveBeenCalledOnce();
+      terminal.afterRestore = () => {
+        const parser = ((session as unknown as { screen: TerminalScreen }).screen as unknown as { terminal: Terminal }).terminal;
+        const write = parser.write.bind(parser);
+        vi.spyOn(parser, "write").mockImplementation((data, callback) => write(data, () => { setTimeout(() => callback?.(), 10); }));
+      };
+      let delivered = 0;
+      let deliveredAtRecoveryCompletion = -1;
+      const rebuilding = session.rebuildTerminalMirror().then(() => { deliveredAtRecoveryCompletion = delivered; });
+      const pausedAtReplacement = terminal.paused;
+      const pausesAtReplacement = terminal.pauseOutput.mock.calls.length;
+      const chunks = Array.from({ length: 128 }, (_, index) => {
+        const prefix = `\x1b[31mLIVE_${index}_界🙂\x1b[0m `;
+        return prefix + ".".repeat(32 * 1024 - Buffer.byteLength(prefix) - 2) + "\r\n";
+      });
+      let pauseStateMismatches = 0;
+      let maxPendingBytes = session.terminalDiagnostics().screen.pendingBytes;
+      timer = setInterval(() => {
+        if (!terminal.paused && delivered < chunks.length) terminal.data(chunks[delivered++]!);
+        maxPendingBytes = Math.max(maxPendingBytes, session.terminalDiagnostics().screen.pendingBytes);
+        if ((session as unknown as { outputPaused: boolean }).outputPaused !== terminal.paused) pauseStateMismatches++;
+        if (delivered === chunks.length) clearInterval(timer);
+      }, 1);
+      await vi.advanceTimersByTimeAsync(2000);
+      await rebuilding;
+      console.info("MIRROR_RECOVERY_FLOW_CONTROL " + JSON.stringify({ snapshotBytes: Buffer.byteLength(snapshot.data),
+        deliveredChunks: delivered, deliveredAtRecoveryCompletion, deliveredBytes: delivered * 32 * 1024, maxPendingBytes, pauseStateMismatches,
+        pausedAtReplacement, pausesAtReplacement, pauses: terminal.pauseOutput.mock.calls.length, resumes: terminal.resumeOutput.mock.calls.length,
+        diagnostics: session.terminalDiagnostics().screen }));
+      expect(pausedAtReplacement).toBe(pausedAtHandoff);
+      expect(pausesAtReplacement).toBe(pausedAtHandoff ? 2 : 1);
+      expect(pauseStateMismatches).toBe(0);
+      expect(terminal.pauseOutput.mock.calls.length).toBeGreaterThan(1);
+      expect(maxPendingBytes).toBeLessThanOrEqual(Math.max(Buffer.byteLength(snapshot.data) + 2, 256 * 1024 + 32 * 1024 - 1));
+      expect(delivered).toBe(chunks.length);
+      expect(deliveredAtRecoveryCompletion).toBeLessThan(delivered);
+      authoritative.write(chunks.join(""));
+      const expected = authoritative.snapshot();
+      const actual = session.attachTerminal(() => undefined);
+      const browser = rendered.snapshot();
+      await vi.advanceTimersByTimeAsync(1000);
+      const current = await actual;
+      expect(current.screen).toEqual(await expected);
+      expect(await browser).toEqual(current.screen);
+      expect(received.join("")).toBe(chunks.join(""));
+      expect(session.terminalDiagnostics().screen).toMatchObject({ pendingBytes: 0, pendingChunks: 0 });
+      expect(session.terminalDiagnostics().screen.failure).toBeUndefined();
+      expect(terminal.paused).toBe(false);
+      expect((session as unknown as { outputPaused: boolean }).outputPaused).toBe(terminal.paused);
+      expect(session.snapshot().status).toBe("running");
+      expect(terminal.write).not.toHaveBeenCalled();
+      expect(terminal.kill).not.toHaveBeenCalled();
+      expect(terminal.terminate).not.toHaveBeenCalled();
+      current.dispose();
+    } finally {
+      if (timer) clearInterval(timer);
+      attached.dispose();
+      (session as unknown as { screen: TerminalScreen }).screen.discard();
+      authoritative.discard();
+      rendered.discard();
+      vi.useRealTimers();
+      await session.terminate();
+    }
   });
 });
 
@@ -194,4 +392,20 @@ class TestProducer implements TerminalProducer {
 
   data(data: string) { for (const listener of this.dataListeners) listener(data); }
   exit() { for (const listener of this.exitListeners) listener({ exitCode: 0 }); }
+}
+
+class RecoveringProducer extends TestProducer {
+  paused = false;
+  afterRestore?: () => void;
+  override readonly pauseOutput = vi.fn(() => { this.paused = true; });
+  override readonly resumeOutput = vi.fn(() => { this.paused = false; });
+  readonly canRecoverScreen = () => true;
+
+  constructor(private readonly recoveryScreen: TerminalScreenSnapshot) { super(""); }
+
+  async recoverScreen(restore: (screen: TerminalScreenSnapshot) => void): Promise<void> {
+    this.resumeOutput();
+    restore(this.recoveryScreen);
+    this.afterRestore?.();
+  }
 }

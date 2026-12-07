@@ -23,6 +23,7 @@ import { ControlButton } from "./Control.js";
 import { openNativeWorkDetails } from "./nativeWorkDetails.js";
 import { TerminalShortcutBar } from "./TerminalShortcutBar.js";
 import { sendTerminalShortcut } from "./terminalShortcuts.js";
+import { TerminalMirrorControls } from "./TerminalMirrorControls.js";
 
 interface TerminalView {
   tabId: string;
@@ -33,6 +34,7 @@ interface TerminalView {
   fit: FitAddon;
   socket: WebSocket;
   reconnectTimer?: number;
+  initialFrameTimer?: number;
   reconnectAttempt: number;
   disposed: boolean;
   active: boolean;
@@ -127,7 +129,7 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
     if (!recoveryEnabled || tab.status !== "running" || tab.recovery) return;
     if (view?.terminal.options.disableStdin || view?.connectionError && view.connectionError.tabUpdatedAt !== tab.updatedAt) disposeTerminalViewInternal(tab.id);
     setConnectionError(undefined);
-  }, [tab.id, tab.status, tab.recovery, tab.updatedAt, recoveryEnabled]);
+  }, [tab.id, tab.pluginId, tab.nativeWork?.executionId, tab.status, tab.recovery, tab.updatedAt, recoveryEnabled]);
 
   useEffect(() => {
     if (needsRecovery) {
@@ -149,7 +151,7 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
       window.clearTimeout(view.reconnectTimer);
       view.reconnectTimer = undefined;
     }
-    view.onConnectionError = recoveryEnabled ? error => {
+    view.onConnectionError = error => {
       const currentTab = tabRef.current;
       if (currentTab.status === "running" && !currentTab.recovery && error.tabUpdatedAt !== currentTab.updatedAt) {
         view.connectionError = undefined;
@@ -157,7 +159,7 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
       } else {
         setConnectionError(error.message);
       }
-    } : undefined;
+    };
     if (view.connectionError) view.onConnectionError?.(view.connectionError);
 
     const scheduleViewportFit = () => scheduleFitAndResize(view, shouldFocusTerminalAfterFit({ active: activeRef.current, trigger: "viewport-change" }));
@@ -213,13 +215,25 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
       disposed: view.disposed
     }, shortcut, readTerminalPreferences().shiftEnter);
   }} />;
+  const mirrorControls = <TerminalMirrorControls key={JSON.stringify([tab.id, tab.pluginId, tab.nativeWork?.executionId])} tabId={tab.id} active={active && !starting} onRebuilt={() => {
+    const currentTab = tabRef.current;
+    if (currentTab.id !== tab.id || currentTab.pluginId !== tab.pluginId || currentTab.nativeWork?.executionId !== tab.nativeWork?.executionId || currentTab.status !== "running" || currentTab.recovery) return;
+    const view = terminalViews.get(currentTab.id);
+    if (!view || view.connectionError) {
+      disposeTerminalViewInternal(currentTab.id);
+      setConnectionError(undefined);
+      setRuntimeRevision(value => value + 1);
+    }
+  }} />;
   return tab.pluginId === "codex-terminal" ? <div className="codex-terminal-view terminal-view">
+    {mirrorControls}
+    {connectionError && !recoveryPanel && <p role="alert">{connectionError}</p>}
     <CodexNativeWorkPanel tab={tab} onRecover={onRecover} onDismiss={() => { if (active) viewRef.current?.terminal.focus(); }} />
     <TerminalInputHelp provider={capabilities?.providerId} terminal={() => viewRef.current?.terminal} actions={tab.nativeWork ? <ControlButton size="compact" iconOnly aria-label={`Open native work details for ${tab.title}`} title="Native work details" onClick={() => openNativeWorkDetails(tab)}><Info size={14} aria-hidden="true" /></ControlButton> : undefined} />
     {capabilities?.commandCapture && <CodexCommandDetails key={`${capabilities.providerId}:${capabilities.executionId ?? ""}`} tabId={tab.id} tabTitle={tab.title} providerLabel={capabilities.providerId ? agentProviderLabel(capabilities.providerId) : "Agent"} active={active && !needsRecovery} />}
     {content}
     {shortcuts}
-  </div> : <div className="terminal-view">{content}{shortcuts}</div>;
+  </div> : <div className="terminal-view">{mirrorControls}{connectionError && !recoveryPanel && <p role="alert">{connectionError}</p>}{content}{shortcuts}</div>;
 }
 
 function disposeTerminalViewInternal(tabId: string): void {
@@ -227,6 +241,7 @@ function disposeTerminalViewInternal(tabId: string): void {
   if (!view) return;
   view.disposed = true;
   window.clearTimeout(view.reconnectTimer);
+  window.clearTimeout(view.initialFrameTimer);
   cancelScheduledFit(view);
   cancelTerminalKeyboardInsetUpdate(view);
   cancelTerminalInputReveal(view);
@@ -327,13 +342,21 @@ function subscribeTerminalSocket(view: TerminalView): void {
     if (!message) {
       return;
     }
+    if (message.type === "terminal-error") {
+      window.clearTimeout(view.initialFrameTimer);
+      view.connectionError = { tabUpdatedAt, message: message.message ?? "Rebuild this terminal mirror from Terminal connection." };
+      view.onConnectionError?.(view.connectionError);
+      return;
+    }
     if (message.type === "screen" && message.data !== undefined && message.cols && message.rows) {
+      window.clearTimeout(view.initialFrameTimer);
       view.selectionCopy?.preserveBeforeRedraw();
       view.terminal.resize(message.cols, message.rows);
       view.terminal.write(`${TERMINAL_RESET_SEQUENCE}${message.data}`, () => {
         if (isCurrentSocket()) fitAndResize(view);
       });
     } else if (message.type === "data" && message.data) {
+      window.clearTimeout(view.initialFrameTimer);
       view.terminal.write(message.data);
     }
   });
@@ -343,15 +366,21 @@ function subscribeTerminalSocket(view: TerminalView): void {
     view.onConnectionChange?.(true);
     view.onReconnect?.();
     fitAndResize(view);
+    view.initialFrameTimer = window.setTimeout(() => {
+      if (!isCurrentSocket()) return;
+      view.connectionError = { tabUpdatedAt, message: "The terminal connected but supplied no screen within 10 seconds. Use Terminal connection → Rebuild terminal mirror." };
+      view.onConnectionError?.(view.connectionError);
+    }, 10_000);
   });
   socket.addEventListener("close", (event) => {
     if (!isCurrentSocket()) return;
     view.onConnectionChange?.(false);
+    window.clearTimeout(view.initialFrameTimer);
     if (view.terminal.options.disableStdin) return;
     if (event.code === 1008) {
       view.connectionError = {
         tabUpdatedAt,
-        message: "The terminal connection was rejected. Check its connection to determine whether its process is still running."
+        message: view.connectionError?.message ?? "The terminal connection was rejected. Check its connection to determine whether its process is still running."
       };
       view.onConnectionError?.(view.connectionError);
       return;
@@ -367,11 +396,16 @@ function subscribeTerminalSocket(view: TerminalView): void {
 }
 
 function reconnectTerminalSocket(view: TerminalView): void {
+  const previous = view.socket;
+  window.clearTimeout(view.initialFrameTimer);
+  window.clearTimeout(view.reconnectTimer);
+  view.reconnectTimer = undefined;
   view.socket = createTerminalSocket(view.tabId);
+  previous.close();
   subscribeTerminalSocket(view);
 }
 
-function parseTerminalSocketMessage(data: unknown): { type?: string; data?: string; cols?: number; rows?: number } | undefined {
+function parseTerminalSocketMessage(data: unknown): { type?: string; data?: string; cols?: number; rows?: number; message?: string } | undefined {
   if (typeof data !== "string") {
     return undefined;
   }
@@ -382,6 +416,7 @@ function parseTerminalSocketMessage(data: unknown): { type?: string; data?: stri
     }
     return {
       type: typeof parsed.type === "string" ? parsed.type : undefined,
+      message: typeof parsed.message === "string" && parsed.message.length <= 512 ? parsed.message : undefined,
       data: typeof parsed.data === "string" ? parsed.data : undefined,
       cols: Number.isInteger(parsed.cols) && Number(parsed.cols) > 0 && Number(parsed.cols) <= 10_000 ? Number(parsed.cols) : undefined,
       rows: Number.isInteger(parsed.rows) && Number(parsed.rows) > 0 && Number(parsed.rows) <= 10_000 ? Number(parsed.rows) : undefined

@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HardwareConnectionCheckContext, HardwareTypeProvider } from "@cloudx/plugin-api";
 import type { HardwareConnectionResult, HardwareItem, HardwareMutationResult, HardwareOwner, JsonObject, OperationReceipt, ProviderOutcome, SshConfig } from "@cloudx/shared";
 import { HardwareService } from "./HardwareService.js";
+import { HardwareCapacity } from "./HardwareCapacity.js";
+import type { HardwareStoredState } from "./HardwareStore.js";
 
 const operator: HardwareOwner = { kind: "user", userId: "local" };
 const agent: HardwareOwner = { kind: "agent", tabId: "tab", executionId: "execution", providerId: "codex" };
@@ -161,6 +163,63 @@ describe("SSH connection checks", () => {
     expect(state.receipts).toHaveLength(before.receipts.length); expect(state.items.map((item: HardwareItem) => item.id)).toEqual([first.id, second.id]);
   });
 
+  it.each(["fresh default", "explicitly disabled"])("keeps %s polling and readiness independent of retained history size", async mode => {
+    const f = await fixture();
+    clearInterval((f.service as unknown as { scheduler: ReturnType<typeof setInterval> }).scheduler);
+    await addItem(f.service, "first.example", { config: { ...config("first.example"), ...(mode === "explicitly disabled" ? { onlineCheckIntervalMs: null } : {}) } });
+    if (mode === "fresh default") { await schedule(f.service); await idle(f.service); }
+    const calls = f.checkConnection.mock.calls.length;
+    const state = (f.service as unknown as { state: HardwareStoredState }).state;
+    const savedReceipts = state.receipts, savedHistory = state.history;
+    const stringify = JSON.stringify;
+    const clone = vi.spyOn(globalThis, "structuredClone"), serialize = vi.spyOn(JSON, "stringify");
+    const capacity = vi.spyOn(HardwareCapacity.prototype, "canSchedule");
+    const inventoryBytes: number[] = [], serializedBytes: number[] = [];
+    try {
+      for (const count of [0, 100, 8200]) {
+        state.receipts = Array.from({ length: count }, (_, index) => ({ owner: operator, action: "hardware.access.invoke", digest: "0".repeat(64), receipt: { requestId: `saved-${index}`, runId: `saved-run-${index}`, state: "succeeded", startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { stdout: "retained output ".repeat(200) } } }));
+        state.history = Array.from({ length: count }, (_, index) => ({ id: `event-${index}`, at: new Date().toISOString(), kind: "completed", detail: "Retained operation evidence.".repeat(10) }));
+        clone.mockClear(); serialize.mockClear(); capacity.mockClear();
+        await schedule(f.service);
+        expect(f.service.readiness()).toEqual({ state: "ready" });
+        expect(await f.service.execute("hardware.readiness", {}, agent)).toEqual({ readiness: { state: "ready" } });
+        expect(capacity).not.toHaveBeenCalled();
+        for (const [value] of serialize.mock.calls) {
+          expect(value).not.toBe(state); expect(value).not.toBe(state.receipts); expect(value).not.toBe(state.history);
+          expect(value).not.toHaveProperty("receipts"); expect(value).not.toHaveProperty("history");
+        }
+        serializedBytes.push(serialize.mock.calls.reduce((bytes, [value]) => bytes + Buffer.byteLength(stringify(value)), 0));
+        expect(clone).toHaveBeenCalledTimes(1);
+        const inventory = clone.mock.calls[0][0];
+        expect(inventory).not.toHaveProperty("receipts"); expect(inventory).not.toHaveProperty("history");
+        inventoryBytes.push(Buffer.byteLength(stringify(inventory)));
+        expect(state.receipts).toHaveLength(count); expect(state.history).toHaveLength(count);
+      }
+      expect(new Set(inventoryBytes).size).toBe(1);
+      expect(new Set(serializedBytes).size).toBe(1);
+      expect(f.checkConnection).toHaveBeenCalledTimes(calls);
+    } finally {
+      state.receipts = savedReceipts; state.history = savedHistory;
+    }
+  });
+
+  it("preserves a receipt completed while the scheduler inspects its bounded inventory view", async () => {
+    const f = await fixture();
+    clearInterval((f.service as unknown as { scheduler: ReturnType<typeof setInterval> }).scheduler);
+    const item = await addItem(f.service), started = gate(), finish = gate(), inspecting = gate(), inspected = gate();
+    f.checkConnection.mockImplementationOnce(async (_candidate, context) => { context.registerCleanup(f.close); started.resolve(); await finish.promise; return completed({ online: true }); });
+    const operation = await check(f.service, item); await started.promise;
+    const inspect = f.provider.inspectEndpoint.bind(f.provider);
+    f.provider.inspectEndpoint = async candidate => { inspecting.resolve(); await inspected.promise; return inspect(candidate); };
+    const polling = schedule(f.service); await inspecting.promise;
+    finish.resolve();
+    expect((await settle(f.service, operation.receipt)).state).toBe("succeeded");
+    inspected.resolve(); await polling;
+    const persisted = JSON.parse(await fs.readFile(path.join(f.root, "hardware/state.json"), "utf8")) as HardwareStoredState;
+    expect(persisted.receipts.find(record => record.receipt.runId === operation.receipt.runId)?.receipt.state).toBe("succeeded");
+    expect(persisted.checkHolds).toEqual([]); expect(f.checkConnection).toHaveBeenCalledTimes(1);
+  });
+
   it("does not schedule disabled, held, locally unavailable, or explicitly disabled checks", async () => {
     const f = await fixture();
     await addItem(f.service, "disabled.example", { enabled: false });
@@ -192,14 +251,15 @@ describe("SSH connection checks", () => {
     expect(await fs.readFile(path.join(f.root, "hardware/state.json"), "utf8")).toBe(before);
   });
 
-  it("rechecks after the configured interval and expires observations predictably", async () => {
-    const f = await fixture(), item = await addItem(f.service, "first.example", { config: { ...config("first.example"), onlineCheckIntervalMs: 1000 } });
-    const clock = Date.now(), now = vi.spyOn(Date, "now").mockReturnValue(clock);
+  it.each([undefined, 1000])("rechecks after the default or configured interval (%s) and expires observations predictably", async interval => {
+    const f = await fixture(), item = await addItem(f.service, "first.example", { config: { ...config("first.example"), ...(interval === undefined ? {} : { onlineCheckIntervalMs: interval }) } });
+    const clock = Date.now(); vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(clock);
     await schedule(f.service); await idle(f.service);
     const observation = (await f.service.snapshot(operator)).items[0].connectionCheck!;
-    expect(Date.parse(observation.expiresAt) - Date.parse(observation.checkedAt)).toBe(60_000);
-    now.mockReturnValue(clock + 999); await schedule(f.service); expect(f.checkConnection).toHaveBeenCalledTimes(1);
-    now.mockReturnValue(clock + 1001); await schedule(f.service); await idle(f.service); expect(f.checkConnection).toHaveBeenCalledTimes(2);
+    const checkedAt = Date.parse(observation.checkedAt);
+    expect(Date.parse(observation.expiresAt) - checkedAt).toBe(Math.max(60_000, 2 * (interval ?? 60_000)));
+    vi.setSystemTime(checkedAt + (interval ?? 60_000) - 1); await schedule(f.service); expect(f.checkConnection).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(checkedAt + (interval ?? 60_000) + 1); await schedule(f.service); await idle(f.service); expect(f.checkConnection).toHaveBeenCalledTimes(2);
     expect((await f.service.snapshot(operator)).items[0].connectionCheck).toMatchObject({ itemRevision: item.revision });
   });
 

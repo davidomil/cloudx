@@ -13,6 +13,8 @@ import { HardwareTypeRegistry } from "./HardwareTypeRegistry.js";
 import { registerHardwareRoutes } from "./HardwareRoutes.js";
 import { PathPolicy } from "../pathPolicy.js";
 import { HardwareSshPasswords } from "./HardwareSshPasswords.js";
+import { HardwareStore } from "./HardwareStore.js";
+import { HardwareError } from "./HardwareError.js";
 
 const run = promisify(execFile);
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -93,6 +95,22 @@ it("runs the authenticated reservation, notes, managed access, and release workf
   const released = await f.agent("hardware.release", ref);
   expect((await settled(f, released.json<{ result: HardwareMutationResult }>().result.receipt)).state).toBe("succeeded");
   expect((await f.hardware.snapshot(f.owner())).items[0].availability).toBe("available");
+});
+
+it("reads authenticated Hardware context without cloning inventory or history and still detects writer loss", async () => {
+  const f = await fixture();
+  const snapshot = vi.spyOn(f.hardware, "snapshot");
+  const context = await f.agent("hardware.context", {});
+  expect(context.statusCode).toBe(200);
+  expect(context.json()).toEqual({ owner: f.owner(), readiness: { state: "ready" } });
+  expect(snapshot).not.toHaveBeenCalled();
+  const writer = vi.spyOn(HardwareStore.prototype, "assertHeld").mockImplementation(() => { throw new HardwareError("WRITER_LOST", "The writer lease ended."); });
+  try {
+    const unavailable = await f.agent("hardware.context", {});
+    expect(unavailable.statusCode).toBe(200);
+    expect(unavailable.json()).toMatchObject({ owner: f.owner(), readiness: { state: "unavailable", reason: "The writer lease ended.", recovery: { phase: "writer_assert" } } });
+    expect(snapshot).not.toHaveBeenCalled();
+  } finally { writer.mockRestore(); snapshot.mockRestore(); }
 });
 
 it("stages a key setup password through a write-only route without saving it to disk or Hardware state", async () => {

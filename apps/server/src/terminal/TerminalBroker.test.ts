@@ -9,12 +9,196 @@ import { TerminalBroker } from "./TerminalBroker.js";
 import { isTerminalRequest, isTerminalResponse, MAX_TERMINAL_INPUT_BYTES, MAX_TERMINAL_MESSAGE_BYTES, readTerminalMessages, terminalSocketPath } from "./TerminalBrokerProtocol.js";
 import type { TerminalProducer } from "./TerminalProcess.js";
 import type { TerminalExit } from "./TerminalSupervisor.js";
+import { TerminalScreen } from "./TerminalScreen.js";
 import { retainTerminalDiagnostics, type TerminalDiagnostics } from "./testing/TerminalDiagnostics.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 describe("durable terminal broker", () => {
+  it("rebuilds one paused web mirror at the snapshot/live boundary without replaying raw events or changing native sessions", async () => {
+    const { factory, process, spawn } = await fixture();
+    const terminal = await factory.spawn("codex", [], options("active-turn"));
+    expect(terminal.canRecoverScreen!()).toBe(true);
+    const parallelProcess = new FakeTerminal();
+    spawn.mockResolvedValueOnce(parallelProcess);
+    const parallel = await factory.spawn("shell", [], options("parallel-operation"));
+    terminal.onScreen!(() => {});
+    parallel.onScreen!(() => {});
+    let raw = "";
+    let parallelOutput = "";
+    let mirror = new TerminalScreen();
+    const screens = [mirror];
+    cleanups.push(async () => { await Promise.all(screens.map((screen) => screen.dispose())); });
+    terminal.onData((data) => { raw += data; mirror.write(data); });
+    parallel.onData((data) => { parallelOutput += data; });
+    terminal.pauseOutput!();
+    const before = "\x1b[?2004h\x1b[31mAUTH🙂\x1b[0m";
+    process.data(before);
+    parallelProcess.data("MANAGED_OPERATION_CONTINUES");
+    await vi.waitFor(() => expect(parallelOutput).toBe("MANAGED_OPERATION_CONTINUES"));
+    expect(raw).toBe("");
+
+    const after = "\r\nLIVE_AFTER_FENCE界";
+    const originalAttach = TerminalScreen.prototype.attach;
+    const attach = vi.spyOn(TerminalScreen.prototype, "attach").mockImplementation(function(this: TerminalScreen, onData, onSnapshot, attachOptions) {
+      return originalAttach.call(this, onData, (screen) => {
+        onSnapshot?.(screen);
+        process.data(after);
+      }, attachOptions);
+    });
+    const restored = vi.fn((screen) => {
+      const previous = mirror;
+      mirror = new TerminalScreen(screen.cols, screen.rows);
+      screens.push(mirror);
+      mirror.restore(screen);
+      void previous.dispose();
+    });
+    try {
+      await terminal.recoverScreen!(restored);
+      await vi.waitFor(() => expect(raw).toBe(before + after));
+    } finally { attach.mockRestore(); }
+    expect(restored).toHaveBeenCalledOnce();
+    const expected = new TerminalScreen();
+    screens.push(expected);
+    expected.write(before + after);
+    expect(await mirror.snapshot()).toEqual(await expected.snapshot());
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(process.write).not.toHaveBeenCalled();
+    expect(process.resize).not.toHaveBeenCalled();
+    expect(process.kill).not.toHaveBeenCalled();
+    expect(process.terminate).not.toHaveBeenCalled();
+    expect(process.pauseOutput).not.toHaveBeenCalled();
+    expect(parallelProcess.terminate).not.toHaveBeenCalled();
+    parallelProcess.data("\nUNCHANGED_CONNECTION");
+    await vi.waitFor(() => expect(parallelOutput).toBe("MANAGED_OPERATION_CONTINUES\nUNCHANGED_CONNECTION"));
+    await terminal.terminate();
+    await parallel.terminate();
+  });
+
+  it("keeps raw live output exact across repeated recoveries and fragmented VT/Unicode state", async () => {
+    const { factory, process } = await fixture();
+    const terminal = await factory.spawn("shell", [], options("repeated-rebuild"));
+    terminal.onScreen!(() => {});
+    let raw = "";
+    let mirror = new TerminalScreen();
+    const screens = [mirror];
+    cleanups.push(async () => { await Promise.all(screens.map((screen) => screen.dispose())); });
+    terminal.onData((data) => { raw += data; mirror.write(data); });
+    const chunks = ["\x1b[?1049h\x1b[", "32m\ud83d", "\ude00界", "\x1b[0m\x1b[?1049lEND"];
+    for (const chunk of chunks) {
+      process.data(chunk);
+      await terminal.recoverScreen!((screen) => {
+        const previous = mirror;
+        mirror = new TerminalScreen(screen.cols, screen.rows);
+        screens.push(mirror);
+        mirror.restore(screen);
+        void previous.dispose();
+      });
+    }
+    expect(raw).toBe(chunks.join(""));
+    const expected = new TerminalScreen();
+    screens.push(expected);
+    expected.write(chunks.join(""));
+    expect(await mirror.snapshot()).toEqual(await expected.snapshot());
+    await terminal.terminate();
+  });
+
+  it("rejects concurrent rebuilds and recovers after a failed snapshot without dropping the attachment", async () => {
+    let pending: { socket: net.Socket; recoveryId: number } | undefined;
+    const factory = await respondingBroker([{ type: "ready", screenRecovery: true }], (socket, value) => {
+      if (value.type === "recover-screen") pending = { socket, recoveryId: value.recoveryId };
+    });
+    const terminal = await factory.attach("rebuild-errors");
+    const restore = vi.fn();
+    const disconnected = vi.fn();
+    terminal.onDisconnect!(disconnected);
+    const failed = terminal.recoverScreen!(restore);
+    await expect(terminal.recoverScreen!(restore)).rejects.toThrow("already rebuilding");
+    await vi.waitFor(() => expect(pending).toBeDefined());
+    pending!.socket.write(JSON.stringify({ type: "recovery-failed", recoveryId: pending!.recoveryId, message: "Snapshot parsing exceeded its deadline." }) + "\n");
+    await expect(failed).rejects.toThrow("Snapshot parsing exceeded its deadline");
+    pending = undefined;
+    const recovered = terminal.recoverScreen!(restore);
+    await vi.waitFor(() => expect(pending).toBeDefined());
+    pending!.socket.write([
+      { type: "screen", recoveryId: pending!.recoveryId, data: "RECOVERED", cols: 80, rows: 24, complete: true },
+      { type: "recovered", recoveryId: pending!.recoveryId }
+    ].map((message) => JSON.stringify(message) + "\n").join(""));
+    await recovered;
+    expect(restore).toHaveBeenCalledExactlyOnceWith({ data: "RECOVERED", cols: 80, rows: 24 });
+    expect(disconnected).not.toHaveBeenCalled();
+    terminal.detach!();
+  });
+
+  it("bounds recovery time and ignores late snapshots while the native attachment remains usable", async () => {
+    const requests: Array<{ socket: net.Socket; recoveryId: number }> = [];
+    let receivedRequest: (() => void) | undefined;
+    const factory = await respondingBroker([{ type: "ready", screenRecovery: true }], (socket, value) => {
+      if (value.type === "recover-screen") {
+        requests.push({ socket, recoveryId: value.recoveryId });
+        receivedRequest?.();
+      }
+    });
+    const terminal = await factory.attach("rebuild-timeout");
+    const restore = vi.fn();
+    const disconnected = vi.fn();
+    let raw = "";
+    terminal.onData((data) => { raw += data; });
+    terminal.onDisconnect!(disconnected);
+    const requested = new Promise<void>((resolve) => { receivedRequest = resolve; });
+    vi.useFakeTimers();
+    try {
+      const recovery = terminal.recoverScreen!(restore);
+      const rejected = expect(recovery).rejects.toThrow("10-second deadline");
+      await requested;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await rejected;
+    } finally { vi.useRealTimers(); }
+    const expired = requests[0]!;
+    expired.socket.write([
+      { type: "screen", recoveryId: expired.recoveryId, data: "LATE", cols: 80, rows: 24, complete: true },
+      { type: "recovered", recoveryId: expired.recoveryId },
+      { type: "data", data: "CONTINUING_NATIVE_OUTPUT" }
+    ].map((message) => JSON.stringify(message) + "\n").join(""));
+    await vi.waitFor(() => expect(raw).toBe("CONTINUING_NATIVE_OUTPUT"));
+    expect(restore).not.toHaveBeenCalled();
+    expect(disconnected).not.toHaveBeenCalled();
+    terminal.detach!();
+  });
+
+  it.each(["detach", "exit", "disconnect"])("cancels mirror recovery on %s", async (mode) => {
+    let connection: net.Socket | undefined;
+    const factory = await respondingBroker([{ type: "ready", screenRecovery: true }], (socket) => { connection = socket; });
+    const terminal = await factory.attach("cancel-rebuild");
+    const restore = vi.fn();
+    const recovery = terminal.recoverScreen!(restore);
+    const rejected = expect(recovery).rejects.toThrow(mode === "detach" ? "detached" : mode === "exit" ? "exited" : "connection closed");
+    await vi.waitFor(() => expect(connection).toBeDefined());
+    if (mode === "detach") terminal.detach!();
+    else if (mode === "exit") connection!.write(JSON.stringify({ type: "exit", event: { exitCode: 0 } }) + "\n");
+    else connection!.destroy();
+    await rejected;
+    expect(restore).not.toHaveBeenCalled();
+    terminal.detach!();
+  });
+
+  it.each(["incomplete", "interleaved-live"])("rejects an incoherent %s recovery screen", async (mode) => {
+    const factory = await respondingBroker([{ type: "ready", screenRecovery: true }], (socket, request) => {
+      if (request.type !== "recover-screen") return;
+      const messages = [
+        { type: "screen", recoveryId: request.recoveryId, data: "partial", cols: 80, rows: 24, complete: false },
+        mode === "incomplete" ? { type: "recovered", recoveryId: request.recoveryId } : { type: "data", data: "interleaved" }
+      ];
+      socket.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
+    });
+    const terminal = await factory.attach("incoherent-recovery");
+    const restore = vi.fn();
+    await expect(terminal.recoverScreen!(restore)).rejects.toThrow("incomplete or inconsistent");
+    expect(restore).not.toHaveBeenCalled();
+    terminal.detach!();
+  });
+
   it("pauses unparsed UTF-8 output and resumes after parsing even when its client detached", async () => {
     const { factory, process } = await fixture();
     const original = await factory.spawn("shell", [], options("output-pressure"));
@@ -35,6 +219,43 @@ describe("durable terminal broker", () => {
     expect(process.pauseOutput).toHaveBeenCalledTimes(2);
     await vi.waitFor(() => expect(process.resumeOutput).toHaveBeenCalledTimes(2));
     await restored.terminate();
+  });
+
+  it("pauses a tiny-chunk producer before byte pressure and resumes after batched parsing", async () => {
+    const { factory, process } = await fixture();
+    const terminal = await factory.spawn("shell", [], options("tiny-output-pressure"));
+    let output = "";
+    terminal.onData((data) => { output += data; });
+    for (let index = 0; index < 4095; index++) process.data("x");
+    expect(process.pauseOutput).not.toHaveBeenCalled();
+    process.data("x");
+    expect(process.pauseOutput).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(output).toBe("x".repeat(4096)));
+    expect(process.resumeOutput).toHaveBeenCalledOnce();
+    await terminal.terminate();
+  });
+
+  it.each([undefined, false])("refuses unadvertised recovery without contacting or dropping the running broker (%s)", async (screenRecovery) => {
+    const requests: unknown[] = [];
+    let connection: net.Socket | undefined;
+    const factory = await respondingBroker([{ type: "ready", screenRecovery }], (socket, value) => {
+      connection = socket;
+      requests.push(value);
+    });
+    const terminal = await factory.attach("older-running-broker");
+    const disconnected = vi.fn();
+    const restore = vi.fn();
+    terminal.onDisconnect!(disconnected);
+    expect(terminal.canRecoverScreen!()).toBe(false);
+    await expect(terminal.recoverScreen!(restore)).rejects.toThrow("Update the broker after its native work has finished");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(requests).toEqual([]);
+    expect(connection).toBeUndefined();
+    expect(disconnected).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+    terminal.write("EXPLICIT_INPUT_STILL_WORKS");
+    await vi.waitFor(() => expect(requests).toEqual([{ type: "write", data: "EXPLICIT_INPUT_STILL_WORKS" }]));
+    terminal.detach!();
   });
 
   for (const close of ["terminate", "stop broker"] as const) {
@@ -159,6 +380,12 @@ describe("durable terminal broker", () => {
     [undefined, true], ["broker-shutdown", true], ["unknown", false], [null, false], [1, false]
   ])("validates an exit reason of %s before delivering the event", (reason, valid) => {
     expect(isTerminalResponse({ type: "exit", event: { exitCode: 0, reason } })).toBe(valid);
+  });
+
+  it.each([
+    [undefined, true], [true, true], [false, true], ["yes", false], [1, false], [null, false]
+  ])("validates the broker recovery capability %s", (screenRecovery, valid) => {
+    expect(isTerminalResponse({ type: "ready", screenRecovery })).toBe(valid);
   });
 
   it.each([
@@ -460,7 +687,7 @@ async function temporaryDirectory(): Promise<string> {
   return directory;
 }
 
-async function respondingBroker(messages: unknown[]) {
+async function respondingBroker(messages: unknown[], receive?: (socket: net.Socket, value: import("./TerminalBrokerProtocol.js").TerminalRequest) => void) {
   const directory = await temporaryDirectory();
   const socketPath = path.join(directory, "broker.sock");
   const sockets = new Set<net.Socket>();
@@ -468,7 +695,15 @@ async function respondingBroker(messages: unknown[]) {
     sockets.add(socket);
     socket.on("error", () => {});
     socket.once("close", () => sockets.delete(socket));
-    socket.once("data", () => socket.write(messages.map((message) => JSON.stringify(message) + "\n").join("")));
+    let opened = false;
+    readTerminalMessages(socket, (value) => {
+      if (!isTerminalRequest(value)) return socket.destroy();
+      if (opened) receive?.(socket, value);
+      else {
+        opened = true;
+        socket.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
+      }
+    });
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   await fs.chmod(socketPath, 0o600);

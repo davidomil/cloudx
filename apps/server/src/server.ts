@@ -9,7 +9,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import type { RawData, WebSocket } from "ws";
 
-import { AGENT_ACCOUNT_ID_PATTERN, HUMAN_REQUEST_ID_MAX_LENGTH, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot } from "@cloudx/shared";
+import { AGENT_ACCOUNT_ID_PATTERN, HUMAN_REQUEST_ID_MAX_LENGTH, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseTerminalMirrorDiagnostics, parseCodexCommandDetailsSnapshot } from "@cloudx/shared";
 import type { HookCallContext } from "@cloudx/plugin-api";
 import type {
   ApplyWorkspaceLayoutTemplateRequest,
@@ -159,6 +159,7 @@ import { HardwareSshPasswords } from "./hardware/HardwareSshPasswords.js";
 import { hardwareAgentReadiness } from "./hardware/HardwareAgentReadiness.js";
 import { AgentLaunchRecords } from "./agents/AgentLaunchRecords.js";
 import { TerminalMemoryService } from "./system/TerminalMemoryService.js";
+import { TerminalResourcePressure } from "./system/TerminalResourcePressure.js";
 import { registerTerminalMemoryRoutes } from "./system/TerminalMemoryRoutes.js";
 
 export interface AppServices {
@@ -515,6 +516,11 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   if (services.forge && services.forgeReports) registerForgeWorkerReportRoutes(app, services.forgeReports, services.forge, config.trustedOrigins);
   registerLogRoutes(app, logs);
   registerTerminalMemoryRoutes(app, services.terminalMemory ?? new TerminalMemoryService(), config.trustedOrigins);
+  const terminalPressure = new TerminalResourcePressure();
+  app.get("/api/terminal-pressure", async (_request, reply) => {
+    reply.header("cache-control", "no-store");
+    return terminalPressure.sample();
+  });
 
   app.get("/api/plugins", async () => ({ plugins: services.plugins.list() }));
   registerCloudxUpdateRoutes(app, services.updates ?? new CloudxUpdateService(config.dataDir, undefined, undefined, undefined, services.forge), config.trustedOrigins);
@@ -747,6 +753,26 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     const capabilities = parseTerminalCapabilities(session.snapshot().state?.terminalCapabilities ?? { tabId: session.tab.id, commandCapture: false });
     if (capabilities.tabId !== request.params.tabId) throw new Error("Terminal capabilities belong to a different tab.");
     return capabilities;
+  });
+
+  app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/terminal-diagnostics", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const session = services.sessions.getSession(request.params.tabId);
+    if (!session.terminalDiagnostics) return reply.code(409).send({ error: "This session has no terminal mirror diagnostics." });
+    const diagnostics = parseTerminalMirrorDiagnostics(session.terminalDiagnostics());
+    if (diagnostics.tabId !== request.params.tabId) throw new Error("Terminal diagnostics belong to a different tab.");
+    return diagnostics;
+  });
+
+  app.post<{ Params: { tabId: string } }>("/api/tabs/:tabId/terminal-mirror/rebuild", { bodyLimit: 1024 }, async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!request.headers.origin || !trustedOrigins.has(request.headers.origin))
+      return reply.code(403).send({ error: "Rebuild terminal mirrors from a trusted CloudX browser origin." });
+    if (Object.keys(optionalRequestBody(request.body)).length) throwBadRequest("Mirror rebuild does not accept input or native recovery options.");
+    const session = services.sessions.getSession(request.params.tabId);
+    if (!session.rebuildTerminalMirror) return reply.code(409).send({ error: "This session has no recoverable broker mirror." });
+    await session.rebuildTerminalMirror();
+    return { rebuilt: true, tabId: request.params.tabId };
   });
 
   app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/command-details", async (request, reply) => {
@@ -1498,13 +1524,21 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       let attached = false;
       void session.attachTerminal((data) => {
         if (attached) sender.sendLive(data); else live.push(data);
+      }, (screen) => {
+        sender.sendReplacementScreen(screen.data, screen);
       }).then(({ screen, dispose }) => {
         if (disposed) { dispose(); return; }
         disposeData = dispose;
         if (!sender.sendReplay(screen.data, screen) || disposed) return;
         attached = true;
         for (const data of live) sender.sendLive(data);
-      }, (error: unknown) => failSend(error instanceof Error ? error : new Error(String(error))));
+      }, (error: unknown) => {
+        request.log.debug({ tabId, err: serializeError(error) }, "terminal mirror attachment failed");
+        if (disposed) return;
+        sendWebSocketJson(ws, { type: "terminal-error", message: "The terminal mirror could not supply its screen. Use Terminal connection → Rebuild terminal mirror." }, failSend);
+        cleanup();
+        closeWebSocketSafely(ws, 1008, "Rebuild terminal mirror.");
+      });
       return;
     }
     const snapshot = session.snapshot();
@@ -2507,6 +2541,8 @@ export class TerminalWebSocketSender {
   private replayState: "available" | "pending" | "settled" | "invalidated" = "available";
   private replayDebt = 0;
   private pendingLiveBytes = 0;
+  private replacementPending = false;
+  private replacementDebt = 0;
 
   constructor(
     private readonly ws: WebSocket,
@@ -2518,6 +2554,8 @@ export class TerminalWebSocketSender {
     this.replayState = "invalidated";
     this.replayDebt = 0;
     this.pendingLiveBytes = 0;
+    this.replacementPending = false;
+    this.replacementDebt = 0;
   }
 
   sendReplay(data: string, screen?: { cols: number; rows: number }): boolean {
@@ -2532,6 +2570,15 @@ export class TerminalWebSocketSender {
     return this.send(data, false);
   }
 
+  sendReplacementScreen(data: string, screen: { cols: number; rows: number }): boolean {
+    if (this.replayState !== "settled" || this.replacementPending) {
+      this.fail(new Error("A terminal screen is already in flight. Reconnect to load the rebuilt mirror."));
+      return false;
+    }
+    this.replacementPending = true;
+    return this.send(data, false, screen, true);
+  }
+
   private isInvalidated(): boolean {
     return this.replayState === "invalidated";
   }
@@ -2544,7 +2591,7 @@ export class TerminalWebSocketSender {
     this.onError(error instanceof Error ? error : new Error(String(error)));
   }
 
-  private send(data: string, replay: boolean, screen?: { cols: number; rows: number }): boolean {
+  private send(data: string, replay: boolean, screen?: { cols: number; rows: number }, replacement = false): boolean {
     if (this.replayState === "invalidated") {
       return false;
     }
@@ -2559,6 +2606,9 @@ export class TerminalWebSocketSender {
       pending = false;
       if (error) {
         this.fail(error);
+      } else if (replacement) {
+        this.replacementPending = false;
+        this.replacementDebt = 0;
       } else if (replay) {
         this.replayState = "settled";
         this.replayDebt = 0;
@@ -2571,8 +2621,9 @@ export class TerminalWebSocketSender {
         throw new Error("Terminal websocket is not open.");
       }
       const replayLimit = screen ? MAX_TERMINAL_SCREEN_BYTES : this.rawReplayByteLimit;
-      const limit = replay ? terminalReplaySerializedByteLimit(replayLimit) : TERMINAL_WS_MAX_BUFFERED_BYTES;
-      if (replay && Buffer.byteLength(data, "utf8") > replayLimit) {
+      const screenEnvelopeBytes = screen ? Buffer.byteLength(JSON.stringify({ type: "screen", data: "", cols: screen.cols, rows: screen.rows })) : TERMINAL_DATA_MESSAGE_ENVELOPE_BYTES;
+      const limit = replay || replacement ? terminalReplaySerializedByteLimit(replayLimit) + screenEnvelopeBytes - TERMINAL_DATA_MESSAGE_ENVELOPE_BYTES : TERMINAL_WS_MAX_BUFFERED_BYTES;
+      if ((replay || replacement) && Buffer.byteLength(data, "utf8") > replayLimit) {
         throw new Error(`Terminal replay raw output exceeded the ${replayLimit} byte limit.`);
       }
       if (replay && !data && !screen) {
@@ -2584,16 +2635,20 @@ export class TerminalWebSocketSender {
       wireBytes = terminalFrameWireBytes(payloadBytes);
       const bufferedBefore = this.ws.bufferedAmount;
       this.replayDebt = Math.min(this.replayDebt, bufferedBefore);
+      this.replacementDebt = Math.min(this.replacementDebt, bufferedBefore);
       // Live reservations include frame headers and remain until completion,
       // so a delayed replay callback cannot conceal drained replay/live bytes.
-      const pendingBytes = replay ? bufferedBefore : Math.max(this.pendingLiveBytes, bufferedBefore - this.replayDebt);
+      const pendingBytes = replay || replacement ? bufferedBefore : Math.max(this.pendingLiveBytes, bufferedBefore - this.replayDebt - this.replacementDebt);
       if (payloadBytes > limit || pendingBytes + payloadBytes > limit) {
         throw new Error(`Terminal websocket ${replay ? "replay" : "buffered"} output exceeded the ${limit} byte limit.`);
       }
-      if (!replay) {
+      if (!replay && !replacement) {
         this.pendingLiveBytes += wireBytes;
       }
       this.ws.send(serialized, complete);
+      if (replacement && pending && this.replacementPending) {
+        this.replacementDebt = Math.min(wireBytes, Math.max(0, this.ws.bufferedAmount - bufferedBefore));
+      }
       if (replay && pending && this.replayState === "pending") {
         // Credit only bytes observed from this actual replay send, never its
         // configured ceiling. A synchronous completion installs no debt.
