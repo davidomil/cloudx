@@ -1,0 +1,53 @@
+import { assert, canonicalJson } from "./manifest.mjs";
+
+export const applicationRequestHeader = "x-cloudx-ingress-request";
+
+/** Correlation on the trusted private transport, never an application settlement receipt. */
+export function readApplicationRequest(raw) {
+  const values = raw.filter((_value, i) => i % 2 && raw[i - 1].toLowerCase() === applicationRequestHeader);
+  assert(values.length === 1 && values[0].length <= 16384, "One bounded original ingress request is required.");
+  assert(Buffer.from(values[0], "base64url").toString("base64url") === values[0],
+    "Original ingress request encoding changed.");
+  const value = JSON.parse(Buffer.from(values[0], "base64url").toString("utf8"));
+  assert(value && Object.keys(value).sort().join() ===
+    "generation,hostInstanceId,ingressInstanceId,kind,launchRef,manifestDigest,method,nonce,operationId,requestId,target,webGeneration,webManifestDigest" &&
+    [value.requestId, value.nonce, value.ingressInstanceId].every(id => typeof id === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) &&
+    [value.hostInstanceId, value.operationId].every(id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) &&
+    Number.isSafeInteger(value.generation) && value.generation > 0 &&
+    typeof value.manifestDigest === "string" && /^sha256:[a-f0-9]{64}$/.test(value.manifestDigest) &&
+    Number.isSafeInteger(value.webGeneration) && value.webGeneration > 0 &&
+    typeof value.webManifestDigest === "string" && /^sha256:[a-f0-9]{64}$/.test(value.webManifestDigest) &&
+    typeof value.method === "string" && /^[A-Z]{1,20}$/.test(value.method) &&
+    typeof value.target === "string" && value.target.startsWith("/") && value.target.length <= 4096 &&
+    ["http", "websocket"].includes(value.kind) && value.launchRef?.role === "web" &&
+    Object.keys(value.launchRef).sort().join() === "allocationId,operationId,role" &&
+    [value.launchRef.operationId, value.launchRef.allocationId].every(id => typeof id === "string" && id.length > 0 && id.length <= 128),
+  "Invalid original ingress application allocation.");
+  return value;
+}
+
+export function assertApplicationRequest(journal, request, web) {
+  const binding = readApplicationRequest(request.rawHeaders);
+  assert(binding.method === request.method && binding.target === request.url &&
+    String(binding.webGeneration) === web.generation &&
+    binding.webManifestDigest.replace(/^sha256:/, "") === web.manifestDigest &&
+    binding.kind === (request.rawHeaders.some((v, i) => !(i % 2) && v.toLowerCase() === "upgrade") ? "websocket" : "http"),
+  "Original ingress request does not match this application invocation.");
+  journal.readExisting(state => {
+    const lease = state.leases[`ingress:${binding.requestId}`];
+    const selected = state.operations[binding.operationId]?.ingressSelection;
+    assert(lease?.kind === "ingress" &&
+      canonicalJson(lease.consumer.application) === canonicalJson(binding) &&
+      lease.consumer.hostInstanceId === binding.hostInstanceId &&
+      lease.consumer.ingressInstanceId === binding.ingressInstanceId &&
+      lease.consumer.requestId === binding.requestId &&
+      selected?.hostInstanceId === binding.hostInstanceId && selected.instanceId === binding.ingressInstanceId &&
+      selected.operationId === binding.operationId && selected.generation === binding.generation &&
+      selected.manifestDigest === binding.manifestDigest &&
+      selected.web.generation === binding.webGeneration && selected.web.manifestDigest === binding.webManifestDigest &&
+      canonicalJson(selected.web.launchRef) === canonicalJson(binding.launchRef),
+    "Original ingress application allocation is missing or changed.");
+  });
+  Object.freeze(binding.launchRef);
+  return Object.freeze(binding);
+}

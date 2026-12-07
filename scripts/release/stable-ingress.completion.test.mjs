@@ -26,6 +26,7 @@ async function fixture({ holdUpload = false, complete = true } = {}) {
   let serial = Promise.resolve();
   const journal = {
     read: async () => structuredClone(state),
+    readExisting: read => read(structuredClone(state)),
     withTransaction(change) {
       const work = serial.then(async () => {
         const copy = structuredClone(state);
@@ -39,7 +40,7 @@ async function fixture({ holdUpload = false, complete = true } = {}) {
   };
   const ingress = new StableIngress({ journal, hostInstanceId: "original-host", host: "127.0.0.1", port: 3001, trustedOrigins: ["http://localhost:3001"] });
   await ingress.listen();
-  await ingress.select(active, { launchRef, endpoint: "/owned/original-web.sock" });
+  await ingress.select(active, { launchRef, endpoint: "/owned/original-web.sock", generation: 2, manifestDigest: "manifest" });
   const uploadCallbacks = [];
   const upstream = new Writable({ write(chunk, encoding, done) { if (holdUpload) uploadCallbacks.push(done); else done(); } });
   const response = new PassThrough();
@@ -49,12 +50,96 @@ async function fixture({ holdUpload = false, complete = true } = {}) {
     return upstream;
   });
   const request = new PassThrough();
-  Object.assign(request, { url: "/api/work", method: "POST", complete: true, rawHeaders: ["Host", "localhost:3001", "Origin", "http://localhost:3001"] });
+  Object.assign(request, { url: "/assets/work", method: "POST", complete: true, rawHeaders: ["Host", "localhost:3001", "Origin", "http://localhost:3001"] });
   const reply = new PassThrough();
   reply.resume();
   reply.writeHead = (status) => { reply.statusCode = status; reply.headersSent = true; };
-  return { ingress, state, upstream, response, request, reply, uploadCallbacks };
+  return { ingress, journal, state, upstream, response, request, reply, uploadCallbacks };
 }
+
+it("forwards its exact original application allocation and removes a browser-supplied allocation", async () => {
+  const f = await fixture();
+  f.request.url = "/api/work";
+  f.request.rawHeaders.push("x-cloudx-ingress-request", "forged");
+  await f.ingress.handle(f.request, f.reply);
+  const headers = transport.request.mock.calls[0][0].headers;
+  const values = headers.filter((_value, index) => index % 2 && headers[index - 1].toLowerCase() === "x-cloudx-ingress-request");
+  expect(values).toHaveLength(1);
+  const binding = JSON.parse(Buffer.from(values[0], "base64url").toString());
+  const lease = Object.values(f.state.leases)[0];
+  expect(binding).toEqual(lease.consumer.application);
+  expect(binding).toMatchObject({ requestId: lease.consumer.requestId, operationId: "update", kind: "http", method: "POST", target: "/api/work", generation: 2, manifestDigest: "manifest" });
+  expect(binding.nonce).toMatch(/^[a-f0-9-]{36}$/);
+  f.request.destroy(); f.upstream.destroy(); f.response.destroy(); f.reply.destroy();
+});
+
+it("retains application custody after complete HTTP transport and refuses writer-safe closure", async () => {
+  const f = await fixture();
+  f.request.url = "/api/work";
+  await f.ingress.handle(f.request, f.reply);
+  f.request.end("upload"); f.response.end("answer");
+  await vi.waitFor(() => expect(f.reply.writableFinished).toBe(true));
+  await expect(f.ingress.close()).rejects.toThrow(/application|unsettled/i);
+  expect(Object.values(f.state.leases)).toHaveLength(1);
+  expect(Object.values(f.state.leases)[0].transport).toBe("complete");
+});
+
+it("joins a late HTTP checkpoint before reporting unresolved application custody", async () => {
+  const f = await fixture();
+  f.request.url = "/api/work";
+  await f.ingress.handle(f.request, f.reply);
+  let release;
+  const transact = f.journal.withTransaction;
+  f.journal.withTransaction = async change => {
+    await new Promise(resolve => { release = resolve; });
+    return transact(change);
+  };
+  f.request.end("upload"); f.response.end("answer");
+  await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+  let closed = false;
+  const closing = f.ingress.close().finally(() => { closed = true; });
+  void closing.catch(() => {});
+  await Promise.resolve(); await Promise.resolve();
+  expect(closed).toBe(false);
+  release();
+  await expect(closing).rejects.toThrow(/application|unsettled/i);
+  expect(Object.values(f.state.leases)).toHaveLength(1);
+});
+
+it("closes admission synchronously and joins an original reservation already in flight", async () => {
+  const f = await fixture();
+  let release;
+  const transact = f.journal.withTransaction;
+  f.journal.withTransaction = async change => {
+    await new Promise(resolve => { release = resolve; });
+    return transact(change);
+  };
+  const admission = f.ingress.handle(f.request, f.reply);
+  let closed = false;
+  const closing = f.ingress.close().finally(() => { closed = true; });
+  void closing.catch(() => {});
+  expect(f.ingress.close()).not.toBeUndefined();
+  const later = new PassThrough(), answer = new PassThrough(); answer.resume();
+  Object.assign(later, { url: "/api/work", method: "POST", complete: true, rawHeaders: f.request.rawHeaders });
+  answer.writeHead = status => { answer.statusCode = status; };
+  await f.ingress.handle(later, answer);
+  expect(answer.statusCode).toBe(503);
+  await Promise.resolve(); expect(closed).toBe(false);
+  release(); await admission;
+  await expect(closing).rejects.toThrow(/unsettled/);
+  expect(transport.request).not.toHaveBeenCalled();
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+});
+
+it.each([undefined, false, 0, new Error("original checkpoint")])("keeps the first failed checkpoint reason %s through close", async reason => {
+  const f = await fixture(); await f.ingress.handle(f.request, f.reply);
+  f.journal.withTransaction = async () => { throw reason; };
+  f.request.end("upload"); f.response.end("answer");
+  await vi.waitFor(() => expect(f.reply.writableFinished).toBe(true));
+  await expect(f.ingress.close()).rejects.toBe(reason);
+  expect(Object.keys(f.state.leases)).toHaveLength(1);
+  expect(f.state.handoffs["original-ingress-allocations"].count).toBe(1);
+});
 
 it("control: complete upload and response settle their one original HTTP lease", async () => {
   const context = await fixture();

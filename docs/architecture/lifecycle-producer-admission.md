@@ -224,6 +224,51 @@ are the primary reference for request boundaries; background owners require
 their own admission entrypoints. Tests run on the available Node 25.9.0 host;
 these references do not establish supported Node 22 runtime acceptance.
 
+## Original application request custody
+
+`StableIngress` allocates a request ID, nonce and dependency lease before private
+forwarding. It removes browser-supplied correlation headers. The private envelope
+names the original ingress, operation, installation generation, web launch,
+web generation, manifest, method and target. Installation and retained web
+generations can differ. Web and lifecycle owners check the envelope against the
+original noncreating journal view and their actual received request.
+
+`ApplicationRequests` owns one bounded scope for each original received request.
+`LifecycleDomainAdmission` registers the exact producer promise before its first
+effect. Local joining includes nested producers and rollback after a child fails.
+The first failure remains recorded, including `undefined`, `false` and `0`.
+Expired inherited contexts cannot start work. Final joining rechecks the complete
+original allocation. Neither a replacement request object nor another valid
+allocation can complete it.
+
+The lifecycle response hook joins local work before a fixed response. Progress
+streams start while their original producers run; their local join continues
+independently and is also awaited after response completion. Response errors and
+cancellation remain unknown. Workspace WebSocket custody owns subscription
+factories and exact local state/send promises. Closing an attachment disposes its
+subscriptions and joins those promises. Session, browser and reconnect ownership
+remain independently retained.
+
+API transport completion only checkpoints the ingress lease. It does not delete
+that lease or return its allocation budget. Static asset transport retains its
+existing complete-upload/complete-response retirement rule. Ingress close stops
+admission synchronously, joins reservations and asynchronous HTTP checkpoints,
+and refuses while original application or WebSocket allocations remain held.
+
+This is a partial source binding, not an application completion-or-transfer
+protocol. Independent session/browser/remote producers, crash reconciliation and
+an authoritative complete writer handoff still need implementation. The bounded
+retained allocations can exhaust admission; no timer or local response clears
+them. `LifecycleRuntime.fence` still refuses unavailable writer authority. Managed
+release artifacts must use the new private envelope together; no compatibility
+reader or migration is supplied.
+
+The [Node 22.23.1 HTTP reference](https://nodejs.org/download/release/v22.23.1/docs/api/http.html)
+is authoritative for listener and transport events. The installed Fastify 5.12.5
+source (`lib/reply.js`) confirms that `onSend` runs before stream piping. The
+[Fastify hook reference](https://fastify.dev/docs/latest/Reference/Hooks/)
+places `onResponse` after sending. These API facts do not prove remote receipt.
+
 ## Trustworthy writer settlement remains a separate gate
 
 The installation registry's existing completion port requires the exact original

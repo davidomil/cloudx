@@ -23,6 +23,7 @@ import type { AppServerClient, AppServerTransport } from "./appServer/AppServerC
 import type { AgentAccountStore, ConversationContextGrant } from "./agents/AgentAccountStore.js";
 import { isTerminalBrokerAttachment, sameTerminalBrokerAttachment } from "./terminal/TerminalBrokerProtocol.js";
 import { LifecycleAdmissionClosedError, LifecycleDomainAdmission } from "./lifecycle/LifecycleDomainAdmission.js";
+import { ApplicationRequests } from "./lifecycle/ApplicationRequests.js";
 
 export interface SessionRuntimeContextResolver {
   runtimeContextFor(tab: WorkspaceTab, window?: WorkspaceWindow): Promise<WorkspaceRuntimeContext> | WorkspaceRuntimeContext;
@@ -1148,6 +1149,7 @@ export class SessionStore {
     if (!session) {
       throw new Error(`No active session for tab: ${tabId}`);
     }
+    ApplicationRequests.retain("session");
     return session;
   }
 

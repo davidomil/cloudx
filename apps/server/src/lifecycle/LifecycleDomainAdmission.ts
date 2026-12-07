@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { ApplicationRequests } from "./ApplicationRequests.js";
 
 interface DomainBinding {
   domainId: string;
@@ -102,7 +103,7 @@ export class LifecycleDomainAdmission {
             Promise.resolve().then(operation),
           )
         : participants[index]!.context.run(call, () => enter(index + 1));
-    const result = enter(0);
+    const result = ApplicationRequests.track(() => enter(0));
     for (const domain of participants) domain.pending.add(result);
     const settled = () => {
       call.active = false;

@@ -37,6 +37,7 @@ function fixture() {
   let queue = Promise.resolve();
   const journal = {
     read: async () => structuredClone(state),
+    readExisting: read => read(structuredClone(state)),
     withTransaction: (change) => {
       const work = queue.then(async () => {
         const copy = structuredClone(state);
@@ -60,7 +61,7 @@ function fixture() {
   });
   const web = {
     launchRef: active.runtimes.web.launchRef,
-    endpoint: "/owned/old.sock",
+    endpoint: "/owned/old.sock", generation: 2, manifestDigest: "manifest",
   };
   return { ingress, journal, state, web };
 }
@@ -171,7 +172,7 @@ it("admits an exact original selection with durable roots before forwarding once
     receive(response);
     return upstream;
   });
-  const b = browser();
+  const b = browser("/assets/work");
   await f.ingress.handle(b.request, b.reply);
   b.request.end("original body");
   response.end("original answer");
@@ -219,9 +220,9 @@ it("keeps an accepted HTTP request on its original target when new work selects 
   f.state.operations.next = {};
   await f.ingress.select(f.state.active, {
     launchRef: f.state.active.runtimes.web.launchRef,
-    endpoint: "/owned/new.sock",
+    endpoint: "/owned/new.sock", generation: 3, manifestDigest: "manifest",
   });
-  const second = browser();
+  const second = browser("/assets/new.js");
   await f.ingress.handle(second.request, second.reply);
   second.request.end();
   expect(
@@ -398,7 +399,7 @@ it("keeps the original WebSocket target and roots across replacement and an unpr
   f.state.operations.next = {};
   await f.ingress.select(f.state.active, {
     launchRef: f.state.active.runtimes.web.launchRef,
-    endpoint: "/owned/new.sock",
+    endpoint: "/owned/new.sock", generation: 3, manifestDigest: "manifest",
   });
   upstream.emit(
     "upgrade",

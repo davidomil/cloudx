@@ -38,6 +38,7 @@ export async function startReleaseRole(allocation: RoleAllocation) {
   const app = await buildWebGeneration({
     ...config,
     readSelection: () => readRuntimeSelection(journal),
+    applicationJournal: journal,
   });
   const shutdown = new ProcessShutdownController(
     () => app.close(),

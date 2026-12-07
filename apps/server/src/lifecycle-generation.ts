@@ -31,6 +31,7 @@ export async function startReleaseRole(allocation: RoleAllocation) {
     readSelection: () => readRuntimeSelection(journal),
     assertOwnership: () => assertOriginal(true),
     settle: async () => { throw new Error("Original lifecycle writer settlement is unavailable."); },
+    applicationJournal: journal,
   };
   const runtime = new LifecycleRuntime(binding);
   let admitting: Promise<void> | undefined;

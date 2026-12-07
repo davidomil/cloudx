@@ -4,6 +4,8 @@ import path from "node:path";
 import type { Duplex } from "node:stream";
 import Fastify, { type FastifyInstance } from "fastify";
 import staticPlugin from "@fastify/static";
+import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
+import { assertApplicationRequest } from "../../../../scripts/release/application-request.mjs";
 import {
   assertRuntimeBinding,
   assertRuntimeSelection,
@@ -20,6 +22,7 @@ export interface WebGenerationOptions extends RuntimeBinding {
   trustedOrigins: string[];
   readSelection: SelectionReader;
   https?: { key: Buffer; cert: Buffer };
+  applicationJournal?: ReleaseJournal;
 }
 
 const HOP_HEADERS = new Set([
@@ -97,6 +100,7 @@ export async function buildWebGeneration(
       return;
     if (!pathname.startsWith("/api/") && !pathname.startsWith("/ws/")) return;
     try {
+      if (options.applicationJournal) assertApplicationRequest(options.applicationJournal, request.raw, identity);
       await admit();
     } catch {
       request.raw.resume();
@@ -151,6 +155,10 @@ export async function buildWebGeneration(
       return;
     }
     socket.pause();
+    if (options.applicationJournal) {
+      try { assertApplicationRequest(options.applicationJournal, request, identity); }
+      catch { rejectUpgrade(socket, 503); return; }
+    }
     void admit().then(
       () => {
         if (socket.destroyed) return;
@@ -267,7 +275,7 @@ function proxyHttp(
       path: request.url,
       method: request.method,
       agent: false,
-      headers: proxyHeaders(request.rawHeaders, options),
+      headers: forwardWebHeaders(request.rawHeaders, options),
     },
     (response) => {
       reply.writeHead(
@@ -308,7 +316,7 @@ function proxyUpgrade(
     path: request.url,
     method: request.method,
     agent: false,
-    headers: proxyHeaders(request.rawHeaders, options, true),
+    headers: forwardWebHeaders(request.rawHeaders, options, true),
   });
   trackRequest(upstream, requests);
   upstream.on("error", () => {
@@ -355,7 +363,7 @@ function trackRequest(
   request.on("close", () => requests.delete(request));
 }
 
-function proxyHeaders(
+export function forwardWebHeaders(
   raw: string[],
   binding: RuntimeBinding,
   upgrade = false,

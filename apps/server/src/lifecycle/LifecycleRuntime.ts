@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { Readable } from "node:stream";
 import type { FastifyInstance } from "fastify";
 import { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
+import { ApplicationRequests } from "./ApplicationRequests.js";
+import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
 import type { SessionStore } from "../sessionStore.js";
 import type { DurableTerminalProcessFactory } from "../terminal/DurableTerminalProcess.js";
 
@@ -92,6 +95,7 @@ export function assertRuntimeSelection(
 }
 
 export class LifecycleRuntime {
+  readonly applicationRequests?: ApplicationRequests;
   private readonly processIdentity: RuntimeIdentity;
   private admission: LifecycleAdmission = "passive";
   private fencing?: Promise<void>;
@@ -102,9 +106,12 @@ export class LifecycleRuntime {
       readSelection: SelectionReader;
       settle: () => Promise<void>;
       assertOwnership?: () => void | Promise<void>;
+      applicationJournal?: ReleaseJournal;
     },
   ) {
     this.processIdentity = runtimeIdentity("lifecycle", options);
+    if (options.applicationJournal)
+      this.applicationRequests = new ApplicationRequests(options.applicationJournal);
   }
 
   identity(): RuntimeIdentity & { admission: LifecycleAdmission } {
@@ -250,6 +257,13 @@ export function registerLifecycleControl(
     reply.header("cache-control", "no-store");
     return runtime.identity();
   });
+  app.get("/internal/lifecycle/requests", async (request, reply) => {
+    if (Object.keys(request.query as object).length)
+      return reply.code(400).send({ error: "Application observation takes no options." });
+    if (!runtime.applicationRequests) throw unavailable("Original application request observation is unavailable.");
+    reply.header("cache-control", "no-store");
+    return { runtime: runtime.identity(), requests: runtime.applicationRequests.observe() };
+  });
   for (const [action, execute] of [
     ["admission", () => runtime.openAdmission()],
     ["fence", () => runtime.fence()],
@@ -310,25 +324,56 @@ export function registerLifecycleAdmission(
   app: FastifyInstance,
   runtime: LifecycleRuntime,
 ): void {
-  app.addHook("onRequest", async (request, reply) => {
+  const applications = runtime.applicationRequests;
+  if (applications) {
+    app.addHook("onSend", async (request, _reply, payload) => {
+      if (applications.has(request.raw) && !request.headers.upgrade) {
+        const completion = applications.finish(request.raw);
+        // A progress stream must start while its original producer is still running.
+        if (payload instanceof Readable || payload instanceof ReadableStream)
+          void completion.catch(error => applications.cancel(request.raw, error));
+        else await completion;
+      }
+      return payload;
+    });
+    app.addHook("onResponse", async request => {
+      if (applications.has(request.raw) && !request.headers.upgrade) await applications.finish(request.raw);
+    });
+    app.addHook("onError", async (request, _reply, error) => applications.cancel(request.raw, error));
+  }
+  app.addHook("onRequest", (request, reply, done) => {
     const pathname = request.url.split("?", 1)[0];
     if (
       pathname === "/internal/lifecycle" ||
       pathname === "/internal/lifecycle/attachments" ||
+      pathname === "/internal/lifecycle/requests" ||
       pathname === "/internal/lifecycle/admission" ||
       pathname === "/internal/lifecycle/fence"
     )
-      return;
-    try {
+      return done();
+    void (async () => {
       const binding = {
         generation: request.headers["x-cloudx-web-generation"],
         manifestDigest: request.headers["x-cloudx-web-manifest"],
       };
       assertRuntimeBinding(binding);
       await runtime.admit(binding);
-    } catch {
-      return reply.code(503).send({ error: "Lifecycle admission is closed." });
-    }
+      if (applications) {
+        applications.accept(request.raw, binding);
+        request.raw.once("aborted", () => applications.cancel(request.raw, new Error("Original application request aborted.")));
+        if (!request.headers.upgrade) {
+          let responseFinished = false;
+          reply.raw.once("finish", () => { responseFinished = true; });
+          reply.raw.once("close", () => {
+            if (!responseFinished) applications.cancel(request.raw, new Error("Original application response aborted."));
+          });
+        }
+        applications.enter(request.raw, () => {
+          if (request.headers.upgrade) ApplicationRequests.retain("websocket");
+          done();
+        });
+      } else done();
+    })().catch(error => done(Object.assign(new Error("Lifecycle admission is closed."), { statusCode: 503, cause: error })));
   });
 }
 

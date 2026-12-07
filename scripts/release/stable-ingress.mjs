@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { assert, canonicalJson } from "./manifest.mjs";
+import { applicationRequestHeader } from "./application-request.mjs";
 
 const same = (left, right) => canonicalJson(left) === canonicalJson(right);
 const hopHeaders = [
@@ -39,6 +40,9 @@ export class StableIngress {
   #selection;
   #accepted = new Map();
   #fault;
+  #closing;
+  #admissions = new Set();
+  #checkpoints = new Set();
   constructor({ journal, hostInstanceId, host, port, trustedOrigins, tls }) {
     assert(
       ["127.0.0.1", "::1", "0.0.0.0"].includes(host) &&
@@ -82,7 +86,7 @@ export class StableIngress {
       void this.upgrade(request, socket, head);
     });
     this.server.on("error", (error) => {
-      this.#fault ??= error;
+      this.#fault ??= { reason: error };
     });
   }
   async listen() {
@@ -106,6 +110,8 @@ export class StableIngress {
     assert(
       web?.launchRef &&
         web.endpoint &&
+        Number.isSafeInteger(web.generation) && web.generation > 0 &&
+        typeof web.manifestDigest === "string" &&
         same(web.launchRef, active.runtimes?.web?.launchRef),
       "Ingress selection requires the original proven web launch.",
     );
@@ -152,7 +158,15 @@ export class StableIngress {
     );
     return structuredClone(selection);
   }
-  async #admit(request, kind) {
+  #admit(request, kind) {
+    assert(!this.#closing, "Original ingress admission is closed.");
+    assert(this.#admissions.size < 1024, "Original ingress reservation budget is exhausted.");
+    const work = this.#reserveRequest(request, kind);
+    this.#admissions.add(work);
+    void work.then(() => this.#admissions.delete(work), () => this.#admissions.delete(work));
+    return work;
+  }
+  async #reserveRequest(request, kind) {
     assert(
       publicTarget(request.url) &&
         trustedRequest(request.rawHeaders, this.binding.trustedOrigins),
@@ -165,6 +179,17 @@ export class StableIngress {
       "Stable ingress is unavailable or at its admission limit.",
     );
     const id = randomUUID();
+    const application = {
+      requestId: id, nonce: randomUUID(), hostInstanceId: this.hostInstanceId,
+      ingressInstanceId: this.instanceId, operationId: selection.operationId,
+      generation: selection.generation, manifestDigest: selection.manifestDigest,
+      webGeneration: selection.web.generation, webManifestDigest: selection.web.manifestDigest,
+      launchRef: structuredClone(selection.web.launchRef),
+      method: request.method, target: request.url, kind,
+    };
+    assert(typeof request.url === "string" && request.url.length <= 4096 &&
+      typeof request.method === "string" && /^[A-Z]{1,20}$/.test(request.method),
+    "A bounded original application method and target are required.");
     await this.journal.withTransaction((state) => {
       assert(
         state.active?.operationId === selection.operationId &&
@@ -190,6 +215,7 @@ export class StableIngress {
           operationId: selection.operationId,
           kind,
           launchRef: selection.web.launchRef,
+          application,
         },
       };
       const budget = ingressBudget(state);
@@ -203,10 +229,10 @@ export class StableIngress {
     });
     this.#assertEndpoint();
     assert(
-      selection === this.#selection,
+      !this.#closing && selection === this.#selection,
       "Ingress selection changed after dependency reservation; preserve it.",
     );
-    const accepted = { id, selection, kind };
+    const accepted = { id, selection, kind, application };
     this.#accepted.set(id, accepted);
     return accepted;
   }
@@ -220,6 +246,12 @@ export class StableIngress {
           lease.consumer.requestId === accepted.id,
         "Original ingress request settlement changed; retain dependencies.",
       );
+      assert(same(lease.consumer.application, accepted.application),
+        "Original application allocation changed during transport checkpoint.");
+      if (accepted.application.target.startsWith("/api/") || accepted.application.target.startsWith("/ws/")) {
+        lease.transport = "complete";
+        return;
+      }
       delete state.leases[`ingress:${accepted.id}`];
       const budget = ingressBudget(state);
       assert(
@@ -230,7 +262,8 @@ export class StableIngress {
       budget.revision++;
       state.handoffs[ingressBudgetKey] = budget;
     });
-    this.#accepted.delete(accepted.id);
+    if (!accepted.application.target.startsWith("/api/") && !accepted.application.target.startsWith("/ws/"))
+      this.#accepted.delete(accepted.id);
   }
   async handle(request, reply) {
     let accepted;
@@ -251,8 +284,11 @@ export class StableIngress {
         )
           return;
         closed = true;
-        void this.#settleHttp(accepted).catch((error) => {
-          this.#fault ??= error;
+        const work = this.#settleHttp(accepted);
+        this.#checkpoints.add(work);
+        void work.then(() => this.#checkpoints.delete(work), error => {
+          this.#fault ??= { reason: error };
+          this.#checkpoints.delete(work);
         });
       };
       const upstream = http.request(
@@ -261,7 +297,8 @@ export class StableIngress {
           path: request.url,
           method: request.method,
           agent: false,
-          headers: publicHeaders(request.rawHeaders),
+          headers: [...publicHeaders(request.rawHeaders), applicationRequestHeader,
+            Buffer.from(canonicalJson(accepted.application)).toString("base64url")],
         },
         (response) => {
           reply.writeHead(
@@ -343,7 +380,8 @@ export class StableIngress {
         path: request.url,
         method: request.method,
         agent: false,
-        headers: publicHeaders(request.rawHeaders, true),
+        headers: [...publicHeaders(request.rawHeaders, true), applicationRequestHeader,
+          Buffer.from(canonicalJson(accepted.application)).toString("base64url")],
       });
       upstream.on("error", () => socket.destroy());
       upstream.on("response", (response) => {
@@ -386,11 +424,21 @@ export class StableIngress {
       socket.resume();
     }
   }
-  async close() {
-    // Stop public admission only; accepted streams and every domain owner keep their original lifetime.
-    await new Promise((resolve, reject) =>
-      this.server.close((error) => (error ? reject(error) : resolve())),
-    );
+  close() {
+    if (this.#closing) return this.#closing;
+    // Set closure synchronously before any admission or journal await can continue.
+    let finish, fail;
+    this.#closing = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+    void (async () => {
+      await new Promise((resolve, reject) => this.server.close(error => error == null ? resolve() : reject(error)));
+      await Promise.allSettled([...this.#admissions]);
+      while (this.#checkpoints.size) await Promise.allSettled([...this.#checkpoints]);
+      if (this.#fault) throw this.#fault.reason;
+      const retained = await this.journal.readExisting(state => ingressBudget(state).count);
+      assert(retained === 0 && this.#accepted.size === 0,
+        "Original application or WebSocket custody is unsettled; retain its dependencies and journal writer.");
+    })().then(finish, fail);
+    return this.#closing;
   }
 }
 
@@ -434,6 +482,7 @@ export function publicHeaders(raw, upgrade = false) {
     "x-forwarded-proto",
     "x-cloudx-web-generation",
     "x-cloudx-web-manifest",
+    applicationRequestHeader,
   ]);
   for (let index = 0; index < raw.length; index += 2)
     if (raw[index].toLowerCase() === "connection")

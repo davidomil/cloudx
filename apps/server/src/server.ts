@@ -160,6 +160,8 @@ import { HardwareSshPasswords } from "./hardware/HardwareSshPasswords.js";
 import { hardwareAgentReadiness } from "./hardware/HardwareAgentReadiness.js";
 import { AgentLaunchRecords } from "./agents/AgentLaunchRecords.js";
 import { registerLifecycleAdmission, registerLifecycleControl, registerLifecycleAttachments, type LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
+import { ApplicationWebSocket } from "./lifecycle/ApplicationWebSocket.js";
+import { ApplicationRequests } from "./lifecycle/ApplicationRequests.js";
 import { TerminalMemoryService } from "./system/TerminalMemoryService.js";
 import { registerTerminalMemoryRoutes } from "./system/TerminalMemoryRoutes.js";
 
@@ -1488,21 +1490,37 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
 
   app.get("/ws/workspace", { websocket: true }, (socket, request) => {
     const ws = socket as WebSocket;
+    const custody = lifecycle?.applicationRequests
+      ? new ApplicationWebSocket(lifecycle.applicationRequests, request.raw, ws)
+      : undefined;
     const send = (payload: unknown) => {
+      if (custody) {
+        void custody.run(() => new Promise<void>((resolve, reject) => {
+          if (!sendWebSocketJson(ws, payload, reject, Number.POSITIVE_INFINITY, "Workspace output", resolve))
+            reject(new Error("Original browser output was not sent."));
+        })).catch(error => request.log.debug({ err: serializeError(error) }, "workspace websocket send failed"));
+        return;
+      }
       sendWebSocketJson(ws, payload, (error) => request.log.debug({ err: serializeError(error) }, "workspace websocket send failed"));
     };
     const sendWorkspace = () => {
-      void workspaceState(services)
+      const work = custody ? custody.run(() => workspaceState(services)) : workspaceState(services);
+      void work
         .then((state) => send({ type: "workspace", ...state }))
         .catch((error) => request.log.debug({ err: serializeError(error) }, "workspace websocket state failed"));
     };
     sendWorkspace();
-    const disposeTabs = services.sessions.onTabsChange(sendWorkspace);
-    const disposeWorkspace = services.workspace!.onChange(sendWorkspace);
-    const disposeNotifications = services.notifications?.onNotification((notification) => send({ type: "notification", notification })) ?? (() => undefined);
-    const disposeAutomationRuns = services.automation?.onRunsChange((runs) => send({ type: "automation-runs", runs })) ?? (() => undefined);
-    const disposeAutomationUi = services.automation?.onUiInstruction((instruction) => send({ type: "ui-instruction", instruction })) ?? (() => undefined);
+    const subscribe = (register: () => () => void) => {
+      if (custody) { custody.subscribe(register); return () => {}; }
+      return register();
+    };
+    const disposeTabs = subscribe(() => services.sessions.onTabsChange(sendWorkspace));
+    const disposeWorkspace = subscribe(() => services.workspace!.onChange(sendWorkspace));
+    const disposeNotifications = subscribe(() => services.notifications?.onNotification((notification) => send({ type: "notification", notification })) ?? (() => undefined));
+    const disposeAutomationRuns = subscribe(() => services.automation?.onRunsChange((runs) => send({ type: "automation-runs", runs })) ?? (() => undefined));
+    const disposeAutomationUi = subscribe(() => services.automation?.onUiInstruction((instruction) => send({ type: "ui-instruction", instruction })) ?? (() => undefined));
     ws.on("close", () => {
+      if (custody) return;
       disposeTabs();
       disposeWorkspace();
       disposeNotifications();
@@ -1982,16 +2000,19 @@ function hookProgressStream(input: {
   onDone?: () => void;
 }): Readable {
   const events = new AsyncEventQueue<Record<string, unknown>>();
-  void input.services.hooks!.call(input.hookId, input.input, {
-    ...input.context,
-    reportProgress: (progress) => events.push({ type: "progress", hookId: input.hookId, at: new Date().toISOString(), ...progress })
-  }).then((result) => {
-    events.push({ type: "result", hookId: input.hookId, at: new Date().toISOString(), result });
-  }).catch((error) => {
-    events.push({ type: "error", hookId: input.hookId, at: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
-  }).finally(() => {
-    input.onDone?.();
-    events.end();
+  void ApplicationRequests.track(async () => {
+    try {
+      const result = await ApplicationRequests.track(() => input.services.hooks!.call(input.hookId, input.input, {
+        ...input.context,
+        reportProgress: (progress) => events.push({ type: "progress", hookId: input.hookId, at: new Date().toISOString(), ...progress })
+      }));
+      events.push({ type: "result", hookId: input.hookId, at: new Date().toISOString(), result });
+    } catch (error) {
+      events.push({ type: "error", hookId: input.hookId, at: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
+    } finally {
+      input.onDone?.();
+      events.end();
+    }
   });
   return Readable.from(ndjsonEvents(events));
 }
