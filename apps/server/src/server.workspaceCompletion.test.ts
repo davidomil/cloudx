@@ -176,7 +176,8 @@ async function fixture(memoryJournal = false) {
     file === `/proc/${process.pid}/fd` ? ["4"] : Reflect.apply(readdir, fsp, [file, ...args])) as any);
   vi.spyOn(fsp, "readlink").mockImplementation((async (file: any, ...args: any[]) =>
     file === `/proc/${process.pid}/ns/pid` ? "pid:[304]" : file === `/proc/${process.pid}/fd/4` ? "socket:[99]" : Reflect.apply(readlink, fsp, [file, ...args])) as any);
-  const calls: { path: string; body: any; status?: number; result?: any }[] = [];
+  const calls: { path: string; body: any; status?: number; result?: any; responseEnded?: boolean }[] = [];
+  const dispatches = new Set<Promise<void>>();
   let intercept: undefined | ((phase: string, body: any) => void | Promise<void>);
   let afterControl: undefined | ((phase: string, result: any) => void | Promise<void>);
   let substituteControl: undefined | ((phase: string, body: any) => unknown);
@@ -192,7 +193,7 @@ async function fixture(memoryJournal = false) {
         const bytes = Buffer.concat(chunks);
         const call = { path: options.path, body: isControl ? JSON.parse(bytes.toString()) : undefined };
         if (options.path !== "/internal/lifecycle") calls.push(call);
-        void (async () => {
+        const dispatch = (async () => {
           if (isControl) await intercept?.(options.path, call.body);
           const substitute = isControl ? substituteControl?.(options.path, call.body) : undefined;
           const result = substitute ? { statusCode: 200, json: () => substitute, rawPayload: Buffer.from(JSON.stringify(substitute)) } : await app.inject({ method: options.method, url: options.path, headers,
@@ -200,8 +201,11 @@ async function fixture(memoryJournal = false) {
           Object.assign(call, { status: result.statusCode, result: isControl ? result.json() : undefined });
           if (isControl) await afterControl?.(options.path, result.json());
           const response = Object.assign(new PassThrough(), { statusCode: result.statusCode, rawHeaders: [], complete: true });
+          response.once("end", () => Object.assign(call, { responseEnded: true }));
           receive(response); response.end(result.rawPayload);
-        })().catch(error => upload.destroy(error));
+        })().catch(error => { upload.destroy(error); });
+        dispatches.add(dispatch);
+        void dispatch.then(() => dispatches.delete(dispatch));
         done();
       },
     });
@@ -212,14 +216,14 @@ async function fixture(memoryJournal = false) {
   const current = journal.readExisting((value: any) => structuredClone(value.active));
   await ingress.select(current, { launchRef: webRef, endpoint: "/inert/web.sock", generation: 2,
     manifestDigest: `sha256:${web.manifestDigest}` } as any, observation);
-  const send = async (target = "/api/workspace/persist", method = "POST") => {
+  const send = async (target = "/api/workspace/persist", method = "POST", payload?: string) => {
     const request = Object.assign(new PassThrough(), { method, url: target, complete: true,
-      rawHeaders: ["Host", "localhost:3001", "Origin", "http://localhost:3001"] });
+      rawHeaders: ["Host", "localhost:3001", "Origin", "http://localhost:3001", ...(payload === undefined ? [] : ["Content-Type", "application/json"])] });
     let status: number | undefined;
     const reply = Object.assign(new PassThrough(), { headersSent: false, writeHead(code: number) { status = code; this.headersSent = true; } });
     const chunks: Buffer[] = []; reply.on("data", chunk => chunks.push(chunk));
     const finished = new Promise<void>(resolve => reply.once("finish", resolve));
-    await ingress.handle(request as any, reply as any); request.end(); await finished;
+    await ingress.handle(request as any, reply as any); request.end(payload); await finished;
     return { status, body: Buffer.concat(chunks).toString(), request, reply };
   };
   const state = () => journal.readExisting((value: any) => {
@@ -232,7 +236,15 @@ async function fixture(memoryJournal = false) {
     expect(state().handoffs["original-ingress-allocations"].count).toBe(0);
     expect(runtime.applicationRequests!.observe()).toEqual([]);
   }, { interval: 1, timeout: 5000 });
-  return { root, journal, app, runtime, workspace, ingress, calls, state, send, retired,
+  const completionProcessed = async () => {
+    await vi.waitFor(() => expect(calls.some(call => call.path.endsWith("/prepare") && call.responseEnded)).toBe(true));
+    // Observation I/O is inert and immediately resolved; drain its HTTP dispatches too.
+    do {
+      await Promise.all([...dispatches]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    } while (dispatches.size);
+  };
+  return { root, journal, app, runtime, workspace, ingress, calls, state, send, retired, completionProcessed,
     rebindEndpoint: () => { endpointInode++; },
     intercept: (action: typeof intercept) => { intercept = action; },
     afterControl: (action: typeof afterControl) => { afterControl = action; },
@@ -262,6 +274,47 @@ it("retires a genuine real-route workspace write only after its nonempty produce
     await f.ingress.close();
     await expect(f.runtime.fence()).rejects.toThrow(/writer settlement authority/);
   } finally { gate.resolve(); await pending; await f.close(); }
+});
+
+it.each(["write-failure", "malformed-body"])("keeps unrelated ingress available after a real %s", async kind => {
+  const f = await fixture();
+  const write = vi.spyOn(JsonStateFile.prototype, "write");
+  if (kind === "write-failure") write.mockRejectedValueOnce(Object.assign(new Error("Owned workspace write failed."), { code: "ENOSPC" }));
+  try {
+    const first = await f.send("/api/workspace/persist", "POST", kind === "malformed-body" ? "{" : undefined);
+    expect(first.status).toBe(kind === "malformed-body" ? 400 : 500);
+    expect(write).toHaveBeenCalledTimes(kind === "malformed-body" ? 0 : 1);
+    await f.completionProcessed();
+    const leases = f.state().leases;
+    expect(Object.values(leases)).toHaveLength(1);
+    expect(Object.values(leases)[0]).toMatchObject({ transport: "complete", components: [`sha256:${"d".repeat(64)}`] });
+    expect(Object.values(leases)[0]).not.toHaveProperty("applicationCompletion");
+    expect(f.runtime.applicationRequests!.observe()[0]).toMatchObject({ local: "unknown", application: "retained" });
+    expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+    expect((await f.send("/api/workspace", "GET")).status).toBe(200);
+    expect(f.state().handoffs["original-ingress-allocations"].count).toBe(2);
+    for (const [id, lease] of Object.entries(leases)) expect(f.state().leases[id]).toEqual(lease);
+    await expect(f.ingress.close()).rejects.toThrow(/unsettled/);
+  } finally { await f.close(); }
+});
+
+it.each([undefined, false, 0])("retains a request-local cancellation before prepare without disabling ingress (%s)", async reason => {
+  const f = await fixture();
+  f.intercept(phase => {
+    if (!phase.endsWith("prepare")) return;
+    const original = transport.received.get("/api/workspace/persist")!.request.raw;
+    f.runtime.applicationRequests!.cancel(original, reason);
+    f.runtime.applicationRequests!.cancel(original, new Error("later cancellation"));
+  });
+  try {
+    expect((await f.send()).status).toBe(200);
+    await f.completionProcessed();
+    expect(f.calls.find(call => call.path.endsWith("prepare"))?.result.completion).toBeNull();
+    expect(f.runtime.applicationRequests!.observe()[0]).toMatchObject({ local: "unknown", application: "retained" });
+    expect(f.state().handoffs["original-ingress-allocations"].count).toBe(1);
+    expect((await f.send("/api/workspace", "GET")).status).toBe(200);
+    await expect(f.ingress.close()).rejects.toThrow(/unsettled/);
+  } finally { await f.close(); }
 });
 
 it("keeps an unconverted real workspace read held and refuses a second completion offer", async () => {

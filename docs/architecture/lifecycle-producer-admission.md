@@ -258,14 +258,28 @@ subscription factories and exact local state/send promises. Closing an attachmen
 subscriptions and joins those promises. Session, browser and reconnect ownership
 remain independently retained.
 
-API transport completion only checkpoints the ingress lease. It does not delete
-that lease or return its allocation budget. Static asset transport retains its
+API transport completion by itself checkpoints the ingress lease. It does not
+delete that lease or return its allocation budget. Static asset transport retains its
 existing complete-upload/complete-response retirement rule. Ingress close stops
 admission synchronously, joins reservations and asynchronous HTTP checkpoints,
 and refuses while original application or WebSocket allocations remain held.
 
-This is a partial source binding, not an application completion-or-transfer
-protocol. Independent session/browser/remote producers, crash reconciliation and
+The finite `POST /api/workspace/persist` exception uses the once-bound real
+workspace owner. After its actual file write and cleanup, the original lifecycle
+producer can offer completion. The original ingress owner checks the full
+allocation and original role/endpoint before and after prepare and ACK, and
+rechecks ownership inside both checkpoint and retirement transactions. Only that
+genuine acknowledgement permits the exact lease and budget to retire.
+
+Prepare joins pending work and validates the current original allocation before
+classifying a request-local failure or unconverted obligation as retained. That
+refusal returns no completion offer and keeps unrelated public admission open.
+The response-facing join still rejects its first original error, including falsy
+reasons. Journal, binding, ownership, private transport and ACK failures remain
+errors; they are not converted to request-local refusals.
+
+This remains a partial application completion-or-transfer protocol.
+Independent session/browser/remote producers, crash reconciliation and
 an authoritative complete writer handoff still need implementation. The bounded
 retained allocations can exhaust admission; no timer or local response clears
 them. `LifecycleRuntime.fence` still refuses unavailable writer authority. Managed

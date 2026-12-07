@@ -16,6 +16,7 @@ interface AcceptedRequest {
   pending: Set<Promise<unknown>>;
   retained: Set<string>;
   failure?: { reason: unknown };
+  joined?: Promise<void>;
   completion?: Promise<void>;
   owner: ApplicationRequests;
   local: "pending" | "joined";
@@ -110,7 +111,8 @@ export class ApplicationRequests {
     const accepted = this.requireBinding(binding);
     if (accepted.prepared) throw new Error("Original application completion cannot be offered twice.");
     accepted.prepared = true;
-    await this.finish(accepted.original);
+    await this.join(accepted);
+    this.requireBinding(binding);
     if (accepted.failure || !accepted.workspace || accepted.workspace !== this.workspace?.owner || accepted.unconverted || accepted.retained.size)
       return null;
     if (this.workspace.owner.workspacePath !== this.workspace.path || this.workspace.owner.persistDurably !== this.workspace.persist)
@@ -162,20 +164,31 @@ export class ApplicationRequests {
     if (caller?.active && caller.request === accepted && caller !== accepted.root)
       return Promise.reject(new Error("Cannot join an application request from its accepted producer."));
     if (accepted.completion) return accepted.completion;
-    accepted.root.active = false;
     accepted.completion = (async () => {
-      while (accepted.pending.size) await Promise.allSettled([...accepted.pending]);
+      await this.join(accepted);
       if (accepted.failure) throw accepted.failure.reason;
+    })().catch(reason => { accepted.failure ??= { reason }; throw accepted.failure.reason; });
+    return accepted.completion;
+  }
+
+  private join(accepted: AcceptedRequest): Promise<void> {
+    const caller = ApplicationRequests.context.getStore();
+    if (caller?.active && caller.request === accepted && caller !== accepted.root)
+      return Promise.reject(new Error("Cannot join an application request from its accepted producer."));
+    if (accepted.joined) return accepted.joined;
+    accepted.root.active = false;
+    accepted.joined = (async () => {
+      while (accepted.pending.size) await Promise.allSettled([...accepted.pending]);
       // Recheck the original allocation after every joined producer, not a saved row.
-      const current = assertApplicationRequest(this.journal, request, {
+      const current = assertApplicationRequest(this.journal, accepted.original, {
         generation: String(accepted.binding.webGeneration),
         manifestDigest: accepted.binding.webManifestDigest.slice(7),
       });
       if (!isDeepStrictEqual(current, accepted.binding))
         throw new Error("Original application allocation changed before local completion.");
       accepted.local = "joined";
-    })().catch(reason => { accepted.failure ??= { reason }; throw accepted.failure.reason; });
-    return accepted.completion;
+    })();
+    return accepted.joined;
   }
 
   observe() {

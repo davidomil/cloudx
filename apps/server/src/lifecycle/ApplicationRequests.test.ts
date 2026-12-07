@@ -98,6 +98,45 @@ it("keeps the original launch tuple immutable", () => {
   expect(Object.isFrozen(binding.launchRef)).toBe(true);
 });
 
+it.each(["joining", "cached"])("keeps journal failure fatal during a %s refusal join", async phase => {
+  const f = fixture(), journalError = new Error("Original journal is unavailable.");
+  f.owner.accept(f.request, web);
+  f.owner.cancel(f.request, 0);
+  if (phase === "cached") await expect(f.owner.finish(f.request)).rejects.toBe(0);
+  const read = f.journal.readExisting;
+  vi.spyOn(f.journal, "readExisting").mockImplementationOnce(read).mockImplementation(() => { throw journalError; });
+  await expect(f.owner.prepareCompletion(f.binding as any, randomUUID())).rejects.toBe(journalError);
+  await expect(f.owner.finish(f.request)).rejects.toBe(0);
+  expect(f.owner.observe()[0].local).toBe("unknown");
+});
+
+it.each(["joining", "cached"])("rechecks the original binding across a %s refusal join", async phase => {
+  const f = fixture(); f.owner.accept(f.request, web);
+  f.owner.cancel(f.request, false);
+  if (phase === "cached") await expect(f.owner.finish(f.request)).rejects.toBe(false);
+  const prepare = f.owner.prepareCompletion(f.binding as any, randomUUID());
+  f.state.leases[`ingress:${f.binding.requestId}`].consumer.application.nonce = randomUUID();
+  await expect(prepare).rejects.toThrow(/changed/);
+  await expect(f.owner.finish(f.request)).rejects.toBe(false);
+});
+
+it("joins pending rollback before reporting the original request refusal", async () => {
+  const f = fixture(), wait = deferred(), cleanup = vi.fn();
+  f.owner.accept(f.request, web);
+  let work!: Promise<void>;
+  f.owner.enter(f.request, () => { work = f.domain.run(async () => { await wait.promise; cleanup(); }); });
+  f.owner.cancel(f.request, undefined);
+  let prepared = false;
+  const prepare = f.owner.prepareCompletion(f.binding as any, randomUUID()).then(value => { prepared = true; return value; });
+  await Promise.resolve();
+  expect(prepared).toBe(false);
+  expect(cleanup).not.toHaveBeenCalled();
+  wait.resolve(); await work;
+  await expect(prepare).resolves.toBeNull();
+  expect(cleanup).toHaveBeenCalledOnce();
+  await expect(f.owner.finish(f.request)).rejects.toBeUndefined();
+});
+
 it.each(["nonce", "target", "launch", "generation", "duplicate"])("refuses a changed %s before application effects", change => {
   const f = fixture();
   if (change === "nonce") f.binding.nonce = randomUUID();
