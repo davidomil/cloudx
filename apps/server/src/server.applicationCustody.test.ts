@@ -53,50 +53,58 @@ afterEach(() => vi.restoreAllMocks());
 
 async function fixture() {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "application-corrections-"));
-  const ingressInstanceId = randomUUID();
-  const selection = { instanceId: ingressInstanceId, hostInstanceId: "host", operationId: "update", generation: 2,
-    manifestDigest: `sha256:${web.manifestDigest}`, web: { generation: 2, manifestDigest: `sha256:${web.manifestDigest}`,
-      launchRef: { operationId: "update", role: "web", allocationId: "original-web" } } };
-  const state = { leases: {} as Record<string, any>, operations: { update: { ingressSelection: selection } } };
-  let selectionRead = async () => ({ web, lifecycle: web });
-  const runtime = new LifecycleRuntime({ ...web, readSelection: () => selectionRead(), settle: async () => {},
-    applicationJournal: { readExisting: (read: (value: any) => unknown) => read(structuredClone(state)) } as any });
-  await runtime.openAdmission();
-  const domain = runtime.domain("workspace");
-  const workspace = vi.fn(() => domain.run(async () => ({ windows: [] })));
-  const hooks = new HookRegistry();
-  const hook = vi.fn(async () => ({ completed: true }));
-  hooks.register({ id: "fixture.work", name: "Inert work", description: "No external effects", exposures: ["http"], inputSchema: { type: "object" }, execute: hook });
-  const services = {
-    plugins: { list: () => [], values: () => [] },
-    sessions: { listTabs: () => [], getActiveTabId: () => undefined, setLifecycleAdmission: () => {} },
-    pathPolicy: new PathPolicy([root]),
-    workspace: { state: workspace, setLifecycleAdmission: () => {}, persistenceStatus: () => undefined, onPersistenceStatusChange: () => () => {} },
-    workspaceCommands: { setLifecycleAdmission: () => {} },
-    hooks, triggers: {}, automation: { beginShutdown: () => {}, dispose: async () => {}, persistenceStatus: () => undefined, onPersistenceStatusChange: () => () => {} },
-    config: { getVoiceModel: () => "inert", isAiControlEnabled: () => true }, voice: {}, asr: {},
-  } as unknown as AppServices;
-  const config = { host: "127.0.0.1", port: 3001, trustedOrigins: ["http://localhost"], logLevel: "silent", allowedRoots: [root],
-    dataDir: path.join(root, "data"), webDistDir: path.join(root, "missing-web"), appServerEnabled: false, automationStartDisabled: true,
-    voiceModel: "inert", asrUrl: "http://127.0.0.1:1", asrTimeoutMs: 1000, terminalReplayBytes: 1024, voiceAudioUploadMaxBytes: 1024,
-    documentationResponseMaxBytes: 1024, documentationUploadMaxBytes: 1024 } as AppConfig;
-  const app = await buildServer(config, services, runtime);
-  await app.ready();
-  function allocation(target: string, method = "GET") {
-    const binding = { requestId: randomUUID(), nonce: randomUUID(), ingressInstanceId, hostInstanceId: "host", operationId: "update",
-      generation: 2, manifestDigest: selection.manifestDigest, webGeneration: 2, webManifestDigest: selection.web.manifestDigest,
-      launchRef: selection.web.launchRef, method, target, kind: "http" };
-    const lease = { kind: "ingress", components: ["original-root"], consumer: { ...binding, application: binding } };
-    state.leases[`ingress:${binding.requestId}`] = lease;
-    return { binding, lease, headers: { host: "localhost", "x-cloudx-web-generation": web.generation,
-      "x-cloudx-web-manifest": web.manifestDigest, "x-cloudx-ingress-request": Buffer.from(JSON.stringify(binding)).toString("base64url") } };
-  }
-  return { app, runtime, state, hooks, hook, workspace, allocation,
-    pauseSelection: () => {
-      const entered = deferred(), resume = deferred();
-      selectionRead = async () => { entered.resolve(); await resume.promise; return { web, lifecycle: web }; };
-      return { entered: entered.promise, resume: resume.resolve };
-    } };
+  let app: Awaited<ReturnType<typeof buildServer>> | undefined;
+  const close = async () => {
+    try { await app?.close(); }
+    finally { await fsp.rm(root, { recursive: true }); }
+  };
+  try {
+    const ingressInstanceId = randomUUID();
+    const selection = { instanceId: ingressInstanceId, hostInstanceId: "host", operationId: "update", generation: 2,
+      manifestDigest: `sha256:${web.manifestDigest}`, web: { generation: 2, manifestDigest: `sha256:${web.manifestDigest}`,
+        launchRef: { operationId: "update", role: "web", allocationId: "original-web" } } };
+    const state = { leases: {} as Record<string, any>, operations: { update: { ingressSelection: selection } } };
+    let selectionRead = async () => ({ web, lifecycle: web });
+    const runtime = new LifecycleRuntime({ ...web, readSelection: () => selectionRead(), settle: async () => {},
+      applicationJournal: { readExisting: (read: (value: any) => unknown) => read(structuredClone(state)) } as any });
+    const finish = vi.spyOn(runtime.applicationRequests!, "finish");
+    await runtime.openAdmission();
+    const domain = runtime.domain("workspace");
+    const workspace = vi.fn(() => domain.run(async () => ({ windows: [] })));
+    const hooks = new HookRegistry();
+    const hook = vi.fn(async () => ({ completed: true }));
+    hooks.register({ id: "fixture.work", name: "Inert work", description: "No external effects", exposures: ["http"], inputSchema: { type: "object" }, execute: hook });
+    const services = {
+      plugins: { list: () => [], values: () => [] },
+      sessions: { listTabs: () => [], getActiveTabId: () => undefined, setLifecycleAdmission: () => {} },
+      pathPolicy: new PathPolicy([root]),
+      workspace: { state: workspace, setLifecycleAdmission: () => {}, persistenceStatus: () => undefined, onPersistenceStatusChange: () => () => {} },
+      workspaceCommands: { setLifecycleAdmission: () => {} },
+      hooks, triggers: {}, automation: { beginShutdown: () => {}, dispose: async () => {}, persistenceStatus: () => undefined, onPersistenceStatusChange: () => () => {} },
+      config: { getVoiceModel: () => "inert", isAiControlEnabled: () => true }, voice: {}, asr: {},
+    } as unknown as AppServices;
+    const config = { host: "127.0.0.1", port: 3001, trustedOrigins: ["http://localhost"], logLevel: "silent", allowedRoots: [root],
+      dataDir: path.join(root, "data"), webDistDir: path.join(root, "missing-web"), appServerEnabled: false, automationStartDisabled: true,
+      voiceModel: "inert", asrUrl: "http://127.0.0.1:1", asrTimeoutMs: 1000, terminalReplayBytes: 1024, voiceAudioUploadMaxBytes: 1024,
+      documentationResponseMaxBytes: 1024, documentationUploadMaxBytes: 1024 } as AppConfig;
+    app = await buildServer(config, services, runtime);
+    await app.ready();
+    function allocation(target: string, method = "GET") {
+      const binding = { requestId: randomUUID(), nonce: randomUUID(), ingressInstanceId, hostInstanceId: "host", operationId: "update",
+        generation: 2, manifestDigest: selection.manifestDigest, webGeneration: 2, webManifestDigest: selection.web.manifestDigest,
+        launchRef: selection.web.launchRef, method, target, kind: "http" };
+      const lease = { kind: "ingress", components: ["original-root"], consumer: { ...binding, application: binding } };
+      state.leases[`ingress:${binding.requestId}`] = lease;
+      return { binding, lease, headers: { host: "localhost", "x-cloudx-web-generation": web.generation,
+        "x-cloudx-web-manifest": web.manifestDigest, "x-cloudx-ingress-request": Buffer.from(JSON.stringify(binding)).toString("base64url") } };
+    }
+    return { app, root, close, runtime, state, hooks, hook, workspace, allocation, finish,
+      pauseSelection: () => {
+        const entered = deferred(), resume = deferred();
+        selectionRead = async () => { entered.resolve(); await resume.promise; return { web, lifecycle: web }; };
+        return { entered: entered.promise, resume: resume.resolve };
+      } };
+  } catch (error) { await close(); throw error; }
 }
 
 it.each([1023, 1024])("terminates the real hook stream and disposes its abort listeners when the producer budget refuses (held=%s)", async slots => {
@@ -134,10 +142,15 @@ it.each([1023, 1024])("terminates the real hook stream and disposes its abort li
     expect(f.runtime.applicationRequests!.observe().find(value => value.requestId === request.binding.requestId))
       .toMatchObject({ local: "unknown", application: "retained" });
     expect(f.state.leases[`ingress:${request.binding.requestId}`]).toEqual(request.lease);
+    const firstJoin = f.finish.mock.results[0]!.value;
+    expect(f.finish.mock.calls[0]![0]).toBe(received.request.raw);
+    await expect(firstJoin).rejects.toThrow(/producer budget/);
+    expect(f.runtime.applicationRequests!.finish(received.request.raw)).toBe(firstJoin);
+    await expect(f.runtime.applicationRequests!.finish(received.request.raw)).rejects.toThrow(/producer budget/);
   } finally {
     body?.destroy(); transport.received.get(url)?.reply.raw.destroy();
     await pending.catch(() => {}); gate.resolve(); await Promise.all(held);
-    process.off("unhandledRejection", escaped); await f.app.close();
+    process.off("unhandledRejection", escaped); await f.close();
   }
 });
 
@@ -166,7 +179,7 @@ it.each(["aborted-entry", "destroyed-entry", "closed-entry", "abort-during-admis
       kind.startsWith("abort") || kind === "destroyed-entry" ? "request aborted" : "response aborted",
     );
     expect(f.state.leases[`ingress:${request.binding.requestId}`]).toEqual(request.lease);
-  } finally { selection.resume(); await pending.catch(() => {}); await f.app.close(); }
+  } finally { selection.resume(); await pending.catch(() => {}); await f.close(); }
 });
 
 it("keeps a live original workspace request admitted and joins it locally", async () => {
@@ -176,7 +189,7 @@ it("keeps a live original workspace request admitted and joins it locally", asyn
     expect(response.statusCode).toBe(200); expect(f.workspace).toHaveBeenCalledOnce();
     expect(f.runtime.applicationRequests!.observe()[0]).toMatchObject({ local: "joined", application: "retained" });
     expect(f.state.leases[`ingress:${request.binding.requestId}`]).toEqual(request.lease);
-  } finally { await f.app.close(); }
+  } finally { await f.close(); }
 });
 
 it.each([undefined, false, 0, new Error("original hook")])("ends a real hook stream with its original failure %s and disposes once", async reason => {
@@ -191,5 +204,28 @@ it.each([undefined, false, 0, new Error("original hook")])("ends a real hook str
     expect(raw.reply.raw.listeners("close").some(listener => listener.name === "abort")).toBe(false);
     await expect(f.runtime.applicationRequests!.finish(raw.request.raw)).rejects.toBe(reason);
     expect(f.state.leases[`ingress:${request.binding.requestId}`]).toEqual(request.lease);
-  } finally { await f.app.close(); }
+  } finally { await f.close(); }
+});
+
+it("removes only its own fixture root after closing the app", async () => {
+  const sibling = await fsp.mkdtemp(path.join(os.tmpdir(), "application-sentinel-"));
+  try {
+    const marker = path.join(sibling, "keep.txt"); await fsp.writeFile(marker, "unrelated root");
+    const f = await fixture(), close = vi.spyOn(f.app, "close"), remove = vi.spyOn(fsp, "rm");
+    await f.close();
+    expect(close).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledExactlyOnceWith(f.root, { recursive: true });
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(remove.mock.invocationCallOrder[0]!);
+    await expect(fsp.stat(f.root)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fsp.readFile(marker, "utf8")).toBe("unrelated root");
+  } finally { await fsp.rm(sibling, { recursive: true }); }
+});
+
+it("removes its own fixture root when setup fails before the server exists", async () => {
+  const created = vi.spyOn(fsp, "mkdtemp"), remove = vi.spyOn(fsp, "rm"), failure = new Error("fixture setup");
+  vi.spyOn(HookRegistry.prototype, "register").mockImplementationOnce(() => { throw failure; });
+  await expect(fixture()).rejects.toBe(failure);
+  const root = await created.mock.results[0]!.value;
+  expect(remove).toHaveBeenCalledExactlyOnceWith(root, { recursive: true });
+  await expect(fsp.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
 });

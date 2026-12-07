@@ -50,8 +50,11 @@ export class ApplicationRequests {
     if (!call.active)
       return Promise.reject(new Error("Original application request context expired."));
     // The exact producer promise is reserved before its first effect microtask.
-    if (accepted.owner.pending >= 1024)
-      return Promise.reject(new Error("Original application producer budget is exhausted."));
+    if (accepted.owner.pending >= 1024) {
+      const reason = new Error("Original application producer budget is exhausted.");
+      accepted.failure ??= { reason };
+      return Promise.reject(reason);
+    }
     const child = { active: true, request: accepted };
     accepted.owner.pending++;
     const result = this.context.run(child, () => Promise.resolve().then(operation));

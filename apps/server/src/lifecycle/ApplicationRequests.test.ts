@@ -148,7 +148,42 @@ it("bounds accepted producer work before effects", async () => {
   });
   await expect(work.pop()).rejects.toThrow(/budget/);
   expect(effect).not.toHaveBeenCalled();
-  wait.resolve(); await Promise.all(work); await f.owner.finish(f.request);
+  wait.resolve(); await Promise.all(work);
+  await expect(f.owner.finish(f.request)).rejects.toThrow(/budget/);
+});
+
+it.each([undefined, false, 0, new Error("first child")])("joins original rollback after capacity refusal and cancellation without replacing %s", async reason => {
+  const f = fixture(), held = deferred(), refused = deferred(), rollback = deferred(), cleaning = deferred();
+  f.owner.accept(f.request, web);
+  const effect = vi.fn(), cleanup = vi.fn();
+  let parent!: Promise<void>;
+  f.owner.enter(f.request, () => {
+    parent = ApplicationRequests.track(async () => {
+      await expect(ApplicationRequests.track(async () => { throw reason; })).rejects.toBe(reason);
+      const children = Array.from({ length: 1023 }, () => ApplicationRequests.track(() => held.promise));
+      await expect(ApplicationRequests.track(async () => { effect(); })).rejects.toThrow(/budget/);
+      refused.resolve();
+      await Promise.all(children);
+      await f.domain.run(async () => { cleaning.resolve(); await rollback.promise; cleanup(); });
+    });
+  });
+  await refused.promise;
+  f.owner.cancel(f.request, new Error("later cancellation"));
+  const completion = f.owner.finish(f.request);
+  let settled = false;
+  void completion.then(() => { settled = true; }, () => { settled = true; });
+  expect(f.owner.finish(f.request)).toBe(completion);
+  try {
+    await Promise.resolve(); expect(settled).toBe(false);
+    held.resolve(); await cleaning.promise;
+    await Promise.resolve(); expect(settled).toBe(false);
+    expect(effect).not.toHaveBeenCalled(); expect(cleanup).not.toHaveBeenCalled();
+  } finally { held.resolve(); rollback.resolve(); await parent; }
+  await expect(completion).rejects.toBe(reason);
+  await expect(f.owner.finish(f.request)).rejects.toBe(reason);
+  expect(cleanup).toHaveBeenCalledOnce();
+  expect(f.owner.observe()[0]).toMatchObject({ local: "unknown", application: "retained" });
+  expect(f.state.leases[`ingress:${f.binding.requestId}`]).toBeDefined();
 });
 
 it("joins original browser subscriptions and late send work but retains reconnect and session custody", async () => {

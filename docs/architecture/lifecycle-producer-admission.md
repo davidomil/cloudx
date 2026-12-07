@@ -245,7 +245,9 @@ The lifecycle response hook joins local work before a fixed response. Progress
 streams start while their original producers run; their local join continues
 independently and is also awaited after response completion. Response errors and
 cancellation remain unknown. If either hook producer cannot reserve capacity,
-its caller records that original failure, ends the progress queue and disposes
+the original reservation owner records the refusal before returning its rejected
+promise. Immediate and later local joins reject after accepted work finishes.
+Its caller records that original failure, ends the progress queue and disposes
 the abort scope once. It does not invoke or retry the hook. Admission observes
 transport cancellation before awaiting selection and rechecks current flags
 before entering the request scope. An already canceled request cannot start new
