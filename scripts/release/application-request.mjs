@@ -2,6 +2,18 @@ import { assert, canonicalJson } from "./manifest.mjs";
 
 export const applicationRequestHeader = "x-cloudx-ingress-request";
 
+export function readApplicationCompletion(value, action) {
+  assert(value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).sort().join() === (action === "prepare" ? "binding,challenge" : "binding,challenge,offerId,producer") &&
+    typeof value.challenge === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.challenge),
+  "A bounded original application completion challenge is required.");
+  readApplicationRequest([applicationRequestHeader, Buffer.from(canonicalJson(value.binding)).toString("base64url")]);
+  if (action === "ack") assert(value.producer === "workspace-persist" &&
+    typeof value.offerId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.offerId),
+  "The original workspace completion offer is required.");
+  return value;
+}
+
 /** Correlation on the trusted private transport, never an application settlement receipt. */
 export function readApplicationRequest(raw) {
   const values = raw.filter((_value, i) => i % 2 && raw[i - 1].toLowerCase() === applicationRequestHeader);

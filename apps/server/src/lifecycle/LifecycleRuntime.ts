@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import type { FastifyInstance } from "fastify";
 import { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
 import { ApplicationRequests } from "./ApplicationRequests.js";
+import { readApplicationCompletion } from "../../../../scripts/release/application-request.mjs";
 import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
 import type { SessionStore } from "../sessionStore.js";
 import type { DurableTerminalProcessFactory } from "../terminal/DurableTerminalProcess.js";
@@ -194,6 +195,15 @@ export class LifecycleRuntime {
       throw conflict("The web generation is no longer selected.");
   }
 
+  async admitApplicationCompletion(): Promise<void> {
+    if (!this.options.assertOwnership) throw unavailable("Original role ownership is required for application completion.");
+    await this.admit();
+    await this.options.assertOwnership();
+    await this.admit();
+    await this.options.assertOwnership();
+    this.assertAdmission();
+  }
+
   fence(): Promise<void> {
     try {
       LifecycleDomainAdmission.assertControlAllowed();
@@ -264,6 +274,20 @@ export function registerLifecycleControl(
     reply.header("cache-control", "no-store");
     return { runtime: runtime.identity(), requests: runtime.applicationRequests.observe() };
   });
+  for (const action of ["prepare", "ack"] as const) {
+    app.post(`/internal/lifecycle/requests/${action}`, { bodyLimit: 32768 }, async (request, reply) => {
+      if (Object.keys(request.query as object).length) return reply.code(400).send({ error: "Completion takes no query options." });
+      if (!runtime.applicationRequests) throw unavailable("Original application completion is unavailable.");
+      const input = readApplicationCompletion(request.body, action);
+      await runtime.admitApplicationCompletion();
+      const completion = action === "prepare"
+        ? await runtime.applicationRequests.prepareCompletion(input.binding, input.challenge)
+        : runtime.applicationRequests.acknowledgeCompletion(input);
+      await runtime.admitApplicationCompletion();
+      reply.header("cache-control", "no-store");
+      return { runtime: runtime.identity(), completion };
+    });
+  }
   for (const [action, execute] of [
     ["admission", () => runtime.openAdmission()],
     ["fence", () => runtime.fence()],
@@ -347,6 +371,8 @@ export function registerLifecycleAdmission(
       pathname === "/internal/lifecycle" ||
       pathname === "/internal/lifecycle/attachments" ||
       pathname === "/internal/lifecycle/requests" ||
+      pathname === "/internal/lifecycle/requests/prepare" ||
+      pathname === "/internal/lifecycle/requests/ack" ||
       pathname === "/internal/lifecycle/admission" ||
       pathname === "/internal/lifecycle/fence"
     )

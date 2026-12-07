@@ -289,7 +289,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   services.workspace ??= new WorkspaceLayoutStore(config.dataDir, services.pathPolicy, app.log);
   services.workspaceCommands ??= new WorkspaceCommandService(services.sessions, services.workspace);
   if (lifecycle) {
-    services.workspace.setLifecycleAdmission(lifecycle.domain("workspace"));
+    services.workspace.setLifecycleAdmission(lifecycle.domain("workspace"), lifecycle.applicationRequests);
     services.workspaceCommands.setLifecycleAdmission(lifecycle);
   }
   services.pluginData ??= new PluginDataStore(config.dataDir);
@@ -676,7 +676,8 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   app.get("/api/workspace", async () => workspaceState(services));
 
   app.post("/api/workspace/persist", async () => {
-    await services.workspace!.persistDurably();
+    if (lifecycle?.applicationRequests) await lifecycle.applicationRequests.persistWorkspace(services.workspace!);
+    else await services.workspace!.persistDurably();
     return { ok: true };
   });
 

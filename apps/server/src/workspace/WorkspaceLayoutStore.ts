@@ -31,6 +31,7 @@ import { serializeError } from "../voice/VoiceDebugLog.js";
 import { availablePersistenceStatus, degradedPersistenceStatus, initialPersistenceStatus, isCapacityStateWriteError, persistenceStatusChanged } from "../statePersistence.js";
 import { WorkspacePaneConflictError, WorkspaceWindowConflictError, WorkspaceWindowNotFoundError } from "./WorkspaceErrors.js";
 import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
+import { ApplicationRequests } from "../lifecycle/ApplicationRequests.js";
 
 interface StoredWorkspace {
   activeWindowId?: string;
@@ -95,12 +96,13 @@ export class WorkspaceLayoutStore {
     this.activeWindowId = loaded.activeWindowId;
   }
 
-  setLifecycleAdmission(admission: LifecycleDomainAdmission): void {
+  setLifecycleAdmission(admission: LifecycleDomainAdmission, applications?: ApplicationRequests): void {
     if (this.lifecycleAdmission || this.workspaceWorkStarted)
       throw new Error("Workspace lifecycle admission must be bound once before workspace work starts.");
     if (admission.snapshot().domainId !== "workspace")
       throw new Error("Workspace lifecycle admission requires the workspace domain.");
     this.lifecycleAdmission = admission;
+    applications?.bindWorkspace(this, admission);
   }
 
   onChange(listener: () => void): () => void {
@@ -701,6 +703,8 @@ export class WorkspaceLayoutStore {
     if (!persistenceStatusChanged(previous, status)) {
       return;
     }
+    // Notification listeners can enqueue work on independent browser owners.
+    if (this.persistenceListeners.size) ApplicationRequests.retain("browser");
     for (const listener of this.persistenceListeners) {
       listener(this.persistenceStatus());
     }

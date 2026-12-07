@@ -1,5 +1,7 @@
 import type { ReleaseJournal } from "./journal.mjs";
 export const applicationRequestHeader: string;
+export interface ApplicationCompletion { binding: Readonly<ApplicationRequestBinding>; challenge: string; offerId: string; producer: "workspace-persist" }
+export function readApplicationCompletion(value: unknown, action: "prepare" | "ack"): ApplicationCompletion;
 export interface ApplicationRequestBinding {
   requestId: string; nonce: string; ingressInstanceId: string; hostInstanceId: string;
   operationId: string; generation: number; manifestDigest: string;

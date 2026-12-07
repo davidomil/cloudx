@@ -4,6 +4,7 @@ export class StableIngress {
   server: import("node:http").Server;
   constructor(options: {
     journal: ReleaseJournal;
+    launches?: import("./role-launches.mjs").OriginalRoleLaunches;
     hostInstanceId: string;
     host: string;
     port: number;
@@ -11,7 +12,7 @@ export class StableIngress {
     tls?: { key: Buffer; cert: Buffer };
   });
   listen(): Promise<this>;
-  select(active: ActiveGeneration, web: RoleObservation): Promise<object>;
+  select(active: ActiveGeneration, web: RoleObservation, lifecycle?: RoleObservation): Promise<object>;
   observe(active: ActiveGeneration): Promise<object>;
   handle(
     request: import("node:http").IncomingMessage,

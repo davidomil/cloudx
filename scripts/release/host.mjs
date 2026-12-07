@@ -141,7 +141,7 @@ export function createReleaseHost({
   });
   owner.bindRoleLaunches(launches);
   const ingress = ingressOptions
-    ? new StableIngress({ ...ingressOptions, journal, hostInstanceId })
+    ? new StableIngress({ ...ingressOptions, journal, hostInstanceId, launches })
     : undefined;
   host = new ReleaseHost({
     root,
@@ -517,7 +517,8 @@ export class ReleaseHost {
         current.generation === active.generation,
       "Selection changed during role activation.",
     );
-    await this.ingress.select(current, web);
+    const lifecycle = await this.launches.observe(current.runtimes.lifecycle.launchRef);
+    await this.ingress.select(current, web, lifecycle);
   }
 
   async observeRuntimeSelection(active) {

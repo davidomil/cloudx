@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { assert, canonicalJson } from "./manifest.mjs";
-import { applicationRequestHeader } from "./application-request.mjs";
+import { applicationRequestHeader, readApplicationCompletion } from "./application-request.mjs";
+import { OriginalRoleLaunches } from "./role-launches.mjs";
+
+const observeOriginalRole = OriginalRoleLaunches.prototype.observe;
+const commitOriginalRole = OriginalRoleLaunches.prototype.commitCustody;
 
 const same = (left, right) => canonicalJson(left) === canonicalJson(right);
 const hopHeaders = [
@@ -15,6 +19,34 @@ const hopHeaders = [
   "transfer-encoding",
   "upgrade",
 ];
+function applicationExchange(socketPath, authority, action, body) {
+  return new Promise((resolve, reject) => {
+    let deadline;
+    const request = http.request({ socketPath, path: `/internal/lifecycle/requests/${action}`, method: "POST", agent: false,
+      headers: { host: authority, "content-type": "application/json" } }, response => {
+      const chunks = []; let size = 0;
+      response.on("data", chunk => {
+        size += chunk.length;
+        if (size > 32768) request.destroy(new Error("Original application completion response exceeds its bound."));
+        else chunks.push(chunk);
+      });
+      response.once("error", reject);
+      response.once("aborted", () => reject(new Error("Original application completion response was aborted.")));
+      response.once("end", () => {
+        clearTimeout(deadline);
+        try {
+          assert(response.statusCode === 200 && response.complete && !response.aborted,
+            "Original application completion response is incomplete or refused.");
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        } catch (error) { reject(error); }
+      });
+    });
+    deadline = setTimeout(() => request.destroy(new Error("Original application completion exchange timed out; preserve roots.")), 2000);
+    request.once("error", error => { clearTimeout(deadline); reject(error); });
+    request.end(canonicalJson(body));
+  });
+}
+
 const ingressBudgetKey = "original-ingress-allocations";
 function ingressBudget(state) {
   const budget = state.handoffs[ingressBudgetKey] ?? {
@@ -43,7 +75,8 @@ export class StableIngress {
   #closing;
   #admissions = new Set();
   #checkpoints = new Set();
-  constructor({ journal, hostInstanceId, host, port, trustedOrigins, tls }) {
+  #launches;
+  constructor({ journal, hostInstanceId, host, port, trustedOrigins, tls, launches }) {
     assert(
       ["127.0.0.1", "::1", "0.0.0.0"].includes(host) &&
         Number.isSafeInteger(port) &&
@@ -68,6 +101,7 @@ export class StableIngress {
       "Ingress TLS needs explicit key and certificate bytes.",
     );
     this.journal = journal;
+    this.#launches = launches;
     this.hostInstanceId = hostInstanceId;
     this.binding = {
       host,
@@ -105,7 +139,7 @@ export class StableIngress {
       "Original public ingress endpoint is unavailable or changed.",
     );
   }
-  async select(active, web) {
+  async select(active, web, lifecycle) {
     this.#assertEndpoint();
     assert(
       web?.launchRef &&
@@ -123,7 +157,13 @@ export class StableIngress {
       manifestDigest: active.manifestDigest,
       operationId: active.operationId,
       web: structuredClone(web),
+      ...(lifecycle ? { lifecycle: structuredClone(lifecycle) } : {}),
     };
+    if (lifecycle) assert(lifecycle.hostInstanceId === this.hostInstanceId && lifecycle.admission === "active" &&
+      same(lifecycle.launchRef, active.runtimes?.lifecycle?.launchRef) && lifecycle.owner?.execution &&
+      typeof lifecycle.endpoint === "string" && lifecycle.endpoint && typeof lifecycle.instanceId === "string" &&
+      Number.isSafeInteger(lifecycle.generation) && lifecycle.generation > 0 && /^sha256:[a-f0-9]{64}$/.test(lifecycle.manifestDigest),
+    "Original lifecycle role observation is required for application completion.");
     await this.journal.withTransaction((state) => {
       assert(
         same(state.active, active),
@@ -187,9 +227,12 @@ export class StableIngress {
       launchRef: structuredClone(selection.web.launchRef),
       method: request.method, target: request.url, kind,
     };
+    Object.freeze(application.launchRef);
+    Object.freeze(application);
     assert(typeof request.url === "string" && request.url.length <= 4096 &&
       typeof request.method === "string" && /^[A-Z]{1,20}$/.test(request.method),
     "A bounded original application method and target are required.");
+    let originalLease;
     await this.journal.withTransaction((state) => {
       assert(
         state.active?.operationId === selection.operationId &&
@@ -218,6 +261,7 @@ export class StableIngress {
           application,
         },
       };
+      originalLease = structuredClone(state.leases[`ingress:${id}`]);
       const budget = ingressBudget(state);
       assert(
         budget.count < 1024,
@@ -232,7 +276,7 @@ export class StableIngress {
       !this.#closing && selection === this.#selection,
       "Ingress selection changed after dependency reservation; preserve it.",
     );
-    const accepted = { id, selection, kind, application };
+    const accepted = { id, selection, kind, application, originalLease };
     this.#accepted.set(id, accepted);
     return accepted;
   }
@@ -264,6 +308,75 @@ export class StableIngress {
     });
     if (!accepted.application.target.startsWith("/api/") && !accepted.application.target.startsWith("/ws/"))
       this.#accepted.delete(accepted.id);
+    else if (accepted.application.method === "POST" && accepted.application.target === "/api/workspace/persist" && accepted.selection.lifecycle)
+      await this.#completeWorkspace(accepted);
+  }
+
+  #assertApplication(accepted, state) {
+    const lease = state.leases[`ingress:${accepted.id}`], selection = accepted.selection;
+    const { transport, applicationCompletion: _completion, ...originalLease } = lease ?? {};
+    assert(this.#accepted.get(accepted.id) === accepted && this.#selection === selection &&
+      same(state.operations[selection.operationId]?.ingressSelection, selection) &&
+      state.active?.operationId === selection.operationId && state.active.generation === selection.generation &&
+      state.active.manifestDigest === selection.manifestDigest &&
+      same(state.active.runtimes?.web?.launchRef, selection.web.launchRef) &&
+      same(state.active.runtimes?.lifecycle?.launchRef, selection.lifecycle.launchRef) &&
+      transport === "complete" && same(originalLease, accepted.originalLease) &&
+      lease.consumer.hostInstanceId === this.hostInstanceId && lease.consumer.ingressInstanceId === this.instanceId &&
+      lease.consumer.requestId === accepted.id,
+    "Original application/selection changed; preserve its dependency roots.");
+    return lease;
+  }
+
+  async #completeWorkspace(accepted) {
+    const selection = accepted.selection, lifecycle = selection.lifecycle;
+    let observation;
+    const check = () => this.journal.readExisting(state => { this.#assertApplication(accepted, state); });
+    const exchange = async (action, body) => {
+      check();
+      observation = await observeOriginalRole.call(this.#launches, lifecycle.launchRef);
+      assert(same(observation, lifecycle),
+        "The original lifecycle endpoint owner changed before completion exchange.");
+      check();
+      const result = await applicationExchange(lifecycle.endpoint, new URL(this.binding.trustedOrigins[0]).host, action, body);
+      observation = await observeOriginalRole.call(this.#launches, lifecycle.launchRef);
+      assert(same(observation, lifecycle),
+        "The original lifecycle endpoint owner changed during completion exchange.");
+      check();
+      const runtime = result?.runtime;
+      assert(runtime?.protocolVersion === 1 && runtime.component === "lifecycle" && runtime.admission === "active" &&
+        runtime.instanceId === lifecycle.instanceId && runtime.generation === String(lifecycle.generation) &&
+        runtime.manifestDigest === lifecycle.manifestDigest.slice(7) && runtime.pid === lifecycle.owner.pid &&
+        `${runtime.bootId}:${runtime.processStarted}` === lifecycle.owner.identity &&
+        runtime.bootId === lifecycle.owner.execution.bootId && runtime.pidNamespace === lifecycle.owner.execution.pidNamespace,
+      "Completion did not come from the original lifecycle role instance.");
+      return result.completion;
+    };
+    const challenge = randomUUID();
+    const completion = await exchange("prepare", { binding: accepted.application, challenge });
+    if (completion === null) return; // No converted producer exists; its allocation stays held.
+    readApplicationCompletion(completion, "ack");
+    assert(same(completion.binding, accepted.application) && completion.challenge === challenge,
+      "Original application completion challenge or allocation changed.");
+    await this.journal.withTransaction(state => {
+      const lease = this.#assertApplication(accepted, state);
+      commitOriginalRole.call(this.#launches, state, lifecycle.launchRef, observation);
+      assert(!lease.applicationCompletion, "Original completion was checkpointed twice.");
+      lease.applicationCompletion = completion;
+    });
+    const acknowledged = await exchange("ack", completion);
+    assert(same(acknowledged, completion), "Original producer did not acknowledge its completion checkpoint.");
+    await this.journal.withTransaction(state => {
+      const lease = this.#assertApplication(accepted, state);
+      commitOriginalRole.call(this.#launches, state, lifecycle.launchRef, observation);
+      assert(same(lease.applicationCompletion, completion), "Original application completion checkpoint changed.");
+      const budget = ingressBudget(state);
+      assert(budget.count > 0, "Original application allocation cannot retire twice.");
+      delete state.leases[`ingress:${accepted.id}`];
+      budget.count--; budget.revision++;
+      state.handoffs[ingressBudgetKey] = budget;
+    });
+    this.#accepted.delete(accepted.id);
   }
   async handle(request, reply) {
     let accepted;

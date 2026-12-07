@@ -15,14 +15,15 @@ export async function startReleaseRole(allocation: RoleAllocation) {
     throw new Error("Lifecycle configuration differs from its original allocation.");
   const journal = new ReleaseJournal(root);
   const assertOriginal = async (admission: boolean) => {
-    const state = await journal.read();
-    const stored = (state.operations[allocation.operationId]?.roleLaunches as Record<string, RoleAllocation & {
-      custody?: { hostInstanceId: string }; execution?: { pid: number };
-    }> | undefined)?.lifecycle;
-    if (stored?.allocationDigest !== allocation.allocationDigest || stored.execution?.pid !== process.pid)
-      throw new Error("Lifecycle construction requires its exact original parent execution.");
-    const owner = stored.custody?.hostInstanceId ?? allocation.hostInstanceId;
-    (admission ? assertRoleOwnership : assertRoleSelection)(state, allocation, owner);
+    journal.readExisting(state => {
+      const stored = (state.operations[allocation.operationId]?.roleLaunches as Record<string, RoleAllocation & {
+        custody?: { hostInstanceId: string }; execution?: { pid: number };
+      }> | undefined)?.lifecycle;
+      if (stored?.allocationDigest !== allocation.allocationDigest || stored.execution?.pid !== process.pid)
+        throw new Error("Lifecycle construction requires its exact original parent execution.");
+      const owner = stored.custody?.hostInstanceId ?? allocation.hostInstanceId;
+      (admission ? assertRoleOwnership : assertRoleSelection)(state, allocation, owner);
+    });
   };
   await assertOriginal(false);
   const binding = {
