@@ -14,6 +14,55 @@ import { ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 import { ForgeRuntime } from "./ForgeRuntime.js";
 
 describe("Forge in the composed CloudX server", () => {
+  it("returns actionable HTTP conflicts for a busy review and a changed draft", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-review-conflict-http-"));
+    const config = loadConfig({
+      CLOUDX_DATA_DIR: path.join(root, "data"), CLOUDX_ALLOWED_ROOTS: root, CLOUDX_LOG_LEVEL: "silent",
+      CLOUDX_APP_SERVER_ENABLED: "false", CLOUDX_AUTOMATION_START_DISABLED: "true", CLOUDX_WEB_DIST_DIR: path.join(root, "web"),
+    });
+    const worker: ForgeWorker = {
+      id: "33333333-3333-4333-8333-333333333333", kind: "review", number: 7, changeNumber: 7, title: "Review fix", status: "completed",
+      repository: { provider: "github", apiUrl: "https://api.github.com", projectPath: "fixture/project" },
+      repositoryPath: root, baseBranch: "main", templateId: "review", autoPost: false,
+      draft: { id: "11111111-1111-4111-8111-111111111111", startedAt: "2026-09-15T12:00:00.000Z", headSha: "a".repeat(40), event: "request_changes", body: "Fix null input", comments: [], status: "draft" },
+      startedAt: "2026-09-15T12:00:00.000Z", updatedAt: "2026-09-15T12:00:00.000Z",
+    };
+    const services = buildServices(config);
+    await services.pluginContributionsReady;
+    const store = new ForgeWorkflowStore(services.pluginData!);
+    await store.write([worker]);
+    const app = await buildServer(config, services);
+    const workflow = services.forge!;
+    await workflow.dashboard();
+    const admission = workflow as unknown as {
+      workers: ForgeWorker[];
+      exclusive<T>(operation: () => Promise<T>): Promise<T>;
+      waitForWorkerIO<T>(worker: ForgeWorker, phase: string, operation: () => Promise<T>): Promise<T>;
+    };
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const background = admission.exclusive(() => admission.waitForWorkerIO(admission.workers[0]!, "Collecting CI failure diagnostics", async () => { entered(); await held; }));
+    try {
+      await started;
+      const request = { method: "POST" as const, url: "/api/hooks/forge.review.submit", headers: { host: "127.0.0.1:3001" },
+        payload: { input: { id: worker.id, draftId: worker.draft!.id } } };
+      const busy = await app.inject(request);
+      expect(busy.statusCode).toBe(409);
+      expect(busy.json().message).toContain("Collecting CI failure diagnostics");
+      release(); await background;
+      const changed = await app.inject({ ...request, payload: { input: { id: worker.id, draftId: "22222222-2222-4222-8222-222222222222" } } });
+      expect(changed.statusCode).toBe(409);
+      expect(changed.json().message).toContain("current review changed");
+      expect((await store.read())[0]!.draft).toEqual(worker.draft);
+    } finally {
+      release(); await background;
+      await app.close();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.each([false, true])("rejects stale HTTP cancellation after a new intent is saved with the same text %s", async sameMessage => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "forge-cancel-selection-http-"));
     const config = loadConfig({
