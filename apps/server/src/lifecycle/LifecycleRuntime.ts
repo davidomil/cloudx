@@ -357,16 +357,35 @@ export function registerLifecycleAdmission(
         manifestDigest: request.headers["x-cloudx-web-manifest"],
       };
       assertRuntimeBinding(binding);
+      let cancellation: { reason: Error } | undefined;
+      const cancel = (reason: Error) => {
+        cancellation ??= { reason };
+        applications?.cancel(request.raw, cancellation.reason);
+      };
+      const abort = () => cancel(new Error("Original application request aborted."));
+      let responseFinished = reply.raw.writableFinished;
+      const close = () => {
+        if (!responseFinished) cancel(new Error("Original application response aborted."));
+      };
+      const checkTransport = () => {
+        if (request.raw.aborted || request.raw.destroyed && !request.raw.complete) abort();
+        if (!request.headers.upgrade && reply.raw.destroyed) close();
+      };
+      if (applications) {
+        request.raw.once("aborted", abort);
+        if (!request.headers.upgrade) {
+          reply.raw.once("finish", () => { responseFinished = true; });
+          reply.raw.once("close", close);
+        }
+        checkTransport();
+      }
       await runtime.admit(binding);
       if (applications) {
         applications.accept(request.raw, binding);
-        request.raw.once("aborted", () => applications.cancel(request.raw, new Error("Original application request aborted.")));
-        if (!request.headers.upgrade) {
-          let responseFinished = false;
-          reply.raw.once("finish", () => { responseFinished = true; });
-          reply.raw.once("close", () => {
-            if (!responseFinished) applications.cancel(request.raw, new Error("Original application response aborted."));
-          });
+        checkTransport();
+        if (cancellation) {
+          applications.cancel(request.raw, cancellation.reason);
+          throw cancellation.reason;
         }
         applications.enter(request.raw, () => {
           if (request.headers.upgrade) ApplicationRequests.retain("websocket");

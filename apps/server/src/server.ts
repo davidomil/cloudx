@@ -1039,6 +1039,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
           signal: abortScope.signal
         },
         services: services!,
+        onError: error => lifecycle?.applicationRequests?.cancel(request.raw, error),
         onDone: abortScope.dispose
       }));
     }
@@ -1997,9 +1998,17 @@ function hookProgressStream(input: {
   input: Record<string, unknown>;
   context: HookCallContext;
   services: AppServices;
+  onError?: (error: unknown) => void;
   onDone?: () => void;
 }): Readable {
   const events = new AsyncEventQueue<Record<string, unknown>>();
+  let completed = false;
+  const complete = () => {
+    if (completed) return;
+    completed = true;
+    try { input.onDone?.(); }
+    finally { events.end(); }
+  };
   void ApplicationRequests.track(async () => {
     try {
       const result = await ApplicationRequests.track(() => input.services.hooks!.call(input.hookId, input.input, {
@@ -2008,11 +2017,16 @@ function hookProgressStream(input: {
       }));
       events.push({ type: "result", hookId: input.hookId, at: new Date().toISOString(), result });
     } catch (error) {
+      input.onError?.(error);
       events.push({ type: "error", hookId: input.hookId, at: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
     } finally {
-      input.onDone?.();
-      events.end();
+      complete();
     }
+  }).catch(error => {
+    input.onError?.(error);
+    events.push({ type: "error", hookId: input.hookId, at: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
+    try { complete(); }
+    catch (cleanup) { input.onError?.(cleanup); }
   });
   return Readable.from(ndjsonEvents(events));
 }

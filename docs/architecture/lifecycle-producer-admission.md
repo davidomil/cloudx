@@ -244,8 +244,15 @@ allocation can complete it.
 The lifecycle response hook joins local work before a fixed response. Progress
 streams start while their original producers run; their local join continues
 independently and is also awaited after response completion. Response errors and
-cancellation remain unknown. Workspace WebSocket custody owns subscription
-factories and exact local state/send promises. Closing an attachment disposes its
+cancellation remain unknown. If either hook producer cannot reserve capacity,
+its caller records that original failure, ends the progress queue and disposes
+the abort scope once. It does not invoke or retry the hook. Admission observes
+transport cancellation before awaiting selection and rechecks current flags
+before entering the request scope. An already canceled request cannot start new
+workspace work or report a successful local join. These cases have regression
+coverage through the actual server routes with inert supplied services; they do
+not establish independent remote settlement. Workspace WebSocket custody owns
+subscription factories and exact local state/send promises. Closing an attachment disposes its
 subscriptions and joins those promises. Session, browser and reconnect ownership
 remain independently retained.
 
