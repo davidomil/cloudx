@@ -7,7 +7,7 @@ import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import WebSocket, { type RawData, WebSocketServer } from "ws";
 
-import { descriptorFromPlugin, pluginActionHookId, type CreatePluginSessionInput, type WorkspacePlugin } from "@cloudx/plugin-api";
+import { descriptorFromPlugin, pluginActionHookId, type CreatePluginSessionInput, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
 import { RULES_SKILLS_PLUGIN_ID, type TabLayoutState } from "@cloudx/shared";
 
 import { DEFAULT_ASR_TIMEOUT_MS } from "./asrClient.js";
@@ -7013,9 +7013,12 @@ describe("buildServer", () => {
       const address = app.server.address() as { port: number };
       for (let view = 0; view < 2; view += 1) {
         client = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal/tab-1`, { headers: { host: "localhost" } });
-        const replay = readWebSocketJsonFrame(client);
+        const attached = readTerminalAttached(client);
         await waitForWebSocketOpen(client);
-        expect((await replay).message.data).toContain("Retained terminal output");
+        const binding = await attached;
+        const replay = (await readWebSocketJsonFrame(client)).message;
+        expect(replay).toEqual({ type: "screen", data: expect.stringContaining("Retained terminal output"), cols: 100, rows: 30,
+          ...binding, sequence: 1 });
         client.send(JSON.stringify({ type: "resize", cols: 120 + view, rows: 40 }));
         const pong = new Promise<void>((resolve) => client!.once("pong", () => resolve()));
         client.ping();
@@ -8038,6 +8041,7 @@ function terminalRouteTestServices(
   session: {
     snapshot(): { recentOutput?: string };
     onData?(listener: (data: string) => void): () => void;
+    attachTerminal?: PluginSession["attachTerminal"];
   },
 ): AppServices {
   let attachmentSequence = 0;
@@ -8046,6 +8050,12 @@ function terminalRouteTestServices(
     sessions: {
       getSession: (_tabId: string) => session,
       async prepareApplicationSession(tabId: string) { return this.getSession(tabId); },
+      async attachTerminal(tabId: string, target: typeof session, listener: (data: string) => void) {
+        expect(tabId).toBe("tab-1");
+        expect(target).toBe(session);
+        const attachment = await target.attachTerminal!(listener);
+        return { ...attachment, sessionAllocationId: "test-session", attachmentId: `test-attachment-${++attachmentSequence}`, resumeIdentity: null };
+      },
       subscribeTerminalOutput: (tabId: string, target: typeof session, listener: (data: string) => void) => {
         expect(tabId).toBe("tab-1");
         expect(target).toBe(session);
