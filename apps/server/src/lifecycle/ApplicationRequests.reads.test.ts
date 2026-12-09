@@ -11,7 +11,7 @@ function fixture(target = "/api/health", method = "GET", kind = "http") {
   const binding = { requestId: randomUUID(), nonce: randomUUID(), ingressInstanceId: randomUUID(), hostInstanceId: "host", operationId: "update",
     generation: 2, manifestDigest: `sha256:${web.manifestDigest}`, webGeneration: 2, webManifestDigest: `sha256:${web.manifestDigest}`,
     launchRef: { operationId: "update", role: "web", allocationId: "original-web" }, method, target, kind };
-  const lease: any = { kind: "ingress", components: ["application-root"], consumer: { ...binding, application: binding } };
+  const lease: any = { kind: "ingress", components: [`sha256:${"c".repeat(64)}`, `sha256:${"d".repeat(64)}`], consumer: { ...binding, application: binding } };
   const selection = { ...binding, instanceId: binding.ingressInstanceId,
     web: { generation: 2, manifestDigest: binding.webManifestDigest, launchRef: binding.launchRef } };
   const state = { leases: { [`ingress:${binding.requestId}`]: lease }, operations: { update: { ingressSelection: selection } } };
