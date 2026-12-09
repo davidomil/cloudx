@@ -3,7 +3,7 @@ import nodeFs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
+import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError, type CreatePluginSessionInput } from "@cloudx/plugin-api";
 import { AGENT_ACCOUNT_HOOKS } from "@cloudx/shared";
 import { ArtifactStore } from "../../../../scripts/release/artifact-store.mjs";
 import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
@@ -61,6 +61,70 @@ async function fixture() {
   const record = async (id: string) => (await new ReleaseJournal(journal.root).read()).handoffs[`account-authority:${id}`];
   return { root, file, accounts, installation, journal, plugin, record };
 }
+
+async function loginFixture(providerId: "codex" | "claude", signal?: AbortSignal) {
+  const base = await fixture();
+  const account = await base.accounts.create({ providerId, kind: "subscription", label: "Original login" });
+  const terminal = {
+    onData: vi.fn(() => () => {}), onExit: vi.fn(() => () => {}),
+    write: vi.fn(), resize: vi.fn(), kill: vi.fn(), terminate: vi.fn(async () => {}),
+  };
+  const plugin = new AgentAccountsPlugin(base.accounts, { spawn: vi.fn(async () => terminal) });
+  const input: CreatePluginSessionInput = {
+    tab: { id: "original-login", pluginId: plugin.id, title: "Login", status: "running", cwd: base.root, contextPath: path.join(base.root, "context"), createdAt: "synthetic", updatedAt: "synthetic", indicator: { color: "green", label: "Running", updatedAt: "synthetic" } },
+    cwd: base.root, controls: { setTabIndicator() {}, closeTab() {} }, initialInput: { accountId: account.id }, signal,
+  };
+  return { ...base, account, terminal, plugin, input };
+}
+
+it.each(["codex", "claude"] as const)("joins the original %s login status child close without claiming credential settlement", async providerId => {
+  const f = await loginFixture(providerId);
+  const cleanupEntered = deferred(), finishCleanup = deferred(), statusEntered = deferred(), finishStatus = deferred();
+  f.terminal.terminate.mockImplementationOnce(async () => { cleanupEntered.resolve(); await finishCleanup.promise; });
+  let dispatched: Parameters<typeof runAgentCli>[2];
+  vi.mocked(runAgentCli).mockImplementationOnce(async (_command, _args, options) => {
+    dispatched = options;
+    statusEntered.resolve(); await finishStatus.promise;
+    return { code: 0, stderr: "", stdout: providerId === "claude" ? JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", configDirectory: options?.cwd }) : "Logged in" };
+  });
+  const session = await f.plugin.createSession(f.input);
+  const ending = session.terminate!();
+  const closing = f.accounts.closeAccountPersistence().catch(error => error);
+  let ended = false, closed = false;
+  void ending.then(() => { ended = true; });
+  void closing.then(() => { closed = true; });
+  try {
+    await cleanupEntered.promise;
+    expect(runAgentCli).not.toHaveBeenCalled();
+    expect(ended).toBe(false); expect(closed).toBe(false);
+    finishCleanup.resolve(); await statusEntered.promise;
+    expect(ended).toBe(false); expect(closed).toBe(false);
+  } finally { finishCleanup.resolve(); finishStatus.resolve(); await ending; }
+  expect(dispatched?.joinClose).toBe(true);
+  expect(dispatched?.cwd).toBe(f.accounts.home(f.account));
+  expect(dispatched?.env?.[providerId === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"]).toBe(f.accounts.home(f.account));
+  expect(await closing).toBeInstanceOf(PluginSessionOwnershipError);
+  expect(await f.record(f.account.id)).toMatchObject({ credentialWriter: "unresolved-login" });
+  expect(await f.plugin.restoreSession(f.input)).toBe(session);
+  expect(f.terminal.terminate).toHaveBeenCalledOnce(); expect(runAgentCli).toHaveBeenCalledOnce();
+});
+
+it.each(["codex", "claude"] as const)("retains the original %s login allocation and status-child cleanup failure without replay", async providerId => {
+  const f = await loginFixture(providerId);
+  const primary = new Error("Original status command failed"), cleanup = new PluginSessionOwnershipError("Original status child close remains unconfirmed");
+  const failure = new PluginSessionLaunchCleanupError(primary, cleanup, "Original status command and child cleanup failed.");
+  let dispatched: Parameters<typeof runAgentCli>[2];
+  vi.mocked(runAgentCli).mockImplementationOnce(async (_command, _args, options) => { dispatched = options; throw failure; });
+  const session = await f.plugin.createSession(f.input);
+  await expect(session.terminate!()).rejects.toBe(failure);
+  await expect(session.terminate!()).rejects.toBe(failure);
+  expect(dispatched?.joinClose).toBe(true);
+  expect(failure.launchError).toBe(primary); expect(failure.cleanupError).toBe(cleanup);
+  expect(await f.plugin.restoreSession(f.input)).toBe(session);
+  expect(await f.record(f.account.id)).toMatchObject({ credentialWriter: "unresolved-login" });
+  await expect(f.accounts.closeAccountPersistence()).rejects.toBe(failure);
+  expect(f.terminal.terminate).toHaveBeenCalledOnce(); expect(runAgentCli).toHaveBeenCalledOnce();
+});
 
 it("C1d fences incomplete key creation before first purpose admission and retains its exact accepted writer", async () => {
   const f = await fixture();

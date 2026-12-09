@@ -1149,7 +1149,7 @@ export class AgentAccountStore {
           const account = await prepare();
           await this.storeApiKey(account, apiKey, signal);
           signal?.throwIfAborted();
-          const status = await this.readLoginStatus(account, signal, true);
+          const status = await this.readLoginStatus(account, signal);
           signal?.throwIfAborted();
           const verified = await this.update(account.id, current => ({ ...current, ...status, lastVerifiedAt: new Date().toISOString() }));
           signal?.throwIfAborted();
@@ -1448,15 +1448,15 @@ export class AgentAccountStore {
     return { ...launch, args: ["--settings", settingsPath] };
   }
 
-  private async readLoginStatus(account: AgentAccount, signal?: AbortSignal, joinClose?: true): Promise<Pick<AgentAccount, "loggedIn" | "authMethod">> {
+  private async readLoginStatus(account: AgentAccount, signal?: AbortSignal): Promise<Pick<AgentAccount, "loggedIn" | "authMethod">> {
     const home = this.home(account);
     const command = agentCommand(account.providerId, this.env);
     if (account.providerId === "claude") {
       const launch = await this.claudeAccountCommand(account, this.env, signal);
-      const result = await runAgentCli(agentCommand("claude", launch.env), [...launch.args, "auth", "status", "--json"], { env: launch.env, cwd: home, signal, joinClose });
+      const result = await runAgentCli(agentCommand("claude", launch.env), [...launch.args, "auth", "status", "--json"], { env: launch.env, cwd: home, signal, joinClose: true });
       return parseClaudeNativeAccountStatus(result, launch.policy);
     }
-    const result = await runAgentCli(command, ["login", "status"], { env: { ...this.env, CODEX_HOME: home }, cwd: home, signal, joinClose });
+    const result = await runAgentCli(command, ["login", "status"], { env: { ...this.env, CODEX_HOME: home }, cwd: home, signal, joinClose: true });
     const summary = `${result.stdout}\n${result.stderr}`.split(/\r?\n/u).map(line => line.trim()).find(line => /logged in/iu.test(line));
     return { loggedIn: result.code === 0, ...(summary ? { authMethod: summary.slice(0, 64) } : {}) };
   }
