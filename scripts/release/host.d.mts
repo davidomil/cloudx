@@ -78,6 +78,8 @@ export class ReleaseHost {
   close(): Promise<void>;
   drainEndpoints(): Promise<void>;
   initialize(input: { operationId: string; expectedGeneration: 0 }): Promise<unknown>;
+  update(input: import("@cloudx/shared").InstallationUpdateRequest): Promise<{ operationId: string; stage: import("./journal.mjs").ReleaseOperation["stage"] }>;
+  updateStatus(): Promise<import("@cloudx/shared").InstallationUpdateStatus>;
   dispatchBootstrap(
     reference: import("./installation-lock.mjs").BootstrapReference,
     options: { stopScopes: [import("./systemd-original-placement.mjs").OriginalManagerScope]; signal: AbortSignal },

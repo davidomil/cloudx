@@ -15,6 +15,7 @@ export * from "./codexNativeWork.js";
 import { isCodexNativeWork, type CodexNativeWork } from "./codexNativeWork.js";
 export * from "./codexUpdate.js";
 export * from "./cloudxUpdate.js";
+export * from "./installationUpdate.js";
 export * from "./cloudxUpdateBackups.js";
 export * from "./directoryOwnership.js";
 export * from "./agents.js";

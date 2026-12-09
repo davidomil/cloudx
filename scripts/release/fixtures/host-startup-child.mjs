@@ -135,6 +135,7 @@ class ProtocolTestDoubles {
         manifestDigest: approvedDigest,
         manifest,
         requestSelection,
+        intent: "prepare",
         expectedGeneration,
       };
     });

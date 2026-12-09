@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Modeled installation update fixture</title>
+  </head>
+  <body>
+    <main id="root" class="settings-content"></main>
+    <script type="module">
+      import { createElement } from "react";
+      import { createRoot } from "react-dom/client";
+      import {
+        CloudxUpdatePanel,
+        useCloudxUpdate,
+      } from "../../../apps/web/src/ui/CloudxUpdatePanel.tsx";
+      import "../../../apps/web/src/styles.css";
+
+      function InstallationUpdateFixture() {
+        const update = useCloudxUpdate(true);
+        return createElement(
+          "section",
+          { className: "settings-category" },
+          createElement(
+            "header",
+            { className: "settings-category-heading" },
+            createElement("h3", null, "Settings update panel"),
+            createElement(
+              "p",
+              null,
+              "Modeled protocol-v2 replies. No installation services are connected.",
+            ),
+          ),
+          createElement(
+            "div",
+            { className: "settings-entry" },
+            createElement(CloudxUpdatePanel, { update }),
+          ),
+        );
+      }
+
+      for (const element of [
+        document.documentElement,
+        document.body,
+        document.getElementById("root"),
+      ]) {
+        element.style.height = "auto";
+        element.style.overflow = "auto";
+      }
+      createRoot(document.getElementById("root")).render(
+        createElement(InstallationUpdateFixture),
+      );
+    </script>
+  </body>
+</html>

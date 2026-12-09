@@ -144,11 +144,19 @@ export function createReleaseHost({
     observeCandidate: (active) => host.observeRuntimeSelection(active),
   });
   accountStore?.bindInstallationOwner(owner);
+  const configurations = structuredClone(roleConfigurations);
+  if (configurations?.lifecycle) {
+    const environment = configurations.lifecycle.env;
+    assert(environment && typeof environment === "object" &&
+      (!Object.hasOwn(environment, "CLOUDX_RELEASE_CONTROL_SOCKET") || environment.CLOUDX_RELEASE_CONTROL_SOCKET === socketPath),
+    "Lifecycle update configuration must use this installation host's control socket.");
+    environment.CLOUDX_RELEASE_CONTROL_SOCKET = socketPath;
+  }
   const launches = new OriginalRoleLaunches({
     journal,
     store,
     hostInstanceId,
-    configurations: roleConfigurations,
+    configurations,
     placement,
   });
   owner.bindRoleLaunches(launches);
@@ -361,7 +369,9 @@ export class ReleaseHost {
         throw Object.assign(new Error("Use the private installation client."), {
           statusCode: 403,
         });
-      if (request.method === "GET" && request.url === "/v1/status")
+      if (request.method === "GET" && request.url === "/v1/update/status")
+        body = await this.updateStatus();
+      else if (request.method === "GET" && request.url === "/v1/status")
         body = await this.status();
       else if (request.method === "POST") {
         let length = 0;
@@ -383,7 +393,15 @@ export class ReleaseHost {
             statusCode: 400,
           });
         }
-        if (request.url === "/v1/prepare") {
+        if (this.job?.kind === "update" && ["/v1/promote", "/v1/observe", "/v1/reconcile", "/v1/collect", "/v1/initialize"].includes(request.url))
+          throw conflict("The original background update still owns this operation.");
+        if (request.url === "/v1/update") {
+          input(value, ["operationId", "selection", "expectedGeneration"]);
+          const pending = (this.admissionQueue ?? Promise.resolve()).then(() => this.update(value));
+          this.admissionQueue = pending.then(() => undefined, () => undefined);
+          body = await pending;
+          code = 202;
+        } else if (request.url === "/v1/prepare") {
           input(value, ["operationId", "selection", "expectedGeneration"]);
           const pending = (this.admissionQueue ?? Promise.resolve()).then(() =>
             this.prepare(value),
@@ -433,7 +451,7 @@ export class ReleaseHost {
     let release;
     if (existing) {
       if (
-        existing.expectedGeneration !== value.expectedGeneration ||
+        existing.intent !== "prepare" || existing.expectedGeneration !== value.expectedGeneration ||
         canonicalJson(existing.requestSelection) !==
           canonicalJson(value.selection)
       )
@@ -445,7 +463,7 @@ export class ReleaseHost {
     } else release = await this.catalog.resolve(value.selection);
     if (
       this.job &&
-      (this.job.id !== value.operationId ||
+      (this.job.kind !== "prepare" || this.job.id !== value.operationId ||
         this.job.digest !== release.approvedDigest ||
         this.job.expectedGeneration !== value.expectedGeneration)
     )
@@ -457,6 +475,7 @@ export class ReleaseHost {
         failed = reject;
       });
       const job = {
+        kind: "prepare",
         id: value.operationId,
         digest: release.approvedDigest,
         expectedGeneration: value.expectedGeneration,
@@ -482,6 +501,76 @@ export class ReleaseHost {
     return {
       operationId: value.operationId,
       stage: (await this.journal.read()).operations[value.operationId].stage,
+    };
+  }
+
+  async update(value) {
+    value = structuredClone(value);
+    input(value, ["operationId", "selection", "expectedGeneration"]);
+    const before = await this.journal.read();
+    const existing = before.operations[value.operationId];
+    if (existing) {
+      if (existing.intent !== "update" || existing.expectedGeneration !== value.expectedGeneration ||
+          canonicalJson(existing.requestSelection) !== canonicalJson(value.selection))
+        throw conflict("Operation ID already names a different request or manual preparation intent.");
+      return { operationId: existing.id, stage: existing.stage };
+    }
+    if (this.job) throw conflict("Another installation operation is still running.");
+    if (!before.active) throw conflict("The original installer must complete first startup before an update.");
+    if (before.active.generation !== value.expectedGeneration)
+      throw conflict("Active generation changed before update admission.");
+    const release = await this.catalog.resolve(value.selection);
+    if (this.job) throw conflict("Another installation operation is still running.");
+    let admitted, failed;
+    const admission = new Promise((resolve, reject) => { admitted = resolve; failed = reject; });
+    const job = { kind: "update", id: value.operationId, digest: release.approvedDigest, expectedGeneration: value.expectedGeneration, admission };
+    this.job = job;
+    job.finished = (async () => {
+      await this.owner.prepareUpdate({ ...release, operationId: value.operationId, expectedGeneration: value.expectedGeneration,
+        requestSelection: value.selection, onAdmitted: admitted });
+      await this.owner.promote({ operationId: value.operationId, expectedGeneration: value.expectedGeneration });
+      if (this.launches) await this.activate(value.operationId);
+      await this.owner.observe({ operationId: value.operationId });
+      await this.owner.collect();
+    })().catch(async error => {
+      failed(error);
+      const diagnostic = String(error?.message ?? error).slice(-4096);
+      this.updateFailure = { operationId: value.operationId, diagnostic };
+      try {
+        await this.journal.withTransaction(state => {
+          const operation = state.operations[value.operationId];
+          if (operation) operation.diagnostic = diagnostic;
+        });
+      } catch (checkpoint) {
+        console.error("Background update failure could not be checkpointed.", new AggregateError([error, checkpoint]));
+      }
+    }).finally(() => { if (this.job === job) this.job = undefined; });
+    await admission;
+    const operation = (await this.journal.read()).operations[value.operationId];
+    return { operationId: operation.id, stage: operation.stage };
+  }
+
+  async updateStatus() {
+    const state = await this.journal.read();
+    const selected = state.active;
+    const original = selected && state.operations[selected.operationId];
+    assert(!selected || original?.manifestDigest === selected.manifestDigest,
+      "The selected release has no matching archived origin.");
+    const operations = new Map([...operationPage(state), unfinishedOperation(state), original].filter(Boolean).map(operation => [operation.id, operation]));
+    const pending = unfinishedOperation(state);
+    return {
+      protocolVersion: 2, available: true,
+      active: selected ? {
+        generation: selected.generation, operationId: selected.operationId,
+        release: original.manifest.release, manifestDigest: original.manifestDigest,
+        components: original.manifest.components.map(({ id, version, digest, installedBytes }) => ({ id, version, digest, installedBytes })),
+        capabilities: structuredClone(original.manifest.capabilities),
+      } : null,
+      operations: [...operations.values()].map(operation => ({
+        id: operation.id, stage: operation.stage, release: operation.manifest.release, manifestDigest: operation.manifestDigest,
+        diagnostic: (this.updateFailure?.operationId === operation.id ? this.updateFailure.diagnostic : operation.diagnostic)?.slice(-4096) ?? null,
+      })),
+      pendingOperationId: pending?.id ?? null,
     };
   }
 

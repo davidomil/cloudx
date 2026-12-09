@@ -3,6 +3,7 @@ import { requestReleaseHost } from "./host.mjs";
 
 const actions = new Set([
   "prepare",
+  "update",
   "initialize",
   "promote",
   "observe",
@@ -10,7 +11,7 @@ const actions = new Set([
   "collect",
 ]);
 const usage =
-  "Usage: cloudx-release <absolute-control-socket> status | <prepare|initialize|promote|observe|reconcile|collect> <JSON request>";
+  "Usage: cloudx-release <absolute-control-socket> status | updates | <prepare|update|initialize|promote|observe|reconcile|collect> <JSON request>";
 
 /** CLI and future Settings clients use the same operation owner and immutable operation ID. */
 export async function runReleaseClient(args, write) {
@@ -18,7 +19,7 @@ export async function runReleaseClient(args, write) {
   if (
     !socket ||
     !path.isAbsolute(socket) ||
-    (action === "status"
+    (["status", "updates"].includes(action)
       ? args.length !== 2
       : args.length !== 3 || !actions.has(action))
   )
@@ -33,8 +34,8 @@ export async function runReleaseClient(args, write) {
   }
   const response = await requestReleaseHost(
     socket,
-    action === "status" ? "GET" : "POST",
-    `/v1/${action}`,
+    ["status", "updates"].includes(action) ? "GET" : "POST",
+    action === "updates" ? "/v1/update/status" : `/v1/${action}`,
     body,
   );
   write(JSON.stringify(response.body) + "\n");

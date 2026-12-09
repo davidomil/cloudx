@@ -145,24 +145,21 @@ async function pressKey(target: HTMLElement, key: string, shiftKey = false) {
 describe("Settings navigation and search", () => {
   it("finds the Updates action by the tools and dependencies it updates", async () => {
     const fetch = vi.fn(async (url: string) => {
-      if (url.endsWith("/api/system/update/backups")) return Response.json({ backups: [] });
-      if (url.endsWith("/api/system/update/backups/cleanup")) return Response.json(null);
       throw new Error(`Unexpected request: ${url}`);
     });
     vi.stubGlobal("fetch", fetch);
     const start = vi.fn(async () => undefined);
     const { container } = await mount({ cloudxUpdate: {
-      status: { available: true }, channel: "main", previewLoading: false, starting: false, checking: false, reassessing: false, reassessCapacity: vi.fn(), start, resume: vi.fn(), check: vi.fn(), selectChannel: vi.fn(),
-      preview: {
-        runtime: { verification: "verified", commit: "a".repeat(40), builtAt: "2026-09-15T00:00:00Z", sourceDirty: false },
-        channel: "main", currentCommit: "a".repeat(40), checkedAt: "2026-09-15T04:00:00Z", state: "current", changelog: [], changelogComplete: true,
-        target: { commit: "a".repeat(40), name: "main", url: "https://github.com/davidomil/cloudx/tree/main" }
-      }
+      status: { protocolVersion: 2, available: true, pendingOperationId: null,
+        active: { generation: 1, operationId: "current", release: "reviewed-1", manifestDigest: `sha256:${"a".repeat(64)}`,
+          components: [], capabilities: { models: [], settings: [] } },
+        operations: [{ id: "current", release: "reviewed-1", stage: "active", manifestDigest: `sha256:${"a".repeat(64)}`, diagnostic: null }] },
+      channel: "main", starting: false, checking: false, start, check: vi.fn(), selectChannel: vi.fn(),
     } });
     await search(container, "Codex dependencies");
     expect(tab(container, "Updates").getAttribute("aria-selected")).toBe("true");
-    expect(fetch.mock.calls.map(([url]) => url)).toEqual(["/api/system/update/backups", "/api/system/update/backups/cleanup"]);
-    const update = button(activePanel(container), "Update CloudX and dependencies");
+    expect(fetch).not.toHaveBeenCalled();
+    const update = button(activePanel(container), "Update CloudX");
     expect(update.disabled).toBe(false);
     await click(update);
     expect(start).toHaveBeenCalledOnce();

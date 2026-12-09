@@ -5,7 +5,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudxUpdateBackup, CloudxUpdateBackupCleanup, CloudxUpdateBackupPreview } from "@cloudx/shared";
 import { CloudxUpdateBackupsPanel } from "./CloudxUpdateBackupsPanel.js";
-import { CloudxUpdatePanel, type CloudxUpdateController as UpdateController } from "./CloudxUpdatePanel.js";
 
 let root: Root | undefined;
 const createdAt = "2026-10-04T03:02:05Z";
@@ -288,23 +287,4 @@ describe("Retained update backups", () => {
     expect(container.textContent).toContain("Update backup cleanup results");
   });
 
-  it("disables update, channel and capacity controls throughout backup review and running cleanup", async () => {
-    const update: UpdateController = { status: { available: true, run: { id: runId, state: "failed", startedAt: createdAt, message: "Saved failed update.", resumable: true, targetCommit: "d".repeat(40) } },
-      preview: { channel: "main", currentCommit: "a".repeat(40), checkedAt: createdAt, state: "available", target: { commit: "b".repeat(40), name: "main", url: "https://github.com/davidomil/cloudx" },
-        runtime: { verification: "verified", commit: "a".repeat(40), builtAt: createdAt, sourceDirty: false }, changelog: [], changelogComplete: true },
-      channel: "main", previewLoading: false, starting: false, checking: false, reassessing: false, start: vi.fn(), resume: vi.fn(), check: vi.fn(), reassessCapacity: vi.fn(), selectChannel: vi.fn() };
-    const container = document.createElement("div"); document.body.append(container); root = createRoot(container);
-    await act(async () => root!.render(createElement(CloudxUpdatePanel, { update })));
-    expect(button("Start selected target").disabled).toBe(false);
-    await click("Clean all update backups");
-    for (const name of ["Start selected target", "Resume update", "Recheck update capacity", "Check update status"]) expect(button(name).disabled).toBe(true);
-    expect(container.querySelector("select")?.disabled).toBe(true);
-    await click("Cancel");
-    expect(button("Start selected target").disabled).toBe(false);
-    await click("Clean all update backups"); await acknowledge(); await click("Delete all eligible backups permanently");
-    expect(button("Start selected target").disabled).toBe(true);
-    current = cleanup("completed"); await poll();
-    expect(button("Start selected target").disabled).toBe(false);
-    expect(update.check).toHaveBeenCalledOnce();
-  });
 });

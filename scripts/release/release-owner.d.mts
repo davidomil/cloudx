@@ -245,6 +245,7 @@ export class InstallationOwner {
     requestSelection?: { channel: string } | { digest: string } | null;
     onAdmitted?: (operation: ReleaseOperation) => unknown | Promise<unknown>;
   }): Promise<ReleaseOperation>;
+  prepareUpdate(request: Parameters<InstallationOwner["prepare"]>[0]): Promise<ReleaseOperation>;
   promote(request: {
     operationId: string;
     expectedGeneration: number;

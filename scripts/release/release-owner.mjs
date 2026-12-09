@@ -796,14 +796,20 @@ export class InstallationOwner {
       return structuredClone(current);
     });
   }
-  async prepare({
+  prepare(request) {
+    return this.#prepare(request, "prepare");
+  }
+  prepareUpdate(request) {
+    return this.#prepare(request, "update");
+  }
+  async #prepare({
     operationId,
     manifest,
     approvedDigest,
     expectedGeneration,
     requestSelection = null,
     onAdmitted,
-  }) {
+  }, intent) {
     assert(validId(operationId), "Invalid release operation ID.");
     assert(
       requestSelection === null ||
@@ -827,7 +833,8 @@ export class InstallationOwner {
       const existing = state.operations[operationId];
       if (existing) {
         assert(
-          existing.manifestDigest === approvedDigest &&
+          existing.intent === intent &&
+            existing.manifestDigest === approvedDigest &&
             existing.expectedGeneration === expectedGeneration &&
             canonicalJson(existing.requestSelection) ===
               canonicalJson(requestSelection),
@@ -855,6 +862,7 @@ export class InstallationOwner {
         manifest: approved,
         expectedGeneration,
         requestSelection: structuredClone(requestSelection),
+        intent,
         previous: structuredClone(state.active),
         stage: "preparing",
         diagnostic: null,

@@ -553,7 +553,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   registerTerminalMemoryRoutes(app, services.terminalMemory ?? new TerminalMemoryService(), config.trustedOrigins);
 
   app.get("/api/plugins", async () => ({ plugins: services.plugins.list() }));
-  registerCloudxUpdateRoutes(app, services.updates ?? new CloudxUpdateService(config.dataDir, undefined, undefined, undefined, services.forge), config.trustedOrigins);
+  registerCloudxUpdateRoutes(app, services.updates ?? new CloudxUpdateService(), config.trustedOrigins);
   if (services.forge) {
     services.forgeResources ??= new ForgeDisposableResources(config.dataDir, async () => (await services.forge!.dashboard()).workers);
     registerForgeDisposableResourceRoutes(app, services.forgeResources, services.forge, config.trustedOrigins);

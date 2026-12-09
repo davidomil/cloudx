@@ -8,7 +8,7 @@ The production graph was reconciled with main `204f890` for this continuation. T
 
 ## Current dependency and writer graph
 
-Inspected owners and call paths; this is the current implementation.
+The table records the pre-cutover owners and call paths. The Settings source conversion below replaces its CloudX Settings path, but not the installed CLI or native-provider updaters.
 
 | Caller                     | Path / owner                                                                                                                                                                                                                                                     | Writable boundary                                                                                                  |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -76,7 +76,21 @@ Keep one bounded legacy importer and an explicit completion receipt. Adopt known
 
 ## Implementation under review
 
-This is a staged foundation. It does not yet replace the production update clients. The installed snapshot/recovery checks remain in use. Production activation and lifecycle adoption require a separate decision after the missing implementation and proof gates pass.
+This is an unfinished replacement, not a deployable release. The actual CloudX Settings source now uses the installation host. Installed CLI, Codex and Claude update paths still require conversion. The running installation remains unchanged. Production activation and lifecycle adoption require a separate decision after the missing implementation and proof gates pass.
+
+### Settings uses the installation host
+
+[CloudxUpdateService](../../apps/server/src/system/CloudxUpdateService.ts) now submits one closed update request to the private Unix socket named by `CLOUDX_RELEASE_CONTROL_SOCKET`. The original host supplies that path to its lifecycle role. An absent configuration reports that updates are unavailable. It never invokes the checkout updater. The existing server-owned `/api/runtime` route still reports the runtime identity captured at startup.
+
+The replacement `GET /api/system/update` and `POST /api/system/update` use the shared protocol 2 contract. Each command names an operation ID, expected generation and one channel or immutable manifest digest. This deliberately breaks the unshipped preview, channel mutation, backup and capacity API. No compatibility adapter is provided. The release CLI exposes the same host-owned update through `update` and read-only `updates` commands.
+
+The host records automatic-update intent before preparation. It owns preparation, promotion, activation, observation and obsolete-code collection after the HTTP acknowledgement. A matching duplicate returns the existing operation without repeating effects or resolving a moved channel. Manual preparation cannot become automatic activation. Existing role ownership and handoff checks remain mandatory; this command does not supply missing production producers.
+
+[Settings](../../apps/web/src/ui/CloudxUpdatePanel.tsx) shows the selected release, declared components, human-readable installed sizes, capabilities and operation diagnostics. Declared versions do not prove that every running session uses that version or that an account can access a model. The panel has no routine backup, trash or deletion controls. Retained recovery data is not discarded by removing those controls.
+
+The browser saves workspace changes and its command identity before submission. Polling, checking status and remounting perform reads only. A lost acceptance reply stays visible as an unknown outcome. The browser reloads once only when its operation matches both the selected generation and an observed `active` operation. A committed pointer alone does not trigger a reload. Failed verification preserves the usable selection. Failed observation preserves the unresolved operation and protected code. Collection failure remains visible after observed activation; it does not trigger automatic command replay.
+
+Controlled tests exercise the real signed catalog, artifact store, SQLite journal, installation owner, private HTTP handler and server routes. Validation and runtime observation are modeled in the background-update tests. These results do not establish native-provider, manager, installed-update or crash-recovery qualification.
 
 ### Indexed persistence and the commit point
 
@@ -179,7 +193,7 @@ Producer coverage remains incomplete. Direct runtime/auxiliary writers, raw plug
 
 ### Artifacts and clients
 
-Signed approval, reproducible component packing and verified missing-artifact installation remain available as isolated primitives. Packing was reconciled with the current locked tar 8 API and round-tripped through the installer in tests. These primitives do not establish release distribution rights, vendor signature policy, CI publication or complete peak-storage admission. The host and CLI are review entrypoints; Settings and provider update clients are not converted.
+Signed approval, reproducible component packing and verified missing-artifact installation remain available as isolated primitives. Packing was reconciled with the current locked tar 8 API and round-tripped through the installer in tests. These primitives do not establish release distribution rights, vendor signature policy, CI publication or complete peak-storage admission. CloudX Settings and the release CLI now submit to the host in source. Installed startup and native-provider update clients remain unfinished.
 
 ## Remaining implementation and acceptance gates
 

@@ -86,6 +86,8 @@ it.each([
   ["relative.sock", "status"],
   ["/tmp/host.sock", "exec", "{}"],
   ["/tmp/host.sock", "status", "{}"],
+  ["/tmp/host.sock", "updates", "{}"],
+  ["/tmp/host.sock", "update"],
   ["/tmp/host.sock", "prepare", "not-json"],
 ])(
   "rejects invalid CLI arguments before opening a socket: %j",

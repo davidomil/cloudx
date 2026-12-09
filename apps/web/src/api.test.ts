@@ -21,7 +21,7 @@ import {
   fileBrowserRawFileUrl,
   filenameFromContentDisposition,
   getConfig,
-  getCloudxUpdatePreview,
+  getCloudxUpdateStatus,
   getHooks,
   getVoicePlannerAccounts,
   importDocumentationArchive,
@@ -31,7 +31,6 @@ import {
   runTabAction,
   selectWindow,
   setActiveTab,
-  setCloudxUpdateChannel,
   startAudioStream,
   startCloudxUpdate,
   submitAudio,
@@ -52,32 +51,24 @@ describe("api client", () => {
     vi.unstubAllGlobals();
   });
 
-  it("reads and validates a channel preview without using a cached response", async () => {
-    const preview = { channel: "main", currentCommit: "a".repeat(40), checkedAt: "2026-09-15T04:00:00Z", state: "unavailable", changelog: [], changelogComplete: false,
-      runtime: { verification: "unverified", reason: "A complete runtime build receipt is unavailable." } };
-    const fetch = vi.fn().mockResolvedValueOnce(jsonResponse(preview)).mockResolvedValueOnce(jsonResponse({ channel: "nightly" }));
+  it("reads and validates installation status without a checkout preview or cached response", async () => {
+    const status = { protocolVersion: 2, available: false, unavailableReason: "The installation host is not configured.", active: null, operations: [], pendingOperationId: null };
+    const fetch = vi.fn().mockResolvedValueOnce(jsonResponse(status)).mockResolvedValueOnce(jsonResponse({ available: true }));
     vi.stubGlobal("fetch", fetch);
     const signal = new AbortController().signal;
-    await expect(getCloudxUpdatePreview(signal)).resolves.toEqual(preview);
-    expect(fetch).toHaveBeenNthCalledWith(1, "/api/system/update/preview", { signal, cache: "no-store", headers: undefined });
-    await expect(getCloudxUpdatePreview()).rejects.toThrow("Invalid CloudX update preview");
+    await expect(getCloudxUpdateStatus(signal)).resolves.toEqual(status);
+    expect(fetch).toHaveBeenNthCalledWith(1, "/api/system/update", { signal, cache: "no-store", headers: undefined });
+    await expect(getCloudxUpdateStatus()).rejects.toThrow("Invalid installation update status");
   });
 
-  it("saves the selected channel and starts only the displayed commit", async () => {
-    const preview = {
-      runtime: { verification: "verified", commit: "a".repeat(40), builtAt: "2026-09-15T00:00:00Z", sourceDirty: false },
-      channel: "releases", currentCommit: "a".repeat(40), checkedAt: "2026-09-15T04:00:00Z", state: "available", changelog: [], changelogComplete: true,
-      target: { commit: "b".repeat(40), name: "v0.2.0", url: "https://github.com/davidomil/cloudx/releases/tag/v0.2.0" }
-    };
-    const fetch = vi.fn().mockResolvedValueOnce(jsonResponse(preview)).mockResolvedValueOnce(jsonResponse({ available: true }));
+  it("submits one durable operation with its expected generation and exact manifest selection", async () => {
+    const request = { operationId: "update-1", expectedGeneration: 3, selection: { digest: `sha256:${"b".repeat(64)}` } };
+    const acceptance = { protocolVersion: 2, operationId: request.operationId, stage: "preparing" };
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(acceptance), { status: 202, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetch);
-    await expect(setCloudxUpdateChannel("releases")).resolves.toEqual(preview);
-    expect(fetch).toHaveBeenNthCalledWith(1, "/api/system/update/preview", {
-      method: "PUT", body: JSON.stringify({ channel: "releases" }), headers: { "content-type": "application/json" }, signal: undefined
-    });
-    await startCloudxUpdate({ channel: "releases", targetCommit: preview.target.commit });
-    expect(fetch).toHaveBeenNthCalledWith(2, "/api/system/update", {
-      method: "POST", body: JSON.stringify({ channel: "releases", targetCommit: preview.target.commit }), headers: { "content-type": "application/json" }, signal: undefined
+    await expect(startCloudxUpdate(request)).resolves.toEqual(acceptance);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/system/update", {
+      method: "POST", body: JSON.stringify(request), headers: { "content-type": "application/json" }, signal: undefined
     });
   });
 

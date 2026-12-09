@@ -507,7 +507,7 @@ export async function getLogs(source: CloudxLogSource, signal?: AbortSignal): Pr
   return { source, content: snapshot.content, capturedAt: snapshot.capturedAt, truncated: snapshot.truncated };
 }
 
-export { getCloudxUpdateStatus, getCloudxUpdatePreview, setCloudxUpdateChannel, startCloudxUpdate } from "./cloudxUpdateApi.js";
+export { getCloudxUpdateStatus, startCloudxUpdate } from "./cloudxUpdateApi.js";
 
 export async function getForgeConnections(signal?: AbortSignal): Promise<ForgeConnections> {
   return parseForgeConnections(await fetchJson<unknown>("/api/forge/connections", { signal }));

@@ -14,7 +14,7 @@ vi.mock("./process-identity.mjs", async (original) => ({
 import { createReleaseHost, ReleaseHost } from "./host.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
 it("the real factory supplies its existing InstallationOwner observer from the original host", async () => {
-  const host = createReleaseHost({
+  const options = {
     root: "/owned/install",
     socketPath: "/owned/host.sock",
     approvalDirectory: "/owned/approved",
@@ -43,7 +43,14 @@ it("the real factory supplies its existing InstallationOwner observer from the o
       ioOperationsPerSecond: 8,
       pollIntervalMs: 10,
     },
-  });
+    roleConfigurations: { lifecycle: { endpoint: "/owned/lifecycle.sock", env: {} } },
+  };
+  const host = createReleaseHost(options);
+  expect(host.launches.configurations.lifecycle.env.CLOUDX_RELEASE_CONTROL_SOCKET).toBe(options.socketPath);
+  expect(options.roleConfigurations.lifecycle.env).toEqual({});
+  expect(() => createReleaseHost({ ...options, roleConfigurations: { lifecycle: {
+    endpoint: "/owned/lifecycle.sock", env: { CLOUDX_RELEASE_CONTROL_SOCKET: "/foreign/host.sock" },
+  } } })).toThrow(/this installation host's control socket/);
   const observe = vi
     .spyOn(host, "observeRuntimeSelection")
     .mockRejectedValue(new Error("original boundary reached"));
