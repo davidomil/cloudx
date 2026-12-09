@@ -50,12 +50,13 @@ async function fixture() {
     ownerHostInstanceId: "host", selected: structuredClone(active),
   } } };
   let serial = Promise.resolve();
+  const commits = new EventEmitter();
   const journal = {
     root: "/inert/install",
     read: async () => structuredClone(state),
     readExisting: <T>(read: (value: any) => T) => read(structuredClone(state)),
     withTransaction<T>(change: (value: any) => T) {
-      const work = serial.then(() => { const draft = structuredClone(state); const result = change(draft); Object.assign(state, draft); return result; });
+      const work = serial.then(() => { const draft = structuredClone(state); const result = change(draft); Object.assign(state, draft); commits.emit("commit"); return result; });
       serial = work.then(() => undefined, () => undefined);
       return work;
     },
@@ -152,7 +153,20 @@ async function fixture() {
     await finished;
     return reply.statusCode;
   }
-  return { app, runtime, services, state, journal, ingress, privateCalls, child, read,
+  function waitForIdle(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timer);
+        commits.off("commit", check);
+        if (error) reject(error); else resolve();
+      };
+      const check = () => { if (state.handoffs["original-ingress-allocations"].count === 0) finish(); };
+      const timer = setTimeout(() => finish(new Error(`Original read retirement did not join: ${JSON.stringify(runtime.applicationRequests!.observe().slice(0, 4))}`)), 5000);
+      commits.on("commit", check);
+      check();
+    });
+  }
+  return { app, runtime, services, state, journal, ingress, privateCalls, child, read, waitForIdle,
     holdAck() {
       let release!: () => void, started!: () => void;
       const held = new Promise<void>(resolve => { release = resolve; });
@@ -174,7 +188,8 @@ it("returns routine read capacity after 1024 real handler completions and still 
     }
     expect.soft(await context.read("/api/health")).toBe(200);
     expect.soft(await context.read("/assets/app.js")).toBe(200);
-    await vi.waitFor(() => expect(context.state.handoffs["original-ingress-allocations"].count).toBe(0));
+    await context.waitForIdle();
+    expect(context.state.handoffs["original-ingress-allocations"].count).toBe(0);
     expect(context.runtime.applicationRequests!.observe()).toEqual([]);
     expect(context.privateCalls.filter(call => call.path.endsWith("/ack"))).toHaveLength(1025);
     expect(Object.keys(context.state.leases)).toHaveLength(1);
