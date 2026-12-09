@@ -289,6 +289,15 @@ not install, approve or activate a release. Its result has kind
 `unqualified-assembly`. Native ABI, supported-manager, candidate and full installed
 startup checks remain required before an approval can be produced.
 
+The separate CI assembly job checks out the exact PR head, records its commit,
+tree, lockfile and build interpreter, and invokes this command once after a clean
+dependency install and build. The verifier installs all six archives into an
+owned temporary store and checks their files, package identities, entrypoints
+and runtime metadata. It uploads only verified, explicitly unqualified output.
+The workflow identity remains distinct from the assembled PR head. This job does
+not sign a release, publish a channel, start roles or qualify a native runtime.
+The original required CI jobs and merge identity checks remain unchanged.
+
 `RuntimeClosure` resolves emitted JavaScript without running application modules.
 It preserves one shared protocol-core graph, separates the broker, lifecycle and
 web graphs, and records URL-based code resources. Unknown computed loading,

@@ -67,6 +67,56 @@ jobs:
           path: test-results/
           if-no-files-found: warn
           retention-days: 14
+  release-assembly:
+    name: Unqualified release assembly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Select exact assembly source
+        id: source
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            source_sha="$PR_HEAD_SHA"
+          else
+            source_sha="$GITHUB_SHA"
+          fi
+          [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+          printf 'sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
+          printf 'SOURCE_SHA=%s\n' "$source_sha" >> "$GITHUB_ENV"
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: 22.23.1
+          cache: npm
+      - name: Record clean source and build interpreter
+        id: identity
+        run: |
+          test "$(node --version)" = v22.23.1
+          mkdir -m 700 "$RUNNER_TEMP/release-assembly-work" "$RUNNER_TEMP/release-assembly-artifact"
+          node scripts/ci/release-assembly.mjs record "$GITHUB_WORKSPACE" "$SOURCE_SHA" > "$RUNNER_TEMP/release-assembly-artifact/source.json"
+          printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - run: npm ci
+      - run: npm run build
+      - name: Assemble exact unqualified components
+        run: |
+          output="$RUNNER_TEMP/release-assembly-artifact"
+          node_executable="$(node -p 'require("node:fs").realpathSync(process.execPath)')"
+          source_url="$(node -p 'require("node:url").pathToFileURL(process.argv[1] + "/").href' "$output")"
+          node scripts/assemble-release.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/release-assembly-work" "$output" "$node_executable" "unqualified-$SOURCE_SHA" "$(cat "$output/source.json")" "$source_url" > "$output/assembly.json"
+      - name: Verify complete unqualified assembly
+        run: node scripts/ci/release-assembly.mjs verify "$GITHUB_WORKSPACE" "$SOURCE_SHA" "$RUNNER_TEMP/release-assembly-artifact"
+      - name: Retain verified unqualified assembly
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: unqualified-assembly-linux-x64-${{ steps.source.outputs.sha }}-${{ steps.identity.outputs.tree }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-assembly-artifact/
+          if-no-files-found: error
+          retention-days: 14
   lifecycle-revisions:
     name: Pinned lifecycle revisions
     runs-on: ubuntu-24.04
