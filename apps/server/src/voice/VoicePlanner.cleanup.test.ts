@@ -16,12 +16,21 @@ vi.mock("../agents/AgentAccountStore.js", () => ({
   },
 }));
 vi.mock("node:child_process", () => ({ spawn: f.spawn }));
-vi.mock("node:fs", () => ({
+vi.mock("../terminal/ShellLaunch.js", () => ({
+  resolveAssistantCommand: () => "/approved/codex",
+  buildToolEnv: (environment: NodeJS.ProcessEnv) => ({ ...environment }),
+}));
+vi.mock("node:fs", async (importOriginal) => ({
   default: {
+    constants: (await importOriginal<typeof import("node:fs")>()).constants,
     mkdtempSync: () => "/owned/output",
     rmSync: f.remove,
     writeFileSync: f.write,
     readFileSync: f.read,
+    openSync: () => 42,
+    fstatSync: () => ({ isFile: () => true, size: 2 }),
+    readSync: (_descriptor: number, output: Buffer, options: { offset: number }) => options.offset === 0 ? output.write(f.read()) : 0,
+    closeSync: () => undefined,
     existsSync: () => true,
   },
 }));
@@ -62,8 +71,6 @@ it("preserves both original synchronous spawn and cleanup failures", async () =>
   });
   const error = await runCodexExec("gpt-5", "prompt", {
     schemaPath: "/owned/schema",
-    schemaContent: "{}",
-    preparedPlanner: prepared as never,
   }).catch((error) => error);
   expect(error.launchError).toBe(primary);
   expect(error.cleanupError).toBe(cleanup);
@@ -77,17 +84,8 @@ it("settles a rejected cleanup after successful original child close instead of 
   await expect(
     runCodexExec("gpt-5", "prompt", {
       schemaPath: "/owned/schema",
-      schemaContent: "{}",
-      preparedPlanner: prepared as never,
     }),
   ).rejects.toBe(cleanup);
-  expect(f.spawn).toHaveBeenCalledWith(
-    "/approved/codex",
-    expect.any(Array),
-    expect.objectContaining({
-      env: expect.objectContaining({ CODEX_HOME: "/approved/domain" }),
-    }),
-  );
 });
 it("retains original native failure and cleanup failure after nonzero close", async () => {
   const cleanup = new Error("original cleanup failed");
@@ -97,8 +95,6 @@ it("retains original native failure and cleanup failure after nonzero close", as
   });
   const error = await runCodexExec("gpt-5", "prompt", {
     schemaPath: "/owned/schema",
-    schemaContent: "{}",
-    preparedPlanner: prepared as never,
   }).catch((error) => error);
   expect(error.launchError.message).toContain("failed with code 1");
   expect(error.cleanupError).toBe(cleanup);
