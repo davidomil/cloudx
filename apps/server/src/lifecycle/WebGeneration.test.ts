@@ -134,6 +134,7 @@ describe("passive web generations", () => {
     expect(Object.keys(identity).sort()).toEqual(
       [
         "protocolVersion",
+        "terminalOutputProtocol",
         "component",
         "generation",
         "manifestDigest",
@@ -247,6 +248,19 @@ describe("passive web generations", () => {
     ).toBe(403);
     expect(fixture.publicRequests).toHaveLength(0);
   });
+
+  it.each([undefined, null, 1, 3, "2"])(
+    "refuses terminal traffic from a lifecycle with output protocol %s",
+    async (protocol) => {
+      const fixture = await gatewayFixture();
+      const selected = await fixture.gateway(web);
+      fixture.identify({ terminalOutputProtocol: protocol });
+      expect((await fetch(selected + "/api/ready")).status).toBe(503);
+      expect((await fetch(selected + "/api/tabs")).status).toBe(503);
+      await expect(connect(selected, "/ws/terminal/shell")).rejects.toThrow("503");
+      expect(fixture.publicRequests).toHaveLength(0);
+    },
+  );
 
   it("keeps encoded control paths private and rejects duplicate authority headers", async () => {
     const fixture = await gatewayFixture();

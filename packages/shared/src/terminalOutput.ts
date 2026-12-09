@@ -1,3 +1,5 @@
+export const terminalOutputProtocol = 2;
+
 export interface TerminalOutputBinding {
   tabId: string;
   sessionAllocationId: string;

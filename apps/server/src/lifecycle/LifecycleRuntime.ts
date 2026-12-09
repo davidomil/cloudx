@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { Readable } from "node:stream";
 import type { FastifyInstance } from "fastify";
+import { terminalOutputProtocol } from "@cloudx/shared";
 import {
   LifecycleAdmissionClosedError,
   LifecycleDomainAdmission,
@@ -27,6 +28,7 @@ export type SelectionReader = () =>
 export type LifecycleAdmission = "passive" | "active" | "draining" | "fenced";
 export interface RuntimeIdentity extends RuntimeBinding {
   protocolVersion: 1;
+  terminalOutputProtocol: typeof terminalOutputProtocol;
   component: "web" | "lifecycle" | "broker";
   pid: number;
   processStarted: string | null;
@@ -42,6 +44,7 @@ export function runtimeIdentity(
   assertRuntimeBinding(binding);
   return Object.freeze({
     protocolVersion: 1,
+    terminalOutputProtocol,
     component,
     generation: binding.generation,
     manifestDigest: binding.manifestDigest,
