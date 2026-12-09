@@ -4,7 +4,7 @@ import websocket from "@fastify/websocket";
 import staticPlugin from "@fastify/static";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
-import { runtimeBuild } from "./system/RuntimeBuild.js";
+import { registerRuntimeMetadata, type RuntimeMetadataReader } from "./system/RuntimeMetadata.js";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { RawData, WebSocket } from "ws";
@@ -246,12 +246,13 @@ const LOCAL_WEB_PROXY_HTTP_METHODS: HTTPMethods[] = ["GET", "HEAD", "POST", "PUT
 export type TerminalControlMessage = { type: "input"; data: string } | { type: "resize"; cols: number; rows: number };
 export type VoiceAudioControlMessage = { type?: string; clientContext?: unknown };
 
-export async function buildServer(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime): Promise<FastifyInstance> {
-  if (!lifecycle) return buildServerNow(config, services);
-  return lifecycle.run(["workspace", "sessions", "forge", "hardware"].map(domain => lifecycle.domain(domain)), () => buildServerNow(config, services, lifecycle));
+export async function buildServer(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime,
+  readRuntimeMetadata: RuntimeMetadataReader | undefined = lifecycle ? () => lifecycle.identity() : undefined): Promise<FastifyInstance> {
+  if (!lifecycle) return buildServerNow(config, services, lifecycle, readRuntimeMetadata);
+  return lifecycle.run(["workspace", "sessions", "forge", "hardware"].map(domain => lifecycle.domain(domain)), () => buildServerNow(config, services, lifecycle, readRuntimeMetadata));
 }
 
-async function buildServerNow(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime): Promise<FastifyInstance> {
+async function buildServerNow(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime, readRuntimeMetadata?: RuntimeMetadataReader): Promise<FastifyInstance> {
   await fs.promises.mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const logs = services?.logs ?? new CloudxLogService();
   const app = Fastify({
@@ -505,10 +506,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     plugins: services.plugins.list().map((plugin) => plugin.id)
   })));
 
-  app.get("/api/runtime", async (_request, reply) => {
-    reply.header("cache-control", "no-store");
-    return runtimeBuild.identity;
-  });
+  registerRuntimeMetadata(app, readRuntimeMetadata);
 
   app.get("/api/ready", async (_request, reply) => {
     try {

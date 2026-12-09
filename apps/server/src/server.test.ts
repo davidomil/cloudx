@@ -11,6 +11,7 @@ import { descriptorFromPlugin, pluginActionHookId, type CreatePluginSessionInput
 import { RULES_SKILLS_PLUGIN_ID, type TabLayoutState } from "@cloudx/shared";
 
 import { DEFAULT_ASR_TIMEOUT_MS } from "./asrClient.js";
+import { RuntimeBuild } from "./system/RuntimeBuild.js";
 import {
   DEFAULT_DOCUMENTATION_UPLOAD_MAX_BYTES,
   DEFAULT_VOICE_AUDIO_UPLOAD_MAX_BYTES,
@@ -176,7 +177,8 @@ describe("buildServer", () => {
 
   it("exposes process startup identity without treating an unstamped development server as a verified target", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-runtime-identity-"));
-    const app = await buildServer(testConfig(root));
+    const captured = new RuntimeBuild(path.join(root, "unstamped-build"));
+    const app = await buildServer(testConfig(root), undefined, undefined, () => captured.identity);
     try {
       const response = await app.inject({ method: "GET", url: "/api/runtime" });
       expect(response.statusCode).toBe(200);

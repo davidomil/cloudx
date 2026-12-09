@@ -10,6 +10,7 @@ import { PathPolicy } from "../pathPolicy.js";
 import { PluginRegistry } from "../pluginRegistry.js";
 import { buildServer, type AppServices } from "../server.js";
 import { CloudxUpdateService } from "./CloudxUpdateService.js";
+import { RuntimeBuild } from "./RuntimeBuild.js";
 import { registerCloudxUpdateRoutes, type CloudxUpdateApi } from "./CloudxUpdateRoutes.js";
 
 const headers = { origin: "http://localhost" };
@@ -174,7 +175,8 @@ describe("Settings updates through the real buildServer composition", () => {
       plugins: new PluginRegistry(), sessions: { listTabs: () => [], getActiveTabId: () => undefined },
       pathPolicy: new PathPolicy([root]), voice: {}, asr: {},
     } as unknown as AppServices;
-    app = await buildServer(config, services);
+    const captured = new RuntimeBuild(path.join(root, "unstamped-build"));
+    app = await buildServer(config, services, undefined, () => captured.identity);
     const runtime = await app.inject({ url: "/api/runtime" });
     expect(runtime.statusCode).toBe(200);
     expect(runtime.headers["cache-control"]).toBe("no-store");
