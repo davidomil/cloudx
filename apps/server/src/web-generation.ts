@@ -15,7 +15,10 @@ export async function startReleaseRole(allocation: RoleAllocation) {
   const config = loadWebGenerationConfig();
   if (
     allocation.role !== "web" ||
+    config.root !== allocation.installationRoot ||
     config.socketPath !== allocation.endpoint ||
+    config.lifecycleSocketPath !== allocation.lifecycleEndpoint ||
+    config.webDistDir !== allocation.assetsDirectory ||
     config.generation !== String(allocation.generation) ||
     config.manifestDigest !== allocation.manifestDigest.replace(/^sha256:/u, "")
   )

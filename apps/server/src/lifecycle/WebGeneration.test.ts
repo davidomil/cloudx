@@ -17,6 +17,108 @@ const web = { generation: "web-1", manifestDigest: "b".repeat(64) };
 const replacement = { generation: "web-2", manifestDigest: "c".repeat(64) };
 
 describe("passive web generations", () => {
+  it.each([
+    "/assets/missing.js",
+    "/assets/missing.css",
+    "/assets/missing.woff2",
+    "/manifest.webmanifest",
+    "/favicon.svg",
+    "/missing-public-file",
+    "/assets/missing.js?generation=old",
+    "/missing-public-file?download=1",
+    "/unknown/panel",
+    "/api",
+    "/ws",
+  ])(
+    "does not replace missing resource %s with the document HTML",
+    async (target) => {
+      const fixture = await gatewayFixture();
+      const candidate = await fixture.gateway(replacement);
+      const response = await fetch(candidate + target, {
+        headers: { accept: "text/html" },
+      });
+      expect(response.status).toBe(404);
+      expect(response.headers.get("content-type")).toContain(
+        "application/json",
+      );
+      expect(await response.json()).toEqual({ error: "Not found" });
+      expect(fixture.publicRequests).toHaveLength(0);
+    },
+  );
+
+  it.each(["GET", "HEAD", "POST"])(
+    "returns 404 for %s of a missing asset",
+    async (method) => {
+      const fixture = await gatewayFixture();
+      const candidate = await fixture.gateway(replacement);
+      const response = await fetch(candidate + "/assets/missing.js", {
+        method,
+      });
+      expect(response.status).toBe(404);
+      expect(response.headers.get("content-type")).toContain(
+        "application/json",
+      );
+      expect(await response.text()).toBe(
+        method === "HEAD" ? "" : JSON.stringify({ error: "Not found" }),
+      );
+      expect(fixture.publicRequests).toHaveLength(0);
+    },
+  );
+
+  it("serves document entries and real asset bytes without lifecycle forwarding", async () => {
+    const fixture = await gatewayFixture();
+    await fs.mkdir(path.join(fixture.webDistDir, "assets"));
+    const assets = [
+      {
+        path: "assets/panel.js",
+        body: "export const panel = 1;",
+        mime: "javascript",
+      },
+      {
+        path: "assets/panel.css",
+        body: "body { color: red; }",
+        mime: "text/css",
+      },
+      {
+        path: "manifest.webmanifest",
+        body: '{"name":"CloudX"}',
+        mime: "application/manifest+json",
+      },
+    ];
+    for (const asset of assets)
+      await fs.writeFile(path.join(fixture.webDistDir, asset.path), asset.body);
+    const candidate = await fixture.gateway(replacement);
+    for (const target of ["/", "/index.html", "/?panel=settings"]) {
+      const response = await fetch(candidate + target);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/html");
+      expect(await response.text()).toBe("<h1>candidate</h1>");
+      const head = await fetch(candidate + target, { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(head.headers.get("content-type")).toBe(
+        response.headers.get("content-type"),
+      );
+      expect(await head.text()).toBe("");
+    }
+    for (const asset of assets) {
+      for (const suffix of ["", "?generation=candidate"]) {
+        const target = candidate + "/" + asset.path + suffix;
+        const response = await fetch(target);
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toContain(asset.mime);
+        expect(await response.text()).toBe(asset.body);
+        const head = await fetch(target, { method: "HEAD" });
+        expect(head.status).toBe(200);
+        expect(head.headers.get("content-type")).toBe(
+          response.headers.get("content-type"),
+        );
+        expect(await head.text()).toBe("");
+      }
+    }
+    expect(fixture.publicRequests).toHaveLength(0);
+    expect(fixture.identityRequests()).toBe(0);
+  });
+
   it("serves candidate identity and assets without forwarding public API or WebSocket traffic", async () => {
     const fixture = await gatewayFixture();
     const candidate = await fixture.gateway(replacement);
@@ -278,6 +380,7 @@ async function gatewayFixture() {
   return {
     publicRequests,
     socketPath,
+    webDistDir: dist,
     identityRequests: () => identityRequests,
     stallIdentity() {
       stalled = true;

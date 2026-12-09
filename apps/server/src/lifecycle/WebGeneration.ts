@@ -129,14 +129,9 @@ export async function buildWebGeneration(
     }
   });
   await app.register(staticPlugin, { root: options.webDistDir, prefix: "/" });
-  app.setNotFoundHandler((request, reply) => {
-    if (
-      request.raw.url?.startsWith("/api/") ||
-      request.raw.url?.startsWith("/ws/")
-    )
-      return reply.code(404).send({ error: "Not found" });
-    return reply.sendFile("index.html");
-  });
+  app.setNotFoundHandler((_request, reply) =>
+    reply.code(404).send({ error: "Not found" }),
+  );
 
   app.server.on("upgrade", (request, socket, head) => {
     tunnels.add(socket);
