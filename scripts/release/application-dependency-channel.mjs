@@ -137,6 +137,11 @@ export class OriginalApplicationDependencyClient {
     });
   }
 
+  assertCurrent() {
+    try { this.#assertCurrent(); }
+    catch (error) { this.#fail(error); throw this.#failure; }
+  }
+
   #receive(value, handle) {
     if (this.#failure || value?.type !== "cloudx-application-dependency-result") return;
     try {

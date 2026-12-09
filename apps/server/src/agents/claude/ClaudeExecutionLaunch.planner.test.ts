@@ -50,9 +50,18 @@ vi.mock("../agentCli.js", async (original) => ({
 }));
 import { prepareClaudeExecutionLaunch } from "./ClaudeExecutionLaunch.js";
 import type { PreparedPlannerExecution } from "../PlannerExecution.js";
+import type { AccountCredentialWriter } from "../AccountCredentialWriter.js";
 
 function fixture(key: boolean) {
+  const cleanups: Array<() => Promise<void>> = [];
+  const writer = { runCli: vi.fn(), join: vi.fn(async () => {}), assertCurrent: vi.fn(),
+    retainCleanup: vi.fn((operation: () => Promise<void>) => { cleanups.push(operation); }),
+  } as unknown as AccountCredentialWriter;
   const accounts = {
+    assertCredentialWriter: vi.fn((given: AccountCredentialWriter) => {
+      expect(given).toBe(writer);
+      given.assertCurrent();
+    }),
     dataDir: "/owned/data",
     resolve: vi.fn(async () => {
       throw Error("must not default");
@@ -80,7 +89,7 @@ function fixture(key: boolean) {
     assertCurrent: vi.fn(),
     dispatch: vi.fn(async () => undefined),
   } as unknown as PreparedPlannerExecution;
-  return { accounts, prepared };
+  return { accounts, prepared, writer, cleanups };
 }
 beforeEach(() => {
   vi.clearAllMocks();
@@ -99,10 +108,12 @@ beforeEach(() => {
 it.each([true, false])(
   "prepares exact selected Claude account/source/policy without default or ambient credential replacement (api key=%s)",
   async (key) => {
-    const { accounts, prepared } = fixture(key);
+    const { accounts, prepared, writer, cleanups } = fixture(key);
     const launch = await prepareClaudeExecutionLaunch(accounts as never, {
       cwd: "/owned/work",
       preparedPlanner: prepared,
+      account: prepared.account,
+      writer,
     });
     expect(accounts.resolve).not.toHaveBeenCalled();
     expect(accounts.launchEnv).not.toHaveBeenCalled();
@@ -120,27 +131,32 @@ it.each([true, false])(
     expect(f.verify.mock.calls[0]![0]).toMatchObject({
       command: "/approved/claude",
     });
-    await launch.dispose();
+    expect(cleanups).toHaveLength(1);
+    await cleanups[0]!();
   },
 );
-it("preserves both the original preparation failure and rejected cleanup", async () => {
+it("retains original overlay cleanup separately from the preparation result", async () => {
   const primary = new Error("original verification failed"),
     cleanup = new Error("original cleanup failed");
   f.verify.mockRejectedValue(primary);
   f.remove.mockRejectedValue(cleanup);
-  const { accounts, prepared } = fixture(true);
+  const { accounts, prepared, writer, cleanups } = fixture(true);
   const error = await prepareClaudeExecutionLaunch(accounts as never, {
     cwd: "/owned/work",
     preparedPlanner: prepared,
+    account: prepared.account,
+    writer,
   }).catch((error) => error);
-  expect(error.launchError).toBe(primary);
-  expect(error.cleanupError).toBe(cleanup);
+  expect(error).toBe(primary);
+  expect(f.remove).not.toHaveBeenCalled();
+  expect(cleanups).toHaveLength(1);
+  await expect(cleanups[0]!()).rejects.toBe(cleanup);
 });
 
 it.each(["pin", "status"])(
   "revocation during %s refuses all later preparation and useful input",
   async (stage) => {
-    const { accounts, prepared } = fixture(true);
+    const { accounts, prepared, writer } = fixture(true);
     let current = true;
     vi.mocked(prepared.assertCurrent).mockImplementation(() => {
       if (!current) throw new Error("revoked");
@@ -153,6 +169,8 @@ it.each(["pin", "status"])(
       prepareClaudeExecutionLaunch(accounts as never, {
         cwd: "/owned/work",
         preparedPlanner: prepared,
+        account: prepared.account,
+        writer,
       }),
     ).rejects.toThrow("revoked");
     expect(f.materialize).not.toHaveBeenCalled();
@@ -163,7 +181,7 @@ it.each(["pin", "status"])(
 );
 
 it("refuses executable changes before a native status probe", async () => {
-  const { accounts, prepared } = fixture(true);
+  const { accounts, prepared, writer } = fixture(true);
   f.pin.mockImplementation(async (env) => {
     env.CLOUDX_CLAUDE_BIN = "/foreign/claude";
   });
@@ -171,6 +189,8 @@ it("refuses executable changes before a native status probe", async () => {
     prepareClaudeExecutionLaunch(accounts as never, {
       cwd: "/owned/work",
       preparedPlanner: prepared,
+      account: prepared.account,
+      writer,
     }),
   ).rejects.toThrow(/executable changed/);
   expect(f.status).not.toHaveBeenCalled();

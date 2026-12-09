@@ -39,6 +39,12 @@ export interface AgentCliOptions {
 
 export type AgentCliRunner = (command: string, args: string[], options?: AgentCliOptions) => Promise<AgentCliResult>;
 
+const confirmedCliFailures = new WeakMap<Error, TerminalExecutionBinding>();
+
+export function isConfirmedAgentCliFailure(error: unknown, execution: TerminalExecutionBinding): boolean {
+  return error instanceof Error && confirmedCliFailures.get(error) === execution;
+}
+
 /** Forge preparation commands receive their own durable process-tree owner. */
 export function preparationAgentCli(input: Pick<CreatePluginSessionInput, "prepareExecution" | "recordExecutionNotDispatched" | "tab">): AgentCliRunner {
   const prepare = input.prepareExecution;
@@ -52,7 +58,7 @@ export function preparationAgentCli(input: Pick<CreatePluginSessionInput, "prepa
   } : runAgentCli;
 }
 
-async function runSupervisedAgentCli(command: string, args: string[], options: AgentCliOptions, helper: string, execution: TerminalExecutionBinding, recordNotDispatched?: () => Promise<void>): Promise<AgentCliResult> {
+export async function runSupervisedAgentCli(command: string, args: string[], options: AgentCliOptions, helper: string, execution: TerminalExecutionBinding, recordNotDispatched?: () => Promise<void>): Promise<AgentCliResult> {
   let supervisor: TerminalSupervisor | undefined;
   let readiness: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -122,6 +128,7 @@ async function runSupervisedAgentCli(command: string, args: string[], options: A
       } catch (cleanupError) {
         throw new PluginSessionLaunchCleanupError(error, cleanupError, "Provider preparation failed and process ownership is unresolved. Local resources were preserved.");
       }
+      if (error instanceof Error) confirmedCliFailures.set(error, execution);
     } else if (notDispatched && recordNotDispatched) {
       try { await recordNotDispatched(); } catch (cleanupError) {
         throw new PluginSessionLaunchCleanupError(error, cleanupError, "Provider preparation was not dispatched, but its durable ownership proof could not be saved.");

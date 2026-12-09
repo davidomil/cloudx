@@ -521,6 +521,7 @@ async function accountFixture(provider = "codex") {
     JSON.stringify({
       version: 1,
       importedProviders: [],
+      credentialWriters: [],
       accounts: [
         {
           id: f.input.accountId,

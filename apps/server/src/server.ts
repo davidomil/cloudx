@@ -1709,6 +1709,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
   const codexStateSources = new CodexStateSources(config.dataDir);
   const codexSettings = new CodexSettingsService(codexStateSources);
   const agentAccounts = new AgentAccountStore(config.dataDir, process.env, {
+    credentialWriterRuntime: lifecycle,
     conversationContextAuthority: { inspect: (account, signal) => codexSettings.inspectConversationContext(account, signal) },
   });
   if (composeAccountOwner) agentAccounts.assertInstallationOwner(composeAccountOwner(agentAccounts));

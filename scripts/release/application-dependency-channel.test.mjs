@@ -115,6 +115,33 @@ async function fixture() {
     receive: () => Client.receive(allocation) };
 }
 
+it("checks original credential-writer currentness without issuing a receiving command", async () => {
+  const original = await fixture();
+  const client = original.receive();
+  expect(client.assertCurrent()).toBeUndefined();
+  expect(original.sent).toEqual([]);
+  const leaseId = `role:${original.allocation.allocationId}`;
+  const lease = original.state.leases[leaseId];
+  delete original.state.leases[leaseId];
+  expect(() => client.assertCurrent()).toThrow(/ownership changed|roots|allocation/);
+  original.state.leases[leaseId] = lease;
+  expect(() => client.assertCurrent()).toThrow();
+  expect(original.sent).toEqual([]);
+});
+
+it.each(["disconnect", "channel replacement", "execution drift", "custody transfer"])(
+  "keeps credential-writer currentness closed after %s", async cause => {
+    const original = await fixture();
+    const client = original.receive();
+    if (cause === "disconnect") original.native.emit("disconnect");
+    else if (cause === "channel replacement") original.native.channel = {};
+    else if (cause === "execution drift") original.state.operations.update.roleLaunches.lifecycle.execution.pid++;
+    else original.state.operations.update.roleLaunches.lifecycle.custody = { hostInstanceId: "another-host" };
+    expect(() => client.assertCurrent()).toThrow();
+    expect(original.sent).toEqual([]);
+  },
+);
+
 it("reserves and extends original session roots only after both the native send and exact reply", async () => {
   const original = await fixture(), client = original.receive();
   const before = structuredClone(original.state);

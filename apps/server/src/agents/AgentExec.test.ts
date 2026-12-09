@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { AgentAccountStore } from "./AgentAccountStore.js";
+import { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
 import { createAgentExec, readClaudeExecResult } from "./AgentExec.js";
 
 async function setup() {
@@ -24,7 +25,16 @@ if [ "$CLOUDX_TEST_CLAUDE_FAIL" = "1" ]; then echo invalid-result; exit 1; fi
 echo '{"type":"result","subtype":"success","is_error":false,"result":"{\\"ok\\":true}","structured_output":{"ok":true}}'
 `, { mode: 0o755 });
   const env = { PATH: process.env.PATH, HOME: root, CLOUDX_CLAUDE_BIN: claude, ANTHROPIC_API_KEY: "inherited" };
-  const accounts = new AgentAccountStore(path.join(root, "data"), env);
+  const binding = { generation: "1", manifestDigest: "a".repeat(64) };
+  const modeledRuntime = new LifecycleRuntime({
+    ...binding,
+    readSelection: () => ({ lifecycle: binding, web: binding }),
+    settle: async () => { throw new Error("No lifecycle handoff is available in this source fixture."); },
+    assertOwnership: () => undefined,
+    applicationDependencies: { assertCurrent: () => undefined } as never,
+  });
+  await modeledRuntime.openAdmission();
+  const accounts = new AgentAccountStore(path.join(root, "data"), env, { credentialWriterRuntime: modeledRuntime });
   await fs.mkdir(path.join(root, "data"));
   return { root, env, accounts, argsLog };
 }

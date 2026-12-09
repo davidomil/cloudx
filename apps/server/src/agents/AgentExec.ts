@@ -4,11 +4,10 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 
 import { isRecord, type ClaudeLaunchMode } from "@cloudx/shared";
-import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 
 import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 import { AgentAccountStore } from "./AgentAccountStore.js";
-import { agentCommand, runAgentCli } from "./agentCli.js";
+import { agentCommand } from "./agentCli.js";
 import { isClaudeModel } from "./claude/ClaudeLaunch.js";
 import { prepareClaudeExecutionLaunch } from "./claude/ClaudeExecutionLaunch.js";
 import type { PlannerRequest, PreparedPlannerExecution } from "./PlannerExecution.js";
@@ -64,6 +63,7 @@ async function runClaudeExec(
   options: AgentExecOptions,
   baseEnv: NodeJS.ProcessEnv = process.env
 ): Promise<string> {
+  options.signal?.throwIfAborted();
   if (!accounts) throw new Error("Claude requests need the agent account store.");
   if (options.preparedPlanner) {
     if (options.imagePaths?.length || options.claudeLaunchMode)
@@ -71,45 +71,40 @@ async function runClaudeExec(
     if (typeof options.schemaContent !== "string") throw new Error("The original reserved planner schema is required.");
     AgentAccountStore.assertPreparedPlannerExecution(options.preparedPlanner, { model, prompt, schema: options.schemaContent });
   }
-  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), options.outputPrefix ?? "cloudx-claude-exec-"));
-  let launch: Awaited<ReturnType<typeof prepareClaudeExecutionLaunch>> | undefined;
-  let failure: { error: unknown } | undefined;
-  try {
-    launch = await prepareClaudeExecutionLaunch(accounts, { cwd: workDir, claudeLaunchMode: options.claudeLaunchMode, baseEnv, signal: options.signal, preparedPlanner: options.preparedPlanner });
-    const { env, args: policyArgs } = launch;
-    const imagePaths = options.imagePaths ?? [];
-    const args = [
-      ...policyArgs, "-p", "--output-format", "json", "--no-session-persistence",
-      "--model", model,
-      "--strict-mcp-config",
-      // Images are read with the Read tool; nothing else is allowed.
-      "--tools", imagePaths.length ? "Read" : "",
-      "--permission-mode", "dontAsk",
-      ...imagePaths.flatMap(imagePath => ["--add-dir", path.dirname(imagePath)])
-    ];
-    if (options.schemaPath) args.push("--json-schema", options.preparedPlanner ? options.schemaContent! : await fs.readFile(options.schemaPath, "utf8"));
-    const stdin = imagePaths.length
-      ? `${prompt}\n\nImages to inspect with the Read tool:\n${imagePaths.map(imagePath => `- ${imagePath}`).join("\n")}\n`
-      : prompt;
-    options.preparedPlanner?.assertCurrent();
-    const result = await runAgentCli(options.preparedPlanner?.command ?? agentCommand("claude", env), args, {
-      env, cwd: workDir, stdin, signal: options.signal,
-      timeoutMs: options.timeoutMs ?? CLAUDE_EXEC_TIMEOUT_MS,
-      maxOutputBytes: options.maxOutputBytes ?? CLAUDE_EXEC_MAX_OUTPUT_BYTES
-    });
-    return readClaudeExecResult(result.stdout, result.code, options.taskLabel ?? "Claude request");
-  } catch (error) {
-    failure = { error };
-    throw error;
-  } finally {
-    const cleanupErrors: unknown[] = [];
-    try { await launch?.dispose(); } catch (error) { cleanupErrors.push(error); }
-    try { await fs.rm(workDir, { recursive: true, force: true }); } catch (error) { cleanupErrors.push(error); }
-    if (cleanupErrors.length) {
-      const cleanup = cleanupErrors.length === 1 ? cleanupErrors[0] : new AggregateError(cleanupErrors, "Claude execution cleanup failed.");
-      throw failure ? new PluginSessionLaunchCleanupError(failure.error, cleanup, "Original Claude execution and cleanup remain unresolved.") : cleanup;
+  const accountId = (options.preparedPlanner?.account ?? await accounts.resolve("claude")).id;
+  const outcome = await accounts.withCredentialWriter(accountId, options.signal, async (account, writer) => {
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), options.outputPrefix ?? "cloudx-claude-exec-"));
+    writer.retainCleanup(() => fs.rm(workDir, { recursive: true, force: true }));
+    try {
+      const launch = await prepareClaudeExecutionLaunch(accounts, { cwd: workDir, claudeLaunchMode: options.claudeLaunchMode, baseEnv, signal: options.signal, preparedPlanner: options.preparedPlanner, account, writer });
+      const { env, args: policyArgs } = launch;
+      const imagePaths = options.imagePaths ?? [];
+      const args = [
+        ...policyArgs, "-p", "--output-format", "json", "--no-session-persistence",
+        "--model", model,
+        "--strict-mcp-config",
+        // Images are read with the Read tool; nothing else is allowed.
+        "--tools", imagePaths.length ? "Read" : "",
+        "--permission-mode", "dontAsk",
+        ...imagePaths.flatMap(imagePath => ["--add-dir", path.dirname(imagePath)])
+      ];
+      if (options.schemaPath) args.push("--json-schema", options.preparedPlanner ? options.schemaContent! : await fs.readFile(options.schemaPath, "utf8"));
+      const stdin = imagePaths.length
+        ? `${prompt}\n\nImages to inspect with the Read tool:\n${imagePaths.map(imagePath => `- ${imagePath}`).join("\n")}\n`
+        : prompt;
+      options.preparedPlanner?.assertCurrent();
+      const result = await writer.runCli(options.preparedPlanner?.command ?? agentCommand("claude", env), args, {
+        env, cwd: workDir, stdin, signal: options.signal,
+        timeoutMs: options.timeoutMs ?? CLAUDE_EXEC_TIMEOUT_MS,
+        maxOutputBytes: options.maxOutputBytes ?? CLAUDE_EXEC_MAX_OUTPUT_BYTES
+      });
+      return { value: readClaudeExecResult(result.stdout, result.code, options.taskLabel ?? "Claude request") };
+    } catch (error) {
+      return { error };
     }
-  }
+  });
+  if ("error" in outcome) throw outcome.error;
+  return outcome.value;
 }
 
 export function readClaudeExecResult(stdout: string, code: number | null, taskLabel: string): string {

@@ -173,6 +173,8 @@ it("direct native/preparation exports reject structural prepared lookalikes befo
     prepareClaudeExecutionLaunch({} as never, {
       cwd: "/owned",
       preparedPlanner: fake as never,
+      account: undefined as never,
+      writer: undefined as never,
     }),
   ).rejects.toThrow(/original reserved planner execution/);
   expect(fake.assertCurrent).not.toHaveBeenCalled();

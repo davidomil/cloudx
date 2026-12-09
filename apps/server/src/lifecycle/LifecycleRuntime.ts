@@ -133,6 +133,19 @@ export class LifecycleRuntime {
     this.assertAdmission();
   }
 
+  assertCredentialWriterCurrent(): void {
+    this.assertAdmission();
+    if (!this.options.applicationDependencies)
+      throw unavailable("Account credential writers require the original receiving client.");
+    this.options.applicationDependencies.assertCurrent();
+  }
+
+  async admitCredentialWriter(): Promise<void> {
+    this.assertCredentialWriterCurrent();
+    await this.admitApplicationCompletion();
+    this.assertCredentialWriterCurrent();
+  }
+
   fence(): Promise<void> {
     try {
       LifecycleDomainAdmission.assertControlAllowed();

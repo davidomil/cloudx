@@ -10,7 +10,7 @@ import type { AutomationCatalogResponse, AutomationEdge, AutomationGroup, Automa
 import { AUTOMATION_FSTRING_TYPE_ID, automationEntryWithDynamicPorts, automationFStringInputNames, automationSafetyAllowed, isRecord } from "@cloudx/shared";
 import { buildToolEnv, resolveAssistantCommand } from "../terminal/ShellLaunch.js";
 import type { AgentAccountStore } from "../agents/AgentAccountStore.js";
-import { agentCommand, runAgentCli } from "../agents/agentCli.js";
+import { agentCommand } from "../agents/agentCli.js";
 import { isClaudeModel } from "../agents/claude/ClaudeLaunch.js";
 import { prepareClaudeExecutionLaunch } from "../agents/claude/ClaudeExecutionLaunch.js";
 
@@ -1273,25 +1273,33 @@ const CLAUDE_SANDBOX_ARGS: Record<CodexExecInput["sandbox"], string[]> = {
 };
 
 async function runClaudeAutomationExec(input: CodexExecInput, accounts: AgentAccountStore | undefined, onLaunch: (launch: Awaited<ReturnType<typeof prepareClaudeExecutionLaunch>>) => void): Promise<CodexExecResult> {
+  input.signal?.throwIfAborted();
   if (!accounts) throw new Error("Claude automation runs need the agent account store.");
   if (input.profile) throw new Error("Codex profiles do not apply to Claude models. Remove the profile input.");
-  const launch = await prepareClaudeExecutionLaunch(accounts, { cwd: input.cwd, claudeLaunchMode: input.claudeLaunchMode, signal: input.signal });
-  try {
-    onLaunch(launch);
-    const { env, args: accountArgs } = launch;
-    const args = [
-      ...accountArgs, "-p",
-      "--output-format", input.json ? "json" : "text",
-      "--model", input.model!,
-      ...CLAUDE_SANDBOX_ARGS[input.sandbox],
-      ...(input.ephemeral ? ["--no-session-persistence"] : []),
-      "--", input.prompt
-    ];
-    const result = await runAgentCli(agentCommand("claude", env), args, {
-      env, cwd: input.cwd, stdin: input.stdin, timeoutMs: input.timeoutMs, signal: input.signal, maxOutputBytes: AUTOMATION_CLAUDE_MAX_OUTPUT_BYTES
-    });
-    return { stdout: result.stdout, stderr: result.stderr, exitCode: result.code ?? 1 };
-  } finally { await launch.dispose(); }
+  const selected = await accounts.resolve("claude");
+  const outcome = await accounts.withCredentialWriter(selected.id, input.signal, async (account, writer) => {
+    try {
+      const launch = await prepareClaudeExecutionLaunch(accounts, { cwd: input.cwd, claudeLaunchMode: input.claudeLaunchMode, signal: input.signal, account, writer });
+      onLaunch(launch);
+      const { env, args: accountArgs } = launch;
+      const args = [
+        ...accountArgs, "-p",
+        "--output-format", input.json ? "json" : "text",
+        "--model", input.model!,
+        ...CLAUDE_SANDBOX_ARGS[input.sandbox],
+        ...(input.ephemeral ? ["--no-session-persistence"] : []),
+        "--", input.prompt
+      ];
+      const result = await writer.runCli(agentCommand("claude", env), args, {
+        env, cwd: input.cwd, stdin: input.stdin, timeoutMs: input.timeoutMs, signal: input.signal, maxOutputBytes: AUTOMATION_CLAUDE_MAX_OUTPUT_BYTES
+      });
+      return { result: { stdout: result.stdout, stderr: result.stderr, exitCode: result.code ?? 1 } };
+    } catch (error) {
+      return { error };
+    }
+  });
+  if ("error" in outcome) throw outcome.error;
+  return outcome.result;
 }
 
 function parseClaudeJsonResult(stdout: string, node: AutomationNode): Record<string, unknown>[] {

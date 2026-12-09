@@ -30,7 +30,9 @@ import {
 import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError, type PluginSession } from "@cloudx/plugin-api";
 import type { PlannerExecutionAuthority, PlannerExecutionSnapshot, PlannerRequest, PreparedPlannerExecution, PlannerOperation } from "./PlannerExecution.js";
 import type { ServiceExecutionInput, ServiceExecutionScope } from "../../../../scripts/release/provider-state.mjs";
-import type { TerminalProcess } from "../terminal/TerminalProcess.js";
+import type { TerminalProcess, TerminalExecutionBinding } from "../terminal/TerminalProcess.js";
+import { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
+import { AccountCredentialWriter } from "./AccountCredentialWriter.js";
 
 import { InstallationOwner, type ConversationContextAccountBinding, type ConversationContextAuthorityReference } from "../../../../scripts/release/release-owner.mjs";
 import type { ServiceQuery, ServiceQueryInput, ServiceQueryScope } from "../../../../scripts/release/provider-state.mjs";
@@ -89,6 +91,7 @@ export interface ConversationContextGrant {
 }
 
 export interface AgentAccountStoreOptions {
+  credentialWriterRuntime?: LifecycleRuntime;
   conversationContextAuthority?: ConversationContextAuthority;
   purposeFs?: Pick<typeof fs, "open">;
   plannerExecutionAuthority?: PlannerExecutionAuthority;
@@ -137,9 +140,24 @@ interface StoredAgentAccount extends AgentAccount {
 interface StoredAccounts {
   version: 1;
   accounts: StoredAgentAccount[];
+  credentialWriters?: CredentialWriterRecord[];
+  credentialWriterOwner?: CredentialWriterOwner;
   // Providers whose own home was already offered as an account. A user who
   // removes the imported account does not get it back on the next read.
   importedProviders: AgentProviderId[];
+}
+
+interface CredentialWriterOwner {
+  storeId: string;
+  lifecycleInstanceId: string;
+  lifecycleGeneration: string;
+}
+
+interface CredentialWriterRecord extends CredentialWriterOwner {
+  id: string;
+  accountId: string;
+  status: "active" | "settled";
+  executions: TerminalExecutionBinding[];
 }
 
 export interface AgentLoginCommand {
@@ -194,6 +212,10 @@ export class AgentAccountStore {
   #plannerRequests?: { assertPlannerRequest(request: unknown, execution: ServiceExecutionInput["execution"]): void };
   #plannerGrants = new WeakMap<object, { request: PlannerRequest; snapshot: PlannerExecutionSnapshot; input: ServiceExecutionInput; signal: AbortSignal }>();
   #plannerWork = new Map<string, Set<{ controller: AbortController; completion: Promise<unknown>; retain: boolean; failure?: { error: unknown } }>>();
+  #credentialWriterStoreId = randomUUID();
+  #credentialWriters = new WeakMap<AccountCredentialWriter, string>();
+  #activeCredentialWriters = new Map<string, string>();
+  #credentialWriterOwner?: CredentialWriterOwner;
 
   constructor(
     readonly dataDir: string,
@@ -216,6 +238,120 @@ export class AgentAccountStore {
   assertInstallationOwner(owner: InstallationOwner): void {
     if (!(owner instanceof InstallationOwner) || owner !== this.#installationOwner)
       throw new AgentAccountError("The original account store and installation owner must be composed together.", 409);
+  }
+
+  assertCredentialWriter(writer: AccountCredentialWriter, accountId: string): void {
+    if (this.#credentialWriters.get(writer) !== accountId)
+      throw new PluginSessionOwnershipError("The exact original account credential writer is required.");
+    writer.assertCurrent();
+  }
+
+  private requireCredentialWritersJoined(stored: StoredAccounts, accountId: string): void {
+    if (!stored.credentialWriters || !isDeepStrictEqual(stored.credentialWriterOwner, this.#credentialWriterOwner))
+      throw new PluginSessionOwnershipError("Account credential writer ownership requires explicit original adoption.");
+    if ([...this.#activeCredentialWriters.values()].includes(accountId) || stored.credentialWriters.some(writer => writer.accountId === accountId))
+      throw new PluginSessionOwnershipError("The original account credential writer remains unjoined; explicit adoption is required for a foreign owner.");
+  }
+
+  private async persistCredentialWriters(stored: StoredAccounts): Promise<void> {
+    await this.file.write(stored);
+    const checkpoint = await this.file.readAndSync(MAX_ACCOUNT_DOCUMENT_BYTES, parseStoredAccounts);
+    if (!isDeepStrictEqual(checkpoint, stored))
+      throw new PluginSessionOwnershipError("The original account credential document changed during its checkpoint.");
+  }
+
+  async withCredentialWriter<T>(accountId: string, signal: AbortSignal | undefined, operation: (account: Readonly<AgentAccount>, writer: AccountCredentialWriter) => Promise<T>): Promise<T> {
+    signal?.throwIfAborted();
+    const runtime = this.options.credentialWriterRuntime;
+    if (!(runtime instanceof LifecycleRuntime))
+      throw new PluginSessionOwnershipError("Account credential writers require the original lifecycle runtime.");
+    return runtime.run([runtime.domain("account-credentials")], () => this.withAccountPersistence(async () => {
+      await runtime.admitCredentialWriter();
+      const identity = runtime.identity();
+      if (!identity.bootId || !identity.pidNamespace)
+        throw new PluginSessionOwnershipError("The original credential writer execution identity is unavailable.");
+      const owner = Object.freeze({ storeId: this.#credentialWriterStoreId, lifecycleInstanceId: identity.instanceId, lifecycleGeneration: identity.generation });
+      const record: CredentialWriterRecord = { id: randomUUID(), accountId, ...owner, status: "active", executions: [] };
+      const account = await this.serialized(async () => {
+        runtime.assertCredentialWriterCurrent();
+        signal?.throwIfAborted();
+        const stored = await this.readContextAccounts();
+        if (!stored.credentialWriters)
+          throw new PluginSessionOwnershipError("Legacy account credential writers require explicit original adoption.");
+        this.requireCredentialWritersJoined(stored, accountId);
+        const selected = stored.accounts.find(account => account.id === accountId);
+        if (!selected || selected.imported)
+          throw new PluginSessionOwnershipError("One-shot credential writers require an explicit owned account; imported homes require adoption.");
+        if (this.contextGates.has(accountId)) throw contextGateFailure(this.contextGates.get(accountId));
+        if (stored.credentialWriters.length >= 1024)
+          throw new PluginSessionOwnershipError("Account credential writer evidence capacity is exhausted.");
+        this.#credentialWriterOwner ??= owner;
+        stored.credentialWriterOwner = owner;
+        stored.credentialWriters.push(record);
+        this.#activeCredentialWriters.set(record.id, accountId);
+        await this.persistCredentialWriters(stored);
+        runtime.assertCredentialWriterCurrent();
+        return Object.freeze(publicAccount(selected));
+      });
+      const assertCurrent = () => {
+        signal?.throwIfAborted();
+        runtime.assertCredentialWriterCurrent();
+        if (this.#activeCredentialWriters.get(record.id) !== accountId || this.contextGates.has(accountId))
+          throw new PluginSessionOwnershipError("The original account credential writer admission changed.");
+      };
+      const writer = new AccountCredentialWriter(async () => {
+        assertCurrent();
+        await runtime.admitCredentialWriter();
+        return this.serialized(async () => {
+          assertCurrent();
+          const stored = await this.readContextAccounts();
+          const current = stored.credentialWriters?.find(writer => writer.id === record.id);
+          if (!isDeepStrictEqual(stored.credentialWriterOwner, owner) || !isDeepStrictEqual(current, record))
+            throw new PluginSessionOwnershipError("The original durable account credential writer changed.");
+          const executionId = randomUUID();
+          const directory = path.join(this.dataDir, "account-credential-executions", executionId);
+          await fs.mkdir(path.dirname(directory), { recursive: true, mode: 0o700 });
+          await fs.mkdir(directory, { mode: 0o700 });
+          const original = await fs.lstat(directory);
+          const execution = { executionId, directory, bootId: identity.bootId!, pidNamespace: identity.pidNamespace! };
+          current!.executions.push(execution);
+          await this.persistCredentialWriters(stored);
+          record.executions.push(execution);
+          assertCurrent();
+          return { execution: Object.freeze(execution), cleanup: async () => {
+            const current = await fs.lstat(directory);
+            if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== original.dev || current.ino !== original.ino)
+              throw new PluginSessionOwnershipError("The original account credential execution directory changed ownership.");
+            await fs.rm(directory, { recursive: true });
+          } };
+        });
+      }, assertCurrent, signal);
+      this.#credentialWriters.set(writer, accountId);
+      let value: T | undefined;
+      let failure: { error: unknown } | undefined;
+      try { value = await operation(account, writer); }
+      catch (error) { failure = { error }; }
+      try { await writer.join(); }
+      catch (error) {
+        if (failure && failure.error !== error) throw new PluginSessionLaunchCleanupError(failure.error, error, "Account operation and original credential children failed.");
+        throw error;
+      }
+      if (failure) throw failure.error;
+      await runtime.admitCredentialWriter();
+      await this.serialized(async () => {
+        assertCurrent();
+        const stored = await this.readContextAccounts();
+        const current = stored.credentialWriters?.find(writer => writer.id === record.id);
+        if (!isDeepStrictEqual(stored.credentialWriterOwner, owner) || !isDeepStrictEqual(current, record))
+          throw new PluginSessionOwnershipError("The original account credential settlement changed.");
+        stored.credentialWriters = stored.credentialWriters!.filter(writer => writer.id !== record.id);
+        await this.persistCredentialWriters(stored);
+        assertCurrent();
+        this.#activeCredentialWriters.delete(record.id);
+        this.#credentialWriters.delete(writer);
+      });
+      return value!;
+    }));
   }
 
   bindPlannerRequests(owner: { assertPlannerRequest(request: unknown, execution: ServiceExecutionInput["execution"]): void }): void {
@@ -979,6 +1115,9 @@ export class AgentAccountStore {
         return stored;
       },
     );
+    if (this.#activeCredentialWriters.size || document.credentialWriters?.length ||
+      document.credentialWriterOwner && !isDeepStrictEqual(document.credentialWriterOwner, this.#credentialWriterOwner))
+      throw new PluginSessionOwnershipError("The original account credential writers require explicit settlement or adoption before checkpoint.");
     signal?.throwIfAborted();
     const receipt: AccountDocumentCheckpoint = Object.freeze({
       [accountDocumentCheckpoint]: true as const,
@@ -1169,6 +1308,8 @@ export class AgentAccountStore {
       signal?.throwIfAborted();
       if (typeof accountId !== "string" || !AGENT_ACCOUNT_ID_PATTERN.test(accountId))
         throw new AgentAccountError("Choose the explicit account to change.");
+      if ([...this.#activeCredentialWriters.values()].includes(accountId))
+        throw new PluginSessionOwnershipError("The original account credential writer remains unjoined.");
       const prior = this.contextGates.get(accountId);
       if (prior?.failed) throw prior.failed.error;
       if (prior?.login)
@@ -1196,6 +1337,7 @@ export class AgentAccountStore {
               throw error;
             }
           }
+          await this.serialized(async () => this.requireCredentialWritersJoined(await this.readContextAccounts(), accountId));
           if (!this.#installationOwner) throw new PluginSessionOwnershipError("The original installation owner is required before credential mutation.");
           await this.#installationOwner.fenceAccountCredentialMutation(accountId, kind);
         } catch (error) { failure = { error }; }
@@ -1566,12 +1708,45 @@ function validateApiKey(value: unknown): string {
 }
 
 function parseStoredAccounts(value: unknown): StoredAccounts {
-  if (value === undefined) return { version: 1, accounts: [], importedProviders: [] };
+  if (value === undefined) return { version: 1, accounts: [], importedProviders: [], credentialWriters: [] };
   if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.accounts) || !Array.isArray(value.importedProviders))
     throw new Error("Agent accounts file is invalid. Fix or remove agent-accounts.json in the CloudX data directory.");
   const accounts = value.accounts.map(parseStoredAccount);
   if (new Set(accounts.map(account => account.id)).size !== accounts.length) throw new Error("Agent accounts file contains duplicate account ids.");
-  return { version: 1, accounts, importedProviders: value.importedProviders.filter(isAgentProviderId) };
+  let credentialWriters: CredentialWriterRecord[] | undefined;
+  if (value.credentialWriters !== undefined) {
+    if (!Array.isArray(value.credentialWriters) || value.credentialWriters.length > 1024)
+      throw new Error("Agent account credential writer evidence is invalid.");
+    credentialWriters = value.credentialWriters.map(parseCredentialWriter);
+    if (new Set(credentialWriters.map(writer => writer.id)).size !== credentialWriters.length)
+      throw new Error("Agent account credential writer evidence contains duplicate allocations.");
+  }
+  const credentialWriterOwner = value.credentialWriterOwner === undefined ? undefined : parseCredentialWriterOwner(value.credentialWriterOwner);
+  return { version: 1, accounts, importedProviders: value.importedProviders.filter(isAgentProviderId),
+    ...(credentialWriterOwner ? { credentialWriterOwner } : {}),
+    ...(credentialWriters ? { credentialWriters } : {}) };
+}
+
+function parseCredentialWriterOwner(value: unknown): CredentialWriterOwner {
+  const uuid = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+  if (!isRecord(value) || Object.keys(value).sort().join() !== "lifecycleGeneration,lifecycleInstanceId,storeId" ||
+    !uuid(value.storeId) || !uuid(value.lifecycleInstanceId) || typeof value.lifecycleGeneration !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value.lifecycleGeneration))
+    throw new Error("Agent account credential writer evidence owner is invalid.");
+  return { storeId: value.storeId, lifecycleInstanceId: value.lifecycleInstanceId, lifecycleGeneration: value.lifecycleGeneration };
+}
+
+function parseCredentialWriter(value: unknown): CredentialWriterRecord {
+  const uuid = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+  if (!isRecord(value) || Object.keys(value).sort().join() !== "accountId,executions,id,lifecycleGeneration,lifecycleInstanceId,status,storeId" ||
+    !uuid(value.id) || !uuid(value.storeId) || !uuid(value.lifecycleInstanceId) || typeof value.accountId !== "string" || !AGENT_ACCOUNT_ID_PATTERN.test(value.accountId) ||
+    typeof value.lifecycleGeneration !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value.lifecycleGeneration) ||
+    !["active", "settled"].includes(value.status as string) || !Array.isArray(value.executions) || value.executions.length > 128 ||
+    value.executions.some(execution => !isRecord(execution) || Object.keys(execution).sort().join() !== "bootId,directory,executionId,pidNamespace" ||
+      !uuid(execution.executionId) || !uuid(execution.bootId) || typeof execution.directory !== "string" || !path.isAbsolute(execution.directory) ||
+      typeof execution.pidNamespace !== "string" || !/^pid:\[\d+\]$/.test(execution.pidNamespace)))
+    throw new Error("Agent account credential writer evidence is invalid.");
+  return structuredClone(value) as unknown as CredentialWriterRecord;
 }
 
 function parseStoredAccount(value: unknown): StoredAgentAccount {
