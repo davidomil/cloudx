@@ -1283,6 +1283,9 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       }
       chunks.fail(streamFailure.reason);
     };
+    const throwIfStreamFailed = () => {
+      if (streamFailure) throw streamFailure.reason;
+    };
     const pushAudioChunk = (chunk: Buffer) => {
       if (audioLimitExceeded) {
         return;
@@ -1318,7 +1321,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
         assertVoiceCommandsEnabled(services.config!);
         assertMicrophoneEnabled(services.config!);
         await started;
-        if (streamFailure) throw streamFailure.reason;
+        throwIfStreamFailed();
         controller.signal.throwIfAborted();
         request.log.info(
           {
@@ -1347,7 +1350,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
           );
           send({ type: "partial_transcript", transcript: partial.text });
         });
-        if (streamFailure) throw streamFailure.reason;
+        throwIfStreamFailed();
         if (clientClosed) {
           throw new Error("Voice audio websocket closed before a result was received.");
         }

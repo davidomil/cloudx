@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyReply, FastifyRequest, FastifyServerOptions } from "fastify";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const transport = vi.hoisted(() => ({
@@ -12,8 +12,8 @@ const transport = vi.hoisted(() => ({
 }));
 vi.mock("fastify", async original => {
   const module = await original<typeof import("fastify")>();
-  return { ...module, default: (...args: Parameters<typeof module.default>) => {
-    const app = module.default(...args);
+  return { ...module, default: (options?: FastifyServerOptions) => {
+    const app = module.default(options);
     app.addHook("onRequest", (request, reply, done) => {
       transport.received.set(request.url, { request, reply });
       transport.beforeAdmission?.(request, reply);
@@ -73,7 +73,7 @@ async function fixture() {
     const workspace = vi.fn(() => domain.run(async () => ({ windows: [] })));
     const hooks = new HookRegistry();
     const hook = vi.fn(async () => ({ completed: true }));
-    hooks.register({ id: "fixture.work", name: "Inert work", description: "No external effects", exposures: ["http"], inputSchema: { type: "object" }, execute: hook });
+    hooks.register({ id: "fixture.work", owner: { kind: "app" }, title: "Inert work", description: "No external effects", exposures: ["http"], inputSchema: { type: "object" }, execute: hook });
     const services = {
       plugins: { list: () => [], values: () => [] },
       sessions: { listTabs: () => [], getActiveTabId: () => undefined, setLifecycleAdmission: () => {} },

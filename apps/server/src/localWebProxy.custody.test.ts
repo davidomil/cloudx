@@ -29,13 +29,13 @@ function fixture() {
   const state = { leases: { [`ingress:${binding.requestId}`]: { kind: "ingress", consumer: { ...binding, application: binding } } },
     operations: { update: { ingressSelection: { ...binding, instanceId: binding.ingressInstanceId,
       web: { launchRef: binding.launchRef, generation: 2, manifestDigest: binding.webManifestDigest } } } } };
-  const requests = new ApplicationRequests({ readExisting: read => read(structuredClone(state)) } as any);
+  const requests = new ApplicationRequests({ readExisting: <T>(read: (value: typeof state) => T): T => read(structuredClone(state)) } as any);
   const request = Object.assign(new EventEmitter(), { method: binding.method, url: binding.target,
     rawHeaders: ["x-cloudx-ingress-request", Buffer.from(JSON.stringify(binding)).toString("base64url"), "Upgrade", "websocket"] }) as IncomingMessage;
   requests.accept(request, web);
   const client = Object.assign(new EventEmitter(), { readyState: 1, bufferedAmount: 0,
     pause: vi.fn(), resume: vi.fn(), send: vi.fn((_data: unknown, _options: unknown, done: () => void) => done()),
-    close() { this.readyState = 3; this.emit("close", 1000, Buffer.alloc(0)); }, terminate() { this.close(); } });
+    close() { client.readyState = 3; client.emit("close", 1000, Buffer.alloc(0)); }, terminate() { this.close(); } });
   const owner = new ApplicationWebSocket(requests, request, client);
   const session = { tab: { pluginId: "local-web" }, snapshot: () => ({ state: { url: "http://127.0.0.1:9/" } }) };
   const proxy = new LocalWebProxy({ getSession: () => session, prepareApplicationSession: async () => session } as any);

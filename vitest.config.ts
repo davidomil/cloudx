@@ -50,6 +50,7 @@ function fitsVerifierTmpfs(directory: string): boolean {
 export default defineConfig({
   test: {
     environment: "node",
+    execArgv: ["--experimental-vm-modules"],
     sequence: { sequencer: MeasuredSequencer },
     include: [
       "packages/**/*.test.ts",

@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import type { FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyReply, FastifyRequest, FastifyServerOptions } from "fastify";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { descriptorFromPlugin, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
 
@@ -22,8 +22,8 @@ const transport = vi.hoisted(() => ({
 }));
 vi.mock("fastify", async original => {
   const module = await original<typeof import("fastify")>();
-  return { ...module, default: (...args: Parameters<typeof module.default>) => {
-    const app = module.default(...args);
+  return { ...module, default: (options?: FastifyServerOptions) => {
+    const app = module.default(options);
     app.addHook("onRequest", (request, reply, done) => {
       transport.received.set(request.url, { request, reply });
       transport.beforeAdmission?.(request, reply);
@@ -47,6 +47,8 @@ import { assertRoleOwnership, OriginalRoleLaunches } from "../../../scripts/rele
 import { ArtifactStore } from "../../../scripts/release/artifact-store.mjs";
 import { StableIngress } from "../../../scripts/release/stable-ingress.mjs";
 import { lockActor } from "../../../scripts/release/fixtures/installation-lock-source.mjs";
+import type { DependencyLease, InstallationState } from "../../../scripts/release/journal.mjs";
+import type { RoleObservation } from "../../../scripts/release/role-launches.mjs";
 import { forwardWebHeaders } from "./lifecycle/WebGeneration.js";
 import { WorkspaceLayoutStore } from "./workspace/WorkspaceLayoutStore.js";
 import { JsonStateFile } from "./jsonStateFile.js";
@@ -60,6 +62,9 @@ import { ownedContextFiles } from "./fixtures/OwnedContextFiles.js";
 import { LocalWebPlugin } from "./plugins/LocalWebPlugin.js";
 
 const web = { generation: "2", manifestDigest: "b".repeat(64) };
+type FixtureSnapshot = InstallationState & {
+  handoffs: { "original-ingress-allocations": { kind: "ingress-allocations"; count: number; revision: number } };
+};
 const deferred = () => {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
@@ -85,16 +90,15 @@ async function fixture(memoryJournal = false, withSessions = false, restoreLocal
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "workspace-completion-"));
   const source = lockActor();
   const { ReleaseJournal } = await source.source("journal.mjs");
-  const journal = memoryJournal ? new class {
-    readonly root = root;
-    private state = { schema: 1, revision: 0, active: null, operations: {}, leases: {}, domains: {}, bindings: {},
+  const journal = memoryJournal ? new class extends ReleaseJournal {
+    private state: InstallationState = { schema: 1, revision: 0, active: null, operations: {}, leases: {}, domains: {}, bindings: {},
       providerDefaults: {}, coexistenceApprovals: {}, pendingRebinds: {}, handoffs: {}, consumedSettlements: {} };
-    readExisting<T>(read: (state: any) => T): T { return read(this.state); }
+    readExisting<T>(read: (state: InstallationState) => T): T { return read(this.state); }
     async read() { return structuredClone(this.state); }
-    async withTransaction<T>(reduce: (state: any) => T): Promise<T> {
+    async withTransaction<T>(reduce: (state: InstallationState) => T | Promise<T>): Promise<T> {
       const state = structuredClone(this.state), value = reduce(state); this.state = state; return value;
     }
-  }() : new ReleaseJournal(path.join(root, "journal"));
+  }(root) : new ReleaseJournal(path.join(root, "journal"));
   const lifecycle = { generation: "1", manifestDigest: "a".repeat(64) };
   const webRef = { operationId: "update", role: "web", allocationId: "original-web" };
   let originalAllocation: any;
@@ -115,10 +119,11 @@ async function fixture(memoryJournal = false, withSessions = false, restoreLocal
     await fsp.writeFile(path.join(directory, ".receipt.json"), JSON.stringify(component));
     components.push(component);
   }
+  const originManifest = { components, entrypoints: { lifecycle: { componentId: "lifecycle", path: "lifecycle.js" },
+    node: { componentId: "node", path: "node" }, "role-bootstrap": { componentId: "bootstrap", path: "bootstrap.mjs" } } };
   await journal.withTransaction((state: any) => {
     state.operations.origin = { id: "origin", stage: "active", manifestDigest: `sha256:${lifecycle.manifestDigest}`,
-      manifest: { components, entrypoints: { lifecycle: { componentId: "lifecycle", path: "lifecycle.js" },
-        node: { componentId: "node", path: "node" }, "role-bootstrap": { componentId: "bootstrap", path: "bootstrap.mjs" } } } };
+      manifest: originManifest };
     state.active = active;
     state.handoffs["original-bootstrap"] = { schema: 1, kind: "original-bootstrap", stage: "ownership-committed",
       operationId: "update", attempt: "owned-source", ownerHostInstanceId: "host", selected: active };
@@ -257,9 +262,9 @@ async function fixture(memoryJournal = false, withSessions = false, restoreLocal
     await ingress.handle(request as any, reply as any); request.end(payload); await finished;
     return { status, body: Buffer.concat(chunks).toString(), request, reply };
   };
-  const state = () => journal.readExisting((value: any) => {
-    const snapshot = JSON.parse(JSON.stringify(value));
-    snapshot.leases = Object.fromEntries(Object.entries(snapshot.leases).filter(([, lease]: any) => lease.kind === "ingress"));
+  const state = () => journal.readExisting(value => {
+    const snapshot: FixtureSnapshot = JSON.parse(JSON.stringify(value));
+    snapshot.leases = Object.fromEntries(Object.entries(snapshot.leases).filter(([, lease]) => lease.kind === "ingress"));
     return snapshot;
   });
   const drainDispatches = async () => {
@@ -282,9 +287,9 @@ async function fixture(memoryJournal = false, withSessions = false, restoreLocal
     // Observation I/O is inert and immediately resolved; drain its HTTP dispatches too.
     await drainDispatches();
   };
-  const consumers = () => journal.readExisting((state: any) => Object.fromEntries(Object.entries(state.leases)
-    .filter(([, lease]: any) => lease.kind === "application-consumer")
-    .map(([id, lease]) => [id, JSON.parse(JSON.stringify(lease))])));
+  const consumers = () => journal.readExisting(state => Object.fromEntries(Object.entries(state.leases)
+    .filter(([, lease]) => lease.kind === "application-consumer")
+    .map(([id, lease]): [string, DependencyLease] => [id, JSON.parse(JSON.stringify(lease))])));
   return { root, journal, app, runtime, workspace, ingress, calls, metrics, state, send, retired, completionProcessed, ordinary, consumers,
     rebindEndpoint: () => { endpointInode++; },
     intercept: (action: typeof intercept) => { intercept = action; },
@@ -298,7 +303,7 @@ function ordinaryOwners(root: string, policy: PathPolicy, workspace: WorkspaceLa
   const plugin: WorkspacePlugin = {
     id: "ordinary-terminal", acronym: "ORD", displayName: "Ordinary terminal", description: "Process-free HTTP workflow fixture.",
     panelKind: "terminal", creatable: true, requiresDirectory: true,
-    actions: [{ name: "echo", description: "Record original text.", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false } }],
+    actions: [{ name: "echo", description: "Record original text.", voiceExposed: false, inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false } }],
     descriptor() { return descriptorFromPlugin(this); },
     createSession(input) {
       const session: PluginSession = {
@@ -382,7 +387,7 @@ it("retires a genuine real-route workspace write only after its nonempty produce
   const f = await fixture(), gate = deferred();
   const write = JsonStateFile.prototype.write;
   const started = deferred();
-  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(value) {
+  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(this: JsonStateFile, value) {
     started.resolve(); await gate.promise; return write.call(this, value);
   });
   let response: Awaited<ReturnType<typeof f.send>> | undefined;
@@ -563,7 +568,9 @@ it("refuses replay and late original work after genuine retirement", async () =>
 it("reuses the last budget slot while 1023 unconverted allocations stay held", async () => {
   const f = await fixture(true);
   const held: any[] = [];
-  const selected = f.state().operations.update.ingressSelection;
+  const selected = f.state().operations.update.ingressSelection as {
+    instanceId: string; manifestDigest: string; web: Pick<RoleObservation, "manifestDigest" | "launchRef">;
+  };
   await f.journal.withTransaction((state: any) => {
     // Explicit retained-allocation precondition, not completion or role provenance.
     for (let i = 0; i < 1023; i++) {
@@ -580,7 +587,7 @@ it("reuses the last budget slot while 1023 unconverted allocations stay held", a
   });
   for (const original of held) f.runtime.applicationRequests!.accept(original, web);
   const write = JsonStateFile.prototype.write, gate = deferred(), started = deferred();
-  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(value) {
+  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(this: JsonStateFile, value) {
     started.resolve(); await gate.promise; return write.call(this, value);
   });
   const first = f.send();
@@ -609,7 +616,7 @@ it.each(["prepare", "ack"])("holds original roots when ownership is lost before 
   try {
     expect((await f.send()).status).toBe(200);
     await expect(f.ingress.close()).rejects.toThrow(/completion response/);
-    expect(f.state().active.generation).toBe(3);
+    expect(f.state().active!.generation).toBe(3);
     expect(f.runtime.identity().admission).toBe("active");
     expect(f.runtime.applicationRequests!.observe()).toHaveLength(1);
     expect(Object.values(f.state().leases)[0].components).toEqual([`sha256:${"d".repeat(64)}`]);
@@ -713,7 +720,7 @@ it.each(detectedOwnerFaults)("keeps $identity owner drift $phase fatal (restored
   };
   const restoreOwner = () => Object.assign(f.workspace, { persistDurably: originalMethod, workspacePath: originalPath });
   const write = JsonStateFile.prototype.write;
-  const writes = vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(value) {
+  const writes = vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(this: JsonStateFile, value) {
     await write.call(this, value);
     if (phase === "after write") changeOwner();
   });
@@ -785,7 +792,7 @@ const cancelledOwnerFaults = (["method", "path"] as const).flatMap(identity =>
 it.each(cancelledOwnerFaults)("preserves first cancellation $reason while a restored $identity owner fault stays fatal", async ({ identity, reason }) => {
   const f = await fixture(), originalMethod = f.workspace.persistDurably, originalPath = f.workspace.workspacePath;
   const write = JsonStateFile.prototype.write;
-  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(value) {
+  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(this: JsonStateFile, value) {
     await write.call(this, value);
     const original = transport.received.get("/api/workspace/persist")!.request.raw;
     f.runtime.applicationRequests!.cancel(original, reason);
@@ -958,7 +965,7 @@ it("discards the actual prepared session when its workspace placement write fail
     expect(JSON.parse(prior.toString()).windows[0].layout.root.pane.tabIds).toEqual([existing.id]);
     const window = f.workspace.getActiveWindow(), write = JsonStateFile.prototype.write;
     let rejected = false;
-    vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(value) {
+    vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
       if (!rejected && this.filePath === f.workspace.workspacePath) { rejected = true; throw failure; }
       return write.call(this, value);
     });
@@ -1041,7 +1048,7 @@ it.each(["saved-session", "context"] as const)("keeps original ingress pending w
     if (kind === "context") { tab = await createOrdinaryTab(f); await f.retired(); }
     if (kind === "saved-session") {
       const write = JsonStateFile.prototype.write;
-      vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(value) {
+      vi.spyOn(JsonStateFile.prototype, "write").mockImplementation(async function(this: JsonStateFile, value) {
         if (this.filePath === path.join(f.root, "data", "sessions.json")) { started.resolve(); await release.promise; }
         return write.call(this, value);
       });

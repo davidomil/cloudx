@@ -45,7 +45,7 @@ async function fixture() {
   const plugin: WorkspacePlugin = {
     id: "recording", acronym: "REC", displayName: "Recording", description: "No native actor", panelKind: "terminal",
     creatable: true, requiresDirectory: true,
-    actions: [{ name: "record", description: "Record an original action", inputSchema: { type: "object" } }],
+    actions: [{ name: "record", description: "Record an original action", voiceExposed: false, inputSchema: { type: "object" } }],
     descriptor() { return descriptorFromPlugin(this); },
     createSession: input => {
       const session: PluginSession = { tab: input.tab,

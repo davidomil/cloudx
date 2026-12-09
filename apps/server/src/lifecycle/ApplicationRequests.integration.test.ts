@@ -42,7 +42,7 @@ it("joins clean upgraded browser disposal through the original in-memory WebSock
       web: { launchRef: binding.launchRef, generation: binding.webGeneration, manifestDigest: binding.webManifestDigest } } } },
   };
   const runtime = new LifecycleRuntime({ ...web, readSelection: () => ({ web, lifecycle: web }), settle: async () => {},
-    applicationJournal: { readExisting: read => read(structuredClone(state)) } as any });
+    applicationJournal: { readExisting: (read: (snapshot: typeof state) => unknown) => read(structuredClone(state)) } as any });
   await runtime.openAdmission();
   const app = Fastify(); await app.register(websocketPlugin);
   app.server.prependListener("upgrade", request => {
@@ -63,7 +63,7 @@ it("joins clean upgraded browser disposal through the original in-memory WebSock
     const client = await app.injectWS(binding.target, {
       rawHeaders: ["Host", "localhost", "x-cloudx-ingress-request", encoded, "Upgrade", "websocket"],
       headers: { host: "localhost", "x-cloudx-ingress-request": encoded, "x-cloudx-web-generation": web.generation, "x-cloudx-web-manifest": web.manifestDigest },
-      once: raw.once.bind(raw),
+      once: raw.once.bind(raw) as http.IncomingMessage["once"],
     });
     const closed = new Promise<void>(resolve => client.once("close", () => resolve()));
     expect(runtime.applicationRequests!.observe()[0].local).toBe("pending");
@@ -81,11 +81,18 @@ it.each([false, true])("joins actual private-handler domain work from the origin
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "application-journal-"));
   const journal = new ReleaseJournal(root);
   const launchRef = { operationId: "update", role: "web", allocationId: "web-original" };
-  const active = { operationId: "update", generation: 2, manifestDigest: `sha256:${"b".repeat(64)}`, components: [`sha256:${"c".repeat(64)}`, `sha256:${"d".repeat(64)}`], runtimes: { web: { launchRef } } };
+  const contracts = { lifecycle: 1, broker: 1, state: "fixture-v1" };
+  const active = { operationId: "update", generation: 2, manifestDigest: `sha256:${"b".repeat(64)}`, components: [`sha256:${"c".repeat(64)}`, `sha256:${"d".repeat(64)}`],
+    contracts, runtimes: { web: { launchRef, generation: 2, manifestDigest: `sha256:${"b".repeat(64)}`, componentDigest: `sha256:${"c".repeat(64)}` } } };
   await journal.withTransaction(state => {
     state.active = active;
-    state.operations.update = { id: "update", manifestDigest: active.manifestDigest,
-      manifest: { components: active.components.map((digest, index) => ({ id: `fixture-${index}`, digest })) } };
+    state.operations.update = { id: "update", attempt: "source-fixture", manifestDigest: active.manifestDigest,
+      expectedGeneration: 1, previous: null, stage: "committed", diagnostic: null, receipt: null,
+      manifest: { schema: 1, release: "fixture", platform: `linux-${process.arch}`, contracts,
+        capabilities: { models: [], settings: [] }, checks: [],
+        budgets: { fixtureBytes: 0, fixtureInodes: 0, headroomBytes: 0, headroomInodes: 0 },
+        components: active.components.map((digest, index) => ({ id: `fixture-${index}`, digest, version: "1",
+          size: 0, installedBytes: 0, inodes: 0, source: { url: "https://example.invalid/fixture", provenance: "inert source fixture" }, dependencies: [], files: [] })) } };
   });
   const web = { generation: "2", manifestDigest: "b".repeat(64) };
   const lifecycle = { generation: "1", manifestDigest: "a".repeat(64) };

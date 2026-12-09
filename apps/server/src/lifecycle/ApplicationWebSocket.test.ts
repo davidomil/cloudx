@@ -24,7 +24,7 @@ function fixture() {
     operations: { update: { ingressSelection: { ...binding, instanceId: binding.ingressInstanceId,
       web: { launchRef: binding.launchRef, generation: 2, manifestDigest: binding.webManifestDigest } } } },
   };
-  const requests = new ApplicationRequests({ readExisting: read => read(structuredClone(state)) } as any);
+  const requests = new ApplicationRequests({ readExisting: <T>(read: (value: typeof state) => T): T => read(structuredClone(state)) } as any);
   const request = Object.assign(new EventEmitter(), { method: binding.method, url: binding.target,
     rawHeaders: ["x-cloudx-ingress-request", Buffer.from(JSON.stringify(binding)).toString("base64url"), "Upgrade", "websocket"] }) as IncomingMessage;
   requests.accept(request, web);

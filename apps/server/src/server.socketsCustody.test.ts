@@ -2,7 +2,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
-import type { PluginSession, WorkspacePlugin, CreatePluginSessionInput } from "@cloudx/plugin-api";
+import type { IncomingMessage } from "node:http";
+import { descriptorFromPlugin, type PluginSession, type WorkspacePlugin, type CreatePluginSessionInput } from "@cloudx/plugin-api";
 import type { WorkspaceTab, TerminalOutputMessage } from "@cloudx/shared";
 import { expect, it, vi } from "vitest";
 vi.mock("sharp", () => ({ default: () => { throw new Error("No native image actor in socket source cases."); } }));
@@ -50,6 +51,7 @@ class RecordingPlugin implements WorkspacePlugin {
   readonly creatable = true;
   readonly requiresDirectory = false;
   readonly actions = [];
+  descriptor() { return descriptorFromPlugin(this); }
   async createSession(input: CreatePluginSessionInput) { return new RecordingSession(input.tab); }
 }
 
@@ -74,7 +76,8 @@ async function fixture() {
     const frames: TerminalOutputMessage[] = [];
     const raw = new EventEmitter();
     const client = await app.injectWS(`/ws/terminal/${tab.id}`, {
-      rawHeaders: ["Host", "localhost", "Upgrade", "websocket"], headers: { host: "localhost" }, once: raw.once.bind(raw),
+      rawHeaders: ["Host", "localhost", "Upgrade", "websocket"], headers: { host: "localhost" },
+      once(this: IncomingMessage, ...args: Parameters<IncomingMessage["once"]>) { raw.once(...args); return this; },
     }, { onInit: client => client.on("message", data => frames.push(JSON.parse(String(data)))) });
     return { root, app, tab, session, sessions, client, frames,
       async close() { session.ready.resolve(); client.terminate(); await app!.close(); await fs.rm(root, { recursive: true }); } };

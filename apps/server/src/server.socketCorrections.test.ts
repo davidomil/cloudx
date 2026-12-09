@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import type { IncomingMessage } from "node:http";
+import type { LightMyRequestResponse } from "fastify";
 import { afterEach, expect, it, vi } from "vitest";
 import { descriptorFromPlugin, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
 import type { WorkspaceTab, TerminalOutputMessage } from "@cloudx/shared";
@@ -92,7 +94,7 @@ async function fixture(options: { snapshotFailure?: { reason: unknown }; cleanup
   const plugins = new PluginRegistry(); let session!: OutputSession | SubscriptionSession;
   const plugin: WorkspacePlugin = { id: "output", acronym: "OUT", displayName: "Output", description: "Process-free output.",
     panelKind: "terminal", creatable: true, requiresDirectory: false,
-    actions: [{ name: "emit", description: "Emit original output", inputSchema: { type: "object" } }],
+    actions: [{ name: "emit", description: "Emit original output", voiceExposed: false, inputSchema: { type: "object" } }],
     descriptor() { return descriptorFromPlugin(this); },
     createSession(input) { return session = options.snapshotFailure
       ? new SubscriptionSession(input.tab, options.snapshotFailure.reason, options.cleanupFailure) : new OutputSession(input.tab); } };
@@ -135,7 +137,11 @@ async function fixture(options: { snapshotFailure?: { reason: unknown }; cleanup
     async function socket(target = `/ws/terminal/${tab.id}`) {
       const source = headers(target, "websocket"), frames: any[] = [], raw = new EventEmitter();
       const client = await app!.injectWS(target, { rawHeaders: ["Host", "localhost", "Upgrade", "websocket", ...Object.entries(source.values).filter(([name]) => name !== "host").flat()],
-        headers: source.values, on: raw.on.bind(raw), off: raw.off.bind(raw), once: raw.once.bind(raw) }, { onInit: client => client.on("message", data => frames.push(JSON.parse(String(data)))) }).catch(error => { throw new AggregateError([error, ...routeErrors], "Original fixture upgrade failed."); });
+        headers: source.values,
+        on(this: IncomingMessage, ...args: Parameters<IncomingMessage["on"]>) { raw.on(...args); return this; },
+        off(this: IncomingMessage, ...args: Parameters<IncomingMessage["off"]>) { raw.off(...args); return this; },
+        once(this: IncomingMessage, ...args: Parameters<IncomingMessage["once"]>) { raw.once(...args); return this; },
+      }, { onInit: client => client.on("message", data => frames.push(JSON.parse(String(data)))) }).catch(error => { throw new AggregateError([error, ...routeErrors], "Original fixture upgrade failed."); });
       clients.push(client); return { client, frames, binding: source.binding };
     }
     return { root, app, runtime, sessions, session, tab, state, journal, headers, socket, voice,
@@ -168,7 +174,7 @@ it("orders real action output before later context-free output while the socket 
 
 it.each(["source-nonce", "socket-identity", "socket-root"])("refuses a queued original action frame if %s changes while the preceding send callback waits", async fault => {
   const f = await fixture(); let release: (() => void) | undefined;
-  let action: ReturnType<typeof f.app.inject> | undefined;
+  let action: Promise<LightMyRequestResponse> | undefined;
   try {
     const socket = await f.socket(); await vi.waitFor(() => expect(socket.frames).toHaveLength(2));
     const serverSocket = [...f.app.websocketServer.clients][0]!;
@@ -200,7 +206,7 @@ it.each(["source-nonce", "socket-identity", "socket-root"])("refuses a queued or
 
 it.each([new Error("replay snapshot failed"), undefined, false, 0])("disposes the exact acquired output subscription after replay snapshot failure (%s)", async reason => {
   const closed: unknown[] = [], original = ApplicationWebSocket.prototype.close;
-  vi.spyOn(ApplicationWebSocket.prototype, "close").mockImplementation(function () {
+  vi.spyOn(ApplicationWebSocket.prototype, "close").mockImplementation(function (this: ApplicationWebSocket) {
     const work = original.call(this); void work.catch(reason => closed.push(reason)); return work;
   });
   const f = await fixture({ snapshotFailure: { reason } });
@@ -217,7 +223,7 @@ it.each([new Error("replay snapshot failed"), undefined, false, 0])("disposes th
 
 it("joins failing acquired-subscription cleanup and retains the first falsy snapshot failure", async () => {
   const closed: unknown[] = [], original = ApplicationWebSocket.prototype.close;
-  vi.spyOn(ApplicationWebSocket.prototype, "close").mockImplementation(function () {
+  vi.spyOn(ApplicationWebSocket.prototype, "close").mockImplementation(function (this: ApplicationWebSocket) {
     const work = original.call(this); void work.catch(reason => closed.push(reason)); return work;
   });
   const cleanup = new Error("acquired subscription cleanup failed");
