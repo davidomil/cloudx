@@ -13,6 +13,80 @@ const codex = process.env.CLOUDX_NATIVE_CODEX;
 const helper = new URL("../../helpers/codex-worker-bridge.mjs", import.meta.url);
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC", "base64");
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const { CodexNativeWorkObservation } = await import(new URL("../../helpers/codex-native-work.mjs", import.meta.url).href);
+const uploadThreadId = "01a08470-d118-7b72-b1df-439e72e5c745";
+
+function rejectedGoalUpload(existing = false) {
+  const receipts: any[] = [];
+  const health = new CodexNativeWorkObservation({
+    tabId: "upload-producer", executionId: "01a08470-d118-7b72-b1df-439e72e5c744", receiptPath: "/unused"
+  }, (value: object) => receipts.push(value), { selectedThreadId: uploadThreadId });
+  if (existing) {
+    health.fromServer({ method: "turn/started", params: { threadId: uploadThreadId, turn: { id: "saved-turn" } } });
+    health.fromServer({ method: "turn/completed", params: { threadId: uploadThreadId, turn: { id: "saved-turn", status: "completed" } } });
+  }
+  health.rejectAttachment({ encodedBytes: 139_810_352, maxEncodedBytes: 32 * 1024 * 1024 });
+  return { health, last: () => receipts.at(-1) };
+}
+
+it.each([
+  { existing: false, notificationFirst: false },
+  { existing: false, notificationFirst: true },
+  { existing: true, notificationFirst: false },
+  { existing: true, notificationFirst: true }
+])("clears an accepted goal draft's rejection before its turn starts (saved history $existing, notification first $notificationFirst)", ({ existing, notificationFirst }) => {
+  const { health, last } = rejectedGoalUpload(existing);
+  const goal = { threadId: uploadThreadId, status: "active" };
+  const notification = { method: "thread/goal/updated", params: { threadId: uploadThreadId, goal } };
+  health.fromClient({ id: 1, method: "thread/goal/set", params: { threadId: uploadThreadId, objective: "Corrected goal draft", status: "active" } });
+  if (notificationFirst) health.fromServer(notification);
+  expect(last().attachmentRejection).toBeDefined();
+  health.fromServer({ id: 1, result: { goal } });
+  expect(last().goalStatus).toBe("active");
+  expect(last().attachmentRejection).toBeUndefined();
+  expect(last().turnStatus).toBe(existing ? "completed" : undefined);
+  if (!notificationFirst) health.fromServer(notification);
+  expect(last().attachmentRejection).toBeUndefined();
+});
+
+it.each([
+  { method: "thread/goal/get", params: {} },
+  { method: "thread/goal/set", params: { status: "active", objective: null } },
+  { method: "thread/goal/set", params: { tokenBudget: 100 } }
+])("retains the rejected draft during $method with $params", ({ method, params }) => {
+  const { health, last } = rejectedGoalUpload();
+  const rejection = last().attachmentRejection;
+  const goal = { threadId: uploadThreadId, status: "active" };
+  health.fromServer({ method: "thread/goal/updated", params: { threadId: uploadThreadId, goal } });
+  health.fromClient({ id: 1, method, params: { threadId: uploadThreadId, ...params } });
+  health.fromServer({ id: 1, result: { goal } });
+  expect(last().attachmentRejection).toEqual(rejection);
+});
+
+it.each([
+  { outcome: "failed", reply: { id: 1, error: { code: -32602, message: "Synthetic goal rejection" } } },
+  { outcome: "empty", reply: { id: 1, result: { goal: null } } },
+  { outcome: "wrong thread", reply: { id: 1, result: { goal: { threadId: "01a08470-d118-7b72-b1df-439e72e5c746", status: "active" } } } },
+  { outcome: "invalid status", reply: { id: 1, result: { goal: { threadId: uploadThreadId, status: "invalid" } } } },
+  { outcome: "unmatched", reply: { id: 2, result: { goal: { threadId: uploadThreadId, status: "active" } } } }
+])("retains the rejected draft after a $outcome goal reply", ({ reply }) => {
+  const { health, last } = rejectedGoalUpload();
+  const rejection = last().attachmentRejection;
+  health.fromClient({ id: 1, method: "thread/goal/set", params: { threadId: uploadThreadId, objective: "Corrected goal draft", status: "active" } });
+  health.fromServer(reply);
+  expect(last().attachmentRejection).toEqual(rejection);
+});
+
+it("does not clear a newer attachment rejection when an older goal submission succeeds", () => {
+  const { health, last } = rejectedGoalUpload();
+  health.fromClient({ id: 1, method: "thread/goal/set", params: { threadId: uploadThreadId, objective: "Earlier goal draft", status: "active" } });
+  const earlierRejection = last().attachmentRejection;
+  health.rejectAttachment({ encodedBytes: 139_810_352, maxEncodedBytes: 32 * 1024 * 1024 });
+  const newerRejection = last().attachmentRejection;
+  expect(newerRejection.id).not.toBe(earlierRejection.id);
+  health.fromServer({ id: 1, result: { goal: { threadId: uploadThreadId, status: "active" } } });
+  expect(last().attachmentRejection).toEqual(newerRejection);
+});
 
 function completeSeed(response: ServerResponse, text: string) {
   const item = { type: "message", id: "msg_seed", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
@@ -25,17 +99,34 @@ function completeSeed(response: ServerResponse, text: string) {
 }
 
 it.skipIf(!codex).each([
-  { scenario: "measured", existing: false, firstImageBytes: 4_873_877 },
-  { scenario: "reject", existing: false, firstImageBytes: 25 * 1024 * 1024 },
-  { scenario: "reject", existing: true, firstImageBytes: 25 * 1024 * 1024 },
-  { scenario: "reject", existing: false, firstImageBytes: 100 * 1024 * 1024 },
-  { scenario: "reject", existing: true, firstImageBytes: 100 * 1024 * 1024 },
-  { scenario: "text", existing: false, firstImageBytes: 4_873_877 }
-])("creates a native $scenario goal with $firstImageBytes original bytes through the production bridge and preserves the draft (saved history $existing)", async ({ scenario, existing, firstImageBytes }) => {
+  { scenario: "measured", existing: false, firstImageBytes: 4_873_877, holdTurnStart: false },
+  { scenario: "reject", existing: false, firstImageBytes: 25 * 1024 * 1024, holdTurnStart: false },
+  { scenario: "reject", existing: true, firstImageBytes: 25 * 1024 * 1024, holdTurnStart: false },
+  { scenario: "reject", existing: false, firstImageBytes: 100 * 1024 * 1024, holdTurnStart: false },
+  { scenario: "reject", existing: true, firstImageBytes: 100 * 1024 * 1024, holdTurnStart: false },
+  { scenario: "text", existing: false, firstImageBytes: 4_873_877, holdTurnStart: false },
+  { scenario: "reject", existing: false, firstImageBytes: 100 * 1024 * 1024, holdTurnStart: true }
+])("creates a native $scenario goal with $firstImageBytes original bytes through the production bridge and preserves the draft (saved history $existing, hold turn start $holdTurnStart)", async ({ scenario, existing, firstImageBytes, holdTurnStart }) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-native-goal-upload-"));
   const home = path.join(root, "home");
   const receipt = path.join(root, "selected.json");
   const healthPath = path.join(root, "health.json");
+  const command = holdTurnStart ? path.join(root, "hold-turn-start.mjs") : codex!;
+  if (holdTurnStart) await fs.writeFile(command, `#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import readline from "node:readline";
+const backend = process.argv.includes("app-server");
+const native = spawn(${JSON.stringify(codex)}, process.argv.slice(2), { stdio: backend ? ["pipe", "pipe", "inherit"] : "inherit" });
+native.on("error", error => { throw error; });
+native.on("exit", code => process.exit(code ?? 1));
+if (backend) {
+  process.stdin.pipe(native.stdin);
+  for await (const line of readline.createInterface({ input: native.stdout })) {
+    if (JSON.parse(line).method === "turn/started") await new Promise(() => {});
+    process.stdout.write(line + "\\n");
+  }
+}
+`, { mode: 0o700 });
   const images = [path.join(root, "first.png"), path.join(root, "second.png")];
   const originals = [firstImageBytes, 9_460_174].map(bytes => {
     const image = Buffer.alloc(bytes);
@@ -67,7 +158,7 @@ it.skipIf(!codex).each([
   ].join("\n"));
   await Promise.all(images.map((image, index) => fs.writeFile(image, originals[index]!)));
   const terminal = await new NodePtyTerminalProcessFactory().spawn(process.execPath, [fileURLToPath(helper), JSON.stringify({
-    command: codex, serverArgs: ["app-server", "--listen", "stdio://"],
+    command, serverArgs: ["app-server", "--listen", "stdio://"],
     tuiArgs: ["--no-alt-screen"],
     selection: { tabId: "native-upload", executionId: "01a08470-d118-7b72-b1df-439e72e5c744", receiptPath: receipt },
     workHealth: { tabId: "native-upload", executionId: "01a08470-d118-7b72-b1df-439e72e5c744", receiptPath: healthPath }
@@ -133,6 +224,7 @@ it.skipIf(!codex).each([
     expect(attachments).toHaveLength(scenario === "text" ? 0 : 2);
     const actual = await Promise.all(attachments.map(async file => digest(await fs.readFile(file))));
     expect(actual.sort()).toEqual((scenario === "text" ? [] : scenario === "reject" ? [png, png] : originals).map(digest).sort());
+    if (holdTurnStart) expect((await readHealth()).turnStatus).toBeUndefined();
     expect((await readHealth()).attachmentRejection).toBeUndefined();
   } finally {
     await terminal.terminate();
