@@ -2,6 +2,8 @@ import { PluginSessionPreconditionError, PluginSessionNotStartedError } from "@c
 import { describe, expect, it } from "vitest";
 import { MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
 import { fileURLToPath } from "node:url";
+import { readFile } from "node:fs/promises";
+import { ArtifactModule } from "../../../../scripts/release/artifact-module.mjs";
 import { appendForgeCleanupFailure, forgeErrorFields, forgeExecutionFailure, forgeExecutionRecoveryMessage } from "./ForgeLog.js";
 import { ForgeExecutionOwnershipError } from "./ForgeExecution.js";
 import { ForgeRequestFailures } from "./providers/ForgeRequestFailures.js";
@@ -38,6 +40,13 @@ describe("Forge log error fields", () => {
 });
 
 describe("Forge execution failure diagnostics", () => {
+  it("uses its own code location without declaring the checkout directory as a runtime resource", async () => {
+    const file = fileURLToPath(new URL("./ForgeLog.ts", import.meta.url));
+    const module = new ArtifactModule({ file, source: await readFile(file, "utf8") });
+    expect(module.resources).toEqual([]);
+    expect(module.unresolvedResources).toEqual([]);
+  });
+
   it("keeps safe cause relationships and source locations while excluding private exception values", () => {
     const cause = Object.assign(new TypeError("private-cause"), { code: "ENOENT", path: "/private/home/token" });
     const error = new AggregateError([new RangeError("private-child")], "private-message", { cause });
