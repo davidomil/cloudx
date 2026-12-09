@@ -58,7 +58,7 @@ async function fixture(extraOptions: AgentAccountStoreOptions = {}) {
   const file = path.join(dataDir, "agent-accounts.json");
   await fs.writeFile(
     file,
-    JSON.stringify({ version: 1, accounts: [account], importedProviders: [] }),
+    JSON.stringify({ version: 1, accounts: [account], importedProviders: [], credentialWriters: [] }),
   );
   const controller = new AbortController();
   let current = true;
@@ -150,6 +150,13 @@ async function allow(store: AgentAccountStore) {
     expectedView: view.viewRevision,
   });
 }
+
+it("keeps the fresh writer registry in the purpose-permission fixture", async () => {
+  const setup = await fixture();
+  const document = JSON.parse(await fs.readFile(setup.file, "utf8"));
+  expect(document.credentialWriters).toEqual([]);
+  expect(document).not.toHaveProperty("credentialWriterOwner");
+});
 
 it("requires one explicit account-purpose confirmation and stores only its current decision", async () => {
   const f = await fixture();

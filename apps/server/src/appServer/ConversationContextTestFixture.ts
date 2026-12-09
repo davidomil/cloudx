@@ -63,7 +63,7 @@ export async function createConversationContextFixture(
   };
   await fs.writeFile(
     path.join(dataDir, "agent-accounts.json"),
-    JSON.stringify({ version: 1, accounts: [account], importedProviders: [] }),
+    JSON.stringify({ version: 1, accounts: [account], importedProviders: [], credentialWriters: [] }),
   );
   const source = new AbortController();
   const authority: ConversationContextAuthoritySnapshot = {
@@ -94,6 +94,7 @@ export async function createConversationContextFixture(
     JSON.stringify({
       version: 1,
       importedProviders: [],
+      credentialWriters: [],
       accounts: [
         {
           ...account,

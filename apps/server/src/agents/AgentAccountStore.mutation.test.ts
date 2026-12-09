@@ -51,7 +51,7 @@ async function fixture({ bind = true } = {}) {
   const file = path.join(data, "agent-accounts.json");
   await fs.writeFile(
     file,
-    JSON.stringify({ version: 1, accounts: [account], importedProviders: [] }),
+    JSON.stringify({ version: 1, accounts: [account], importedProviders: [], credentialWriters: [] }),
   );
   const source = new AbortController();
   const snapshot = {
@@ -261,6 +261,13 @@ async function fixture({ bind = true } = {}) {
     record,
   };
 }
+
+it("keeps the fresh writer registry in the purpose-mutation fixture", async () => {
+  const setup = await fixture();
+  const document = JSON.parse(await fs.readFile(setup.file, "utf8"));
+  expect(document.credentialWriters).toEqual([]);
+  expect(document).not.toHaveProperty("credentialWriterOwner");
+});
 
 it("refuses a purpose write without the bound original installation owner", async () => {
   const f = await fixture({ bind: false });

@@ -52,7 +52,7 @@ async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-account-credentials-"));
   onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
   const file = path.join(root, "agent-accounts.json");
-  await fs.writeFile(file, JSON.stringify({ version: 1, accounts: [], importedProviders: ["codex", "claude"] }));
+  await fs.writeFile(file, JSON.stringify({ version: 1, accounts: [], importedProviders: ["codex", "claude"], credentialWriters: [] }));
   const accounts = new AgentAccountStore(root, { HOME: root, CLOUDX_ASSISTANT_BIN: "/synthetic/codex" });
   const journal = new ReleaseJournal(path.join(root, "installation"));
   const installation = new InstallationOwner({ journal, store: new ArtifactStore({ root: path.join(root, "artifacts") }) });
@@ -304,8 +304,21 @@ it.each(["replacement", "prior", "unknown-read"])("C1D-F2 preserves the %s gate 
 
 async function fillAccounts(f: Awaited<ReturnType<typeof fixture>>, count: number) {
   const accounts = Array.from({ length: count }, (_, index) => ({ id: `codex-existing-${index}`, providerId: "codex", label: "Existing", kind: "subscription", isDefault: index === 0, createdAt: "synthetic" }));
-  await fs.writeFile(f.file, JSON.stringify({ version: 1, accounts, importedProviders: ["codex", "claude"] }));
+  await fs.writeFile(f.file, JSON.stringify({ version: 1, accounts, importedProviders: ["codex", "claude"], credentialWriters: [] }));
 }
+
+it.each([undefined, 0, 63, 64])("keeps the fresh writer registry for the %s-account credential fixture", async count => {
+  const setup = await fixture();
+  if (count !== undefined) await fillAccounts(setup, count);
+  const producerRoot = path.join(setup.root, "fresh-producer");
+  const producer = new AgentAccountStore(producerRoot, { HOME: setup.root });
+  await producer.create({ providerId: "codex", kind: "subscription", label: "Fresh producer" });
+  const fresh = JSON.parse(await fs.readFile(path.join(producerRoot, "agent-accounts.json"), "utf8"));
+  const document = JSON.parse(await fs.readFile(setup.file, "utf8"));
+  expect(fresh.credentialWriters).toEqual([]);
+  expect(document.credentialWriters).toEqual(fresh.credentialWriters);
+  expect(document).not.toHaveProperty("credentialWriterOwner");
+});
 
 it("C1D-F3 refuses full-account creation before credential gates, journal, homes or provider preparation", async () => {
   const f = await fixture(); await fillAccounts(f, 64);
@@ -461,7 +474,7 @@ it("C1d deletes imported records without removing their provider home or choosin
   const f = await fixture();
   const imported = { id: "codex-home", providerId: "codex", label: "Imported", kind: "subscription", imported: true, isDefault: true, createdAt: "synthetic" };
   const other = { ...imported, id: "claude-other", providerId: "claude", imported: false };
-  await fs.writeFile(f.file, JSON.stringify({ version: 1, accounts: [imported, other], importedProviders: ["codex", "claude"] }));
+  await fs.writeFile(f.file, JSON.stringify({ version: 1, accounts: [imported, other], importedProviders: ["codex", "claude"], credentialWriters: [] }));
   const home = path.join(f.root, ".codex"); await fs.mkdir(home); await fs.writeFile(path.join(home, "auth.json"), "synthetic original");
   const remove = vi.spyOn(fs, "rm");
   await f.accounts.delete(imported.id);

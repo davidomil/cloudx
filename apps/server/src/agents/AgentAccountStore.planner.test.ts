@@ -28,10 +28,17 @@ async function fixture() {
       account("claude-a", "claude"),
     ],
     importedProviders: [],
+    credentialWriters: [],
   };
   await fs.writeFile(file, JSON.stringify(document));
   return { store: new AgentAccountStore(root, { HOME: root }), file, document };
 }
+it("keeps the fresh writer registry in the planner-selection fixture", async () => {
+  const setup = await fixture();
+  const document = JSON.parse(await fs.readFile(setup.file, "utf8"));
+  expect(document.credentialWriters).toEqual([]);
+  expect(document).not.toHaveProperty("credentialWriterOwner");
+});
 it("offers only configured compatible accounts without importing, writing or probing", async () => {
   const f = await fixture();
   const before = await fs.readFile(f.file, "utf8");

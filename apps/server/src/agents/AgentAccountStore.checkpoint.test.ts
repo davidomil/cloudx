@@ -61,7 +61,7 @@ async function fixture() {
   const file = path.join(data, "agent-accounts.json");
   await fs.writeFile(
     file,
-    JSON.stringify({ version: 1, accounts: [selected], importedProviders: [] }),
+    JSON.stringify({ version: 1, accounts: [selected], importedProviders: [], credentialWriters: [] }),
     { mode: 0o600 },
   );
   const inspect = vi.fn(async () => ({
@@ -110,6 +110,20 @@ async function revoke(f: Awaited<ReturnType<typeof fixture>>) {
     expectedView: view.viewRevision,
   });
 }
+
+it("keeps the fresh writer registry in account checkpoint fixtures", async () => {
+  const setup = await fixture();
+  const document = JSON.parse(await fs.readFile(setup.file, "utf8"));
+  expect(document.credentialWriters).toEqual([]);
+  expect(document).not.toHaveProperty("credentialWriterOwner");
+});
+
+it("keeps the fresh writer registry in the shared conversation-context fixture", async () => {
+  const context = await createConversationContextFixture();
+  const document = JSON.parse(await fs.readFile(path.join(context.dataDir, "agent-accounts.json"), "utf8"));
+  expect(document.credentialWriters).toEqual([]);
+  expect(document).not.toHaveProperty("credentialWriterOwner");
+});
 
 it("joins accepted verification without blocking an ordinary purpose write", async () => {
   const f = await fixture();
