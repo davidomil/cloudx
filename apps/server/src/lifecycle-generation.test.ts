@@ -2,6 +2,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { InstallationState } from "../../../scripts/release/journal.mjs";
 const fake = vi.hoisted(() => ({ state: null as any, load: vi.fn(), start: vi.fn(), close: vi.fn(), admission: vi.fn(), shutdown: vi.fn(), runtime: null as any }));
 vi.mock("./config.js", () => ({ loadConfig: fake.load }));
+vi.mock("../../../scripts/release/application-dependency-channel.mjs", () => ({
+  OriginalApplicationDependencyClient: class {
+    static receive() { return new this(); }
+  },
+}));
 vi.mock("../../../scripts/release/journal.mjs", () => ({ ReleaseJournal: class { readExisting<Result>(read: (state: InstallationState) => Result): Result { return read(structuredClone(fake.state)); } } }));
 vi.mock("./lifecycle/LifecycleServer.js", () => ({ startLifecycleServer: fake.start }));
 vi.mock("./lifecycle/ProcessShutdownController.js", () => ({ ProcessShutdownController: class { start() { fake.shutdown(); } } }));
@@ -12,7 +17,11 @@ vi.mock("./lifecycle/LifecycleRuntime.js", () => ({ LifecycleRuntime: class {
   async openAdmission() { await fake.admission(); await this.options.assertOwnership(); this.admission = "active"; }
 } }));
 import type { RoleAllocation } from "../../../scripts/release/role-launches.mjs";
-import { startReleaseRole } from "./lifecycle-generation.js";
+import { startReleaseRole as startLifecycleRole } from "./lifecycle-generation.js";
+import { OriginalApplicationDependencyClient } from "../../../scripts/release/application-dependency-channel.mjs";
+function startReleaseRole(allocation: RoleAllocation) {
+  return startLifecycleRole(allocation, { applicationDependencies: OriginalApplicationDependencyClient.receive(allocation) });
+}
 function fixture(): RoleAllocation {
   const allocation: RoleAllocation = { schema: 1, allocationId: "original-allocation", components: [], componentDirectories: [],
     entrypoint: { componentId: "component", path: "role.mjs" }, interpreter: { componentId: "node", path: "node" },
@@ -38,12 +47,18 @@ it("starts only original lifecycle identity before ownership and constructs serv
   expect(role.identity().admission).toBe("passive");
   expect(fake.load).not.toHaveBeenCalled();
   expect(fake.start).not.toHaveBeenCalled();
+  expect(fake.runtime.options.applicationDependencies).toBeInstanceOf(OriginalApplicationDependencyClient);
   fake.state.handoffs["original-bootstrap"].stage = "ownership-committed";
   await role.admit();
   expect(fake.start).toHaveBeenCalledTimes(1);
   expect(fake.shutdown).toHaveBeenCalledTimes(1);
   expect(role.identity().admission).toBe("active");
   await expect(role.admit()).rejects.toThrow(/cannot be replayed/i);
+});
+it.each([undefined, { applicationDependencies: { apply() {} } }])("refuses missing or reconstructed receiving services before lifecycle construction", async services => {
+  const allocation = fixture();
+  await expect(startLifecycleRole(allocation, services as never)).rejects.toThrow(/original receiving-dependency client/);
+  expect(fake.start).not.toHaveBeenCalled();
 });
 it("does not construct domains when original ownership is absent and keeps the admission attempt closed", async () => {
   const role = await startReleaseRole(fixture());

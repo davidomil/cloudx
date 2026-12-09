@@ -480,6 +480,118 @@ it("admits one original writer when duplicate requests overlap placement checks"
   expect(Object.keys(subject.state.leases)).toHaveLength(1);
 });
 
+async function applicationDependencyFixture({ admit = true } = {}) {
+  const subject = initialLifecycleFixture();
+  const ready = await subject.launches.launch("update", "lifecycle");
+  subject.state.handoffs["original-bootstrap"].stage = "ownership-committed";
+  if (admit) await subject.launches.admit(ready.launchRef);
+  const child = fake.spawn.mock.results[0].value;
+  const responses = [];
+  const originalSend = child.send;
+  child.send = (message, done) => {
+    if (message.type !== "cloudx-application-dependency-result") return originalSend(message, done);
+    responses.push(structuredClone(message));
+    done();
+  };
+  const requestId = "33333333-3333-4333-8333-333333333333";
+  const receiverId = "44444444-4444-4444-8444-444444444444";
+  const binding = { requestId, nonce: "55555555-5555-4555-8555-555555555555",
+    ingressInstanceId: "66666666-6666-4666-8666-666666666666", hostInstanceId: "original-host",
+    operationId: "update", generation: 2, manifestDigest: hash("d"),
+    webGeneration: 2, webManifestDigest: hash("d"),
+    launchRef: { operationId: "update", role: "web", allocationId: "original-web" },
+    method: "POST", target: "/api/tabs", kind: "http" };
+  const components = [hash("a"), hash("b")];
+  subject.state.operations.update.ingressSelection = { ...binding, instanceId: binding.ingressInstanceId,
+    web: { generation: binding.webGeneration, manifestDigest: binding.webManifestDigest, launchRef: binding.launchRef } };
+  subject.state.leases[`ingress:${requestId}`] = { kind: "ingress", components,
+    consumer: { hostInstanceId: binding.hostInstanceId, ingressInstanceId: binding.ingressInstanceId, requestId,
+      operationId: binding.operationId, kind: binding.kind, launchRef: binding.launchRef, application: binding } };
+  const command = { kind: "reserve-session", request: { binding, components }, receiver: { kind: "session",
+    leaseId: `application-session:${receiverId}`, allocationId: receiverId, ownerInstanceId: "77777777-7777-4777-8777-777777777777",
+    tabId: "original_tab", domains: ["workspace", "sessions"].map(domainId => ({ domainId, ownerInstanceId: "lifecycle", generation: "2" })) } };
+  const message = { type: "cloudx-application-dependencies", allocationDigest: fake.ready.allocation.allocationDigest,
+    requestId: "88888888-8888-4888-8888-888888888888", sequence: 1, command };
+  async function exchange(value = message, handle) {
+    const count = responses.length;
+    child.emit("message", value, handle);
+    await vi.waitFor(() => expect(responses.length).toBe(count + 1), { timeout: 200 });
+    return responses.at(-1);
+  }
+  return { ...subject, child, responses, ready, command, message, exchange };
+}
+
+it("commits receiving roots only through the actual admitted original lifecycle child", async () => {
+  const subject = await applicationDependencyFixture();
+  const response = await subject.exchange();
+  expect(response).toMatchObject({ type: "cloudx-application-dependency-result", ok: true,
+    allocationDigest: subject.message.allocationDigest, requestId: subject.message.requestId, sequence: 1,
+    result: { leaseId: subject.command.receiver.leaseId, components: subject.command.request.components } });
+  expect(subject.state.leases[subject.command.receiver.leaseId]).toMatchObject({ kind: "application-consumer",
+    components: subject.command.request.components });
+});
+
+it.each(["passive", "foreign allocation", "missing role roots", "wrong execution", "unknown command", "extra field", "unexpected handle"])(
+  "retains receiving roots without effects for %s", async boundary => {
+    const subject = await applicationDependencyFixture({ admit: boundary !== "passive" });
+    const request = structuredClone(subject.message);
+    if (boundary === "foreign allocation") request.allocationDigest = hash("e");
+    if (boundary === "missing role roots") delete subject.state.leases[`role:${subject.ready.launchRef.allocationId}`];
+    if (boundary === "wrong execution") subject.state.operations.update.roleLaunches.lifecycle.execution.pid++;
+    if (boundary === "unknown command") request.command.kind = "rewrite-registry";
+    if (boundary === "extra field") request.reduce = "arbitrary reducer";
+    const response = await subject.exchange(request, boundary === "unexpected handle" ? {} : undefined);
+    expect(response.ok).toBe(false);
+    expect(subject.state.leases[subject.command.receiver.leaseId]).toBeUndefined();
+    expect(subject.state.leases[`ingress:${subject.command.request.binding.requestId}`]).toBeDefined();
+    await expect(subject.launches.observe(subject.ready.launchRef)).rejects.toBeDefined();
+  },
+);
+
+it("refuses a replayed original receiving command without releasing its committed roots", async () => {
+  const subject = await applicationDependencyFixture();
+  expect((await subject.exchange()).ok).toBe(true);
+  expect((await subject.exchange()).ok).toBe(false);
+  expect(subject.state.leases[subject.command.receiver.leaseId].components).toEqual(subject.command.request.components);
+  await expect(subject.launches.observe(subject.ready.launchRef)).rejects.toBeDefined();
+});
+
+it("retains an unstarted reservation when the remote caller cannot exclude local effects", async () => {
+  const subject = await applicationDependencyFixture();
+  expect((await subject.exchange()).ok).toBe(true);
+  const request = { ...subject.message, sequence: 2, requestId: "99999999-9999-4999-8999-999999999999",
+    command: { kind: "cancel-unstarted-session", request: subject.command.request,
+      receiver: { consumer: subject.command.receiver, components: subject.command.request.components } } };
+  const response = await subject.exchange(request);
+  expect(response).toMatchObject({ ok: false, error: expect.stringMatching(/effect exclusion/) });
+  expect(subject.state.leases[subject.command.receiver.leaseId]).toBeDefined();
+});
+
+it("checks original writer ownership inside the receiving transaction after its wait", async () => {
+  const subject = await applicationDependencyFixture();
+  const original = subject.journal.withTransaction;
+  subject.journal.withTransaction = async change => {
+    subject.state.handoffs["original-bootstrap"].ownerHostInstanceId = "foreign-host";
+    return original(change);
+  };
+  expect((await subject.exchange()).ok).toBe(false);
+  expect(subject.state.leases[subject.command.receiver.leaseId]).toBeUndefined();
+  expect(subject.state.leases[`ingress:${subject.command.request.binding.requestId}`]).toBeDefined();
+});
+
+it("keeps committed receiving roots if original placement changes after the write", async () => {
+  const subject = await applicationDependencyFixture();
+  const original = subject.journal.withTransaction;
+  subject.journal.withTransaction = async change => {
+    const result = await original(change);
+    const scope = subject.state.operations.update.roleLaunches.lifecycle.placement;
+    subject.placementSource.units.get(scope.unit).invocationId = "e".repeat(32);
+    return result;
+  };
+  expect((await subject.exchange()).ok).toBe(false);
+  expect(subject.state.leases[subject.command.receiver.leaseId].components).toEqual(subject.command.request.components);
+});
+
 it("observes and admits the original selected writer after final successor custody", async () => {
   const f = initialLifecycleFixture();
   const ready = await f.launches.launch("update", "lifecycle");

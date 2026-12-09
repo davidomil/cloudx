@@ -15,6 +15,7 @@ import { processIdentity } from "./process-identity.mjs";
 import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
 import { OriginalConnectedChannel } from "./original-channel.mjs";
 import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
+import { ApplicationDependencies, readApplicationDependencyCommand } from "./application-dependencies.mjs";
 
 const roles = ["web", "lifecycle", "broker", "host"];
 const processEnvironment = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -431,6 +432,7 @@ export class OriginalRoleLaunches {
       });
       const live = { child, allocation, fault: null, receipt: null };
       this.#live.set(allocation.allocationId, live);
+      if (role === "lifecycle") this.#serveApplicationDependencies(allocation, live);
       const failed = (reason) => {
         if (live.failure) return;
         live.failure = { reason };
@@ -554,6 +556,108 @@ export class OriginalRoleLaunches {
       }
       throw error;
     }
+  }
+
+  #serveApplicationDependencies(allocation, live) {
+    const channel = { sequence: 0, pending: 0, tail: Promise.resolve() };
+    live.applicationDependencies = channel;
+    const assertWriter = (state) => {
+      const stored = this.#requireOriginal(state, reference(allocation));
+      assertRoleOwnership(state, stored, this.hostInstanceId);
+      const lease = state.leases[`role:${allocation.allocationId}`];
+      assert(
+        !live.failure && !live.fault && live.child.connected &&
+          live.child.exitCode === null && live.child.signalCode === null &&
+          live.admission === "active" && stored.admission === "active" &&
+          stored.stage === "live" && !stored.custody &&
+          same(stored.execution, live.execution) && same(stored.placement, allocation.placement) &&
+          lease?.kind === "role-launch" && lease.hostInstanceId === this.hostInstanceId &&
+          same(lease.consumer, reference(allocation)) && same(lease.components, allocation.components),
+        "Original receiving work requires its actual admitted lifecycle and complete role roots.",
+      );
+    };
+    const writer = new ApplicationDependencies({
+      withTransaction: (change) => this.journal.withTransaction((state) => {
+        assertWriter(state);
+        return change(state);
+      }),
+    });
+    const fail = (reason) => {
+      live.failure ??= { reason };
+      live.fault = live.failure.reason;
+    };
+    const send = (message) => new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => {
+        const error = new Error("Original receiving reply send is unknown; retain all roots.");
+        fail(error);
+        reject(error);
+      }, 10_000);
+      const sent = (error) => {
+        clearTimeout(deadline);
+        if (error != null) {
+          fail(error);
+          reject(error);
+        } else resolve();
+      };
+      try { live.child.send(message, sent); }
+      catch (error) { sent(error); }
+    });
+    const receive = (message, handle) => {
+      if (message?.type !== "cloudx-application-dependencies") return;
+      let request, command, invalid;
+      try {
+        request = structuredClone(message);
+        assert(
+          handle == null && Object.keys(request).sort().join() ===
+            "allocationDigest,command,requestId,sequence,type" &&
+            Buffer.byteLength(canonicalJson(request)) <= 65536 &&
+            request.allocationDigest === allocation.allocationDigest &&
+            typeof request.requestId === "string" &&
+            /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(request.requestId) &&
+            Number.isSafeInteger(request.sequence) && request.sequence === channel.sequence + 1 &&
+            channel.pending < 1024,
+          "An exact bounded original receiving command is required.",
+        );
+        command = readApplicationDependencyCommand(request.command);
+        assert(command.kind !== "cancel-unstarted-session",
+          "Remote unstarted-session cancellation lacks original local effect exclusion; retain its roots.");
+        channel.sequence = request.sequence;
+      } catch (error) {
+        invalid = { reason: error };
+        fail(error);
+        live.child.removeListener("message", receive);
+      }
+      if (!request || channel.pending >= 1024) return;
+      channel.pending++;
+      const work = channel.tail.then(async () => {
+        const response = { type: "cloudx-application-dependency-result", allocationDigest: allocation.allocationDigest,
+          sequence: request.sequence, requestId: request.requestId };
+        try {
+          if (invalid) throw invalid.reason;
+          if (live.failure) throw live.failure.reason;
+          await this.#current(allocation);
+          const result = await writer.apply(command);
+          await this.#current(allocation);
+          this.journal.readExisting(assertWriter);
+          await send({ ...response, ok: true, result: result ?? null });
+        } catch (error) {
+          fail(error);
+          try {
+            await send({ ...response, ok: false, error: String(error?.message ?? error).slice(0, 1024) });
+          } catch (replyFailure) {
+            channel.replyFailure ??= { reason: replyFailure };
+          }
+        }
+      });
+      channel.tail = work.finally(() => { channel.pending--; });
+      void channel.tail.catch(fail);
+    };
+    live.child.on("message", receive);
+    live.child.once("disconnect", () => {
+      fail(new Error("The original receiving parent channel disconnected; retain all roots."));
+      live.child.removeListener("message", receive);
+    });
+    live.child.once("exit", () => live.child.removeListener("message", receive));
   }
 
   #configuration(allocation) {

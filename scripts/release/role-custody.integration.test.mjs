@@ -73,6 +73,7 @@ async function retainedLifecycle() {
   old.dispatches.push(roleChild);
   const bootstrap = await role.source("role-bootstrap.mjs");
   const starting = bootstrap.runRoleBootstrap(role.parent);
+  void starting.catch(error => roleChild.emit("error", error));
   const placementSource = originalRolePlacementSource();
   placementSource.starts.set(process.pid, String(process.pid));
   const { SystemdOriginalPlacement } = await old.source("systemd-original-placement.mjs");

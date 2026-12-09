@@ -19,6 +19,7 @@ import { readApplicationCompletion } from "../../../../scripts/release/applicati
 import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
 import type { SessionStore } from "../sessionStore.js";
 import type { DurableTerminalProcessFactory } from "../terminal/DurableTerminalProcess.js";
+import type { OriginalApplicationDependencyClient } from "../../../../scripts/release/application-dependency-channel.mjs";
 
 export type LifecycleAdmission = "passive" | "active" | "draining" | "fenced";
 
@@ -35,11 +36,12 @@ export class LifecycleRuntime {
       settle: () => Promise<void>;
       assertOwnership?: () => void | Promise<void>;
       applicationJournal?: ReleaseJournal;
+      applicationDependencies?: OriginalApplicationDependencyClient;
     },
   ) {
     this.processIdentity = runtimeIdentity("lifecycle", options);
     if (options.applicationJournal)
-      this.applicationRequests = new ApplicationRequests(options.applicationJournal);
+      this.applicationRequests = new ApplicationRequests(options.applicationJournal, options.applicationDependencies);
   }
 
   identity(): RuntimeIdentity & { admission: LifecycleAdmission } {

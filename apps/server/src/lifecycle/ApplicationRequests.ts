@@ -9,10 +9,20 @@ import type { PluginSession } from "@cloudx/plugin-api";
 import { ApplicationWebSocket } from "./ApplicationWebSocket.js";
 import type { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
 import { canonicalJson } from "../../../../scripts/release/manifest.mjs";
-import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
-import { assertApplicationRequest, assertApplicationConsumers, isRoutineApplicationRead, type ApplicationRequestBinding, type ApplicationCompletion, type ApplicationConsumerReference, type RoutineApplicationRead } from "../../../../scripts/release/application-request.mjs";
+import type { InstallationState, ReleaseJournal } from "../../../../scripts/release/journal.mjs";
+import { assertApplicationRequest, assertApplicationConsumers, isRoutineApplicationReadTarget, routineApplicationReadTarget, type ApplicationRequestBinding, type ApplicationCompletion, type ApplicationConsumerReference, type RoutineApplicationRead } from "../../../../scripts/release/application-request.mjs";
+import { ApplicationDependencies, assertApplicationDependencyRequest, assertApplicationSessionDependency, type ApplicationDependencyCommand, type ApplicationDependencyRequest, type ApplicationDependencyResult, type ApplicationSessionConsumer, type ApplicationSessionDependency } from "../../../../scripts/release/application-dependencies.mjs";
+import { OriginalApplicationDependencyClient } from "../../../../scripts/release/application-dependency-channel.mjs";
 
-interface ReadProducer { target: RoutineApplicationRead; handler: () => Promise<unknown> }
+const applyApplicationDependencies = ApplicationDependencies.prototype.apply;
+const applyOriginalApplicationDependencies = OriginalApplicationDependencyClient.prototype.apply;
+const assertApplicationDependencyJournal = ApplicationDependencies.prototype.assertJournal;
+
+interface ReadProducer {
+  target: RoutineApplicationRead;
+  handler: Function;
+  sessions?: { bound: BoundOwner<SessionStore>; domains: Array<{ domain: LifecycleDomainAdmission; domainId: string; ownerInstanceId: string; generation: string }> };
+}
 interface Call { active: boolean; request: AcceptedRequest; workspace?: WorkspaceLayoutStore; producer?: SessionStore | WorkspaceCommandService; read?: ReadProducer }
 type Receiver = { store: SessionStore; session: SessionApplicationReceiver } | { socket: ApplicationWebSocket; request: AcceptedRequest };
 interface BoundOwner<T> { owner: T; methods: Map<string, Function>; domains: Set<LifecycleDomainAdmission> }
@@ -37,6 +47,7 @@ interface AcceptedRequest {
   produced?: boolean;
   read?: ReadProducer;
   readFinished?: boolean;
+  ownershipRead?: { store: SessionStore; tabId: string };
   prepared?: boolean;
   offer?: Readonly<ApplicationCompletion>;
 }
@@ -51,10 +62,21 @@ export class ApplicationRequests {
   private sessions?: BoundOwner<SessionStore>;
   private commands?: BoundOwner<WorkspaceCommandService>;
   private readonly sockets = new WeakMap<ApplicationWebSocket, AcceptedRequest>();
+  private readonly socketDependencyWrites = new WeakMap<ApplicationWebSocket, Promise<void>>();
   private readonly reads = new Map<RoutineApplicationRead, ReadProducer>();
+  private readonly dependencies?: ApplicationDependencies | OriginalApplicationDependencyClient;
+  private readonly sessionReservations = new Map<string, ApplicationSessionConsumer>();
+  private readonly unresolvedReservations = new Set<string>();
   private workspace?: { owner: WorkspaceLayoutStore; path: string; domain: LifecycleDomainAdmission; persist: WorkspaceLayoutStore["persistDurably"]; readState: WorkspaceLayoutStore["state"]; readStatus: WorkspaceLayoutStore["persistenceStatus"] };
 
-  constructor(private readonly journal: Pick<ReleaseJournal, "readExisting"> & Partial<Pick<ReleaseJournal, "withTransaction">>) {}
+  constructor(private readonly journal: Pick<ReleaseJournal, "readExisting"> & Partial<Pick<ReleaseJournal, "withTransaction">>, dependencies?: ApplicationDependencies | OriginalApplicationDependencyClient) {
+    if (dependencies !== undefined) {
+      this.assertDependencyOwner(dependencies);
+      if (Object.getPrototypeOf(dependencies) === ApplicationDependencies.prototype)
+        assertApplicationDependencyJournal.call(dependencies as ApplicationDependencies, journal as Pick<ReleaseJournal, "withTransaction">);
+      this.dependencies = dependencies;
+    } else if (journal.withTransaction) this.dependencies = new ApplicationDependencies(journal as Pick<ReleaseJournal, "withTransaction">);
+  }
 
   accept(request: IncomingMessage, web: { generation: string; manifestDigest: string }): void {
     const binding = assertApplicationRequest(this.journal, request, web);
@@ -100,7 +122,7 @@ export class ApplicationRequests {
       accepted.failure ??= { reason };
       return Promise.reject(reason);
     }
-    if (!call.workspace && !call.producer && !convertedRead) accepted.unconverted = true;
+    if (!convertedRead && (call.read || !call.workspace && !call.producer)) accepted.unconverted = true;
     const child = { active: true, request: accepted, workspace: call.workspace, producer: call.producer, read: call.read };
     accepted.owner.pending++;
     const result = this.context.run(child, () => Promise.resolve().then(operation));
@@ -139,31 +161,40 @@ export class ApplicationRequests {
       if (!bound || domains.some(domain => !bound.domains.has(domain))) call.request.unconverted = true;
     }
     const readDomain = call?.read?.target === "/api/workspace" ? call.request.owner.workspace?.domain : undefined;
-    const convertedRead = Boolean(readDomain && domains.length === 1 && domains[0] === readDomain);
+    const sessions = call?.read?.target === "/api/tabs/:tabId/ownership" ? call.read.sessions?.bound : undefined;
+    const convertedRead = Boolean(domains.length === 1 && (readDomain && domains[0] === readDomain ||
+      sessions && call?.producer === sessions.owner && sessions.domains.has(domains[0]!) && domains[0]!.snapshot().domainId === "sessions"));
     if (call?.read && !convertedRead) call.request.unconverted = true;
     return this.trackOperation(operation, convertedRead);
   }
 
-  routineRead<T>(target: RoutineApplicationRead, handler: () => Promise<T>): () => Promise<T> {
-    if (!isRoutineApplicationRead({ method: "GET", target, kind: "http" }) || this.reads.has(target) || ApplicationRequests.context.getStore())
+  routineRead<HandlerArguments extends unknown[], T>(target: RoutineApplicationRead, handler: (...handlerArguments: HandlerArguments) => Promise<T>): (...handlerArguments: HandlerArguments) => Promise<T> {
+    if (!isRoutineApplicationReadTarget(target) || this.reads.has(target) || ApplicationRequests.context.getStore())
       throw new Error("An original routine read handler must be registered once.");
-    const producer = Object.freeze({ target, handler });
+    const sessions = target === "/api/tabs/:tabId/ownership" ? this.sessions : undefined;
+    const producer: ReadProducer = Object.freeze({ target, handler,
+      sessions: sessions ? { bound: sessions, domains: [...sessions.domains].map(domain => {
+        const { domainId, ownerInstanceId, generation } = domain.snapshot();
+        return { domain, domainId, ownerInstanceId, generation };
+      }) } : undefined,
+    });
     this.reads.set(target, producer);
-    return () => {
+    return (...handlerArguments) => {
       const call = ApplicationRequests.context.getStore();
       if (!call?.active || call.request.owner !== this || call !== call.request.root || call.request.read) {
         if (call?.request.owner === this) call.request.unconverted = true;
         throw new Error("The original routine read handler invocation is required.");
       }
       const accepted = this.requireBinding(call.request.binding);
-      if (!isRoutineApplicationRead(accepted.binding) || accepted.binding.target !== target)
-        return ApplicationRequests.track(handler);
+      if (routineApplicationReadTarget(accepted.binding) !== target)
+        return ApplicationRequests.track(() => handler(...handlerArguments));
       accepted.read = producer;
       return ApplicationRequests.context.run({ ...call, read: producer }, () => ApplicationRequests.trackOperation(async () => {
         this.assertReadOwner(accepted);
-        const result = await handler();
+        const result = await handler(...handlerArguments);
         this.assertReadOwner(accepted);
-        accepted.readFinished = true;
+        if (target === "/api/tabs/:tabId/ownership" && !accepted.ownershipRead) accepted.unconverted = true;
+        else accepted.readFinished = true;
         return result;
       }, true));
     };
@@ -182,11 +213,25 @@ export class ApplicationRequests {
         throw accepted.workspaceOwnerFault;
       }
     }
+    if (producer.target === "/api/tabs/:tabId/ownership") {
+      const sessions = producer.sessions;
+      if (!sessions || this.sessions !== sessions.bound || Object.getPrototypeOf(sessions.bound.owner) !== SessionStore.prototype ||
+        sessions.bound.methods.get("tabOwnershipAvailability") !== SessionStore.prototype.tabOwnershipAvailability ||
+        sessions.domains.some(({ domain, domainId, ownerInstanceId, generation }) => {
+          const current = domain.snapshot();
+          return !sessions.bound.domains.has(domain) || current.domainId !== domainId || current.ownerInstanceId !== ownerInstanceId || current.generation !== generation;
+        }) || accepted.ownershipRead && (accepted.ownershipRead.store !== sessions.bound.owner ||
+          accepted.binding.target !== `/api/tabs/${accepted.ownershipRead.tabId}/ownership`)) {
+        accepted.ownerFault ??= new Error("Original ownership read SessionStore or lifecycle domains changed.");
+        throw accepted.ownerFault;
+      }
+      this.assertBoundOwner(sessions.bound);
+    }
   }
 
   static ownerScopeRequired(owner: object): boolean {
     const call = this.context.getStore();
-    return Boolean(call && call.producer !== owner);
+    return Boolean(call && (call.producer !== owner || call.read && !call.active));
   }
 
   bindSessions(owner: SessionStore, domains: LifecycleDomainAdmission[]): void {
@@ -213,7 +258,7 @@ export class ApplicationRequests {
 
   runSession<T>(owner: SessionStore, method: string, args: unknown[]): Promise<T> {
     const converted = ["createTab", "prepareTab", "discardPreparedTab", "executePluginAction", "closeTab", "recoverTab", "switchAgent", "restartTab", "updateTabPluginMetadata", "refreshRuntimeIndicators", "applyRuntimeContext", "applyRuntimeContexts", "prepareApplicationSession", "attachTerminal"];
-    if (!converted.includes(method)) {
+    if (!converted.includes(method) && !this.isOwnershipRead(owner, method, args)) {
       if (!["withAppServerContext", "conversationContextDirectory", "restore", "tabOwnershipAvailability", "previewTabOwnership", "reconcileTabOwnership", "withInactiveDirectory", "reconcileFailedPreparation", "withCodexConversationRetirement", "flush", "snapshot", "buildVoiceContext", "executeVoiceAction", "executePluginHook", "restartTabs", "sessionTextByTabId"].includes(method))
         return Promise.reject(new Error("The original session producer method is required."));
       const call = ApplicationRequests.context.getStore();
@@ -232,20 +277,33 @@ export class ApplicationRequests {
     const call = ApplicationRequests.context.getStore();
     if (!call?.active || call.request.owner !== this || bound?.owner !== owner || !bound.methods.has(method))
       return Promise.reject(new Error("The original registered application producer is required."));
-    if (call.read) call.request.unconverted = true;
+    const ownershipRead = this.isOwnershipRead(owner, method, args);
+    if (call.read && !ownershipRead) call.request.unconverted = true;
     this.assertBoundOwner(bound);
-    return ApplicationRequests.context.run({ ...call, producer: owner as SessionStore | WorkspaceCommandService }, () => ApplicationRequests.track(async () => {
+    return ApplicationRequests.context.run({ ...call, producer: owner as SessionStore | WorkspaceCommandService }, () => ApplicationRequests.trackOperation(async () => {
       this.assertBoundOwner(bound);
-      if (bound === this.sessions && typeof args[0] === "string") {
+      if (ownershipRead) this.assertReadOwner(call.request);
+      if (method !== "tabOwnershipAvailability" && bound === this.sessions && typeof args[0] === "string") {
         const session = (owner as SessionStore).listTabs().some(tab => tab.id === args[0])
           ? ApplicationRequests.context.exit(() => (owner as SessionStore).getSession(args[0] as string)) : undefined;
         if (session) await (owner as SessionStore).prepareApplicationReceiver(session);
       }
       const value = await bound.methods.get(method)!.apply(owner, args);
       this.assertBoundOwner(bound);
-      call.request.produced = true;
+      if (ownershipRead) {
+        call.request.ownershipRead = { store: owner as SessionStore, tabId: args[0] as string };
+        this.assertReadOwner(call.request);
+      } else call.request.produced = true;
       return value;
-    }));
+    }, ownershipRead));
+  }
+
+  private isOwnershipRead(owner: object, method: string, args: unknown[]): boolean {
+    const call = ApplicationRequests.context.getStore();
+    return Boolean(call?.active && call.request.owner === this && call.read?.target === "/api/tabs/:tabId/ownership" &&
+      this.reads.get(call.read.target) === call.read && this.sessions?.owner === owner && method === "tabOwnershipAvailability" &&
+      args.length === 1 && typeof args[0] === "string" && routineApplicationReadTarget(call.request.binding) === call.read.target &&
+      call.request.binding.target === `/api/tabs/${args[0]}/ownership`);
   }
 
   private assertBoundOwner(bound: BoundOwner<any>): void {
@@ -265,21 +323,23 @@ export class ApplicationRequests {
       throw new Error("The original session reservation scope is required.");
     this.assertBoundOwner(this.sessions);
     const accepted = this.requireBinding(call.request.binding);
-    const leaseId = `application-session:${allocationId}`;
-    let components!: string[];
-    await this.write(state => {
-      const source = this.requestLease(accepted, state);
-      const consumer = this.sessionConsumer(owner, tabId, allocationId);
-      const existing = state.leases[leaseId];
-      if (existing && (existing.kind !== "application-consumer" || !isDeepStrictEqual(existing.consumer, consumer)))
-        throw new Error("Original session receiving allocation changed.");
-      components = [...new Set([...(existing?.components ?? []), ...source.components])].sort();
-      if (components.length > 256) throw new Error("Original session dependency budget is exhausted.");
-      state.leases[leaseId] = { kind: "application-consumer", components, consumer };
-    });
-    this.requireBinding(accepted.binding);
-    this.assertBoundOwner(this.sessions);
-    return { leaseId, components };
+    if (this.unresolvedReservations.has(allocationId)) throw new Error("Original session dependency reservation is unresolved.");
+    const consumer = { ...this.sessionConsumer(owner, tabId, allocationId), leaseId: `application-session:${allocationId}` };
+    this.sessionReservations.set(allocationId, consumer);
+    const request = this.journal.readExisting(state => this.dependencyRequest(accepted, state));
+    try {
+      const result = await this.write({ kind: "reserve-session", request, receiver: consumer });
+      if (!result || result.leaseId !== consumer.leaseId) throw new Error("Original session dependency reservation result changed.");
+      this.requireBinding(accepted.binding);
+      this.assertBoundOwner(this.sessions);
+      if (!call.active || !isDeepStrictEqual(consumer, { ...this.sessionConsumer(owner, tabId, allocationId), leaseId: consumer.leaseId }))
+        throw new Error("Original session receiving owner changed.");
+      this.journal.readExisting(state => assertApplicationSessionDependency(state, { consumer, components: result.components }));
+      return result;
+    } catch (error) {
+      this.unresolvedReservations.add(allocationId);
+      throw error;
+    }
   }
 
   async cancelUnstartedSession(owner: SessionStore, allocationId: string): Promise<void> {
@@ -297,14 +357,23 @@ export class ApplicationRequests {
       throw new Error("The original unstarted session owner is required.");
     this.assertBoundOwner(this.sessions);
     owner.assertUnstartedApplicationReceiver(allocationId);
-    await this.write(state => {
+    if (this.unresolvedReservations.has(allocationId)) throw new Error("Original session dependency reservation is unresolved and remains held.");
+    if (this.dependencies && Object.getPrototypeOf(this.dependencies) === OriginalApplicationDependencyClient.prototype)
+      throw new Error("Remote unstarted session dependency cancellation remains held without original owner effect exclusion.");
+    if (!this.journal.withTransaction) throw new Error("Original application receiving writer is unavailable.");
+    await this.journal.withTransaction(state => {
       this.requestLease(call.request, state);
       owner.assertUnstartedApplicationReceiver(allocationId);
-      const key = `application-session:${allocationId}`, lease = state.leases[key];
-      if (lease?.kind !== "application-consumer" || lease.consumer.ownerInstanceId !== owner.applicationOwnerId() || lease.consumer.allocationId !== allocationId)
+      const consumer = this.sessionReservations.get(allocationId);
+      if (!consumer || !isDeepStrictEqual(consumer, { ...this.sessionConsumer(owner, consumer.tabId, allocationId), leaseId: consumer.leaseId }))
         throw new Error("Original unstarted session dependency allocation changed.");
-      delete state.leases[key];
+      const lease = state.leases[consumer.leaseId];
+      assertApplicationSessionDependency(state, { consumer, components: lease?.components ?? [] });
+      delete state.leases[consumer.leaseId];
     });
+    this.assertBoundOwner(this.sessions);
+    owner.assertUnstartedApplicationReceiver(allocationId);
+    this.sessionReservations.delete(allocationId);
   }
 
   useSession(owner: SessionStore, session: PluginSession): void {
@@ -320,6 +389,7 @@ export class ApplicationRequests {
       const source = this.requestLease(call.request, state);
       this.assertSessionLease(receiver, source.components, state);
     });
+    this.sessionReservations.delete(receiver.allocationId);
     this.rememberReceiver(call.request, receiver, { store: owner, session: receiver });
   }
 
@@ -381,28 +451,28 @@ export class ApplicationRequests {
     };
     const work = ApplicationRequests.context.run({ ...receiver.root }, () => ApplicationRequests.track(async () => {
       if (sender && sender.request !== receiver || callback) {
-        if (sender && (!sender.active || sender.request.owner !== this)) throw new Error("Original notification scope expired.");
-        if (callback) {
-          if (callback.owner !== this || this.sessions?.owner !== callback.store) throw new Error("Original session notification owner changed.");
-          this.assertBoundOwner(this.sessions);
-          callback.store.assertApplicationReceiver(callback.receiver);
-        }
-        await this.write(state => {
-          const components = sender ? this.requestLease(sender.request, state).components : callback!.receiver.components;
-          if (callback) this.assertSessionLease(callback.receiver, callback.receiver.components, state);
-          const target = this.requestLease(receiver, state);
+        await this.reserveSocketDependencies(socket, async () => {
+          if (sender && (!sender.active || sender.request.owner !== this)) throw new Error("Original notification scope expired.");
+          if (callback) {
+            if (callback.owner !== this || this.sessions?.owner !== callback.store) throw new Error("Original session notification owner changed.");
+            this.assertBoundOwner(this.sessions);
+            callback.store.assertApplicationReceiver(callback.receiver);
+          }
+          const command = this.journal.readExisting(state => ({ kind: "receive-socket" as const,
+            receiver: this.dependencyRequest(receiver, state),
+            consumer: { kind: "socket" as const, leaseId: `ingress:${receiver.binding.requestId}`,
+              ownerInstanceId: socket.connectionId, allocationId: receiver.binding.requestId },
+            sender: sender ? this.dependencyRequest(sender.request, state) : null,
+            session: callback ? this.sessionDependency(callback.receiver) : null,
+          }));
           if (!receiver.root.active || receiver.failure) throw new Error("Original application request context expired.");
-          if (callback) callback.store.assertApplicationReceiver(callback.receiver);
           socket.assertReceiving();
-          target.components = [...new Set([...target.components, ...components])].sort();
-          if (target.components.length > 256) throw new Error("Original socket dependency budget is exhausted.");
-          target.applicationReceiver = { kind: "socket", ownerInstanceId: socket.connectionId, allocationId: receiver.binding.requestId };
+          await this.write(command);
+          assertCurrent();
+          if (this.sockets.get(socket) !== receiver || sender && (!sender.active || sender.request.owner !== this))
+            throw new Error("Original notification receiving owner changed.");
+          if (sender && sender.request !== receiver) this.rememberReceiver(sender.request, socket, { socket, request: receiver });
         });
-        socket.assertReceiving();
-        this.requireBinding(receiver.binding);
-        if (sender) this.requireBinding(sender.request.binding);
-        if (callback) callback.store.assertApplicationReceiver(callback.receiver);
-        if (sender && sender.request !== receiver) this.rememberReceiver(sender.request, socket, { socket, request: receiver });
       }
       return operation(assertCurrent);
     }));
@@ -411,31 +481,43 @@ export class ApplicationRequests {
     return work;
   }
 
+  private async reserveSocketDependencies(socket: ApplicationWebSocket, reserve: () => Promise<void>): Promise<void> {
+    const previous = this.socketDependencyWrites.get(socket) ?? Promise.resolve();
+    const work = previous.then(reserve);
+    this.socketDependencyWrites.set(socket, work);
+    try { await work; }
+    catch (error) { socket.fail(error); throw error; }
+    finally {
+      if (this.socketDependencyWrites.get(socket) === work) this.socketDependencyWrites.delete(socket);
+    }
+  }
+
   private rememberReceiver(accepted: AcceptedRequest, key: object, receiver: Receiver): void {
     if (!accepted.receivers.has(key) && accepted.receivers.size >= 64)
       throw new Error("Original request receiving-consumer budget is exhausted.");
     accepted.receivers.set(key, receiver);
   }
 
-  private requestLease(accepted: AcceptedRequest, state: any): any {
-    const selected = state.operations[accepted.binding.operationId]?.ingressSelection, binding = accepted.binding;
+  private requestLease(accepted: AcceptedRequest, state: InstallationState) {
     const lease = state.leases[`ingress:${accepted.binding.requestId}`];
-    if (lease?.kind !== "ingress" || !isDeepStrictEqual(lease.consumer.application, accepted.binding) ||
-      selected?.hostInstanceId !== binding.hostInstanceId || selected.instanceId !== binding.ingressInstanceId ||
-      selected.operationId !== binding.operationId || selected.generation !== binding.generation || selected.manifestDigest !== binding.manifestDigest ||
-      selected.web?.generation !== binding.webGeneration || selected.web.manifestDigest !== binding.webManifestDigest ||
-      !isDeepStrictEqual(selected.web.launchRef, binding.launchRef) ||
-      !accepted.components?.length || !accepted.components.every(root => lease.components?.includes(root)))
+    if (!accepted.components?.length || !accepted.components.every(root => lease?.components?.includes(root)))
       throw new Error("Original application dependency allocation changed.");
-    return lease;
+    return assertApplicationDependencyRequest(state, { binding: accepted.binding, components: lease!.components });
   }
 
-  private assertSessionLease(receiver: SessionApplicationReceiver, components: readonly string[], state: any): void {
-    const lease = state.leases[receiver.leaseId];
-    if (lease?.kind !== "application-consumer" || !this.sessions ||
-      !isDeepStrictEqual(lease.consumer, this.sessionConsumer(this.sessions.owner, receiver.tabId, receiver.allocationId)) ||
-      !isDeepStrictEqual(lease.components, receiver.components) ||
-      !components.every(root => lease.components.includes(root)))
+  private dependencyRequest(accepted: AcceptedRequest, state: InstallationState): ApplicationDependencyRequest {
+    return { binding: accepted.binding, components: [...this.requestLease(accepted, state).components] };
+  }
+
+  private sessionDependency(receiver: SessionApplicationReceiver): ApplicationSessionDependency {
+    if (!this.sessions) throw new Error("Original session receiving owner changed.");
+    return { consumer: { ...this.sessionConsumer(this.sessions.owner, receiver.tabId, receiver.allocationId), leaseId: receiver.leaseId },
+      components: [...receiver.components] };
+  }
+
+  private assertSessionLease(receiver: SessionApplicationReceiver, components: readonly string[], state: InstallationState): void {
+    const lease = assertApplicationSessionDependency(state, this.sessionDependency(receiver));
+    if (!components.every(root => lease.components.includes(root)))
       throw new Error("Original session consumer identity or dependencies changed or are incomplete.");
   }
 
@@ -448,9 +530,21 @@ export class ApplicationRequests {
     return { kind: "session" as const, ownerInstanceId: owner.applicationOwnerId(), allocationId, tabId, domains };
   }
 
-  private async write(reduce: (state: any) => void): Promise<void> {
-    if (!this.journal.withTransaction) throw new Error("Original application receiving writer is unavailable.");
-    await this.journal.withTransaction(reduce);
+  private async write(command: ApplicationDependencyCommand): Promise<ApplicationDependencyResult> {
+    const owner = this.dependencies;
+    if (!owner) throw new Error("Original application receiving writer is unavailable.");
+    this.assertDependencyOwner(owner);
+    const result = await owner.apply(command);
+    if (this.dependencies !== owner) throw new Error("Original application dependency owner changed.");
+    this.assertDependencyOwner(owner);
+    return result;
+  }
+
+  private assertDependencyOwner(owner: ApplicationDependencies | OriginalApplicationDependencyClient): void {
+    const prototype = owner && Object.getPrototypeOf(owner);
+    if (prototype === ApplicationDependencies.prototype && owner.apply === applyApplicationDependencies ||
+      prototype === OriginalApplicationDependencyClient.prototype && owner.apply === applyOriginalApplicationDependencies) return;
+    throw new Error("The original concrete application dependency owner is required.");
   }
 
   bindWorkspace(owner: WorkspaceLayoutStore, domain: LifecycleDomainAdmission): void {

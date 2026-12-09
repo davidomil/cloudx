@@ -43,10 +43,13 @@ export function retainedRoleActors({
       ? pidNamespace : fs.readlink(file, ...args),
   };
   const base = new URL("../", import.meta.url);
+  const environments = new Map();
   const files = new Set([
     "manifest.mjs", "indexed-records.mjs", "journal.mjs", "installation-lock.mjs",
     "original-installer.mjs", "original-child.mjs", "original-channel.mjs",
     "role-launches.mjs", "role-custody.mjs", "role-bootstrap.mjs",
+    "application-dependencies.mjs", "application-request.mjs",
+    "application-dependency-channel.mjs",
     "systemd-candidate-manager.mjs", "artifact-store.mjs",
   ]);
   const builtins = new Set([
@@ -55,10 +58,11 @@ export function retainedRoleActors({
   ]);
   function actor(pid, ppid) {
     const parent = Object.assign(new EventEmitter(), {
-      pid, ppid, connected: true, argv: [], platform: "linux",
+      pid, ppid, connected: true, argv: [], platform: "linux", env: {}, channel: Object.freeze({}),
       getuid: () => process.getuid(),
       send: (_message, done) => done?.(),
     });
+    environments.set(pid, parent.env);
     const dispatches = [];
     const modules = new Map();
     const entryFiles = new Set();
@@ -76,6 +80,9 @@ export function retainedRoleActors({
             const child = dispatches.shift();
             if (!child) throw Error("Unplanned inert original child dispatch.");
             child.command = args;
+            const environment = environments.get(child.pid);
+            if (!environment) throw Error("Unplanned inert original child environment.");
+            Object.assign(environment, args[2]?.env);
             queueMicrotask(() => child.emit("spawn"));
             return child;
           },

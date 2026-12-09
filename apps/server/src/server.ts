@@ -495,7 +495,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     done(null, payload);
   });
 
-  const routineRead = <T>(target: RoutineApplicationRead, handler: () => Promise<T>) => lifecycle?.applicationRequests
+  const routineRead = <HandlerArguments extends unknown[], T>(target: RoutineApplicationRead, handler: (...handlerArguments: HandlerArguments) => Promise<T>) => lifecycle?.applicationRequests
     ? lifecycle.applicationRequests.routineRead(target, handler) : handler;
 
   app.get("/api/health", routineRead("/api/health", async () => ({
@@ -820,8 +820,8 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     return services.sessions.switchAgent(request.params.tabId, { providerId: body.providerId, accountId, ...(model ? { model } : {}) });
   });
 
-  app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/ownership", async request =>
-    services.sessions.tabOwnershipAvailability(request.params.tabId));
+  app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/ownership", routineRead("/api/tabs/:tabId/ownership",
+    async (request: FastifyRequest<{ Params: { tabId: string } }>) => services.sessions.tabOwnershipAvailability(request.params.tabId)));
 
   app.post<{ Params: { tabId: string }; Body: unknown }>("/api/tabs/:tabId/ownership/preview", async request => {
     if (Object.keys(optionalRequestBody(request.body)).length) throwBadRequest("Ownership preview does not accept input fields.");

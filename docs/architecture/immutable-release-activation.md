@@ -346,15 +346,14 @@ then calls the journal's FULL delegation directly. It does not exercise complete
 It proves this bounded preselection exchange, not initial host adoption or the
 complete helper/successor graph. The native harness remains unadapted and unrun.
 
-Full host writer delegation also requires an ingress-to-application settlement
-binding. `StableIngress.close()` waits for listener closure but does not join its
-asynchronous HTTP lease checkpoint. WebSocket leases deliberately remain held
-after close. The original ingress request ID is not forwarded into lifecycle,
-session and browser ownership, so current attachment observations cannot settle
-that allocation. Complete the original request/application custody and local and
-remote completion or transfer receipts before revoking the old journal writer.
-Socket closure, completed HTTP transport and an empty local set do not supply
-those receipts.
+Full host writer delegation also requires ingress-to-application settlement.
+`StableIngress` forwards the original allocation into lifecycle handlers. Converted
+producers join their actual local work, checkpoint completion and acknowledge the
+exact original allocation before ingress retires its roots. `close()` joins those
+pending checkpoints and refuses unsettled application or WebSocket custody.
+Transport closure does not release remote consumers, writers or unconverted work.
+Their original completion or transfer receipts remain required before the old
+journal writer can retire.
 
 Ingress selects only the proven private gateway. Each accepted HTTP or WebSocket
 request reserves its original dependencies and a bounded allocation before
@@ -432,3 +431,45 @@ with the original role launcher, placement and ingress source in one module
 graph. They do not qualify a process as its own parent or replace original
 placement authority with a successful observation stub. These fixtures prove
 source behavior only, not kernel placement or complete installed startup.
+
+### Original receiving-dependency writes
+
+The lifecycle child must not bind another installation mutator.
+`ApplicationDependencies` applies finite receiving operations under the original
+parent's journal transaction. The native child client sends bounded, ordered
+commands through its original process IPC channel. `OriginalRoleLaunches` serves
+only its retained original lifecycle child. It checks the actual placement,
+execution, ownership and complete role roots before and after each command. The
+transaction checks the original writer again before changing receiving roots.
+No function, reducer, arbitrary state patch or process field can travel as a
+receiving command.
+
+Session reservations and socket delivery extend the exact original dependency
+set. Concurrent senders serialize only the same socket's dependency reservation,
+then capture its current roots. Delivery effects run after that reservation and
+do not hold the reservation queue. A failed predecessor keeps later queued work
+unknown without retrying it. The child waits for both its send callback and
+matching reply. Missing,
+foreign, duplicate or failed replies keep the outcome unknown. The channel has
+fixed message, pending-work and deadline bounds. It does not retry or switch to a
+local journal writer after failure.
+
+Remote unstarted-session cancellation remains refused. A serialized snapshot does
+not prove that its local owner excludes new effects. In-process cancellation keeps
+the actual owner's check inside the original transaction. Successor transfer of
+the receiving-writer channel is also not implemented; original parent loss does
+not create new writer authority. These are remaining implementation gates, not
+successful lifecycle settlement.
+
+The exact ownership-polling GET route now joins the original SessionStore read
+producer before offering completion. It keeps the actual tab path, method, owner
+and domain identities bound through the acknowledgement. HEAD, query and encoded
+variants do not receive that completion certificate. Expired inherited read work
+cannot begin another inspection. These source checks do not establish complete
+browser or native ownership recovery acceptance.
+
+Provider status commands close stdin without writing when they have no input.
+An empty write could otherwise produce `EPIPE` after a short-lived command had
+already closed its input. Nonempty input failures still require original child
+cleanup and remain errors. Waiting for child close remains mandatory; this change
+does not settle the durable credential-writer allocation.

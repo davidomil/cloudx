@@ -6,10 +6,14 @@ import { startLifecycleServer } from "./lifecycle/LifecycleServer.js";
 import { LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
 import { readRuntimeSelection } from "./lifecycle/WebGenerationConfig.js";
 import { ProcessShutdownController } from "./lifecycle/ProcessShutdownController.js";
+import { OriginalApplicationDependencyClient } from "../../../scripts/release/application-dependency-channel.mjs";
 
 /** The selected child starts with identity only. Domain construction waits for ownership admission. */
-export async function startReleaseRole(allocation: RoleAllocation) {
+export async function startReleaseRole(allocation: RoleAllocation, services: { applicationDependencies: OriginalApplicationDependencyClient }) {
   if (allocation.role !== "lifecycle") throw new Error("A lifecycle launch allocation is required.");
+  if (!(services?.applicationDependencies instanceof OriginalApplicationDependencyClient) ||
+    Object.getPrototypeOf(services.applicationDependencies) !== OriginalApplicationDependencyClient.prototype)
+    throw new Error("The lifecycle requires its original receiving-dependency client.");
   const root = process.env.CLOUDX_RELEASE_ROOT;
   if (!root || root !== allocation.installationRoot || process.env.CLOUDX_LIFECYCLE_SOCKET !== allocation.endpoint)
     throw new Error("Lifecycle configuration differs from its original allocation.");
@@ -33,6 +37,7 @@ export async function startReleaseRole(allocation: RoleAllocation) {
     assertOwnership: () => assertOriginal(true),
     settle: async () => { throw new Error("Original lifecycle writer settlement is unavailable."); },
     applicationJournal: journal,
+    applicationDependencies: services.applicationDependencies,
   };
   const runtime = new LifecycleRuntime(binding);
   let admitting: Promise<void> | undefined;

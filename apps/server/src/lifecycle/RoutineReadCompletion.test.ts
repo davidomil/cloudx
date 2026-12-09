@@ -10,11 +10,16 @@ import { loadConfig } from "../config.js";
 import { TabContextService } from "../context/TabContextService.js";
 import { PathPolicy } from "../pathPolicy.js";
 import { PluginRegistry } from "../pluginRegistry.js";
+import { CodexStateSources } from "../plugins/CodexStateSources.js";
+import { CodexTerminalPlugin } from "../plugins/CodexTerminalPlugin.js";
+import { PluginSessionMissingError } from "@cloudx/plugin-api";
+import { SessionStateStore } from "../workspace/SessionStateStore.js";
 import { buildServer, type AppServices } from "../server.js";
 import { SessionStore } from "../sessionStore.js";
 import { VoiceController } from "../voice/VoiceController.js";
 import { ApplicationRequests } from "./ApplicationRequests.js";
 import { LifecycleRuntime } from "./LifecycleRuntime.js";
+import { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
 import { forwardWebHeaders } from "./WebGeneration.js";
 import { assertRoleOwnership } from "../../../../scripts/release/role-launches.mjs";
 import { originalLifecycleRole } from "../fixtures/OriginalLifecycleRole.js";
@@ -23,12 +28,13 @@ import { listPanes } from "../workspace/WorkspaceLayoutStore.js";
 vi.mock("node:child_process", async importOriginal => ({ ...await importOriginal<typeof import("node:child_process")>(),
   spawn: () => { throw new Error("Unplanned inert role dispatch."); },
 }));
+vi.mock("../filesystemIdentity.js", () => ({ filesystemIdentity: async () => ({ filesystemType: "ef53", filesystemId: "f00d1234" }) }));
 
 afterEach(() => vi.restoreAllMocks());
 
 const digest = (letter: string) => `sha256:${letter.repeat(64)}`;
 
-async function fixture() {
+async function fixture(ownership = false) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "routine-read-completion-"));
   const web = { generation: "2", manifestDigest: "b".repeat(64) };
   const lifecycle = { generation: "1", manifestDigest: "a".repeat(64) };
@@ -67,14 +73,33 @@ async function fixture() {
   });
   const identity = runtime.identity();
   const plugins = new PluginRegistry(), pathPolicy = new PathPolicy([root]);
-  const sessions = new SessionStore(plugins, pathPolicy, new TabContextService(root));
-  const services: AppServices = { plugins, sessions, pathPolicy, voice: new VoiceController(sessions, { plan: vi.fn() }), asr: new AsrClient("http://127.0.0.1:1") };
+  const sources = new CodexStateSources(root, { CODEX_HOME: path.join(root, "codex-home") });
+  const factory = { spawn: vi.fn(async () => { throw new Error("Unplanned terminal launch."); }),
+    attach: vi.fn(async () => { throw new PluginSessionMissingError("The previous terminal process ended."); }) };
+  const tabId = "saved_codex-1", target = `/api/tabs/${tabId}/ownership`;
+  const otherTabId = "other_codex-2", otherTarget = `/api/tabs/${otherTabId}/ownership`;
+  const saved = new SessionStateStore(root);
+  if (ownership) {
+    await fs.mkdir(sources.originalHome);
+    await sources.bind(tabId, await sources.resolve());
+    await sources.bind(otherTabId, await sources.resolve());
+    plugins.register(new CodexTerminalPlugin(factory, undefined, root, sources));
+    await saved.save({ version: 1, activeTabId: tabId, sessions: [tabId, otherTabId].map(id => ({ tab: {
+      id, pluginId: "codex-terminal", title: "Stopped Codex", cwd: root, status: "stopped",
+      indicator: { color: "yellow", label: "Stopped", updatedAt: new Date().toISOString() },
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    } })) });
+  }
+  const sessions = new SessionStore(plugins, pathPolicy, new TabContextService(root), undefined, undefined, undefined, undefined, saved);
+  const services: AppServices = { plugins, sessions, pathPolicy, codexStateSources: sources,
+    voice: new VoiceController(sessions, { plan: vi.fn() }), asr: new AsrClient("http://127.0.0.1:1") };
   const config = loadConfig({ CLOUDX_DATA_DIR: root, CLOUDX_ALLOWED_ROOTS: root, CLOUDX_LOG_LEVEL: "silent",
     CLOUDX_APP_SERVER_ENABLED: "false", CLOUDX_AUTOMATION_START_DISABLED: "true", CLOUDX_WEB_DIST_DIR: path.join(root, "no-assets"),
     CLOUDX_TRUSTED_ORIGINS: "http://localhost:3001,http://localhost" });
   const app = await buildServer(config, services, runtime);
   await app.ready();
   const privateCalls: Array<{ path: string; body: any }> = [];
+  const responses = new Map<string, string>();
   let beforeAck: (() => Promise<void>) | undefined;
   vi.spyOn(http, "request").mockImplementation(((options: any, receive: (response: any) => void) => {
     const chunks: Buffer[] = [];
@@ -93,6 +118,7 @@ async function fixture() {
           if (options.path.endsWith("/requests/ack")) await beforeAck?.();
           return app.inject({ method: options.method, url: options.path, headers, ...(body.length ? { payload: body } : {}) });
         })().then(result => {
+          responses.set(options.path, result.payload);
           const response = Object.assign(new PassThrough(), { statusCode: result.statusCode, rawHeaders: [], complete: true });
           receive(response); response.end(result.payload);
         }).catch(error => upstream.destroy(error));
@@ -141,8 +167,8 @@ async function fixture() {
     trustedOrigins: ["http://localhost:3001"], launches });
   await ingress.listen();
   await ingress.select(state.active, { launchRef: webRef, endpoint: "/inert/web.sock", generation: 2, manifestDigest: digest("b") } as never, observed);
-  async function read(target: string) {
-    const request = Object.assign(new PassThrough(), { method: "GET", url: target, complete: true, rawHeaders: ["Host", "localhost:3001"] });
+  async function read(target: string, method = "GET") {
+    const request = Object.assign(new PassThrough(), { method, url: target, complete: true, rawHeaders: ["Host", "localhost:3001"] });
     const reply = Object.assign(new PassThrough(), { statusCode: 0, headersSent: false,
       writeHead(status: number) { this.statusCode = status; this.headersSent = true; },
     });
@@ -166,7 +192,7 @@ async function fixture() {
       check();
     });
   }
-  return { app, runtime, services, state, journal, ingress, privateCalls, child, read, waitForIdle,
+  return { app, runtime, services, state, journal, ingress, privateCalls, child, read, waitForIdle, sources, factory, tabId, target, otherTabId, otherTarget, responses,
     holdAck() {
       let release!: () => void, started!: () => void;
       const held = new Promise<void>(resolve => { release = resolve; });
@@ -177,6 +203,170 @@ async function fixture() {
     async close() { await ingress.close().catch(() => {}); await app.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
+
+it("returns ownership polling capacity after more than 1024 actual route reads and still serves health and assets", async () => {
+  const context = await fixture(true);
+  const bindingPath = path.join(context.sources.viewPath(context.tabId), ".cloudx-source.json");
+  const before = await fs.readFile(bindingPath, "utf8");
+  try {
+    expect(context.services.sessions.getTab(context.tabId).recovery?.state).toBe("missing");
+    context.factory.attach.mockClear();
+    const statuses = new Map<number, number>();
+    for (let index = 0; index < 1025; index++) {
+      const status = await context.read(context.target);
+      statuses.set(status, (statuses.get(status) ?? 0) + 1);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    expect.soft(Object.fromEntries(statuses), context.responses.get(context.target)).toEqual({ 200: 1025 });
+    expect.soft(await context.read("/api/health")).toBe(200);
+    expect.soft(await context.read("/assets/app.js")).toBe(200);
+    expect(context.factory.attach).toHaveBeenCalledTimes(1025);
+    await context.waitForIdle();
+    expect(context.runtime.applicationRequests!.observe()).toEqual([]);
+    expect(context.state.handoffs["original-ingress-allocations"].count).toBe(0);
+    expect(context.privateCalls.filter(call => call.path.endsWith("/ack"))).toHaveLength(1026);
+    expect(await fs.readFile(bindingPath, "utf8")).toBe(before);
+    expect(context.factory.spawn).not.toHaveBeenCalled();
+  } finally { await context.close(); }
+}, 180000);
+
+it("binds ownership completion to each actual tab path without reconciling its directory", async () => {
+  const context = await fixture(true);
+  const bindingPath = path.join(context.sources.viewPath(context.otherTabId), ".cloudx-source.json");
+  const legacy = JSON.parse(await fs.readFile(bindingPath, "utf8"));
+  delete legacy.durable;
+  legacy.dev = (BigInt(legacy.dev) + 1n).toString();
+  const original = JSON.stringify(legacy);
+  await fs.writeFile(bindingPath, original);
+  try {
+    expect(await context.read(context.target)).toBe(200);
+    expect(await context.read(context.otherTarget)).toBe(200);
+    await context.waitForIdle();
+    expect(JSON.parse(context.responses.get(context.target)!)).toEqual({ status: "not_needed" });
+    expect(JSON.parse(context.responses.get(context.otherTarget)!)).toMatchObject({ status: "available" });
+    expect(context.privateCalls.filter(call => call.path.endsWith("/ack")).map(call => call.body.binding.target)).toEqual([context.target, context.otherTarget]);
+    expect(await fs.readFile(bindingPath, "utf8")).toBe(original);
+    expect(context.factory.spawn).not.toHaveBeenCalled();
+  } finally { await context.close(); }
+});
+
+it("joins the original ownership inspection before offering completion", async () => {
+  const context = await fixture(true);
+  let release!: () => void, started!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const pending = new Promise<void>(resolve => { started = resolve; });
+  context.factory.attach.mockImplementationOnce(async () => {
+    started(); await held;
+    throw new PluginSessionMissingError("The previous terminal process ended.");
+  });
+  const reading = context.read(context.target);
+  try {
+    await pending;
+    expect(context.runtime.applicationRequests!.observe()).toMatchObject([{ local: "pending" }]);
+    expect(context.state.handoffs["original-ingress-allocations"].count).toBe(1);
+    expect(context.privateCalls).toEqual([]);
+    release();
+    expect(await reading).toBe(200);
+    await context.waitForIdle();
+    expect(context.privateCalls.at(-1)!.body).toMatchObject({ producer: "routine-read", binding: { target: context.target }, consumers: [] });
+    expect(JSON.parse(context.responses.get(context.target)!)).toEqual({ status: "not_needed" });
+  } finally { release(); await reading; await context.close(); }
+});
+
+it.each(["HEAD", "query", "encoded"])("does not certify an ownership %s invocation", async variation => {
+  const context = await fixture(true);
+  try {
+    const target = variation === "query" ? `${context.target}?refresh=1`
+      : variation === "encoded" ? context.target.replace(context.tabId, "%73aved_codex-1") : context.target;
+    expect(await context.read(target, variation === "HEAD" ? "HEAD" : "GET")).toBe(200);
+    expect(await context.read("/api/health")).toBe(200);
+    await vi.waitFor(() => expect(context.privateCalls.filter(call => call.path.endsWith("/ack"))).toHaveLength(1));
+    expect(context.state.handoffs["original-ingress-allocations"].count).toBe(1);
+    expect(context.runtime.applicationRequests!.observe()).toMatchObject([{ application: "retained" }]);
+    await expect(context.ingress.close()).rejects.toThrow(/unsettled/);
+  } finally { await context.close(); }
+});
+
+it("joins an unknown ownership child without clearing its allocation", async () => {
+  const context = await fixture(true);
+  let release!: () => void, started!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const pending = new Promise<void>(resolve => { started = resolve; });
+  context.factory.attach.mockImplementationOnce(async () => {
+    void ApplicationRequests.observePromise(held);
+    started();
+    throw new PluginSessionMissingError("The previous terminal process ended.");
+  });
+  const reading = context.read(context.target);
+  try {
+    await pending;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(context.runtime.applicationRequests!.observe()).toMatchObject([{ local: "pending" }]);
+    expect(context.privateCalls.some(call => call.path.endsWith("/ack"))).toBe(false);
+    release();
+    expect(await reading).toBe(200);
+    expect(await context.read("/api/health")).toBe(200);
+    await vi.waitFor(() => expect(context.privateCalls.filter(call => call.path.endsWith("/ack"))).toHaveLength(1));
+    expect(context.state.handoffs["original-ingress-allocations"].count).toBe(1);
+    expect(context.runtime.applicationRequests!.observe()).toMatchObject([{ local: "joined", application: "retained" }]);
+  } finally { release(); await reading; await context.close(); }
+});
+
+it.each(["unknown-work", "unknown-promise", "foreign-domain", "retained"])("keeps ownership %s and unrelated roots protected", async effect => {
+  const context = await fixture(true);
+  const unknown = { kind: "unconverted", components: [digest("f")], consumer: { allocationId: "unknown-original" } };
+  context.state.leases["unknown-original"] = structuredClone(unknown);
+  context.factory.attach.mockImplementationOnce(async () => {
+    if (effect === "unknown-work") await ApplicationRequests.track(async () => {});
+    if (effect === "unknown-promise") await ApplicationRequests.observePromise(Promise.resolve());
+    if (effect === "foreign-domain") await new LifecycleDomainAdmission({ domainId: "workspace", ownerInstanceId: "foreign", generation: "1" }).run(async () => {});
+    if (effect === "retained") ApplicationRequests.retain("upstream");
+    throw new PluginSessionMissingError("The previous terminal process ended.");
+  });
+  try {
+    expect(await context.read(context.target)).toBe(200);
+    expect(await context.read("/api/health")).toBe(200);
+    await vi.waitFor(() => expect(context.privateCalls.filter(call => call.path.endsWith("/ack"))).toHaveLength(1));
+    expect(context.state.leases["unknown-original"]).toEqual(unknown);
+    expect(context.state.handoffs["original-ingress-allocations"].count).toBe(1);
+    expect(context.runtime.applicationRequests!.observe()).toMatchObject([{ application: "retained" }]);
+    await expect(context.ingress.close()).rejects.toThrow(/unsettled/);
+  } finally { await context.close(); }
+});
+
+it("refuses ownership ACK after the original SessionStore method changes", async () => {
+  const context = await fixture(true), ack = context.holdAck();
+  try {
+    expect(await context.read(context.target)).toBe(200);
+    await ack.pending;
+    vi.spyOn(context.services.sessions, "tabOwnershipAvailability").mockResolvedValue({ status: "not_needed" });
+    ack.release();
+    await expect(context.ingress.close()).rejects.toThrow(/incomplete|refused/);
+    expect(context.state.handoffs["original-ingress-allocations"].count).toBe(1);
+    expect(context.runtime.applicationRequests!.observe()).toHaveLength(1);
+  } finally { ack.release(); await context.close(); }
+});
+
+it("rejects ownership work inherited from an expired read scope", async () => {
+  const context = await fixture(true);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let late!: Promise<unknown>;
+  context.factory.attach.mockImplementationOnce(async () => {
+    late = held.then(() => context.services.sessions.tabOwnershipAvailability(context.tabId));
+    void late.catch(() => {});
+    throw new PluginSessionMissingError("The previous terminal process ended.");
+  });
+  try {
+    expect(await context.read(context.target)).toBe(200);
+    await context.waitForIdle();
+    const inspected = context.factory.attach.mock.calls.length;
+    release();
+    await expect(late).rejects.toThrow(/original.*(producer|scope|expired)|context expired/i);
+    expect(context.factory.attach).toHaveBeenCalledTimes(inspected);
+    expect(context.runtime.applicationRequests!.observe()).toEqual([]);
+  } finally { release(); await late?.catch(() => {}); await context.close(); }
+});
 
 it("returns routine read capacity after 1024 real handler completions and still serves assets", async () => {
   const context = await fixture();

@@ -2,9 +2,21 @@ import { assert, canonicalJson } from "./manifest.mjs";
 
 export const applicationRequestHeader = "x-cloudx-ingress-request";
 
-export function isRoutineApplicationRead({ method, target, kind }) {
-  return kind === "http" && method === "GET" &&
-    ["/api/health", "/api/config", "/api/workspace"].includes(target);
+const ownershipReadTarget = "/api/tabs/:tabId/ownership";
+const routineReadTargets = new Set(["/api/health", "/api/config", "/api/workspace", ownershipReadTarget]);
+
+export function isRoutineApplicationReadTarget(target) {
+  return routineReadTargets.has(target);
+}
+
+export function routineApplicationReadTarget({ method, target, kind }) {
+  if (kind !== "http" || method !== "GET" || typeof target !== "string" || target.length > 4096) return;
+  if (target !== ownershipReadTarget && isRoutineApplicationReadTarget(target)) return target;
+  if (target.match(/^\/api\/tabs\/[A-Za-z0-9_-]+\/ownership$/)?.[0] === target) return ownershipReadTarget;
+}
+
+export function isRoutineApplicationRead(binding) {
+  return routineApplicationReadTarget(binding) !== undefined;
 }
 
 export function readApplicationCompletion(value, action) {

@@ -5,6 +5,7 @@ import { installRoleImportBoundary } from "./role-imports.mjs";
 import { ReleaseJournal } from "./journal.mjs";
 import { assertRoleSelection, assertRoleOwnership } from "./role-launches.mjs";
 import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
+import { OriginalApplicationDependencyClient } from "./application-dependency-channel.mjs";
 
 function custodyCheckpoint(state) {
   const transfer = state.handoffs["original-bootstrap"];
@@ -93,8 +94,11 @@ export async function runRoleBootstrap(parent = process) {
       typeof entry.startReleaseRole === "function",
       "Approved role entrypoint must expose original startup.",
     );
+    const services = allocation.role === "lifecycle"
+      ? { applicationDependencies: OriginalApplicationDependencyClient.receive(allocation) }
+      : undefined;
     runtime = await entry.startReleaseRole(
-      Object.freeze(structuredClone(allocation)),
+      Object.freeze(structuredClone(allocation)), services,
     );
     assertOriginalChannel();
     const identity = runtime.identity();

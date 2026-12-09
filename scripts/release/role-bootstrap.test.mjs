@@ -7,6 +7,10 @@ const fake = vi.hoisted(() => ({
   state: null,
   initializingReads: vi.fn(),
   existingReads: vi.fn(),
+  receiveDependencies: vi.fn(),
+}));
+vi.mock("./application-dependency-channel.mjs", () => ({
+  OriginalApplicationDependencyClient: { receive: fake.receiveDependencies },
 }));
 vi.mock("./journal.mjs", () => ({
   ReleaseJournal: class {
@@ -77,6 +81,8 @@ beforeEach(() => {
   fake.initializingReads.mockClear();
   fake.existingReads.mockClear();
   fake.identity.mockResolvedValue("11111111-1111-1111-1111-111111111111:10");
+  fake.receiveDependencies.mockReset();
+  fake.receiveDependencies.mockReturnValue(Object.freeze({ application: "inert original child client" }));
 });
 it("accepts only the original parent invocation before calling its explicit synthetic role entry", async () => {
   const f = fixture();

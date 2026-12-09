@@ -1,6 +1,8 @@
 import type { ReleaseJournal, InstallationState } from "./journal.mjs";
 export const applicationRequestHeader: string;
-export type RoutineApplicationRead = "/api/health" | "/api/config" | "/api/workspace";
+export type RoutineApplicationRead = "/api/health" | "/api/config" | "/api/workspace" | "/api/tabs/:tabId/ownership";
+export function isRoutineApplicationReadTarget(target: unknown): target is RoutineApplicationRead;
+export function routineApplicationReadTarget(binding: Pick<ApplicationRequestBinding, "method" | "target" | "kind">): RoutineApplicationRead | undefined;
 export function isRoutineApplicationRead(binding: Pick<ApplicationRequestBinding, "method" | "target" | "kind">): boolean;
 interface ApplicationConsumerAllocation { leaseId: string; ownerInstanceId: string; allocationId: string }
 export interface ApplicationDomainReference { domainId: string; ownerInstanceId: string; generation: string }
