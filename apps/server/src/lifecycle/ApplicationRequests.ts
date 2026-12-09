@@ -63,6 +63,8 @@ export class ApplicationRequests {
   private commands?: BoundOwner<WorkspaceCommandService>;
   private readonly sockets = new WeakMap<ApplicationWebSocket, AcceptedRequest>();
   private readonly socketDependencyWrites = new WeakMap<ApplicationWebSocket, Promise<void>>();
+  private readonly sessionDependencyWrites = new Map<string, Promise<unknown>>();
+  private readonly sessionPreparations = new WeakMap<PluginSession, Promise<unknown>>();
   private readonly reads = new Map<RoutineApplicationRead, ReadProducer>();
   private readonly dependencies?: ApplicationDependencies | OriginalApplicationDependencyClient;
   private readonly sessionReservations = new Map<string, ApplicationSessionConsumer>();
@@ -283,19 +285,45 @@ export class ApplicationRequests {
     return ApplicationRequests.context.run({ ...call, producer: owner as SessionStore | WorkspaceCommandService }, () => ApplicationRequests.trackOperation(async () => {
       this.assertBoundOwner(bound);
       if (ownershipRead) this.assertReadOwner(call.request);
+      const invoke = async () => {
+        const value = await bound.methods.get(method)!.apply(owner, args);
+        this.assertBoundOwner(bound);
+        if (ownershipRead) {
+          call.request.ownershipRead = { store: owner as SessionStore, tabId: args[0] as string };
+          this.assertReadOwner(call.request);
+        } else call.request.produced = true;
+        return value;
+      };
       if (method !== "tabOwnershipAvailability" && bound === this.sessions && typeof args[0] === "string") {
         const session = (owner as SessionStore).listTabs().some(tab => tab.id === args[0])
           ? ApplicationRequests.context.exit(() => (owner as SessionStore).getSession(args[0] as string)) : undefined;
-        if (session) await (owner as SessionStore).prepareApplicationReceiver(session);
+        if (session) {
+          if (method === "prepareApplicationSession") return this.prepareSessionReceiver(owner as SessionStore, session, invoke);
+          await this.prepareSessionReceiver(owner as SessionStore, session, () => (owner as SessionStore).prepareApplicationReceiver(session));
+        }
       }
-      const value = await bound.methods.get(method)!.apply(owner, args);
-      this.assertBoundOwner(bound);
-      if (ownershipRead) {
-        call.request.ownershipRead = { store: owner as SessionStore, tabId: args[0] as string };
-        this.assertReadOwner(call.request);
-      } else call.request.produced = true;
-      return value;
+      return invoke();
     }, ownershipRead));
+  }
+
+  private async prepareSessionReceiver<T>(owner: SessionStore, session: PluginSession, prepare: () => Promise<T>): Promise<T> {
+    const previous = this.sessionPreparations.get(session) ?? Promise.resolve();
+    const work = previous.then(async () => {
+      if (this.sessions?.owner !== owner) throw new Error("Original session receiving owner changed.");
+      this.assertBoundOwner(this.sessions);
+      owner.assertCurrentApplicationSession(session);
+      const result = await prepare();
+      this.assertBoundOwner(this.sessions);
+      const receiver = owner.applicationReceiver(session);
+      if (!receiver) throw new Error("The original current session receiving allocation is unavailable.");
+      this.journal.readExisting(state => this.assertSessionLease(receiver, receiver.components, state));
+      return result;
+    });
+    this.sessionPreparations.set(session, work);
+    try { return await work; }
+    finally {
+      if (this.sessionPreparations.get(session) === work) this.sessionPreparations.delete(session);
+    }
   }
 
   private isOwnershipRead(owner: object, method: string, args: unknown[]): boolean {
@@ -322,23 +350,34 @@ export class ApplicationRequests {
     if (!call.active || call.request.owner !== this || this.sessions?.owner !== owner)
       throw new Error("The original session reservation scope is required.");
     this.assertBoundOwner(this.sessions);
-    const accepted = this.requireBinding(call.request.binding);
-    if (this.unresolvedReservations.has(allocationId)) throw new Error("Original session dependency reservation is unresolved.");
-    const consumer = { ...this.sessionConsumer(owner, tabId, allocationId), leaseId: `application-session:${allocationId}` };
-    this.sessionReservations.set(allocationId, consumer);
-    const request = this.journal.readExisting(state => this.dependencyRequest(accepted, state));
-    try {
-      const result = await this.write({ kind: "reserve-session", request, receiver: consumer });
-      if (!result || result.leaseId !== consumer.leaseId) throw new Error("Original session dependency reservation result changed.");
-      this.requireBinding(accepted.binding);
+    const previous = this.sessionDependencyWrites.get(allocationId) ?? Promise.resolve();
+    const work = previous.then(async () => {
+      if (!call.active || call.request.owner !== this || this.sessions?.owner !== owner)
+        throw new Error("The original session reservation scope is required.");
       this.assertBoundOwner(this.sessions);
-      if (!call.active || !isDeepStrictEqual(consumer, { ...this.sessionConsumer(owner, tabId, allocationId), leaseId: consumer.leaseId }))
-        throw new Error("Original session receiving owner changed.");
-      this.journal.readExisting(state => assertApplicationSessionDependency(state, { consumer, components: result.components }));
-      return result;
-    } catch (error) {
-      this.unresolvedReservations.add(allocationId);
-      throw error;
+      const accepted = this.requireBinding(call.request.binding);
+      if (this.unresolvedReservations.has(allocationId)) throw new Error("Original session dependency reservation is unresolved.");
+      const consumer = { ...this.sessionConsumer(owner, tabId, allocationId), leaseId: `application-session:${allocationId}` };
+      this.sessionReservations.set(allocationId, consumer);
+      const request = this.journal.readExisting(state => this.dependencyRequest(accepted, state));
+      try {
+        const result = await this.write({ kind: "reserve-session", request, receiver: consumer });
+        if (!result || result.leaseId !== consumer.leaseId) throw new Error("Original session dependency reservation result changed.");
+        this.requireBinding(accepted.binding);
+        this.assertBoundOwner(this.sessions);
+        if (!call.active || !isDeepStrictEqual(consumer, { ...this.sessionConsumer(owner, tabId, allocationId), leaseId: consumer.leaseId }))
+          throw new Error("Original session receiving owner changed.");
+        this.journal.readExisting(state => assertApplicationSessionDependency(state, { consumer, components: result.components }));
+        return result;
+      } catch (error) {
+        this.unresolvedReservations.add(allocationId);
+        throw error;
+      }
+    });
+    this.sessionDependencyWrites.set(allocationId, work);
+    try { return await work; }
+    finally {
+      if (this.sessionDependencyWrites.get(allocationId) === work) this.sessionDependencyWrites.delete(allocationId);
     }
   }
 
