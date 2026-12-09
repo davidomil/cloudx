@@ -4,6 +4,7 @@ import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { EventEmitter } from "node:events";
+import { create } from "tar";
 import { expect, it } from "vitest";
 import { retainedRoleActors } from "./fixtures/retained-role-source.mjs";
 import { originalRolePlacementSource } from "./fixtures/original-role-placement-source.mjs";
@@ -36,15 +37,24 @@ async function retainedLifecycle() {
   const { canonicalJson } = await old.source("manifest.mjs");
   const entry = await fs.readFile(new URL("./fixtures/source-role-entry.mjs", import.meta.url));
   const contents = [entry, Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("// inert bootstrap artifact\n")];
-  const components = ["lifecycle", "node", "bootstrap"].map((id, index) => ({
-    id, digest: hash(contents[index]), dependencies: index ? [] : ["node", "bootstrap"],
-    files: [{ path: index === 1 ? "node" : `${id}.mjs`, digest: hash(contents[index]), size: contents[index].length, mode: 0o600 }],
-  }));
-  for (const [index, component] of components.entries()) {
-    const directory = store.componentPath(component.digest);
+  const components = [];
+  await fs.mkdir(store.root, { recursive: true, mode: 0o700 });
+  for (const [index, id] of ["lifecycle", "node", "bootstrap"].entries()) {
+    const directory = path.join(parent, `component-${id}`);
+    const file = { path: index === 1 ? "node" : `${id}.mjs`, digest: hash(contents[index]), size: contents[index].length, mode: 0o600 };
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-    await fs.writeFile(path.join(directory, component.files[0].path), contents[index], { mode: 0o600 });
-    await fs.writeFile(path.join(directory, ".receipt.json"), canonicalJson(component), { mode: 0o600 });
+    await fs.writeFile(path.join(directory, file.path), contents[index], { mode: file.mode });
+    const archive = path.join(parent, `${id}.tar`);
+    await create({ file: archive, cwd: directory, portable: true, noMtime: true }, [file.path]);
+    const bytes = await fs.readFile(archive);
+    const component = { id, digest: hash(bytes), size: bytes.length,
+      dependencies: index ? [] : ["node", "bootstrap"], files: [file] };
+    const installed = store.componentPath(component.digest);
+    await fs.rename(directory, installed);
+    await fs.writeFile(path.join(installed, ".receipt.json"), canonicalJson({
+      schema: 1, digest: component.digest, size: component.size, files: component.files,
+    }), { mode: 0o600 });
+    components.push(component);
   }
   role.entryFiles.add(pathToFileURL(path.join(store.componentPath(components[0].digest), "lifecycle.mjs")).href);
   const manifestDigest = hash("retained-lifecycle-manifest");

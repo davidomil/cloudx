@@ -30,6 +30,18 @@ async function hashFile(file) {
     await handle.close();
   }
 }
+function contentReceipt(component) {
+  return {
+    schema: 1,
+    digest: component.digest,
+    size: component.size,
+    files: component.files
+      .map(({ path, digest, size, mode }) => ({ path, digest, size, mode }))
+      .sort((left, right) =>
+        left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+      ),
+  };
+}
 function directoriesFor(component) {
   const directories = new Set();
   for (const file of component.files) {
@@ -162,8 +174,8 @@ export class ArtifactStore {
       );
       assert(
         canonicalJson(JSON.parse(await receipt.readFile("utf8"))) ===
-          canonicalJson(component),
-        "Artifact receipt does not match the approved component.",
+          canonicalJson(contentReceipt(component)),
+        "Artifact receipt does not match the declared content descriptor.",
       );
     } finally {
       await receipt.close();
@@ -345,7 +357,10 @@ export class ArtifactStore {
           await handle.close();
         }
       }
-      await writeDurableJson(path.join(unpacked, ".receipt.json"), component);
+      await writeDurableJson(
+        path.join(unpacked, ".receipt.json"),
+        contentReceipt(component),
+      );
       await fs.chmod(path.join(unpacked, ".receipt.json"), 0o444);
       for (const directory of [...allowedDirectories].sort(
         (a, b) => b.length - a.length,

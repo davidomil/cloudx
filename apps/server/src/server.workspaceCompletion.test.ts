@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { create } from "tar";
 import type { FastifyReply, FastifyRequest, FastifyServerOptions } from "fastify";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { descriptorFromPlugin, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
@@ -98,23 +99,31 @@ async function fixture(memoryJournal = false, withSessions = false, restoreLocal
   const lifecycle = { generation: "1", manifestDigest: "a".repeat(64) };
   const webRef = { operationId: "update", role: "web", allocationId: "original-web" };
   let originalAllocation: any;
-  const active = { operationId: "update", generation: 3, manifestDigest: `sha256:${"c".repeat(64)}`,
-    components: [`sha256:${"d".repeat(64)}`], runtimes: { web: { launchRef: webRef }, lifecycle: {
-      generation: 1, manifestDigest: `sha256:${lifecycle.manifestDigest}`, componentDigest: `sha256:${"e".repeat(64)}` } } };
   const store = new ArtifactStore({ root: path.join(root, "artifacts") });
   const components = [];
-  for (const [index, id] of ["lifecycle", "node", "bootstrap"].entries()) {
+  await fsp.mkdir(store.root, { recursive: true, mode: 0o700 });
+  for (const id of ["lifecycle", "node", "bootstrap"]) {
     const bytes = id === "node" ? Buffer.from([0x7f, 0x45, 0x4c, 0x46]) : Buffer.from(`inert ${id} source fixture`);
     const file = { path: id === "lifecycle" ? "lifecycle.js" : id === "node" ? "node" : "bootstrap.mjs",
       digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`, size: bytes.length, mode: 0o600 };
-    const component = { id, digest: `sha256:${["e", "f", "9"][index]!.repeat(64)}`,
-      dependencies: id === "lifecycle" ? ["node", "bootstrap"] : [], files: [file] };
-    const directory = store.componentPath(component.digest);
+    const directory = path.join(root, `component-${id}`);
     await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
     await fsp.writeFile(path.join(directory, file.path), bytes, { mode: file.mode });
-    await fsp.writeFile(path.join(directory, ".receipt.json"), JSON.stringify(component));
+    const archive = path.join(root, `${id}.tar`);
+    await create({ file: archive, cwd: directory, portable: true, noMtime: true }, [file.path]);
+    const archiveBytes = await fsp.readFile(archive);
+    const component = { id, digest: `sha256:${createHash("sha256").update(archiveBytes).digest("hex")}`, size: archiveBytes.length,
+      dependencies: id === "lifecycle" ? ["node", "bootstrap"] : [], files: [file] };
+    const installed = store.componentPath(component.digest);
+    await fsp.rename(directory, installed);
+    await fsp.writeFile(path.join(installed, ".receipt.json"), JSON.stringify({
+      schema: 1, digest: component.digest, size: component.size, files: component.files,
+    }));
     components.push(component);
   }
+  const active = { operationId: "update", generation: 3, manifestDigest: `sha256:${"c".repeat(64)}`,
+    components: [`sha256:${"d".repeat(64)}`], runtimes: { web: { launchRef: webRef }, lifecycle: {
+      generation: 1, manifestDigest: `sha256:${lifecycle.manifestDigest}`, componentDigest: components[0]!.digest } } };
   const originManifest = { components, entrypoints: { lifecycle: { componentId: "lifecycle", path: "lifecycle.js" },
     node: { componentId: "node", path: "node" }, "role-bootstrap": { componentId: "bootstrap", path: "bootstrap.mjs" } } };
   await journal.withTransaction((state: any) => {
