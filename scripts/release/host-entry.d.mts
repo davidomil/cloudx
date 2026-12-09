@@ -1,3 +1,21 @@
+type HostOptions = Parameters<typeof import("./host.mjs").createReleaseHost>[0];
+
+export type HostStartupConfiguration = Required<
+  Pick<
+    HostOptions,
+    | "root"
+    | "socketPath"
+    | "approvalDirectory"
+    | "trustedKeys"
+    | "executionProfile"
+    | "roleConfigurations"
+  >
+> & {
+  ingress: Omit<NonNullable<HostOptions["ingress"]>, "tls"> & {
+    tls?: { keyFile: string; certFile: string };
+  };
+};
+
 export function startReleaseHost(
   configurationFile: string,
   originalAllocation: NonNullable<

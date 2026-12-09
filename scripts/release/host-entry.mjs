@@ -1,12 +1,106 @@
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
+import { createPrivateKey, X509Certificate } from "node:crypto";
 import path from "node:path";
+import { createSecureContext } from "node:tls";
 import { pathToFileURL } from "node:url";
 import { createReleaseHost, createFreshReleaseHost } from "./host.mjs";
 import { assert } from "./manifest.mjs";
 
 const STARTUP_USAGE =
   "Usage: host-entry.mjs fresh <private host configuration> <domain>... | received <private host configuration>";
+const TLS_CONFIGURATION_REFUSAL =
+  "Host TLS requires valid bounded owned certificate and private key files.";
+
+async function readTlsFile(fileName, maximumBytes, privateKey) {
+  assert(
+    typeof fileName === "string" &&
+      path.isAbsolute(fileName) &&
+      (await fs.realpath(fileName)) === fileName,
+    TLS_CONFIGURATION_REFUSAL,
+  );
+  const file = await fs.open(
+    fileName,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const before = await file.stat({ bigint: true });
+    const mode = Number(before.mode & 0o7777n);
+    assert(
+      before.isFile() &&
+        before.uid === BigInt(process.getuid()) &&
+        before.nlink === 1n &&
+        before.size > 0n &&
+        before.size <= BigInt(maximumBytes) &&
+        (privateKey
+          ? mode === 0o600
+          : (mode & 0o400) !== 0 && (mode & ~0o644) === 0),
+      TLS_CONFIGURATION_REFUSAL,
+    );
+    const bytes = Buffer.alloc(maximumBytes + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await file.read(
+        bytes,
+        length,
+        bytes.length - length,
+        length,
+      );
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    const after = await file.stat({ bigint: true });
+    const named = await fs.lstat(fileName, { bigint: true });
+    assert(
+      length <= maximumBytes &&
+        before.size === BigInt(length) &&
+        [
+          "dev",
+          "ino",
+          "uid",
+          "nlink",
+          "mode",
+          "size",
+          "mtimeNs",
+          "ctimeNs",
+        ].every(
+          (field) =>
+            before[field] === after[field] && after[field] === named[field],
+        ) &&
+        (await fs.realpath(fileName)) === fileName,
+      TLS_CONFIGURATION_REFUSAL,
+    );
+    return bytes.subarray(0, length);
+  } finally {
+    await file.close();
+  }
+}
+
+async function readIngressTls(descriptor) {
+  try {
+    assert(
+      descriptor &&
+        Object.getPrototypeOf(descriptor) === Object.prototype &&
+        Object.keys(descriptor).length === 2 &&
+        Object.hasOwn(descriptor, "keyFile") &&
+        Object.hasOwn(descriptor, "certFile"),
+      TLS_CONFIGURATION_REFUSAL,
+    );
+    const { keyFile, certFile } = descriptor;
+    const tls = {
+      key: await readTlsFile(keyFile, 65536, true),
+      cert: await readTlsFile(certFile, 262144, false),
+    };
+    assert(
+      new X509Certificate(tls.cert).checkPrivateKey(createPrivateKey(tls.key)),
+      TLS_CONFIGURATION_REFUSAL,
+    );
+    createSecureContext(tls);
+    return tls;
+  } catch {
+    throw new Error(TLS_CONFIGURATION_REFUSAL);
+  }
+}
 
 /** Explicit installation startup. It neither discovers nor adopts an existing role process. */
 async function readHostConfiguration(configurationFile) {
@@ -60,11 +154,11 @@ async function readHostConfiguration(configurationFile) {
       Object.getPrototypeOf(config.ingress) === Object.prototype,
     "An explicit ingress configuration is required.",
   );
-  assert(
-    !config.ingress.tls,
-    "TLS key bytes must be supplied through the original in-process host composition; JSON startup cannot carry private key material.",
-  );
-  return config;
+  const ingress = { ...config.ingress };
+  if (Object.hasOwn(ingress, "tls")) {
+    ingress.tls = await readIngressTls(ingress.tls);
+  }
+  return { ...config, ingress };
 }
 
 export async function startReleaseHost(configurationFile, originalAllocation) {
@@ -78,7 +172,10 @@ export async function startReleaseHost(configurationFile, originalAllocation) {
 /** A caller must supply explicit new domain identities; existing roots refuse allocation. */
 export async function startFreshReleaseHost(configurationFile, { domains }) {
   const host = await createFreshReleaseHost(
-    { ...(await readHostConfiguration(configurationFile)), bootstrapConfigurationFile: configurationFile },
+    {
+      ...(await readHostConfiguration(configurationFile)),
+      bootstrapConfigurationFile: configurationFile,
+    },
     { domains },
   );
   return host.listen();
@@ -88,7 +185,11 @@ export async function startReceivedReleaseHost(configurationFile) {
   const configuration = await readHostConfiguration(configurationFile);
   const { runBootstrapHelper } = await import("./bootstrap-entry.mjs");
   const originalAllocation = await runBootstrapHelper();
-  return createReleaseHost({ ...configuration, originalAllocation, bootstrapConfigurationFile: configurationFile }).listen();
+  return createReleaseHost({
+    ...configuration,
+    originalAllocation,
+    bootstrapConfigurationFile: configurationFile,
+  }).listen();
 }
 
 export async function startReleaseHostCommand(args) {
