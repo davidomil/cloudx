@@ -2,7 +2,7 @@ import { loadConfig } from "../config.js";
 import { NodePtyTerminalProcessFactory } from "./NodePtyTerminalProcess.js";
 import { TerminalBroker } from "./TerminalBroker.js";
 import { terminalSocketPath } from "./TerminalBrokerProtocol.js";
-import { runtimeIdentity } from "../lifecycle/LifecycleRuntime.js";
+import { runtimeIdentity } from "../lifecycle/RuntimeIdentity.js";
 import { ProcessShutdownController } from "../lifecycle/ProcessShutdownController.js";
 import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
 import { assertRoleOwnership, assertRoleSelection } from "../../../../scripts/release/role-launches.mjs";

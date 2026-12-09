@@ -26,7 +26,8 @@ import { SessionStateStore } from "../workspace/SessionStateStore.js";
 import { VoiceController } from "../voice/VoiceController.js";
 import { startLifecycleServer as startPassiveLifecycleServer, type LifecycleServerOptions } from "./LifecycleServer.js";
 import { buildWebGeneration } from "./WebGeneration.js";
-import { LifecycleRuntime, type RuntimeSelection } from "./LifecycleRuntime.js";
+import { LifecycleRuntime } from "./LifecycleRuntime.js";
+import type { RuntimeSelection } from "./RuntimeIdentity.js";
 
 // Native harness explicitly admits its synthetic owner; managed startup remains passive.
 async function startLifecycleServer(config: Parameters<typeof startPassiveLifecycleServer>[0],

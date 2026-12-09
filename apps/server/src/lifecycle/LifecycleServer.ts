@@ -4,11 +4,11 @@ import type { AppConfig } from "../config.js";
 import { buildServer, type AppServices } from "../server.js";
 import {
   assertRuntimeSelection,
-  LifecycleRuntime,
   sameRuntime,
   type RuntimeBinding,
   type SelectionReader,
-} from "./LifecycleRuntime.js";
+} from "./RuntimeIdentity.js";
+import { LifecycleRuntime } from "./LifecycleRuntime.js";
 
 export interface LifecycleServerOptions extends RuntimeBinding {
   socketPath: string;

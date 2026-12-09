@@ -9,8 +9,6 @@ vi.mock("node:fs/promises", () => ({ default: {
 } }));
 vi.mock("./LifecycleRuntime.js", () => ({
   LifecycleRuntime: class { identity() { return fake.identity; } },
-  assertRuntimeSelection: () => {}, sameRuntime: (left: unknown, right: unknown) =>
-    (left as { generation: string }).generation === (right as { generation: string }).generation,
 }));
 import { startLifecycleServer } from "./LifecycleServer.js";
 function fixture() {

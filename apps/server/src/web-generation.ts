@@ -7,7 +7,7 @@ import {
   readRuntimeSelection,
 } from "./lifecycle/WebGenerationConfig.js";
 import { ProcessShutdownController } from "./lifecycle/ProcessShutdownController.js";
-import type { RuntimeIdentity } from "./lifecycle/LifecycleRuntime.js";
+import type { RuntimeIdentity } from "./lifecycle/RuntimeIdentity.js";
 import type { RoleAllocation } from "../../../scripts/release/role-launches.mjs";
 
 /** The approved bootstrap calls this after the original parent accepted this exact allocation. */

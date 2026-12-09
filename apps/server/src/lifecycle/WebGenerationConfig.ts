@@ -3,7 +3,7 @@ import {
   assertRuntimeBinding,
   type RuntimeBinding,
   type RuntimeSelection,
-} from "./LifecycleRuntime.js";
+} from "./RuntimeIdentity.js";
 
 export interface WebGenerationConfig extends RuntimeBinding {
   root: string;

@@ -4,8 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LifecycleRuntime,
   registerLifecycleControl,
-  type RuntimeSelection,
 } from "./LifecycleRuntime.js";
+import type { RuntimeSelection } from "./RuntimeIdentity.js";
 
 const lifecycle = { generation: "lifecycle-1", manifestDigest: "a".repeat(64) };
 const web = { generation: "web-1", manifestDigest: "b".repeat(64) };

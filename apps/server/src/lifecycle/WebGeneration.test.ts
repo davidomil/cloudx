@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { buildWebGeneration } from "./WebGeneration.js";
-import { runtimeIdentity, type RuntimeSelection } from "./LifecycleRuntime.js";
+import { runtimeIdentity, type RuntimeSelection } from "./RuntimeIdentity.js";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {

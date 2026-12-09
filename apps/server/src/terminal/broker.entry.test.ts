@@ -11,7 +11,7 @@ vi.mock("./TerminalBroker.js", () => ({ TerminalBroker: class {
   activateAdmission() { fake.activate(); fake.open = true; }
   async stop() { await fake.stop(); }
 } }));
-vi.mock("../lifecycle/LifecycleRuntime.js", () => ({ runtimeIdentity: (component: string, binding: object) => ({ component, ...binding, pid: process.pid, instanceId: "different-process-identity" }) }));
+vi.mock("../lifecycle/RuntimeIdentity.js", () => ({ runtimeIdentity: (component: string, binding: object) => ({ component, ...binding, pid: process.pid, instanceId: "different-process-identity" }) }));
 vi.mock("../lifecycle/ProcessShutdownController.js", () => ({ ProcessShutdownController: class { start() { fake.shutdown(); } } }));
 import type { RoleAllocation } from "../../../../scripts/release/role-launches.mjs";
 import { startReleaseRole } from "./broker.js";

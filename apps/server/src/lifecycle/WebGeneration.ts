@@ -15,7 +15,7 @@ import {
   type RuntimeBinding,
   type RuntimeIdentity,
   type SelectionReader,
-} from "./LifecycleRuntime.js";
+} from "./RuntimeIdentity.js";
 
 export interface WebGenerationOptions extends RuntimeBinding {
   lifecycleSocketPath: string;
