@@ -111,6 +111,8 @@ function modeledPlacementIO() {
           .map(([pid]) => pid)
           .join("\n");
       }
+      if (file.startsWith("/sys/fs/cgroup/") && file.endsWith("/cgroup.stat"))
+        return "nr_descendants 0\nnr_dying_descendants 0\n";
       assert.ok(
         file === "/proc/sys/kernel/random/boot_id" ||
           /^\/proc\/\d+\/stat$/.test(file),
@@ -128,7 +130,8 @@ function modeledPlacementIO() {
         assert.equal(args[6], "StartTransientUnit");
         const unit = args[8];
         const pid = Number(args[args.indexOf("PIDs") + 3]);
-        assert.ok(Number.isSafeInteger(pid) && pid !== process.pid);
+        assert.ok(Number.isSafeInteger(pid) && pid > 0);
+        if (pid === process.pid) assert.ok(unit.startsWith("cloudx-installer-"));
         const group = `/fixture/${unit}`;
         groups.set(pid, group);
         units.set(unit, group);
@@ -142,7 +145,7 @@ function modeledPlacementIO() {
         group,
         "Only the explicit modeled old and child fixture units exist.",
       );
-      return `LoadState=loaded\nActiveState=active\nInvocationID=${"a".repeat(32)}\nControlGroup=${group}\n`;
+      return `LoadState=loaded\nActiveState=active\nInvocationID=${"a".repeat(32)}\nControlGroup=${group}\nKillMode=control-group\nSendSIGKILL=yes\n`;
     },
   };
 }
@@ -203,10 +206,13 @@ async function configuration() {
 
 async function run() {
   const configurationFile = await configuration();
+  const modeledIO = modeledPlacementIO();
+  const placement = new SystemdOriginalPlacement({ io: modeledIO });
   const allocation = await OriginalInstaller.allocate({
     root,
     domains: ["session", "broker"],
     hostInstanceId: randomUUID(),
+    placement,
   });
   const journal = new ReleaseJournal(root);
   journal.bindOriginalMutator(allocation.custody, { epoch: 0 });
@@ -242,8 +248,6 @@ async function run() {
     });
     entry = packaged.entry;
   }
-  const modeledIO = modeledPlacementIO();
-  const placement = new SystemdOriginalPlacement({ io: modeledIO });
   const oldScope = await placement.captureOriginalScope();
   const cancellation = new AbortController();
   const invocation = await placement.launchBootstrap({
@@ -376,10 +380,14 @@ async function run() {
   assert.deepEqual(acknowledged.mutator, nextMutator);
   const ready = await receive("fixture-ready");
   assert.deepEqual(ready.identity, target);
-  assert.equal(
+  assert.equal(allocation.placement, placement);
+  assert.deepEqual(
     modeledIO.calls.filter(({ args }) => args.includes("StartTransientUnit"))
-      .length,
-    1,
+      .map(({ args }) => ({ unit: args[8], pid: Number(args[args.indexOf("PIDs") + 3]) })),
+    [
+      { unit: `cloudx-installer-${allocation.grant.allocationId}.scope`, pid: process.pid },
+      { unit: `cloudx-bootstrap-${reference.transferId}.scope`, pid: child.pid },
+    ],
   );
   const stop = once(process, "message");
   await send(process, {

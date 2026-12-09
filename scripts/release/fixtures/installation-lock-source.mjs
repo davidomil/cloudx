@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { SourceTextModule, SyntheticModule } from "node:vm";
 import { fileURLToPath } from "node:url";
+import { originalInstallerPlacementSource } from "./original-installer-placement-source.mjs";
 
 /** A fresh fixed-component module graph. It never dispatches IPC or opens a socket. */
 export function lockActor() {
@@ -10,6 +11,7 @@ export function lockActor() {
     pid: process.pid,
     ppid: process.pid,
     connected: true,
+    platform: "linux",
     argv: [],
     getuid: () => process.getuid(),
     send: (_message, done) => done?.(),
@@ -66,6 +68,10 @@ export function lockActor() {
     "installation-lock.mjs",
     "original-installer.mjs",
     "bootstrap-entry.mjs",
+    "systemd-original-placement.mjs",
+    "systemd-manager-io.mjs",
+    "original-placement-io.mjs",
+    "original-child.mjs",
   ]);
   async function moduleFor(specifier, parent = base.href) {
     const identifier = specifier.startsWith("node:")
@@ -128,5 +134,13 @@ export function lockActor() {
     if (module.status === "linked") await module.evaluate();
     return module.namespace;
   }
-  return { actor, state, Server, source };
+  async function placement() {
+    const { SystemdOriginalPlacement } = await source("systemd-original-placement.mjs");
+    const modeled = originalInstallerPlacementSource({
+      pid: actor.pid, pidNamespace: state.namespace,
+      identity: state.identities.get(actor.pid) ?? `11111111-1111-1111-1111-111111111111:${actor.pid}`,
+    });
+    return new SystemdOriginalPlacement({ io: modeled.io });
+  }
+  return { actor, state, Server, source, placement };
 }

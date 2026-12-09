@@ -82,7 +82,7 @@ it("starts a control-only fresh host with its real installer, owner, journal and
   await withStartupChild("fresh", expectFreshOwner);
 });
 
-it.each(["copied-allocation", "foreign-allocation"])(
+it.each(["copied-allocation", "foreign-allocation", "substituted-placement"])(
   "refuses %s before binding a control endpoint or initializing a journal",
   async (scenario) => {
     await withStartupChild(

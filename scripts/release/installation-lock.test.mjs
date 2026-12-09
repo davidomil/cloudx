@@ -24,6 +24,7 @@ async function fixture() {
     root,
     domains: ["session"],
     hostInstanceId: "source",
+    placement: await f.placement(),
   });
   retainedInstallations.push(installed);
   await assertOriginalInstallerGrant(installed.grant, {

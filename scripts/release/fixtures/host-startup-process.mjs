@@ -67,6 +67,8 @@ export async function withStartupChild(scenario, inspect) {
       }),
     ]);
     expect(message.managerCalls).toEqual([]);
+    expect(message.placementMode).toBe("modeled");
+    expect(message.placementCalls).toBeGreaterThan(0);
     return message;
   }
   function childSend(command) {

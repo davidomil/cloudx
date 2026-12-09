@@ -8,12 +8,14 @@ import { originalPlacementIO } from "./original-placement-io.mjs";
 const same = (a, b) => canonicalJson(a) === canonicalJson(b);
 const within = (group, scope) =>
   group === scope || group.startsWith(`${scope}/`);
+const installerAttempts = new WeakMap();
 
 export class SystemdOriginalPlacement {
   #originalScopes = new WeakMap();
   #bootstrapInvocations = new WeakMap();
   #roleInvocations = new WeakMap();
   #roleChildren = new WeakSet();
+  #installerInvocations = new WeakMap();
   #uid;
   constructor({ io = originalPlacementIO } = {}) {
     this.io = io;
@@ -203,6 +205,88 @@ export class SystemdOriginalPlacement {
       "The original manager stop scope was replaced.",
     );
   }
+  async containInstaller(allocationId) {
+    assert(
+      arguments.length === 1 && typeof allocationId === "string" &&
+        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(allocationId),
+      "Original installer containment requires its exact allocation identity.",
+    );
+    const previous = installerAttempts.get(process);
+    if (previous)
+      throw Object.assign(new Error("Original installer process placement cannot be replayed."), {
+        installerInvocation: previous,
+      });
+    const invocation = {
+      allocationId,
+      unit: `cloudx-installer-${allocationId}.scope`,
+      scope: null,
+    };
+    const original = { invocation, caller: null, scope: null, failure: null };
+    installerAttempts.set(process, invocation);
+    this.#installerInvocations.set(invocation, original);
+    try {
+      await this.#requireManager();
+      original.caller = await this.captureOriginalScope();
+      await this.assertOriginalScope(original.caller);
+      await this.#placeProcess(process, invocation.unit, "CloudX original installation owner");
+      const scope = await this.captureOriginalScope();
+      const before = original.caller.execution;
+      assert(
+        scope.unit === invocation.unit &&
+          scope.execution.pid === before.pid &&
+          scope.execution.processIdentity === before.processIdentity &&
+          scope.execution.pidNamespace === before.pidNamespace &&
+          scope.execution.controlGroup === scope.controlGroup &&
+          !within(scope.controlGroup, original.caller.controlGroup) &&
+          !within(original.caller.controlGroup, scope.controlGroup),
+        "The original installer process was not placed outside its caller termination scope.",
+      );
+      original.scope = scope;
+      invocation.scope = scope;
+      await this.assertInstallerInvocation(invocation);
+      const members = await this.io.readFile(`/sys/fs/cgroup${scope.controlGroup}/cgroup.procs`);
+      const statistics = await this.io.readFile(`/sys/fs/cgroup${scope.controlGroup}/cgroup.stat`);
+      assert(
+        members.trim() === String(process.pid) && /^nr_descendants 0$/m.test(statistics),
+        "Original installer scope must initially contain only its exact owner and no descendant cgroups.",
+      );
+      await this.assertInstallerInvocation(invocation);
+      return Object.freeze(invocation);
+    } catch (reason) {
+      original.failure ??= { reason };
+      Object.freeze(invocation);
+      const failure = reason instanceof Error ? reason : new Error("Original installer placement outcome is unknown.", { cause: reason });
+      throw Object.assign(failure, { installerInvocation: invocation });
+    }
+  }
+  async assertInstallerInvocation(invocation) {
+    const original = this.#installerInvocations.get(invocation);
+    assert(
+      original && original.scope && original.scope === invocation.scope,
+      "The exact original installer placement invocation is required.",
+    );
+    if (original.failure) throw original.failure.reason;
+    try {
+      await this.#requireManager();
+      await this.assertOriginalScope(original.scope);
+      const policy = fields(await this.io.exec("/usr/bin/systemctl", [
+        this.#manager(), "show", invocation.unit, "--property=KillMode", "--property=SendSIGKILL",
+      ]));
+      assert(
+        policy.KillMode === "control-group" && policy.SendSIGKILL === "yes",
+        "Original installer scope requires control-group termination without weakened cleanup.",
+      );
+      const members = await this.io.readFile(`/sys/fs/cgroup${original.scope.controlGroup}/cgroup.procs`);
+      assert(
+        members.trim().split(/\s+/).includes(String(process.pid)),
+        "Original installer process membership is unavailable.",
+      );
+      await this.assertOriginalScope(original.scope);
+    } catch (reason) {
+      original.failure ??= { reason };
+      throw reason;
+    }
+  }
   async #requireManager() {
     assert(
       process.platform === "linux",
@@ -222,7 +306,7 @@ export class SystemdOriginalPlacement {
       "Original process placement requires systemd 257+ and the original manager mount namespace.",
     );
   }
-  #placeChild(child, unit, description) {
+  #placeProcess(actor, unit, description) {
     return this.io.exec("/usr/bin/busctl", [
       this.#manager(),
       "--allow-interactive-authorization=no",
@@ -238,7 +322,7 @@ export class SystemdOriginalPlacement {
       "PIDs",
       "au",
       "1",
-      String(child.pid),
+      String(actor.pid),
       "Slice",
       "s",
       this.#manager() === "--system" ? "system.slice" : "app.slice",
@@ -339,7 +423,7 @@ export class SystemdOriginalPlacement {
         "Original passive role changed before scope placement.",
       );
       const unit = `cloudx-role-${allocationId}.scope`;
-      await this.#placeChild(child, unit, `CloudX original ${role} role`);
+      await this.#placeProcess(child, unit, `CloudX original ${role} role`);
       const scope = await this.captureOriginalScope(child);
       assert(
         scope.unit === unit &&
@@ -464,7 +548,7 @@ export class SystemdOriginalPlacement {
       invocation.execution = await this.#actor(child);
       signal.throwIfAborted();
       // Move the still-passive original IPC child. systemd-run cannot preserve this channel.
-      await this.#placeChild(
+      await this.#placeProcess(
         child,
         invocation.unit,
         "CloudX one-use original bootstrap custody",

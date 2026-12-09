@@ -4,6 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { assert } from "./manifest.mjs";
 import { OriginalInstallationLock } from "./installation-lock.mjs";
+import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 
 const allocations = new WeakMap();
 const failedAllocations = new Map();
@@ -17,7 +18,13 @@ const sameDirectory = (a, b) =>
 
 /** A fresh installation owns newly created directories and their original open handles. */
 export class OriginalInstaller {
-  static async allocate({ root, domains, hostInstanceId }) {
+  static async allocate(input) {
+    const { root, domains, hostInstanceId, placement } = input;
+    assert(
+      Object.keys(input).sort().join() === "domains,hostInstanceId,placement,root" &&
+        placement instanceof SystemdOriginalPlacement,
+      "Original installation allocation requires its concrete placement owner and no caller process overrides.",
+    );
     assert(
       Array.isArray(domains),
       "Fresh installation requires exact unused directories and explicit unique domain identities.",
@@ -46,9 +53,13 @@ export class OriginalInstaller {
       domains: allocatedDomains,
       handles: [],
       custody: null,
+      placement,
+      invocation: null,
       used: false,
     };
     try {
+      record.invocation = await placement.containInstaller(allocationId);
+      await placement.assertInstallerInvocation(record.invocation);
       // EEXIST refuses both legacy installations and directories allocated by another invocation.
       await fs.mkdir(root, { mode: 0o700 });
       for (const directory of [
@@ -72,6 +83,13 @@ export class OriginalInstaller {
         root,
         hostInstanceId,
       });
+      const execution = record.invocation.scope.execution;
+      assert(
+        record.custody.identity.pid === execution.pid &&
+          record.custody.identity.processIdentity === execution.processIdentity &&
+          record.custody.identity.pidNamespace === execution.pidNamespace,
+        "Original installer lock must belong to its exact contained owner process.",
+      );
       const grant = Object.freeze({
         allocationId,
         root,
@@ -83,13 +101,23 @@ export class OriginalInstaller {
         domains: allocatedDomains,
         custody: record.custody,
       });
-      return Object.freeze({ grant, custody: record.custody });
+      return Object.freeze({ grant, custody: record.custody, placement });
     } catch (failure) {
+      record.invocation ??= failure?.installerInvocation;
       // No failed allocation is removed, unlocked, or adopted. Preserve its original handles.
       failedAllocations.set(allocationId, record);
       throw Object.assign(failure, { installationAllocationId: allocationId });
     }
   }
+}
+
+export function originalInstallerPlacement(grant, custody) {
+  const record = allocations.get(grant);
+  assert(
+    record && record.custody === custody,
+    "The original installer grant and custody are required to derive placement.",
+  );
+  return record.placement;
 }
 
 export async function assertOriginalInstallerGrant(
@@ -112,6 +140,7 @@ export async function assertOriginalInstallerGrant(
       "An original unused installation domain already contains work; do not adopt it.",
     );
   custody.assertHeld();
+  await record.placement.assertInstallerInvocation(record.invocation);
   assert(
     !record.used,
     "Original installer allocation has already been consumed.",
@@ -126,6 +155,7 @@ export async function assertOriginalInstallerCustody(grant, { root, custody }) {
     "An original installer directory allocation and live lock custody are required.",
   );
   await custody.assertCurrent();
+  await record.placement.assertInstallerInvocation(record.invocation);
   for (const original of record.handles) {
     assert(
       (await fs.realpath(original.directory)) === original.directory &&
@@ -135,4 +165,5 @@ export async function assertOriginalInstallerCustody(grant, { root, custody }) {
     );
   }
   custody.assertHeld();
+  await record.placement.assertInstallerInvocation(record.invocation);
 }

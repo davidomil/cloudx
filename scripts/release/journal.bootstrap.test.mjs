@@ -50,16 +50,15 @@ vi.mock("./process-identity.mjs", () => ({
   isProcessIdentity: (value) =>
     typeof value === "string" && value.includes(":"),
 }));
-import {
-  OriginalInstaller,
-  assertOriginalInstallerGrant,
-  assertOriginalInstallerCustody,
-} from "./original-installer.mjs";
-import { ReleaseJournal } from "./journal.mjs";
+let OriginalInstaller, assertOriginalInstallerGrant, assertOriginalInstallerCustody, ReleaseJournal;
 import { DatabaseSync } from "node:sqlite";
 import { lockActor } from "./fixtures/installation-lock-source.mjs";
+import { originalInstallerPlacementSource } from "./fixtures/original-installer-placement-source.mjs";
 
-beforeEach(() => {
+beforeEach(async () => {
+  vi.resetModules();
+  ({ OriginalInstaller, assertOriginalInstallerGrant, assertOriginalInstallerCustody } = await import("./original-installer.mjs"));
+  ({ ReleaseJournal } = await import("./journal.mjs"));
   fake.namespace = "pid:[owned]";
   fake.servers.length = 0;
   fake.transactionCloseFailure = null;
@@ -71,6 +70,11 @@ beforeEach(() => {
   );
 });
 afterEach(() => vi.restoreAllMocks());
+async function originalPlacement(actor) {
+  if (actor) return actor.placement();
+  const { SystemdOriginalPlacement } = await import("./systemd-original-placement.mjs");
+  return new SystemdOriginalPlacement({ io: originalInstallerPlacementSource({ pidNamespace: fake.namespace }).io });
+}
 async function installation(actor) {
   const installer = actor
     ? await actor.source("original-installer.mjs")
@@ -85,6 +89,7 @@ async function installation(actor) {
     root,
     domains: ["session", "broker"],
     hostInstanceId: "original-host",
+    placement: await originalPlacement(actor),
   });
   const journal = new Journal(root);
   journal.bindOriginalMutator(allocated.custody, { epoch: 0 });
@@ -93,7 +98,7 @@ async function installation(actor) {
     attempt: "attempt",
     transferId: "transfer",
   };
-  retainedAllocations.push(allocated);
+  retainedAllocations.push({ ...allocated, source: installer });
   await installer.assertOriginalInstallerGrant(allocated.grant, {
     root,
     domains: ["session", "broker"],
@@ -118,11 +123,14 @@ async function installation(actor) {
 
 it("requires exclusive new installation and domain directory allocations instead of an empty registry", async () => {
   const f = await installation();
+  const other = lockActor();
+  const { OriginalInstaller: OtherInstaller } = await other.source("original-installer.mjs");
   await expect(
-    OriginalInstaller.allocate({
+    OtherInstaller.allocate({
       root: f.root,
       domains: ["session", "broker"],
       hostInstanceId: "other-host",
+      placement: await other.placement(),
     }),
   ).rejects.toMatchObject({ code: "EEXIST" });
   await expect(
@@ -171,8 +179,9 @@ it.each(["parent verification", "root creation"])(
       root,
       domains,
       hostInstanceId: "original-host",
+      placement: await originalPlacement(),
     });
-    retainedAllocations.push(allocated);
+    retainedAllocations.push({ ...allocated, OriginalInstaller });
     expect(allocated.grant.domains).toEqual(["session"]);
     expect(await fs.readdir(path.join(root, "domains"))).toEqual(["session"]);
     await expect(
@@ -212,6 +221,7 @@ it.each([
         root,
         domains,
         hostInstanceId: "original-host",
+        placement: await originalPlacement(),
       }),
     ).rejects.toThrow("explicit unique domain identities");
     expect(await fs.readdir(parent)).toEqual([]);

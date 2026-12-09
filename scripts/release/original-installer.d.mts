@@ -1,4 +1,5 @@
 import type { OriginalInstallationLock } from "./installation-lock.mjs";
+import type { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 export interface OriginalInstallerGrant {
   readonly allocationId: string;
   readonly root: string;
@@ -9,11 +10,17 @@ export class OriginalInstaller {
     root: string;
     domains: string[];
     hostInstanceId: string;
+    placement: SystemdOriginalPlacement;
   }): Promise<{
     grant: OriginalInstallerGrant;
     custody: OriginalInstallationLock;
+    placement: SystemdOriginalPlacement;
   }>;
 }
+export function originalInstallerPlacement(
+  grant: OriginalInstallerGrant,
+  custody: OriginalInstallationLock,
+): SystemdOriginalPlacement;
 export function assertOriginalInstallerGrant(
   grant: OriginalInstallerGrant,
   input: {

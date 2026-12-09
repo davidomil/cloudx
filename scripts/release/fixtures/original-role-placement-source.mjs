@@ -26,6 +26,7 @@ export function originalRolePlacementSource({
     },
     readFile: async (file) => {
       if (file === "/proc/sys/kernel/random/boot_id") return bootId;
+      if (/^\/sys\/fs\/cgroup\/.*\/cgroup.stat$/.test(file)) return "nr_descendants 0\nnr_dying_descendants 0\n";
       const members = /^\/sys\/fs\/cgroup(\/.*)\/cgroup.procs$/.exec(file);
       if (members) return [...groups].filter(([, group]) => group === members[1])
         .map(([pid]) => pid).join("\n");
@@ -54,7 +55,7 @@ export function originalRolePlacementSource({
       if (file === "/usr/bin/systemctl" && args[1] === "show") {
         if (args[2] === "--property=Version") return "Version=257\n";
         const unit = units.get(args[2]);
-        if (unit) return `LoadState=loaded\nActiveState=active\nInvocationID=${unit.invocationId}\nControlGroup=${unit.controlGroup}\n`;
+        if (unit) return `LoadState=loaded\nActiveState=active\nInvocationID=${unit.invocationId}\nControlGroup=${unit.controlGroup}\nKillMode=control-group\nSendSIGKILL=yes\n`;
       }
       throw Error(`Unplanned inert placement command: ${file} ${args.join(" ")}`);
     },

@@ -4,14 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { packComponent, approveRelease } from "./pack.mjs";
 import { manifestDigest } from "./manifest.mjs";
-import {
-  createFreshReleaseHost,
-  createReleaseHost,
-  requestReleaseHost,
-} from "./host.mjs";
+import { processIdentity } from "./process-identity.mjs";
+import { originalInstallerPlacementSource } from "./fixtures/original-installer-placement-source.mjs";
 import { validateExecutionProfile } from "./validation.mjs";
 import { CandidateSupervisor } from "./candidate-supervisor.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
@@ -21,6 +18,13 @@ const roots = [];
 const hosts = [];
 const originalLocks = [];
 const originalAllocations = [];
+let hostSource, createFreshReleaseHost, createReleaseHost, requestReleaseHost, processListeners;
+beforeEach(async () => {
+  processListeners = new Map(["message", "error", "disconnect"].map(event => [event, process.rawListeners(event)]));
+  vi.resetModules();
+  hostSource = await import("./host.mjs");
+  ({ createFreshReleaseHost, createReleaseHost, requestReleaseHost } = hostSource);
+});
 afterEach(async () => {
   vi.restoreAllMocks();
   const closingHosts = hosts.splice(0).reverse();
@@ -46,6 +50,11 @@ afterEach(async () => {
   for (const root of roots.splice(0)) {
     await writable(root);
     await fs.rm(root, { recursive: true, force: true });
+  }
+  for (const [event, original] of processListeners) {
+    for (const listener of process.rawListeners(event))
+      if (!original.includes(listener)) process.removeListener(event, listener);
+    expect(process.rawListeners(event)).toEqual(original);
   }
 });
 const bootId = "11111111-1111-4111-8111-111111111111";
@@ -335,6 +344,10 @@ async function fixture() {
     outputDirectory: approvals,
   });
   const manager = managerFixture();
+  const installerPlacement = originalInstallerPlacementSource({
+    identity: await processIdentity(process.pid),
+    pidNamespace: await fs.readlink(`/proc/${process.pid}/ns/pid`),
+  });
   const options = {
     root: path.join(root, "installation"),
     socketPath: path.join(root, "control.sock"),
@@ -344,7 +357,7 @@ async function fixture() {
     },
     executionProfile: { ...profile, rootfsDigest: components[0].digest },
     managerIO: manager.io,
-    placementIO: manager.io,
+    placementIO: installerPlacement.io,
     allowLocalSources: true,
   };
   const createServer = net.createServer.bind(net);
@@ -367,8 +380,23 @@ async function fixture() {
   expect(originalLocks[0].address()).toBe(
     installationLockAddress(options.root),
   );
-  originalAllocations.push(host.originalAllocation);
+  originalAllocations.push({ allocation: host.originalAllocation, source: hostSource });
   hosts.push(host);
+  expect(host.placement).toBe(host.originalAllocation.placement);
+  expect(host.placement.io).toBe(installerPlacement.io);
+  expect(host.placement.io).not.toBe(manager.io);
+  const installerInvocations = installerPlacement.commands
+    .filter(({ args }) => args.includes("StartTransientUnit"))
+    .map(({ args }) => ({
+      unit: args[8],
+      mode: args[9],
+      pid: Number(args[args.indexOf("PIDs") + 3]),
+    }));
+  expect(installerInvocations).toEqual([{
+    unit: `cloudx-installer-${host.originalAllocation.grant.allocationId}.scope`,
+    mode: "fail",
+    pid: process.pid,
+  }]);
   const request = {
     operationId: "update",
     selection: { digest: manifestDigest(manifest) },

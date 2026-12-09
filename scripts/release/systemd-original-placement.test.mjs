@@ -1,16 +1,32 @@
 import { expect, it } from "vitest";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
 
 const placementMethods = [
   "captureOriginalScope",
   "assertOriginalScope",
+  "containInstaller",
+  "assertInstallerInvocation",
   "launchBootstrap",
   "assertBootstrapInvocation",
   "placeRole",
   "assertRoleInvocation",
   "observeRoleScope",
 ];
+
+it("refuses invalid installer identities and caller-supplied process arguments before manager IO", async () => {
+  const { SystemdOriginalPlacement } = await import("./systemd-original-placement.mjs");
+  let calls = 0;
+  const unexpected = () => { calls++; throw new Error("No manager IO is admitted for invalid installer inputs."); };
+  const placement = new SystemdOriginalPlacement({ io: {
+    exec: unexpected, readFile: unexpected, readlink: unexpected, uid: unexpected,
+  } });
+  for (const invalid of [undefined, null, "installer", { allocationId: randomUUID(), pid: process.pid }])
+    await expect(placement.containInstaller(invalid)).rejects.toThrow(/exact allocation identity/);
+  await expect(placement.containInstaller(randomUUID(), process.pid)).rejects.toThrow(/exact allocation identity/);
+  await expect(placement.assertInstallerInvocation({ allocationId: randomUUID() })).rejects.toThrow(/exact original installer/);
+  expect(calls).toBe(0);
+});
 
 it("keeps original process placement authority out of the candidate manager", () => {
   const candidate = new SystemdCandidateManager();

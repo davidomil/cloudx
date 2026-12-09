@@ -27,6 +27,11 @@ export interface OriginalRoleInvocation {
   readonly scope: OriginalManagerScope;
   failure: Error | null;
 }
+export interface OriginalInstallerInvocation {
+  readonly allocationId: string;
+  readonly unit: string;
+  readonly scope: OriginalManagerScope;
+}
 export class SystemdOriginalPlacement {
   #private;
   constructor(options?: { io?: OriginalPlacementIO });
@@ -34,6 +39,8 @@ export class SystemdOriginalPlacement {
     actor?: NodeJS.Process | import("node:child_process").ChildProcess,
   ): Promise<OriginalManagerScope>;
   assertOriginalScope(scope: OriginalManagerScope): Promise<void>;
+  containInstaller(allocationId: string): Promise<OriginalInstallerInvocation>;
+  assertInstallerInvocation(invocation: OriginalInstallerInvocation): Promise<void>;
   placeRole(
     child: import("node:child_process").ChildProcess,
     allocation: { allocationId: string; role: "web" | "lifecycle" | "broker" },

@@ -24,7 +24,11 @@ async function retainedLifecycle() {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "retained-role-"));
   const root = path.join(parent, "installation");
   const { OriginalInstaller, assertOriginalInstallerGrant } = await old.source("original-installer.mjs");
-  const allocated = await OriginalInstaller.allocate({ root, domains: ["lifecycle"], hostInstanceId: "old-host" });
+  const placementSource = originalRolePlacementSource();
+  placementSource.starts.set(process.pid, String(process.pid));
+  const { SystemdOriginalPlacement } = await old.source("systemd-original-placement.mjs");
+  const rolePlacement = new SystemdOriginalPlacement({ io: placementSource.io });
+  const allocated = await OriginalInstaller.allocate({ root, domains: ["lifecycle"], hostInstanceId: "old-host", placement: rolePlacement });
   retainedAllocations.push(allocated);
   await assertOriginalInstallerGrant(allocated.grant, {
     root, domains: ["lifecycle"], custody: allocated.custody, consume: true,
@@ -83,10 +87,6 @@ async function retainedLifecycle() {
   const bootstrap = await role.source("role-bootstrap.mjs");
   const starting = bootstrap.runRoleBootstrap(role.parent);
   void starting.catch(error => roleChild.emit("error", error));
-  const placementSource = originalRolePlacementSource();
-  placementSource.starts.set(process.pid, String(process.pid));
-  const { SystemdOriginalPlacement } = await old.source("systemd-original-placement.mjs");
-  const rolePlacement = new SystemdOriginalPlacement({ io: placementSource.io });
   const { OriginalRoleLaunches } = await old.source("role-launches.mjs");
   const launches = new OriginalRoleLaunches({ journal, store, parent: old.parent,
     placement: rolePlacement, hostInstanceId: "old-host", configurations: {
@@ -95,37 +95,13 @@ async function retainedLifecycle() {
   const observed = await launches.launch("original", "lifecycle");
   const runtime = await starting;
 
-  const groups = new Map([
-    [process.pid, "/system.slice/old.service"],
-    [888, "/system.slice/old.service"],
-  ]);
+  const groups = placementSource.groups;
+  groups.set(888, groups.get(process.pid));
+  placementSource.starts.set(888, "888");
+  placementSource.namespaces.set(888, "pid:[304]");
   const transferId = randomUUID();
-  const io = {
-    uid: () => 0,
-    readlink: async (file) => file.endsWith("/mnt") ? "mnt:[fixture]" : "pid:[304]",
-    readFile: async (file) => {
-      if (file.endsWith("/boot_id")) return actors.identity(888).split(":")[0];
-      if (file.endsWith("/cgroup.procs")) return "888\n";
-      const pid = Number(file.split("/")[2]);
-      if (file.endsWith("/cgroup")) return `0::${groups.get(pid)}\n`;
-      if (file.endsWith("/stat")) {
-        const fields = Array(20).fill("0");
-        fields[0] = "S"; fields[1] = String(process.pid); fields[19] = String(pid);
-        return `${pid} (inert actor) ${fields.join(" ")}`;
-      }
-      throw Error(`Unplanned inert manager read: ${file}`);
-    },
-    exec: async (file, args) => {
-      if (file === "/usr/bin/busctl") {
-        groups.set(888, `/system.slice/cloudx-bootstrap-${transferId}.scope`);
-        return 'o "/fixture/job/1"';
-      }
-      if (args.includes("--property=Version")) return "Version=257\n";
-      const unit = args[2];
-      return `LoadState=loaded\nActiveState=active\nInvocationID=${"a".repeat(32)}\nControlGroup=/system.slice/${unit}\n`;
-    },
-  };
-  const placement = new SystemdOriginalPlacement({ io });
+  const io = placementSource.io;
+  const placement = rolePlacement;
   const scopes = [await placement.captureOriginalScope()];
   const helperChild = actors.child(helper);
   old.dispatches.push(helperChild);

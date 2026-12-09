@@ -34,6 +34,7 @@ export function createReleaseHost(options: {
   approvedTargetSource?: InstallationOptions["approvedTargetSource"];
   originalAllocation?: {
     grant?: import("./original-installer.mjs").OriginalInstallerGrant;
+    placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
     custody: import("./installation-lock.mjs").OriginalInstallationLock;
   };
   roleConfigurations?: Record<
@@ -71,6 +72,7 @@ export class ReleaseHost {
     store?: import("./artifact-store.mjs").ArtifactStore;
     originalAllocation?: {
       grant?: import("./original-installer.mjs").OriginalInstallerGrant;
+      placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
       custody: import("./installation-lock.mjs").OriginalInstallationLock;
     };
   });

@@ -27,6 +27,7 @@ import { OriginalInstallationHost } from "./installation-host.mjs";
 import { assertOriginalAttachmentJoins } from "./attachment-custody.mjs";
 import {
   OriginalInstaller,
+  originalInstallerPlacement,
   assertOriginalInstallerGrant,
 } from "./original-installer.mjs";
 import {
@@ -105,7 +106,12 @@ export function createReleaseHost({
     trustedKeys,
   });
   const manager = new SystemdCandidateManager({ io: managerIO });
-  const placement = new SystemdOriginalPlacement({ io: placementIO });
+  const placement = originalAllocation?.grant
+    ? originalInstallerPlacement(originalAllocation.grant, originalAllocation.custody)
+    : new SystemdOriginalPlacement({ io: placementIO });
+  assert(placement instanceof SystemdOriginalPlacement &&
+    (!originalAllocation?.grant || originalAllocation.placement === placement),
+    "Fresh host requires its original installer placement owner.");
   const supervisor = new CandidateSupervisor({
     root: path.join(root, "preparations"),
     hostInstanceId,
@@ -181,10 +187,12 @@ export function createReleaseHost({
 
 /** Allocates fresh original directories. It never adopts an existing installation. */
 export async function createFreshReleaseHost(options, { domains }) {
+  const placement = new SystemdOriginalPlacement({ io: options.placementIO });
   const originalAllocation = await OriginalInstaller.allocate({
     root: options.root,
     domains,
     hostInstanceId: randomUUID(),
+    placement,
   });
   return createReleaseHost({ ...options, originalAllocation });
 }

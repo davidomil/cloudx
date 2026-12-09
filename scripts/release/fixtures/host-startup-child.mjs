@@ -10,12 +10,19 @@ import {
   assertOriginalInstallerGrant,
 } from "../original-installer.mjs";
 import { InstallationOwner } from "../release-owner.mjs";
+import { SystemdOriginalPlacement } from "../systemd-original-placement.mjs";
+import { processIdentity } from "../process-identity.mjs";
+import { originalInstallerPlacementSource } from "./original-installer-placement-source.mjs";
 
 const [directory, scenario] = process.argv.slice(2);
 const root = path.join(directory, "installation");
 const socketPath = path.join(directory, "control.sock");
 const domains = ["session", "broker"];
 const managerCalls = [];
+const modeledPlacement = originalInstallerPlacementSource({
+  identity: await processIdentity(process.pid),
+  pidNamespace: await fs.readlink(`/proc/${process.pid}/ns/pid`),
+});
 const managerIO = Object.fromEntries(
   ["exec", "readFile", "readlink", "writeFile", "sleep", "now", "uid"].map(
     (method) => [
@@ -62,13 +69,13 @@ const options = {
     pollIntervalMs: 10,
   },
   managerIO,
-  placementIO: managerIO,
+  placementIO: modeledPlacement.io,
 };
 
 function report(message) {
   assert.deepEqual(managerCalls, []);
   return new Promise((resolve, reject) => {
-    process.send({ ...message, managerCalls }, (error) =>
+    process.send({ ...message, managerCalls, placementMode: "modeled", placementCalls: modeledPlacement.commands.length }, (error) =>
       error ? reject(error) : resolve(),
     );
   });
@@ -227,11 +234,12 @@ async function run() {
       "fresh",
       "copied-allocation",
       "foreign-allocation",
+      "substituted-placement",
       "existing-root",
       "protocol",
     ].includes(scenario),
   );
-  if (["copied-allocation", "foreign-allocation"].includes(scenario)) {
+  if (["copied-allocation", "foreign-allocation", "substituted-placement"].includes(scenario)) {
     const allocation = await OriginalInstaller.allocate({
       root:
         scenario === "foreign-allocation"
@@ -239,28 +247,32 @@ async function run() {
           : root,
       domains,
       hostInstanceId: randomUUID(),
+      placement: new SystemdOriginalPlacement({ io: modeledPlacement.io }),
     });
-    const host = createReleaseHost({
-      ...options,
-      originalAllocation:
-        scenario === "copied-allocation"
-          ? {
-              grant: structuredClone(allocation.grant),
-              custody: allocation.custody,
-            }
-          : allocation,
-    });
-    assert.ok(host.owner instanceof InstallationOwner);
-    assert.ok(host.journal instanceof ReleaseJournal);
+    let host;
     await assert.rejects(
-      () => host.listen(),
+      async () => {
+        host = createReleaseHost({
+          ...options,
+          originalAllocation: {
+            ...allocation,
+            grant: scenario === "copied-allocation" ? structuredClone(allocation.grant) : allocation.grant,
+            placement: scenario === "substituted-placement" ? new SystemdOriginalPlacement({ io: modeledPlacement.io }) : allocation.placement,
+          },
+        });
+        assert.ok(host.owner instanceof InstallationOwner);
+        assert.ok(host.journal instanceof ReleaseJournal);
+        await host.listen();
+      },
       scenario === "copied-allocation"
-        ? /An unused original installer allocation is required/
-        : /Original installation lock custody belongs to another host or root/,
+        ? /original installer grant and custody/i
+        : scenario === "substituted-placement"
+          ? /original installer placement owner/i
+          : /Original installation lock custody belongs to another host or root/,
     );
-    assert.equal(host.server, undefined);
+    assert.equal(host?.server, undefined);
     await assert.rejects(fs.lstat(socketPath), { code: "ENOENT" });
-    await assert.rejects(fs.lstat(host.journal.file), { code: "ENOENT" });
+    await assert.rejects(fs.lstat(path.join(root, "registry.sqlite")), { code: "ENOENT" });
     await assertOriginalInstallerGrant(allocation.grant, {
       root: allocation.grant.root,
       domains,
@@ -297,9 +309,7 @@ async function run() {
   );
   if (scenario === "existing-root") {
     const endpoint = await fs.lstat(socketPath);
-    await assert.rejects(() => createFreshReleaseHost(options, { domains }), {
-      code: "EEXIST",
-    });
+    await assert.rejects(() => createFreshReleaseHost(options, { domains }), /cannot be replayed/);
     assert.deepEqual(bootstrapState(host.journal), before);
     const after = await fs.lstat(socketPath);
     assert.equal(after.dev, endpoint.dev);
