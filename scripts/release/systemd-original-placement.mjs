@@ -1,6 +1,7 @@
 import { assert, canonicalJson } from "./manifest.mjs";
 import { spawnOriginalChild, assertOriginalChild } from "./original-child.mjs";
-import { realIO, fields } from "./systemd-manager-io.mjs";
+import { fields } from "./systemd-manager-io.mjs";
+import { originalPlacementIO } from "./original-placement-io.mjs";
 
 const same = (a, b) => canonicalJson(a) === canonicalJson(b);
 const within = (group, scope) =>
@@ -9,8 +10,80 @@ const within = (group, scope) =>
 export class SystemdOriginalPlacement {
   #originalScopes = new WeakMap();
   #bootstrapInvocations = new WeakMap();
-  constructor({ io = realIO } = {}) {
+  #uid;
+  constructor({ io = originalPlacementIO } = {}) {
     this.io = io;
+  }
+  #manager() {
+    const uid = this.io.uid();
+    assert(
+      Number.isSafeInteger(uid) &&
+        uid >= 0 &&
+        (this.#uid === undefined || this.#uid === uid),
+      "Original placement requires one unchanged effective user identity.",
+    );
+    this.#uid = uid;
+    return uid === 0 ? "--system" : "--user";
+  }
+  async #busValue(method, name, pattern) {
+    const value = (
+      await this.io.exec("/usr/bin/busctl", [
+        this.#manager(),
+        "--allow-interactive-authorization=no",
+        "call",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        method,
+        "s",
+        name,
+      ])
+    )
+      .trim()
+      .match(pattern);
+    assert(value, "Original user-manager connection identity is unavailable.");
+    return value[1];
+  }
+  async #managerNamespace() {
+    if (this.#manager() === "--system")
+      return this.io.readlink("/proc/1/ns/mnt");
+    const nameOwner = () =>
+      this.#busValue(
+        "GetNameOwner",
+        "org.freedesktop.systemd1",
+        /^s "(:\d+\.\d+)"$/,
+      );
+    const connection = await nameOwner();
+    const pid = Number(
+      await this.#busValue(
+        "GetConnectionUnixProcessID",
+        connection,
+        /^u ([1-9]\d*)$/,
+      ),
+    );
+    const uid = Number(
+      await this.#busValue("GetConnectionUnixUser", connection, /^u (\d+)$/),
+    );
+    assert(
+      Number.isSafeInteger(pid) && pid <= 2147483647 && uid === this.#uid,
+      "Original user manager must belong to this exact effective user.",
+    );
+    const processStart = async () => {
+      const stat = await this.io.readFile(`/proc/${pid}/stat`);
+      const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      assert(
+        stat.startsWith(`${pid} (`) && /^\d+$/.test(start),
+        "Original user-manager process start identity is unavailable.",
+      );
+      return start;
+    };
+    const start = await processStart();
+    const namespace = await this.io.readlink(`/proc/${pid}/ns/mnt`);
+    assert(
+      (await processStart()) === start && (await nameOwner()) === connection,
+      "Original user-manager process or bus ownership changed during namespace observation.",
+    );
+    return namespace;
   }
   async #actor(actor) {
     if (actor !== process) assertOriginalChild(actor);
@@ -59,7 +132,7 @@ export class SystemdOriginalPlacement {
     );
     const unit = fields(
       await this.io.exec("/usr/bin/systemctl", [
-        "--system",
+        this.#manager(),
         "show",
         name,
         "--property=LoadState",
@@ -118,8 +191,8 @@ export class SystemdOriginalPlacement {
   }
   async launchBootstrap({ allocation, stopScopes, signal }) {
     assert(
-      process.platform === "linux" && this.io.uid() === 0,
-      "Bootstrap placement requires the approved privileged system-manager backend.",
+      process.platform === "linux",
+      "Original bootstrap placement requires Linux and its own systemd manager.",
     );
     assert(
       signal && Array.isArray(stopScopes) && stopScopes.length === 2,
@@ -148,7 +221,7 @@ export class SystemdOriginalPlacement {
       );
     const capabilities = fields(
       await this.io.exec("/usr/bin/systemctl", [
-        "--system",
+        this.#manager(),
         "show",
         "--property=Version",
       ]),
@@ -156,8 +229,8 @@ export class SystemdOriginalPlacement {
     assert(
       Number.parseInt(capabilities.Version) >= 257 &&
         (await this.io.readlink("/proc/self/ns/mnt")) ===
-          (await this.io.readlink("/proc/1/ns/mnt")),
-      "Bootstrap transfer requires systemd 257+ and the original system-manager mount namespace.",
+          (await this.#managerNamespace()),
+      "Bootstrap transfer requires systemd 257+ and the original manager mount namespace.",
     );
     signal.throwIfAborted();
     assert(
@@ -214,7 +287,7 @@ export class SystemdOriginalPlacement {
       signal.throwIfAborted();
       // Move the still-passive original IPC child. systemd-run cannot preserve this channel.
       await this.io.exec("/usr/bin/busctl", [
-        "--system",
+        this.#manager(),
         "--allow-interactive-authorization=no",
         "call",
         "org.freedesktop.systemd1",
@@ -231,7 +304,7 @@ export class SystemdOriginalPlacement {
         String(child.pid),
         "Slice",
         "s",
-        "system.slice",
+        this.#manager() === "--system" ? "system.slice" : "app.slice",
         "Description",
         "s",
         "CloudX one-use original bootstrap custody",

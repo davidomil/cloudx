@@ -87,7 +87,7 @@ beforeEach(() => {
   fake.realpath.mockImplementation(async (file) => file);
   fake.readlink.mockResolvedValue("pid:[owned]");
 });
-async function fixture() {
+async function fixture({ uid = 0 } = {}) {
   const custody = await OriginalInstallationLock.acquire({
     root: "/installation",
     hostInstanceId: "old-host",
@@ -178,7 +178,7 @@ async function fixture() {
     startError: null,
   };
   const io = {
-    uid: () => 0,
+    uid: () => uid,
     readlink: async (file) =>
       file.endsWith("/mnt") ? "mnt:[system]" : "pid:[owned]",
     readFile: async (file) => {
@@ -198,6 +198,9 @@ async function fixture() {
     },
     exec: vi.fn(async (file, args) => {
       if (file === "/usr/bin/busctl") {
+        if (args.includes("GetNameOwner")) return 's ":1.1000"\n';
+        if (args.includes("GetConnectionUnixProcessID")) return "u 1100\n";
+        if (args.includes("GetConnectionUnixUser")) return `u ${uid}\n`;
         if (faults.startError) throw faults.startError;
         groups.set(
           999,
@@ -355,6 +358,74 @@ it("binds scope and bootstrap observations to their exact concrete placement ins
   expect(f.state.leases[`bootstrap:${transferId}`]).toBeDefined();
 });
 
+it("places a non-root original bootstrap through its own user manager", async () => {
+  const context = await fixture({ uid: 1000 });
+  const readlink = context.io.readlink;
+  context.io.readlink = vi.fn(async (file) => {
+    if (file === "/proc/1/ns/mnt")
+      throw Object.assign(new Error("Root PID1 namespace is not readable."), { code: "EACCES" });
+    return readlink(file);
+  });
+  await context.transfer.start(ref, {
+    stopScopes: context.stopScopes,
+    signal: context.controller.signal,
+  });
+  const commands = context.io.exec.mock.calls;
+  expect(commands.length).toBeGreaterThan(0);
+  for (const [, args] of commands) {
+    expect(args).toContain("--user");
+    expect(args).not.toContain("--system");
+  }
+  const dispatch = commands.find(([file, args]) => file === "/usr/bin/busctl" && args.includes("StartTransientUnit"));
+  expect(dispatch).toBeDefined();
+  expect(dispatch[1]).toContain("app.slice");
+  expect(dispatch[1]).not.toContain("system.slice");
+  expect(context.child.send).not.toHaveBeenCalled();
+  expect(context.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+  expect(context.io.readlink).toHaveBeenCalledWith("/proc/1100/ns/mnt");
+  expect(context.io.readlink).not.toHaveBeenCalledWith("/proc/1/ns/mnt");
+});
+
+it.each([
+  "foreign user", "missing process", "invalid connection", "changed bus owner",
+  "changed process start", "different mount namespace", "namespace denied",
+])("retains an unprivileged bootstrap before dispatch for %s", async (fault) => {
+  const context = await fixture({ uid: 1000 });
+  const roots = structuredClone(context.state.leases);
+  const exec = context.io.exec.getMockImplementation();
+  let ownerReads = 0;
+  context.io.exec.mockImplementation((file, args) => {
+    if (fault === "foreign user" && args.includes("GetConnectionUnixUser")) return "u 1001\n";
+    if (fault === "missing process" && args.includes("GetConnectionUnixProcessID")) return "u 0\n";
+    if (fault === "invalid connection" && args.includes("GetNameOwner")) return 's "org.foreign.manager"\n';
+    if (fault === "changed bus owner" && args.includes("GetNameOwner")) return `s ":1.${++ownerReads}"\n`;
+    return exec(file, args);
+  });
+  const readFile = context.io.readFile;
+  let startReads = 0;
+  context.io.readFile = async (file) => {
+    const value = await readFile(file);
+    return fault === "changed process start" && file === "/proc/1100/stat" && ++startReads > 1
+      ? value.replace(/1100$/, "1101") : value;
+  };
+  const readlink = context.io.readlink;
+  context.io.readlink = async (file) => {
+    if (file === "/proc/1100/ns/mnt") {
+      if (fault === "different mount namespace") return "mnt:[foreign]";
+      if (fault === "namespace denied") throw Object.assign(new Error("Manager namespace denied."), { code: "EACCES" });
+    }
+    return readlink(file);
+  };
+  await expect(context.transfer.start(ref, {
+    stopScopes: context.stopScopes, signal: context.controller.signal,
+  })).rejects.toThrow(/user.manager|manager mount namespace|namespace denied/i);
+  expect(fake.spawn).not.toHaveBeenCalled();
+  expect(context.child.send).not.toHaveBeenCalled();
+  expect(context.state.handoffs["original-bootstrap"].stage).toBe("unknown");
+  expect(context.state.leases).toEqual(roots);
+  expect(context.io.exec.mock.calls.some(([, args]) => args.includes("StartTransientUnit"))).toBe(false);
+});
+
 it.each([
   ["candidate manager", () => new SystemdCandidateManager()],
   ["placement lookalike", () => ({ assertBootstrapInvocation() {} })],
@@ -402,12 +473,16 @@ it("rejects a reconstructed ChildProcess instance even when its PID fields copy 
   expect(fake.spawn).not.toHaveBeenCalled();
 });
 
-it.each(["unprivileged host", "old system manager", "different mount namespace"])(
+it.each([
+  ["changed effective user", /unchanged effective user identity/i],
+  ["old system manager", /systemd 257\+/i],
+  ["different mount namespace", /original manager mount namespace/i],
+])(
   "preserves original system placement requirements for %s before dispatch",
-  async (fault) => {
+  async (fault, expected) => {
     const f = await fixture();
     const roots = structuredClone(f.state.leases);
-    if (fault === "unprivileged host") f.io.uid = () => 1000;
+    if (fault === "changed effective user") f.io.uid = () => 1000;
     if (fault === "old system manager") {
       const exec = f.io.exec.getMockImplementation();
       f.io.exec.mockImplementation((file, args) =>
@@ -420,7 +495,7 @@ it.each(["unprivileged host", "old system manager", "different mount namespace"]
     }
     await expect(f.transfer.start(ref, {
       stopScopes: f.stopScopes, signal: f.controller.signal,
-    })).rejects.toThrow(/privileged system-manager|systemd 257\+/i);
+    })).rejects.toThrow(expected);
     expect(fake.spawn).not.toHaveBeenCalled();
     expect(f.child.send).not.toHaveBeenCalled();
     expect(f.state.handoffs["original-bootstrap"].stage).toBe("unknown");
