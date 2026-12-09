@@ -261,6 +261,49 @@ is not supported. Fresh startup uses the exclusive allocator and refuses existin
 roots without trying another startup path. Managed boot, adoption and complete
 shutdown remain unfinished.
 
+The private executable configuration accepts `ingress.tls.keyFile` and
+`ingress.tls.certFile`. Startup reads bounded, canonical, singly-linked owned files
+before allocating or accepting custody. The key requires mode `0600`. The leaf
+certificate must match the key. Only the in-process TLS buffers reach ingress;
+configuration paths and key bytes do not enter release artifacts or diagnostics.
+Absent TLS selects explicit HTTP. Invalid TLS does not fall back to HTTP.
+
+## Explicit runtime assembly
+
+`scripts/assemble-release.mjs` assembles code from the explicit build roots. It does
+not install, approve or activate a release. Its result has kind
+`unqualified-assembly`. Native ABI, supported-manager, candidate and full installed
+startup checks remain required before an approval can be produced.
+
+`RuntimeClosure` resolves emitted JavaScript without running application modules.
+It preserves one shared protocol-core graph, separates the broker, lifecycle and
+web graphs, and records URL-based code resources. Unknown computed loading,
+undeclared roots, linked inputs and state paths fail before packaging. The sole
+declared computed role entry remains subject to the original runtime allocation
+and import boundary; static analysis does not establish that authority.
+
+`ReleaseAssembler` rewrites parsed import spans to the exact shared-core digest
+directory. Workspace package layouts preserve their relative helper imports.
+`DependencyMaterializer` stages the locked production package closure as regular
+files. It preserves native package layouts instead of guessing which binaries or
+data files can be removed. This initial assembly does not claim minimal package
+file inventories. Web assets have their own component, so an asset-only change
+does not change runtime code archives.
+
+Artifact receipts now identify archive bytes and sorted file identities, not
+release version, download location or provenance. A separately approved manifest
+can reuse identical installed content. Manifest approval and every installed file
+check remain required. Old whole-component receipts are rejected. This is an
+intentional change to the unshipped prototype, with no migration or compatibility
+path.
+
+Actual source-graph inspection still refuses the existing lifecycle's implicit
+checkout/updater directory resources and local validation-only linked dependencies.
+The assembler does not silently include those trees or bypass the refusal.
+Installed-consumer conversion and removal of the legacy updater remain required.
+
+## Original placement and first activation
+
 Candidate validation and original process placement now have separate concrete
 owners. `SystemdCandidateManager` retains candidate isolation and settlement.
 `SystemdOriginalPlacement` retains exact original child, IPC, scope and invocation
