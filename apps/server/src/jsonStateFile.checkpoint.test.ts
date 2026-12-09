@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 
 import { JsonStateFile } from "./jsonStateFile.js";
 
@@ -11,11 +12,8 @@ const originalIdentity = 9007199254740992n;
 const replacementIdentity = 9007199254740993n;
 
 async function fixture() {
-  const fixtures = process.env.CLOUDX_ACCOUNT_CHECKPOINT_FIXTURES;
-  if (!fixtures || !path.isAbsolute(fixtures))
-    throw new Error("Owned checkpoint fixture root required.");
-  await fs.mkdir(fixtures, { recursive: true });
-  const root = await fs.mkdtemp(path.join(fixtures, "document-"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-json-state-checkpoint-"));
+  onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
   const file = path.join(root, "state.json");
   const document = { version: 1, accounts: [] };
   await fs.writeFile(file, JSON.stringify(document), { mode: 0o600 });

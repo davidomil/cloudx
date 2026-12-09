@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
 import nodeFs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
 import { AGENT_ACCOUNT_HOOKS } from "@cloudx/shared";
 import { ArtifactStore } from "../../../../scripts/release/artifact-store.mjs";
@@ -48,9 +49,8 @@ async function contextFixture() {
 const keyInput = { providerId: "codex" as const, label: "Explicit key", kind: "api-key" as const, apiKey: "owned-synthetic-key" };
 
 async function fixture() {
-  const fixtures = process.env.CLOUDX_ACCOUNT_CHECKPOINT_FIXTURES;
-  if (!fixtures || !path.isAbsolute(fixtures)) throw Error("Owned credential fixtures required.");
-  const root = await fs.mkdtemp(path.join(fixtures, "credentials-"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-account-credentials-"));
+  onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
   const file = path.join(root, "agent-accounts.json");
   await fs.writeFile(file, JSON.stringify({ version: 1, accounts: [], importedProviders: ["codex", "claude"] }));
   const accounts = new AgentAccountStore(root, { HOME: root, CLOUDX_ASSISTANT_BIN: "/synthetic/codex" });

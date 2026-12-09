@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError, type CreatePluginSessionInput } from "@cloudx/plugin-api";
 import { AGENT_ACCOUNT_HOOKS } from "@cloudx/shared";
 import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
@@ -43,9 +44,8 @@ function deferred() {
 }
 
 async function fixture(providerId: "codex" | "claude" = "codex", kind: "subscription" | "api-key" = "subscription") {
-  const fixtures = process.env.CLOUDX_ACCOUNT_CHECKPOINT_FIXTURES;
-  if (!fixtures || !path.isAbsolute(fixtures)) throw Error("Owned C1c fixtures required.");
-  const root = await fs.mkdtemp(path.join(fixtures, "login-"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-account-login-"));
+  onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
   const account = {
     id: "selected", providerId, label: "Explicit account",
     kind, isDefault: true, createdAt: "synthetic",

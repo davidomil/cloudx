@@ -8,6 +8,9 @@ import { stripVTControlCharacters } from "node:util";
 import { expect, it } from "vitest";
 import type { PluginSession } from "@cloudx/plugin-api";
 import type { WorkspaceTab } from "@cloudx/shared";
+import { ArtifactStore } from "../../../../scripts/release/artifact-store.mjs";
+import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
+import { InstallationOwner } from "../../../../scripts/release/release-owner.mjs";
 
 import { AgentAccountStore } from "../agents/AgentAccountStore.js";
 import { ClaudeSettingsService } from "../agents/claude/ClaudeSettingsService.js";
@@ -75,6 +78,10 @@ it.skipIf(!claude).each(["default", "hold", "refuse"] as const)("native Claude p
       ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1"
     };
     const accounts = new AgentAccountStore(dataDir, env);
+    accounts.bindInstallationOwner(new InstallationOwner({
+      journal: new ReleaseJournal(path.join(root, "installation")),
+      store: new ArtifactStore({ root: path.join(root, "artifacts") }),
+    }));
     const account = await accounts.create({ providerId: "claude", label: "Local synthetic fixture", kind: "api-key", apiKey: "sk-ant-synthetic-local-only" });
     const settings = new ClaudeSettingsService(dataDir, () => path.join(home, ".claude"), env);
     const catalog = new RulesSkillsCatalogService(dataDir);

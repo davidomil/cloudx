@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { AgentAccountStore } from "./AgentAccountStore.js";
 import { JsonStateFile } from "../jsonStateFile.js";
 import * as cli from "./agentCli.js";
@@ -15,8 +16,9 @@ const account = (id: string, providerId = "codex") => ({
 });
 async function fixture() {
   const root = await fs.mkdtemp(
-    path.join(process.env.CLOUDX_ACCOUNT_CHECKPOINT_FIXTURES!, "planner-"),
+    path.join(os.tmpdir(), "cloudx-account-planner-"),
   );
+  onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
   const file = path.join(root, "agent-accounts.json");
   const document = {
     version: 1,

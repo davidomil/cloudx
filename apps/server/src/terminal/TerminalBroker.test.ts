@@ -241,8 +241,13 @@ describe("durable terminal broker", () => {
     let received = "";
     let sentLive = false;
     let exited = false;
+    let acknowledged = false;
     readTerminalMessages(socket, (value) => {
-      const message = value as { type: string; data?: string };
+      if (!isTerminalResponse(value)) throw new Error("Invalid broker replay response.");
+      const message = value;
+      if (message.type === "ready")
+        socket.write(JSON.stringify({ type: "acknowledge", attachment: message.attachment }) + "\n");
+      if (message.type === "attached") acknowledged = true;
       if (message.type === "data") {
         received += message.data!;
         if (!sentLive) {
@@ -260,6 +265,7 @@ describe("durable terminal broker", () => {
     expect(socket.destroyed).toBe(false);
     socket.resume();
     await vi.waitFor(() => expect(exited).toBe(true), { timeout: 10_000 });
+    await vi.waitFor(() => expect(acknowledged).toBe(true));
     expect(received).toBe(replay + "LIVE_AFTER_REPLAY");
     expect(socket.destroyed).toBe(false);
     socket.write(JSON.stringify({ type: "write", data: "AFTER_REPLAY\n" }) + "\n");

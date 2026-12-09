@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ArtifactStore } from "../../../../scripts/release/artifact-store.mjs";
 import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
 import { createReleaseHost } from "../../../../scripts/release/host.mjs";
@@ -23,11 +24,8 @@ import { TabContextService } from "../context/TabContextService.js";
 afterEach(() => vi.restoreAllMocks());
 
 async function fixture({ bind = true } = {}) {
-  const fixtures = process.env.CLOUDX_ACCOUNT_CHECKPOINT_FIXTURES;
-  if (!fixtures || !path.isAbsolute(fixtures))
-    throw Error("Owned C1b fixtures required.");
-  await fs.mkdir(fixtures, { recursive: true });
-  const root = await fs.mkdtemp(path.join(fixtures, "mutation-"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-account-mutation-"));
+  onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
   await fs.mkdir(data);
   const meaning = {

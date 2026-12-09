@@ -4,6 +4,9 @@ import path from "node:path";
 
 import { describe, expect, it, onTestFinished } from "vitest";
 
+import { ArtifactStore } from "../../../../scripts/release/artifact-store.mjs";
+import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
+import { InstallationOwner } from "../../../../scripts/release/release-owner.mjs";
 import { AgentAccountStore, type AgentLoginCommand } from "./AgentAccountStore.js";
 import { PluginSessionOwnershipError, type PluginSession } from "@cloudx/plugin-api";
 import { runAgentCli } from "./agentCli.js";
@@ -30,10 +33,12 @@ case "$1 $2" in
   "--version "*) echo "2.1.316 (Claude Code)";;
   "auth login") echo verified-login;;
   "auth status")
-    if [ -n "$ANTHROPIC_API_KEY" ]; then method=api_key; logged=true;
+    provider=firstParty
+    if [ "$CLAUDE_CODE_USE_MANTLE" = "1" ]; then provider=mantle; method=third_party; logged=true;
+    elif [ -n "$ANTHROPIC_API_KEY" ]; then method=api_key; logged=true;
     elif [ -f "$CLAUDE_CONFIG_DIR/.credentials.json" ]; then method=claude.ai; logged=true;
     else method=none; logged=false; fi
-    printf '{"loggedIn":%s,"authMethod":"%s","apiProvider":"firstParty","configDirectory":"%s","apiKeySource":"ANTHROPIC_API_KEY"}' "$logged" "$method" "$CLAUDE_CONFIG_DIR";;
+    printf '{"loggedIn":%s,"authMethod":"%s","apiProvider":"%s","configDirectory":"%s","apiKeySource":"ANTHROPIC_API_KEY"}' "$logged" "$method" "$provider" "$CLAUDE_CONFIG_DIR";;
   *) exit 2;;
 esac
 `, { mode: 0o755 });
@@ -42,11 +47,18 @@ esac
 
 async function setup() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-agent-accounts-"));
+  onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
   const env = await fakeClis(root);
   await fs.mkdir(env.HOME!, { recursive: true });
   const dataDir = path.join(root, "data");
   await fs.mkdir(dataDir);
-  return { root, env, dataDir, store: new AgentAccountStore(dataDir, env) };
+  const installation = new InstallationOwner({
+    journal: new ReleaseJournal(path.join(root, "installation")),
+    store: new ArtifactStore({ root: path.join(root, "artifacts") }),
+  });
+  const store = new AgentAccountStore(dataDir, env);
+  store.bindInstallationOwner(installation);
+  return { root, env, dataDir, store, installation };
 }
 
 // These legacy process fixtures inspect prepared command routing. Production
@@ -83,8 +95,7 @@ describe("AgentAccountStore", () => {
     { source: "CLOUDX_TOOL_PATH before another PATH installation", competingPath: true }
   ])("Claude account commands use $source", ({ competingPath }) => {
     it.each(["login", "verification", "default launch"])("pins the reviewed executable for %s", async operation => {
-      const { root, env, dataDir } = await setup();
-      onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
+      const { root, env, dataDir, installation } = await setup();
       const reviewed = await fs.realpath(env.CLOUDX_CLAUDE_BIN!);
       const toolPath = path.join(root, "tools");
       const otherPath = path.join(root, "other-bin");
@@ -99,6 +110,7 @@ echo "2.1.317 (Claude Code)"
       const store = new AgentAccountStore(dataDir, {
         ...env, CLOUDX_CLAUDE_BIN: undefined, CLOUDX_TOOL_PATH: toolPath, PATH: otherPath, SHELL: "/bin/sh"
       });
+      store.bindInstallationOwner(installation);
       const account = await store.create({ providerId: "claude", label: "Configured tool path", kind: "subscription" });
       await fs.writeFile(path.join(store.home(account), ".credentials.json"), "{}");
       expect((await store.state()).providers).toContainEqual(expect.objectContaining({ providerId: "claude", installed: true, version: "2.1.316 (Claude Code)" }));
@@ -227,18 +239,21 @@ exit 1
   });
 
   it("uses the account store's intentional routing for login and post-shell enforcement", async () => {
-    const { dataDir, env } = await setup();
+    const { dataDir, env, installation } = await setup();
     const store = new AgentAccountStore(dataDir, { ...env, ANTHROPIC_BASE_URL: "https://gateway.invalid", CLAUDE_CODE_USE_MANTLE: "1" });
+    store.bindInstallationOwner(installation);
     const account = await store.create({ providerId: "claude", label: "Service route", kind: "subscription" });
     const launch = await preparedLogin(store, account.id);
+    expect(await store.verify(account.id)).toMatchObject({ loggedIn: true, authMethod: "third_party" });
     expect(launch.env.ANTHROPIC_BASE_URL).toBe("https://gateway.invalid");
     expect(launch.enforced.set).toMatchObject({ ANTHROPIC_BASE_URL: "https://gateway.invalid", CLAUDE_CODE_USE_MANTLE: "1", CLAUDE_CONFIG_DIR: store.home(account) });
     expect(launch.enforced.unset).toContain("ANTHROPIC_AWS_API_KEY");
   });
 
   it("rejects an API-key account incompatible with service routing before persisting credentials", async () => {
-    const { dataDir, env } = await setup();
+    const { dataDir, env, installation } = await setup();
     const store = new AgentAccountStore(dataDir, { ...env, CLAUDE_CODE_USE_BEDROCK: "1", AWS_PROFILE: "service" });
+    store.bindInstallationOwner(installation);
     await expect(store.create({ providerId: "claude", label: "API", kind: "api-key", apiKey: "fake-api-key" })).rejects.toThrow("API-key account cannot authenticate");
     expect(await store.list()).toEqual([]);
     expect(await fs.readdir(dataDir)).not.toContain("agent-accounts");

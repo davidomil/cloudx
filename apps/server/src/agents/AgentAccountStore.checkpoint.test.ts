@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 
 import { ArtifactStore } from "../../../../scripts/release/artifact-store.mjs";
 import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
@@ -51,11 +52,8 @@ function deferred() {
 }
 
 async function fixture() {
-  const fixtures = process.env.CLOUDX_ACCOUNT_CHECKPOINT_FIXTURES;
-  if (!fixtures || !path.isAbsolute(fixtures))
-    throw new Error("Owned checkpoint fixture root required.");
-  await fs.mkdir(fixtures, { recursive: true });
-  const root = await fs.mkdtemp(path.join(fixtures, "account-"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-account-checkpoint-"));
+  onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
   const home = path.join(root, "home");
   await fs.mkdir(data);
