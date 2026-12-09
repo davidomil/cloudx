@@ -50,6 +50,7 @@ export function useCloudxUpdate(
   const [operation, setOperation] = useState<UpdateOperation>();
   const [refresh, setRefresh] = useState(0);
   const operationRef = useRef<UpdateOperation | undefined>(undefined);
+  const reloadFailure = useRef<string | undefined>(undefined);
   const mounted = useRef(false);
   const startRequest = useRef<
     | { controller: AbortController; timer?: ReturnType<typeof setTimeout> }
@@ -60,6 +61,12 @@ export function useCloudxUpdate(
     sessionStorage.setItem(operationKey, JSON.stringify(next));
     operationRef.current = next;
     setOperation(next);
+  }, []);
+
+  const forgetOperation = useCallback(() => {
+    sessionStorage.removeItem(operationKey);
+    operationRef.current = undefined;
+    setOperation(undefined);
   }, []);
 
   useEffect(() => {
@@ -81,8 +88,12 @@ export function useCloudxUpdate(
           request: parseInstallationUpdateRequest(value.request),
           accepted: value.accepted,
         };
-        operationRef.current = next;
-        setOperation(next);
+        if (next.accepted && sessionStorage.getItem(reloadedOperationKey) === next.request.operationId)
+          forgetOperation();
+        else {
+          operationRef.current = next;
+          setOperation(next);
+        }
       }
     } catch (cause) {
       setStorageError(
@@ -95,7 +106,7 @@ export function useCloudxUpdate(
       clearTimeout(startRequest.current?.timer);
       startRequest.current = undefined;
     };
-  }, []);
+  }, [forgetOperation]);
 
   useEffect(() => {
     if (starting) return;
@@ -113,10 +124,15 @@ export function useCloudxUpdate(
       try {
         const next = await getCloudxUpdateStatus(controller.signal);
         if (disposed || controller.signal.aborted) return;
+        clearTimeout(requestTimer);
         setStatus(next);
         hostOperationPending = next.pendingOperationId !== null;
-        setReadError(undefined);
-        const tracked = operationRef.current;
+        setReadError(reloadFailure.current);
+        let tracked = operationRef.current;
+        if (tracked?.accepted && sessionStorage.getItem(reloadedOperationKey) === tracked.request.operationId) {
+          forgetOperation();
+          tracked = undefined;
+        }
         const observed = next.operations.find(
           (candidate) => candidate.id === tracked?.request.operationId,
         );
@@ -128,15 +144,21 @@ export function useCloudxUpdate(
             rememberOperation({ ...tracked, accepted: true });
           setCommandError(undefined);
           if (
-            isObservedActive(next, operationRef.current!) &&
+            !reloadFailure.current && isObservedActive(next, operationRef.current!) &&
             sessionStorage.getItem(reloadedOperationKey) !==
               tracked.request.operationId
           ) {
-            sessionStorage.setItem(
-              reloadedOperationKey,
-              tracked.request.operationId,
-            );
-            reload();
+            try {
+              await saveWorkspace();
+              if (disposed || controller.signal.aborted ||
+                operationRef.current?.request.operationId !== tracked.request.operationId) return;
+              sessionStorage.setItem(reloadedOperationKey, tracked.request.operationId);
+              reload();
+            } catch (cause) {
+              if (disposed || controller.signal.aborted) return;
+              reloadFailure.current = `Could not reload CloudX safely: ${errorMessage(cause)}`;
+              setReadError(reloadFailure.current);
+            }
           }
         }
         if (
@@ -164,7 +186,7 @@ export function useCloudxUpdate(
       clearTimeout(pollTimer);
       clearTimeout(requestTimer);
     };
-  }, [settingsOpen, refresh, starting, reload, rememberOperation]);
+  }, [settingsOpen, refresh, starting, reload, saveWorkspace, rememberOperation, forgetOperation]);
 
   const unresolved = operationPending(status, operation);
   const unknownOutcome =
@@ -227,9 +249,7 @@ export function useCloudxUpdate(
       } else {
         if (requested) {
           try {
-            sessionStorage.removeItem(operationKey);
-            operationRef.current = undefined;
-            setOperation(undefined);
+            forgetOperation();
           } catch (storageCause) {
             setStorageError(
               `${errorMessage(cause)} Could not clear the stored update operation: ${errorMessage(storageCause)}`,
@@ -255,6 +275,7 @@ export function useCloudxUpdate(
     error,
     start,
     check: () => {
+      reloadFailure.current = undefined;
       setCommandError(undefined);
       setRefresh((value) => value + 1);
     },

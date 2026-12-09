@@ -380,6 +380,56 @@ it("refuses conflicting or stale requests before changing the usable generation"
   expect(context.snapshot().operations.next).toBeUndefined();
 });
 
+it("reports definite stale-generation non-admission through the actual private control handler", async () => {
+  const context = await fixture();
+  const endpoint = path.join(context.root, "refusal.sock");
+  const server = http.createServer((request, response) => { void context.host.handle(request, response); });
+  await new Promise(resolve => server.listen(endpoint, resolve));
+  await fs.chmod(endpoint, 0o600);
+  try {
+    const response = await requestReleaseHost(endpoint, "POST", "/v1/update", { ...context.request, expectedGeneration: 9 });
+    expect(response).toEqual({ statusCode: 409,
+      body: { protocolVersion: 2, operationId: "next", outcome: "not-admitted", error: "Active generation changed before update admission." } });
+    expect(context.snapshot().operations.next).toBeUndefined();
+    expect(context.host.job).toBeUndefined();
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+it("does not report a same-ID in-flight admission as a definite refusal", async () => {
+  const context = await fixture();
+  const entered = deferred();
+  const finish = deferred();
+  vi.spyOn(context.owner, "prepareUpdate").mockImplementation(async () => {
+    entered.resolve();
+    await finish.promise;
+    throw new Error("Controlled admission outcome remains unknown.");
+  });
+  const first = context.host.update(context.request).catch(error => error);
+  await entered.promise;
+  const job = context.host.job;
+  const endpoint = path.join(context.root, "inflight.sock");
+  const server = http.createServer((request, response) => { void context.host.handle(request, response); });
+  await new Promise(resolve => server.listen(endpoint, resolve));
+  await fs.chmod(endpoint, 0o600);
+  try {
+    const same = await requestReleaseHost(endpoint, "POST", "/v1/update", context.request);
+    expect(same.statusCode).toBe(409);
+    expect(same.body).toEqual({ error: "Another installation operation is still running." });
+    const other = await requestReleaseHost(endpoint, "POST", "/v1/update", { ...context.request, operationId: "different-request" });
+    expect(other).toEqual({ statusCode: 409,
+      body: { protocolVersion: 2, operationId: "different-request", outcome: "not-admitted", error: "Another installation operation is still running." } });
+  } finally {
+    finish.resolve();
+    await first;
+    await job.finished;
+    server.closeAllConnections();
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
 it("keeps failed post-commit observation unresolved without collecting protected code", async () => {
   const context = await fixture();
   context.observeCandidate.mockRejectedValueOnce(

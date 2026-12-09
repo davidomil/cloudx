@@ -12,6 +12,8 @@ import {
   useCloudxUpdate,
   type CloudxUpdateController,
 } from "./CloudxUpdatePanel.js";
+import { WorkspaceWriteCoordinator } from "./workspaceWriteCoordinator.js";
+import { defaultLayout } from "./layout.js";
 
 const digest = `sha256:${"a".repeat(64)}`;
 const available: InstallationUpdateStatus = {
@@ -323,12 +325,88 @@ describe("Installation update Settings", () => {
     current = activate();
     await poll();
     expect(reload).toHaveBeenCalledOnce();
-    expect(saveWorkspace).toHaveBeenCalledOnce();
+    expect(saveWorkspace).toHaveBeenCalledTimes(2);
     await click("Toggle settings");
     await click("Check update status");
     await poll();
     await unmount();
     await mount(true, true);
+    expect(reload).toHaveBeenCalledOnce();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("flushes an actual layout queued during the update before recording completion or reloading", async () => {
+    await mount();
+    await click("Update CloudX");
+    let finishWrite!: () => void;
+    const persistLayout = vi.fn(() => new Promise<void>(resolve => { finishWrite = resolve; }));
+    const persistWorkspace = vi.fn(async () => undefined);
+    const writes = new WorkspaceWriteCoordinator(persistLayout, 200);
+    try {
+      saveWorkspace.mockImplementation(() => writes.flushDurably(persistWorkspace));
+      writes.scheduleLayout("window-1", defaultLayout());
+      current = activate();
+      await poll();
+      expect(persistLayout).toHaveBeenCalledOnce();
+      expect(writes.hasUnsettledLayoutWrite()).toBe(true);
+      expect(sessionStorage.getItem("cloudx.update.reloadedOperation")).toBeNull();
+      expect(reload).not.toHaveBeenCalled();
+      await act(async () => finishWrite());
+      expect(persistWorkspace).toHaveBeenCalledOnce();
+      expect(writes.hasUnsettledLayoutWrite()).toBe(false);
+      expect(reload).toHaveBeenCalledOnce();
+      expect(requests).toHaveLength(1);
+    } finally { writes.dispose(); }
+  });
+
+  it("retains a reload workspace failure through polling until an explicit check", async () => {
+    const container = await mount();
+    await click("Update CloudX");
+    saveWorkspace.mockRejectedValueOnce(new Error("The latest split layout could not be saved."));
+    current = activate();
+    await poll();
+    expect(container.textContent).toContain("latest split layout could not be saved");
+    expect(reload).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem("cloudx.update.reloadedOperation")).toBeNull();
+    await poll();
+    expect(container.textContent).toContain("latest split layout could not be saved");
+    expect(saveWorkspace).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveLength(1);
+    await click("Check update status");
+    expect(saveWorkspace).toHaveBeenCalledTimes(3);
+    expect(reload).toHaveBeenCalledOnce();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("does not record or reload a disposed observer after its pending workspace flush finishes", async () => {
+    await mount();
+    await click("Update CloudX");
+    let finishSaving!: () => void;
+    saveWorkspace.mockImplementation(() => new Promise<void>(resolve => { finishSaving = resolve; }));
+    current = activate();
+    await poll();
+    expect(saveWorkspace).toHaveBeenCalledTimes(2);
+    await unmount();
+    await act(async () => finishSaving());
+    expect(sessionStorage.getItem("cloudx.update.reloadedOperation")).toBeNull();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("does not reopen an observed completed request after another update or history compaction", async () => {
+    await mount();
+    await click("Update CloudX");
+    current = activate();
+    await poll();
+    expect(reload).toHaveBeenCalledOnce();
+    current = activate("later-cli-update");
+    await poll();
+    expect(button("Update CloudX").disabled).toBe(false);
+    expect(sessionStorage.getItem(operationKey)).toBeNull();
+    await unmount();
+    await mount(true, true);
+    expect(button("Update CloudX").disabled).toBe(false);
+    await act(async () => update.selectChannel("stable"));
+    expect(update.channel).toBe("stable");
     expect(reload).toHaveBeenCalledOnce();
     expect(requests).toHaveLength(1);
   });

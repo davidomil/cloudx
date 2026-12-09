@@ -627,3 +627,25 @@ not UI-wide account-deletion completion.
 Source tests use actual Node parent/child IPC and the actual receiving client,
 runtime and dispatcher. Placement and artifact availability remain modeled;
 these tests do not qualify an installed manager or native provider.
+
+### Settings completion and refusal
+
+Settings flushes the current workspace writes again before its once-only reload.
+This includes layout edits made while the host prepares the update. A failed
+flush remains visible and blocks reload. Polling still observes the host but does
+not repeat that failed flush. Check update status explicitly permits another
+flush; it never resubmits the update. An obsolete or unmounted observer cannot
+record completion or reload after its outstanding flush finishes.
+
+The browser retires its tracked request after the persisted once-only reload
+receipt. A later CLI or browser update cannot make that completed request pending
+again, even when older operation history is no longer in the status response.
+Unobserved and ambiguous requests keep their original operation IDs.
+
+For known pre-dispatch generation, initialization or different-operation
+conflicts, the private host returns HTTP409 with exactly `protocolVersion:2`,
+`operationId`, `outcome:"not-admitted"` and `error`. The server forwards this
+definite refusal only when all fields and the requested ID match. A generic409,
+same-ID admission still in flight, malformed response, transport failure or late
+operation error remains an unknown outcome. These replies do not authorize replay
+or release any host, account, process or Hardware hold.

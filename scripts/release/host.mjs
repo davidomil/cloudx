@@ -72,6 +72,14 @@ function input(value, keys, required = keys) {
 const conflict = (message) =>
   Object.assign(new Error(message), { statusCode: 409 });
 
+class UpdateNotAdmitted extends Error {
+  statusCode = 409;
+  constructor(operationId, message) {
+    super(message);
+    this.operationId = operationId;
+  }
+}
+
 async function joinReleaseJob(job) {
   const [admission, completion] = await Promise.allSettled([
     job.admission,
@@ -479,7 +487,9 @@ export class ReleaseHost {
         });
     } catch (error) {
       code = error.statusCode ?? (error.code === "EADDRINUSE" ? 409 : 400);
-      body = { error: error.message };
+      body = error instanceof UpdateNotAdmitted
+        ? { protocolVersion: 2, operationId: error.operationId, outcome: "not-admitted", error: error.message }
+        : { error: error.message };
     } finally {
       if (mutating) this.#controlActions--;
     }
@@ -612,12 +622,18 @@ export class ReleaseHost {
         throw conflict("Operation ID already names a different request or manual preparation intent.");
       return { operationId: existing.id, stage: existing.stage };
     }
-    if (this.job) throw conflict("Another installation operation is still running.");
-    if (!before.active) throw conflict("The original installer must complete first startup before an update.");
+    if (this.job) {
+      if (this.job.id === value.operationId) throw conflict("Another installation operation is still running.");
+      throw new UpdateNotAdmitted(value.operationId, "Another installation operation is still running.");
+    }
+    if (!before.active) throw new UpdateNotAdmitted(value.operationId, "The original installer must complete first startup before an update.");
     if (before.active.generation !== value.expectedGeneration)
-      throw conflict("Active generation changed before update admission.");
+      throw new UpdateNotAdmitted(value.operationId, "Active generation changed before update admission.");
     const release = await this.catalog.resolve(value.selection);
-    if (this.job) throw conflict("Another installation operation is still running.");
+    if (this.job) {
+      if (this.job.id === value.operationId) throw conflict("Another installation operation is still running.");
+      throw new UpdateNotAdmitted(value.operationId, "Another installation operation is still running.");
+    }
     let admitted, failed;
     const admission = new Promise((resolve, reject) => { admitted = resolve; failed = reject; });
     const job = { kind: "update", id: value.operationId, digest: release.approvedDigest, expectedGeneration: value.expectedGeneration, admission };

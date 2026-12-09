@@ -10,6 +10,11 @@ import { requestReleaseHost } from "../../../../scripts/release/host.mjs";
 
 const unconfigured = "CLOUDX_RELEASE_CONTROL_SOCKET is not configured for this installation.";
 
+class UpdateNotAdmitted extends Error {
+  readonly statusCode = 409;
+  constructor(readonly operationId: string, message: string) { super(message); }
+}
+
 export class CloudxUpdateService {
   constructor(
     private readonly socketPath: string | undefined = process.env.CLOUDX_RELEASE_CONTROL_SOCKET,
@@ -46,8 +51,17 @@ export class CloudxUpdateService {
     }
     try {
       const response = await this.request(this.socketPath, "POST", "/v1/update", selection);
+      const body = response.body;
+      if (response.statusCode === 409 && body && typeof body === "object" && !Array.isArray(body) &&
+        Reflect.ownKeys(body).length === 4 && Reflect.ownKeys(body).every(key =>
+          typeof key === "string" && ["protocolVersion", "operationId", "outcome", "error"].includes(key)) &&
+        "protocolVersion" in body && body.protocolVersion === 2 &&
+        "operationId" in body && body.operationId === selection.operationId &&
+        "outcome" in body && body.outcome === "not-admitted" && "error" in body &&
+        typeof body.error === "string" && body.error.length > 0 && body.error.length <= 4096) {
+        throw new UpdateNotAdmitted(selection.operationId, body.error);
+      }
       if (response.statusCode !== 202) {
-        const body = response.body;
         const refusal = body && typeof body === "object" && !Array.isArray(body) &&
           Reflect.ownKeys(body).length === 1 && Object.hasOwn(body, "error") &&
           typeof (body as { error?: unknown }).error === "string"
@@ -64,6 +78,7 @@ export class CloudxUpdateService {
       if (acceptance.operationId !== selection.operationId) throw new Error("Installation host accepted a different operation ID.");
       return acceptance;
     } catch (cause) {
+      if (cause instanceof UpdateNotAdmitted) throw cause;
       const reason = cause instanceof Error ? cause.message.slice(-4096) : "The transport outcome is unknown.";
       throw Object.assign(new Error(`Installation update operation ${selection.operationId} acceptance could not be verified. ${reason} Check its status before starting another update.`, { cause }), {
         statusCode: 503, operationId: selection.operationId,

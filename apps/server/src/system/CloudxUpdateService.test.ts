@@ -25,6 +25,33 @@ const installed: InstallationUpdateStatus = {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("CloudxUpdateService installation host client", () => {
+  it("preserves an exact original-host pre-admission refusal instead of inventing an unknown operation", async () => {
+    const request = vi.fn<typeof requestReleaseHost>().mockResolvedValue({ statusCode: 409,
+      body: { protocolVersion: 2, operationId: selection.operationId, outcome: "not-admitted", error: "Active generation changed before update admission." } });
+    await expect(new CloudxUpdateService(socketPath, request).start(selection)).rejects.toMatchObject({
+      statusCode: 409, operationId: selection.operationId, message: "Active generation changed before update admission.",
+    });
+    expect(request).toHaveBeenCalledExactlyOnceWith(socketPath, "POST", "/v1/update", selection);
+  });
+
+  it.each([
+    { protocolVersion: 1 }, { operationId: "different-operation" }, { outcome: "failed" },
+    { error: "" }, { accepted: false },
+  ])("does not trust a malformed pre-admission refusal: %j", async changed => {
+    const body = { protocolVersion: 2, operationId: selection.operationId, outcome: "not-admitted", error: "Generation changed.", ...changed };
+    const request = vi.fn<typeof requestReleaseHost>().mockResolvedValue({ statusCode: 409, body });
+    await expect(new CloudxUpdateService(socketPath, request).start(selection)).rejects.toMatchObject({ statusCode: 503 });
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it("does not accept inherited refusal fields in place of the closed host receipt", async () => {
+    const body = Object.assign(Object.create({ outcome: "not-admitted" }), {
+      protocolVersion: 2, operationId: selection.operationId, error: "Generation changed.", unrelated: true,
+    });
+    const request = vi.fn<typeof requestReleaseHost>().mockResolvedValue({ statusCode: 409, body });
+    await expect(new CloudxUpdateService(socketPath, request).start(selection)).rejects.toMatchObject({ statusCode: 503 });
+  });
+
   it("keeps the owner's exact refusal visible without claiming that its operation was not submitted", async () => {
     const reason = "Replacing an original writer requires its settled one-use handoff before selection.";
     const request = vi.fn<typeof requestReleaseHost>().mockResolvedValue({ statusCode: 409, body: { error: reason } });
