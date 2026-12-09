@@ -3731,19 +3731,36 @@ describe("buildServer", () => {
       "utf8",
     );
     const services = buildServices(config);
+    const handleTranscript = vi.spyOn(services.voice, "handleTranscript")
+      .mockRejectedValue(new Error("Disabled voice work must not start."));
     const app = await buildServer(config, services);
     onTestFinished(async () => {
       await app.close();
       await fs.rm(root, { recursive: true, force: true });
     });
 
+    for (const { selection, missing } of [
+      { selection: {}, missing: "plannerAccountId" },
+      { selection: { plannerAccountId: voicePlannerSelection.plannerAccountId }, missing: "plannerAccountRevision" },
+      { selection: { plannerAccountRevision: voicePlannerSelection.plannerAccountRevision }, missing: "plannerAccountId" },
+    ]) {
+      await expect(
+        services.hooks!.call(
+          "audio-ai.submitTranscript",
+          { ...selection, transcript: "open terminal" },
+          { caller: { kind: "plugin", pluginId: "audio-ai" } },
+        ),
+      ).rejects.toThrow(`missing required input: ${missing}`);
+    }
+
     await expect(
       services.hooks!.call(
         "audio-ai.submitTranscript",
-        { transcript: "open terminal" },
+        { ...voicePlannerSelection, transcript: "open terminal" },
         { caller: { kind: "plugin", pluginId: "audio-ai" } },
       ),
     ).rejects.toThrow("Voice commands are disabled in Cloudx settings.");
+    expect(handleTranscript).not.toHaveBeenCalled();
   });
 
   it("exposes app and plugin hooks through the hook API", async () => {
