@@ -2331,8 +2331,7 @@ export class SessionStore {
   }
 
   private forwardTerminalOutput(tabId: string, session: PluginSession, data: string, listener: (data: string) => void): void {
-    const receive = this.actionAdmission.getStore()?.active ? AsyncLocalStorage.bind(listener) : listener;
-    this.applySessionCallback(tabId, session, "forward terminal output", () => receive(data));
+    this.applySessionCallback(tabId, session, "forward terminal output", () => listener(data));
   }
 
   private applySessionCallback(tabId: string, session: PluginSession, operation: string, apply: () => void): void {

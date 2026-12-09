@@ -329,9 +329,10 @@ export class ApplicationRequests {
     owner.assertCurrentApplicationSession(session);
     const receiver = owner.applicationReceiver(session);
     if (receiver) this.journal.readExisting(state => this.assertSessionLease(receiver, receiver.components, state));
-    return Promise.resolve(ApplicationRequests.context.exit(() => receiver
+    const deliver = () => receiver
       ? ApplicationRequests.callbacks.run({ owner: this, store: owner, receiver }, operation)
-      : operation()));
+      : operation();
+    return Promise.resolve(ApplicationRequests.context.getStore()?.active ? deliver() : ApplicationRequests.context.exit(deliver));
   }
 
   bindSocket(socket: ApplicationWebSocket, request: IncomingMessage): void {
