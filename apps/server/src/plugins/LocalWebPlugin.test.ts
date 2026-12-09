@@ -12,6 +12,21 @@ describe("LocalWebPlugin", () => {
     });
   });
 
+  it("has no server-side process lifetime while viewer state remains usable", () => {
+    const tab = workspaceTab();
+    const session = new LocalWebPlugin().createSession({
+      tab,
+      cwd: tab.cwd,
+      controls: { setTabIndicator: () => undefined, closeTab: () => undefined }
+    });
+
+    expect(session.hasExited?.()).toBe(true);
+    expect(session.handleAction("open_url", { url: "http://localhost:5173" })).toMatchObject({
+      url: "http://localhost:5173/"
+    });
+    expect(session.hasExited?.()).toBe(true);
+  });
+
   it("opens a loopback dashboard URL, preserving tokens for UI state while redacting voice context", async () => {
     const tab = workspaceTab();
     const session = new LocalWebPlugin().createSession({
