@@ -1,6 +1,7 @@
 import { isRecord } from "@cloudx/shared";
 
-import { runAgentCli, type AgentCliOptions, type AgentCliResult } from "../agentCli.js";
+import { AgentCliError, runAgentCli, type AgentCliOptions, type AgentCliResult } from "../agentCli.js";
+import { claudeInspectionRequests, ClaudeNativeSettingsDiagnostic, type ClaudeInspectionRequest, type ClaudeInspectionFailure } from "./ClaudeNativeSettingsDiagnostic.js";
 import { assertClaudeAccountPolicyVersion, type ClaudeAccountPolicy } from "./claudeAccountPolicy.js";
 
 type Runner = (command: string, args: string[], options: AgentCliOptions) => Promise<AgentCliResult>;
@@ -11,6 +12,7 @@ export interface ClaudeNativeInspectionInput {
   env: NodeJS.ProcessEnv;
   configurationArgs?: string[];
   signal?: AbortSignal;
+  diagnosticsDirectory?: string;
 }
 
 export interface ClaudeNativeSettings {
@@ -25,35 +27,73 @@ export interface ClaudeNativeSettings {
  * The result contains private settings and must never be persisted or returned to a browser.
  */
 export async function inspectClaudeNativeSettings(input: ClaudeNativeInspectionInput, run: Runner = runAgentCli): Promise<ClaudeNativeSettings> {
-  const requests = ["initialize", "get_settings", "get_hooks_listing"];
-  const result = await run(input.command, ["--settings", input.settingsPath, ...(input.configurationArgs ?? []),
-    "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"], {
-    env: input.env, cwd: input.cwd, signal: input.signal, timeoutMs: 30_000, maxOutputBytes: 2 * 1024 * 1024,
-    stdin: requests.map(subtype => JSON.stringify({ type: "control_request", request_id: subtype, request: { subtype } })).join("\n") + "\n"
-  });
-  const replies = new Map<string, Record<string, unknown>>();
+  const diagnostic = new ClaudeNativeSettingsDiagnostic();
+  const fail = (reason: ClaudeInspectionFailure, request?: ClaudeInspectionRequest) =>
+    diagnostic.fail(reason, input.diagnosticsDirectory, request);
+  const maxOutputBytes = 2 * 1024 * 1024;
+  let result: AgentCliResult;
   try {
-    if (result.code !== 0) throw new Error();
-    for (const line of result.stdout.split(/\r?\n/u).filter(Boolean)) {
-      const item: unknown = JSON.parse(line);
-      if (!isRecord(item) || item.type !== "control_response" || !isRecord(item.response)) continue;
-      const response = item.response;
-      if (typeof response.request_id !== "string" || !requests.includes(response.request_id)) continue;
-      if (response.subtype !== "success" || !isRecord(response.response) || replies.has(response.request_id)) throw new Error();
-      replies.set(response.request_id, response.response);
-    }
-    const init = replies.get("initialize");
-    const settings = replies.get("get_settings");
-    const hooks = replies.get("get_hooks_listing");
-    if (!init || typeof init.claude_code_version !== "string" || !/^\d+\.\d+\.\d+$/u.test(init.claude_code_version)
-      || !isRecord(init.account) || !settings || !isRecord(settings.effective) || !Array.isArray(settings.sources)
-      || settings.sources.some(source => !isRecord(source) || typeof source.source !== "string" || !isRecord(source.settings))
-      || !hooks || !Array.isArray(hooks.hooks) || !isRecord(hooks.policy)) throw new Error();
-    return { version: init.claude_code_version, account: init.account, effective: settings.effective,
-      sources: settings.sources as ClaudeNativeSettings["sources"], hooks };
-  } catch {
-    throw new Error("Claude Code did not provide the supported native settings inspection contract. No native output or configuration values were included in this diagnostic.");
+    result = await run(input.command, ["--settings", input.settingsPath, ...(input.configurationArgs ?? []),
+      "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"], {
+      env: input.env, cwd: input.cwd, signal: input.signal, timeoutMs: 30_000, maxOutputBytes,
+      closeStdinWhen: claudeInspectionReplied,
+      stdin: claudeInspectionRequests.map(subtype => JSON.stringify({ type: "control_request", request_id: subtype, request: { subtype } })).join("\n") + "\n"
+    });
+  } catch (error) {
+    return fail(error instanceof AgentCliError ? error.reason : input.signal?.aborted ? "cancelled" : "execution");
   }
+  diagnostic.processCompleted = true;
+  diagnostic.exitCode = result.code;
+  diagnostic.stdoutBytes = Math.min(Buffer.byteLength(result.stdout), maxOutputBytes + 1);
+  diagnostic.stderrBytes = Math.min(Buffer.byteLength(result.stderr), maxOutputBytes + 1);
+  if (diagnostic.stdoutBytes > maxOutputBytes) return fail("output-limit");
+  if (result.code !== 0) return fail("process-exit");
+  const replies = new Map<ClaudeInspectionRequest, Record<string, unknown>>();
+  for (const line of result.stdout.split(/\r?\n/u).filter(Boolean)) {
+    diagnostic.lines++;
+    let item: unknown;
+    try { item = JSON.parse(line); } catch { return fail("framing"); }
+    if (!isRecord(item)) return fail("response-envelope");
+    if (item.type !== "control_response") continue;
+    if (!isRecord(item.response)) return fail("response-envelope");
+    const response = item.response;
+    const request = claudeInspectionRequests.find(id => id === response.request_id);
+    if (!request) return fail("response-identity");
+    if (replies.has(request)) return fail("duplicate-response", request);
+    if (response.subtype !== "success") return fail("response-error", request);
+    if (!isRecord(response.response)) return fail("response-envelope", request);
+    replies.set(request, response.response);
+    diagnostic.received.push(request);
+  }
+  for (const request of claudeInspectionRequests) if (!replies.has(request)) return fail("missing-response", request);
+  const init = replies.get("initialize")!;
+  const settings = replies.get("get_settings")!;
+  const hooks = replies.get("get_hooks_listing")!;
+  if (typeof init.claude_code_version !== "string" || !/^\d+\.\d+\.\d+$/u.test(init.claude_code_version)
+    || !isRecord(init.account)) return fail("initialize-schema", "initialize");
+  if (!isRecord(settings.effective) || !Array.isArray(settings.sources)) return fail("settings-schema", "get_settings");
+  if (settings.sources.some(source => !isRecord(source) || typeof source.source !== "string" || !isRecord(source.settings)))
+    return fail("sources-schema", "get_settings");
+  if (!Array.isArray(hooks.hooks) || !isRecord(hooks.policy)) return fail("hooks-schema", "get_hooks_listing");
+  return { version: init.claude_code_version, account: init.account, effective: settings.effective,
+    sources: settings.sources as ClaudeNativeSettings["sources"], hooks };
+}
+
+/** EOF can discard a deferred native settings reply while policy limits hydrate. */
+function claudeInspectionReplied(stdout: string): boolean {
+  const received = new Set<ClaudeInspectionRequest>();
+  for (const line of stdout.split(/\r?\n/u).slice(0, -1).filter(Boolean)) {
+    let item: unknown;
+    try { item = JSON.parse(line); } catch { return true; }
+    if (!isRecord(item)) return true;
+    if (item.type !== "control_response") continue;
+    if (!isRecord(item.response)) return true;
+    const response = item.response;
+    const request = claudeInspectionRequests.find(id => id === response.request_id);
+    if (!request || received.has(request) || response.subtype !== "success" || !isRecord(response.response)) return true;
+    received.add(request);
+  }
+  return claudeInspectionRequests.every(request => received.has(request));
 }
 
 /** Native auth status reads merged authentication policy without executing session hooks or a model turn. */

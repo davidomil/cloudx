@@ -209,3 +209,27 @@ describe("durable preparation commands", () => {
     await expect(readAgentProviderStatus("codex", {}, run)).rejects.toBe(persistence);
   });
 });
+
+it.each(["direct", "supervised"])("keeps %s command input open until its bounded reply arrives", async mode => {
+  const f = mode === "supervised" ? await preparation() : undefined;
+  const run = f?.run ?? runAgentCli;
+  const observed: string[] = [];
+  const result = await run(process.execPath, ["-e", `
+    process.stdin.once('data', () => setTimeout(() => process.stdout.write('ready\\n'), 20));
+    process.stdin.on('end', () => process.stdout.write('eof\\n'));
+    process.stdin.resume();
+  `], { stdin: "inspect", closeStdinWhen: stdout => { observed.push(stdout); return stdout.includes("ready\n"); } });
+  expect(result).toEqual({ code: 0, stdout: "ready\neof\n", stderr: "" });
+  expect(observed.at(-1)).toBe("ready\n");
+  if (f) await f.recovery.assertEnded(f.executions[0]!);
+});
+
+it.each(["direct", "supervised"])("terminates %s commands when reply inspection throws", async mode => {
+  const f = mode === "supervised" ? await preparation() : undefined;
+  const run = f?.run ?? runAgentCli;
+  const error = new Error("Reply inspection failed");
+  await expect(run(process.execPath, ["-e", "process.stdout.write('reply'); process.stdin.resume()"], {
+    closeStdinWhen: () => { throw error; }
+  })).rejects.toBe(error);
+  if (f) await f.recovery.assertEnded(f.executions[0]!);
+});

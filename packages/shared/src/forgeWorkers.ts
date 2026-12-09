@@ -1,4 +1,5 @@
 import { isSettledCiAdmissionRecovery, type ForgeCiAdmissionRecovery } from "./forgeCiAdmissionRecovery.js";
+import { isCodexNativeError, type CodexNativeError } from "./codexNativeWork.js";
 import type { ForgeCiAdmission, ForgeRepository, ForgeReviewComment, ForgeReviewPublication, ForgeReviewSubmission } from "./forge.js";
 
 export const FORGE_PLUGIN_ID = "forge";
@@ -48,6 +49,8 @@ export interface ForgeCiDiagnostic {
   testedSha?: string;
   failureKey: string;
   state: "actionable" | "blocked" | "pending" | "obsolete";
+  // Set only after the collector revalidates checkout, dependency and run identities.
+  manualRepairEligible?: true;
   reason?: string;
   jobs: Array<{
     runId: string;
@@ -63,6 +66,23 @@ export interface ForgeCiDiagnostic {
     log?: string;
     requiredGate?: { jobId: string; name: string; url: string; log: string };
   }>;
+}
+export function hasManualCiRepairEvidence(diagnostic: ForgeCiDiagnostic): boolean {
+  if (diagnostic.state !== "blocked" || diagnostic.manualRepairEligible !== true ||
+      !diagnostic.jobs.some(job => job.classification === "unknown")) return false;
+  const commonTestedSha = diagnostic.testedSha?.toLowerCase();
+  const testedByRun = new Map<string, string>();
+  return diagnostic.jobs.every(job => {
+    const testedSha = job.testedSha?.toLowerCase();
+    const run = JSON.stringify([job.runId, job.runAttempt]);
+    const previous = testedByRun.get(run);
+    if (!testedSha || commonTestedSha !== undefined && testedSha !== commonTestedSha ||
+        previous !== undefined && testedSha !== previous ||
+        !["code", "unknown"].includes(job.classification) || !["failure", "failed", "timed_out"].includes(job.conclusion) ||
+        !job.failedStep || !job.log?.trim() || job.log.length > MAX_FORGE_CI_JOB_LOG_LENGTH) return false;
+    testedByRun.set(run, testedSha);
+    return true;
+  });
 }
 export interface ForgeCiRecovery {
   actions: Array<{
@@ -174,6 +194,7 @@ export interface ForgeTurnCompletion {
   error?: string;
   executionId?: string;
   nativeError?: { code: string };
+  providerIncident?: CodexNativeError;
 }
 export const MAX_FORGE_MODEL_CAPACITY_RETRIES = 5;
 export interface ForgeExecutionSettings {
@@ -200,7 +221,12 @@ export function isForgeTurnCompletion(value: unknown): value is ForgeTurnComplet
     typeof turn.status === "string" && ["running", "completed", "interrupted", "failed"].includes(turn.status) &&
     (turn.error === undefined || typeof turn.error === "string" && turn.error.length <= 100_000) &&
     (turn.executionId === undefined || typeof turn.executionId === "string" && turn.executionId.trim().length > 0 && turn.executionId.length <= 256) &&
-    (turn.nativeError === undefined || isForgeNativeError(turn.nativeError));
+    (turn.nativeError === undefined || isForgeNativeError(turn.nativeError)) &&
+    (turn.providerIncident === undefined || isCodexNativeError(turn.providerIncident) &&
+      ["workerId", "attemptId", "executionId", "threadId", "turnId"].every(key =>
+        (turn.providerIncident as Record<string, unknown>)[key] === turn[key]) &&
+      (turn.nativeError === undefined || (turn.nativeError as { code: string }).code === turn.providerIncident.code) &&
+      (turn.status !== "completed" || turn.providerIncident.kind !== "terminal"));
 }
 function isForgeNativeError(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -262,6 +288,9 @@ export interface ForgeWorker {
   attemptId?: string;
   completion?: ForgeWorkerCompletion;
   executionSettings?: ForgeExecutionSettings;
+  /** Latest provider access incident survives subsequent attempts and terminal cleanup. */
+  providerIncident?: CodexNativeError;
+  providerIncidentResolvedByTurnId?: string;
   /** Safe launch and cleanup evidence retained independently across service restarts. */
   executionFailures?: { launch?: ForgeExecutionFailure; cleanup?: ForgeExecutionFailure };
   modelCapacityRecovery?: {
@@ -276,6 +305,16 @@ export interface ForgeWorker {
   publicationState?: "creating" | "uncertain" | "created" | "not_started" | "rejected";
   publicationFailure?: ForgePublicationFailure;
   publicationRecovery?: ForgePublicationRecovery;
+  completedRewrite?: {
+    repository: ForgeRepository;
+    branch: string;
+    changeNumber: number;
+    attemptId: string;
+    previousHeadSha: string;
+    headSha: string;
+    handoffDigest: string;
+    phase: "blocked" | "publishing" | "reviewing" | "retired";
+  };
   mergeConflict?: {
     headSha: string;
     targetHeadSha: string;
@@ -292,6 +331,13 @@ export interface ForgeWorker {
     targetHeadSha: string;
     phase: "resolving" | "publishing" | "reviewing";
     headSha?: string;
+    launch?: {
+      repository: ForgeRepository;
+      changeNumber: number;
+      state: "prepared" | "dispatching" | "dispatched";
+      attemptId?: string;
+      modelCapacityRecovery?: "automatic" | "manual" | "continuation";
+    };
   };
   pendingPublication?: {
     report: ForgeIssueCompletionReport;
@@ -449,7 +495,7 @@ export function forgeWorkerContinuationCancellationBlocker(worker: ForgeWorker):
   if (!worker.pendingContinuation) return "This worker has no saved continuation to cancel.";
   if (worker.pendingContinuation.humanRequests || worker.humanContinuation)
     return "Use the scoped human request controls to cancel its saved answer continuation.";
-  if (worker.pendingContinuation.deliveryAttemptId || worker.ciRepair?.phase === "launching")
+  if (worker.pendingContinuation.deliveryAttemptId || worker.ciRepair?.phase === "launching" || worker.rebaseRecovery?.launch?.state === "dispatching")
     return "The saved continuation may have reached the native turn. Reconcile its matching native identity before cancelling or starting another turn.";
   if (!worker.pendingContinuation.id)
     return "This saved continuation has no selection identity. It cannot be cancelled.";

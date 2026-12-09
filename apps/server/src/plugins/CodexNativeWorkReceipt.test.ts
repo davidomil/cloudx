@@ -20,6 +20,16 @@ describe("native work receipt authority", () => {
     expect(() => receipt.readForExecution(work.tabId, "stale")).toThrow("different tab or execution");
   });
 
+  it("retains the original policy turn across a new execution without accepting stale receipt authority", async () => {
+    const incident = { message: "The provider stopped this native turn for a safety check.", kind: "terminal", classification: "policy",
+      code: "misalignmentPolicyViolation", requestId: "req_policy", observedAt: work.updatedAt, model: "gpt-6.1-sol",
+      executionId: "failed-execution", threadId: work.threadId, turnId: "failed-turn" };
+    const resumed = { ...work, turnId: "resuming-turn", turnStatus: "running", lastError: incident };
+    await fs.writeFile(receipt.receiptPath, JSON.stringify(resumed));
+    expect(receipt.readForExecution(work.tabId, work.executionId)?.lastError).toEqual(incident);
+    expect(() => receipt.readForExecution(work.tabId, "failed-execution")).toThrow("different tab or execution");
+  });
+
   it("retains distinct incidents when rejected starts have identical errors and observation times", async () => {
     const first = { ...work, lastError: { message: "The provider rejected the request.", kind: "terminal", incidentId: "incident-1" } };
     await fs.writeFile(receipt.receiptPath, JSON.stringify(first));

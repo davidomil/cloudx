@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import type { ForgeChangeRequest, ForgeCiDiagnostic } from "@cloudx/shared";
-import { MAX_FORGE_CI_DIAGNOSTIC_JOBS } from "@cloudx/shared";
+import { MAX_FORGE_CI_DIAGNOSTIC_JOBS, hasManualCiRepairEvidence, type ForgeChangeRequest, type ForgeCiDiagnostic } from "@cloudx/shared";
 import { ForgeHttpClient, hasNextPage } from "./ForgeHttpClient.js";
 import { ForgeProviderError } from "./ForgeProvider.js";
 import { boolean, integer, invalid, list, record, string } from "./validation.js";
 import { CiLogBudget, ciDiagnostic, ciEvidenceFailure, ciId, ciJobName, ciSha, ciUrl, classifyDiagnostic, finishCiDiagnostic, maxCiCurrentRuns, maxCiDependencyJobs, maxCiInventoryJobs, maxCiRequiredFailures, type CiJob } from "./ciEvidence.js";
 
 import { GitHubWorkflowDependencies } from "./GitHubWorkflowDependencies.js";
+import { readGitHubTargetHead } from "./githubTargetRef.js";
 
 interface WorkflowRunIdentity {
   runId: number;
@@ -34,10 +34,12 @@ export class GitHubCiDiagnostics {
     const runEvidence = new Map<number, {
       failure: RequiredFailure;
       run: Record<string, unknown>;
+      sourceWorkflowEventMatches?: (candidate: Record<string, unknown>) => boolean;
       identities: Map<number, string>;
       gates: Array<{ workflow: GitHubWorkflowDependencies; id: number; dependencies: string[] }>;
       artifactSteps: Array<{ workflow: GitHubWorkflowDependencies; id: number; failedStep: NonNullable<CiJob["failedStep"]> }>;
     }>();
+    const provedCheckouts = new Set<CiJob>();
     try {
       if (!change.targetHeadSha) throw new ForgeProviderError("CI repair requires a current target head.");
       if (change.checks?.reason === "superseded_merge_identity") {
@@ -88,14 +90,34 @@ export class GitHubCiDiagnostics {
         const artifactSteps = new Map<number, NonNullable<CiJob["failedStep"]>>();
         let workflow: GitHubWorkflowDependencies | undefined;
         let workflowSha: string | undefined;
+        let workflowBlobSha: string | undefined;
+        let sourceWorkflowVerified = false;
+        const sourceWorkflowEventMatches = (candidate: Record<string, unknown>): boolean => candidate.event === "pull_request" &&
+          list(candidate.pull_requests).some(value => {
+            const request = record(value);
+            return request.number === change.number && record(request.head).sha === change.headSha &&
+              record(request.base).sha === change.targetHeadSha;
+          });
         const loadWorkflow = async (testedSha?: string): Promise<boolean> => {
           if (!workflow) {
             workflowSha = await this.workflowRevision(run, change, diagnostic);
             if (!workflowSha) return false;
-            workflow = await this.pinnedWorkflow(run, workflowSha);
+            const pinned = await this.pinnedWorkflow(run, workflowSha);
+            workflow = pinned.dependencies;
+            workflowBlobSha = pinned.blobSha;
           }
-          if (testedSha && testedSha !== workflowSha)
-            throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
+          if (testedSha && testedSha !== workflowSha) {
+            if (testedSha !== change.headSha || run.event !== "pull_request")
+              throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
+            if (!sourceWorkflowVerified) {
+              if (!sourceWorkflowEventMatches(run))
+                throw new ForgeProviderError("The source checkout does not bind the workflow event to the current target.");
+              const checkedOut = await this.pinnedWorkflow(run, testedSha);
+              if (checkedOut.blobSha !== workflowBlobSha)
+                throw new ForgeProviderError("The source checkout workflow differs from the pinned event workflow.");
+              sourceWorkflowVerified = true;
+            }
+          }
           return true;
         };
         const inspect = async (producer: Record<string, unknown>, gate?: CiJob["requiredGate"]): Promise<boolean> => {
@@ -117,7 +139,7 @@ export class GitHubCiDiagnostics {
           try {
             const existing = diagnostic.jobs.find(job => job.runId === String(failure.runId) && job.runAttempt === failure.runAttempt && job.jobId === String(jobId));
             if (existing) {
-              if (workflowSha && existing.testedSha !== workflowSha) throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
+              if (!await loadWorkflow(existing.testedSha)) return false;
               const inspected = Boolean(existing.testedSha);
               if (inspected) completed.add(jobId);
               return inspected;
@@ -148,12 +170,15 @@ export class GitHubCiDiagnostics {
               throw new ForgeProviderError("The complete job log does not prove one tested checkout revision in the configured repository.");
             const testedSha = collected.checkout.shas[0];
             if (testedSha) {
-              if (workflowSha && testedSha !== workflowSha) throw new ForgeProviderError("The dependency checkout differs from the pinned aggregate workflow revision.");
+              if (workflow && !await loadWorkflow(testedSha)) return false;
               if (!await this.testedCurrentCommit(testedSha, change, diagnostic)) return false;
               evidence.testedSha = testedSha;
+              provedCheckouts.add(evidence);
             }
             if (collected.artifactTransportFailure && failedStep && evidence.classification !== "code") {
               if (!await loadWorkflow(testedSha)) return false;
+              if (testedSha && testedSha !== workflowSha)
+                throw new ForgeProviderError("The artifact checkout differs from the pinned aggregate workflow revision.");
               if (workflow!.pinnedArtifactStep(producer, failedStep, jobs, observeDependency)) {
                 const step = await this.http.ciLogEvidence(`${this.path}/actions/jobs/${jobId}/steps/${failedStep.number}/logs`, logBudget);
                 if (step.artifactTransportFailure && !["code", "credentials", "policy"].includes(step.classification)) {
@@ -170,16 +195,12 @@ export class GitHubCiDiagnostics {
               classifyDiagnostic(diagnostic);
               return false;
             }
-            // Result-only verifier gates can check out code too. Unknown output
-            // still needs the pinned dependency graph before it can offer repair.
-            if (testedSha && (evidence.classification === "code" || run.path === undefined)) {
-              completed.add(jobId);
-              return true;
-            }
             if (!await loadWorkflow(testedSha)) return false;
             const dependencies = workflow!.failedDependencies(producer, jobs, observeDependency);
             resolvedGates.add(jobId);
             if (!dependencies.length) {
+              if (!testedSha && workflow!.isLeaf(producer))
+                throw new ForgeProviderError("The complete leaf job log does not prove a tested checkout revision in the configured repository.");
               evidence.testedSha ??= workflowSha;
               completed.add(jobId);
               return true;
@@ -194,17 +215,23 @@ export class GitHubCiDiagnostics {
           }
         };
         const inspected = await inspect(job);
+        if (sourceWorkflowVerified) snapshot.sourceWorkflowEventMatches = sourceWorkflowEventMatches;
         if (diagnostic.jobs.length > MAX_FORGE_CI_DIAGNOSTIC_JOBS)
           throw new ForgeProviderError("Too many failed CI leaves to retain safely.");
-        const runTestedSha = diagnostic.jobs.at(-1)?.testedSha;
+        const producers = diagnostic.jobs.filter(job => job.runId === String(failure.runId) && job.runAttempt === failure.runAttempt);
+        const runTestedSha = producers.at(-1)?.testedSha;
         if (inspected) {
+          if (new Set(producers.map(job => job.testedSha)).size !== 1)
+            throw new ForgeProviderError("The failed producers do not prove one tested checkout revision.");
           const testedShas = new Set(diagnostic.jobs.map(job => job.testedSha));
-          diagnostic.testedSha = testedShas.size === 1 ? runTestedSha : undefined;
+          if (testedShas.size === 1) diagnostic.testedSha = runTestedSha;
+          else delete diagnostic.testedSha;
         }
         const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         const currentJobs = await this.jobs(failure);
         if (!this.currentRun(current, failure, change) || current.status !== "completed" || current.conclusion !== run.conclusion ||
-            current.path !== run.path || current.workflow_id !== run.workflow_id ||
+            current.path !== run.path || current.workflow_id !== run.workflow_id || current.event !== run.event ||
+            sourceWorkflowVerified && !sourceWorkflowEventMatches(current) ||
             [...identities, ...dependencyIdentities].some(([id, identity]) => {
               const matches = currentJobs.filter(job => ciId(job.id) === id);
               return matches.length !== 1 || this.jobIdentity(matches[0]) !== identity;
@@ -247,11 +274,12 @@ export class GitHubCiDiagnostics {
         if (!await this.testedCurrentCommit(runTestedSha!, change, diagnostic)) return finishCiDiagnostic(diagnostic);
       }
       // Earlier roots must still match after the last leaf was scanned.
-      for (const { failure, run, identities, gates, artifactSteps } of runEvidence.values()) {
+      for (const { failure, run, identities, gates, artifactSteps, sourceWorkflowEventMatches } of runEvidence.values()) {
         const current = record((await this.http.request(`${this.path}/actions/runs/${failure.runId}`)).body);
         const currentJobs = await this.jobs(failure);
         if (!this.currentRun(current, failure, change) || current.status !== "completed" || current.conclusion !== run.conclusion ||
-            current.path !== run.path || current.workflow_id !== run.workflow_id ||
+            current.path !== run.path || current.workflow_id !== run.workflow_id || current.event !== run.event ||
+            sourceWorkflowEventMatches && !sourceWorkflowEventMatches(current) ||
             [...identities].some(([id, identity]) => {
               const selected = currentJobs.filter(job => ciId(job.id) === id);
               return selected.length !== 1 || this.jobIdentity(selected[0]) !== identity;
@@ -271,6 +299,11 @@ export class GitHubCiDiagnostics {
         diagnostic.state = "obsolete"; diagnostic.reason = "Required CI changed while reading failure evidence.";
       } else {
         classifyDiagnostic(diagnostic);
+        if (diagnostic.jobs.every(job => provedCheckouts.has(job)) &&
+            hasManualCiRepairEvidence({ ...diagnostic, manualRepairEligible: true })) {
+          diagnostic.manualRepairEligible = true;
+          diagnostic.reason += " After inspecting the cause, use Continue CI repair with specific instructions.";
+        }
         for (const job of retryableJobs) job.retryableFailure = "artifact_transport";
       }
     } catch (error) {
@@ -280,6 +313,7 @@ export class GitHubCiDiagnostics {
   }
 
   private async requiredFailures(change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<RequiredFailure[] | undefined> {
+    if (!await this.currentTarget(change, diagnostic)) return;
     const [owner, name] = this.http.repository.projectPath.split("/");
     const failures: RequiredFailure[] = [];
     let cursor: string | null = null;
@@ -290,7 +324,7 @@ export class GitHubCiDiagnostics {
     for (let page = 0; page < 20; page++) {
       const response = record((await this.http.request("/graphql", {
         method: "POST", graphql: true, body: {
-          query: "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid headRefName baseRefOid baseRefName headRef{target{... on Commit{oid statusCheckRollup{contexts(first:100,after:$cursor){nodes{__typename ... on CheckRun{databaseId name status conclusion isRequired(pullRequestNumber:$number) checkSuite{workflowRun{databaseId runAttempt}}} ... on StatusContext{context state isRequired(pullRequestNumber:$number)}} pageInfo{hasNextPage endCursor}}}}}}}}}",
+          query: "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid headRefName baseRefName headRef{target{... on Commit{oid statusCheckRollup{contexts(first:100,after:$cursor){nodes{__typename ... on CheckRun{databaseId name status conclusion isRequired(pullRequestNumber:$number) checkSuite{workflowRun{databaseId runAttempt}}} ... on StatusContext{context state isRequired(pullRequestNumber:$number)}} pageInfo{hasNextPage endCursor}}}}}}}}}",
           variables: { owner, name, number: change.number, cursor },
         },
       })).body);
@@ -298,8 +332,8 @@ export class GitHubCiDiagnostics {
       const request = record(record(record(response.data).repository).pullRequest);
       if (integer(request.number) !== change.number) return invalid();
       if (request.state !== "OPEN" || ciSha(request.headRefOid) !== change.headSha ||
-          ciSha(request.baseRefOid) !== change.targetHeadSha || request.headRefName !== change.headBranch || request.baseRefName !== change.baseBranch) {
-        diagnostic.state = "obsolete"; diagnostic.reason = "The request source, base, branches, or open state changed.";
+          request.headRefName !== change.headBranch || request.baseRefName !== change.baseBranch) {
+        diagnostic.state = "obsolete"; diagnostic.reason = "The request source, branches, or open state changed.";
         return;
       }
       const commit = record(record(request.headRef).target);
@@ -349,6 +383,7 @@ export class GitHubCiDiagnostics {
     }
     if (observedRuns.size > maxCiCurrentRuns)
       throw new ForgeProviderError("Too many current CI runs to inspect safely.");
+    if (!await this.currentTarget(change, diagnostic)) return;
     if (!failures.length && !pending && !cancelledRequired) {
       for (const observed of observedRuns.values()) {
         const run = record((await this.http.request(`${this.path}/actions/runs/${observed.runId}`)).body);
@@ -382,6 +417,15 @@ export class GitHubCiDiagnostics {
     });
   }
 
+  private async currentTarget(change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<boolean> {
+    const observed = await readGitHubTargetHead(this.http, change.baseBranch);
+    const expected = ciSha(change.targetHeadSha);
+    if (observed === expected) return true;
+    diagnostic.state = "obsolete";
+    diagnostic.reason = `The target refs/heads/${change.baseBranch} changed: expected ${expected}, observed ${observed}.`;
+    return false;
+  }
+
   private jobIdentity(job: Record<string, unknown>): string {
     return JSON.stringify([ciId(job.id), this.checkId(job), ciId(job.run_id), job.run_attempt,
       ciSha(job.head_sha), ciJobName(job.name), ciUrl(job.html_url), job.status, job.conclusion, job.steps]);
@@ -407,7 +451,7 @@ export class GitHubCiDiagnostics {
     return await this.testedCurrentCommit(revision, change, diagnostic) ? revision : undefined;
   }
 
-  private async pinnedWorkflow(run: Record<string, unknown>, revision: string): Promise<GitHubWorkflowDependencies> {
+  private async pinnedWorkflow(run: Record<string, unknown>, revision: string): Promise<{ dependencies: GitHubWorkflowDependencies; blobSha: string }> {
     ciId(run.workflow_id);
     const path = string(run.path);
     if (!/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(path))
@@ -419,10 +463,19 @@ export class GitHubCiDiagnostics {
     const sha = ciSha(file.sha);
     const identity = createHash(sha.length === 40 ? "sha1" : "sha256").update(`blob ${content.length}\0`).update(content).digest("hex");
     if (content.length !== file.size || identity !== sha) throw new ForgeProviderError("The pinned workflow content does not match its Git blob identity.");
-    return new GitHubWorkflowDependencies(content.toString("utf8"));
+    return { dependencies: new GitHubWorkflowDependencies(content.toString("utf8")), blobSha: sha };
   }
 
   private async testedCurrentCommit(testedSha: string, change: ForgeChangeRequest, diagnostic: ForgeCiDiagnostic): Promise<boolean> {
+    if (!await this.currentTarget(change, diagnostic)) return false;
+    const request = record((await this.http.request(`${this.path}/pulls/${change.number}`)).body);
+    if (integer(request.number) !== change.number || record(record(request.base).repo).full_name !== this.http.repository.projectPath)
+      throw new ForgeProviderError("GitHub did not confirm the tested request repository.");
+    if (request.state !== "open" || request.merged !== false || ciSha(record(request.head).sha) !== change.headSha ||
+        record(request.head).ref !== change.headBranch || record(request.base).ref !== change.baseBranch) {
+      diagnostic.state = "obsolete"; diagnostic.reason = "The source, target branch, or open state changed before confirming the tested checkout.";
+      return false;
+    }
     if (testedSha === change.headSha) {
       const comparison = record((await this.http.request(`${this.path}/compare/${change.targetHeadSha}...${testedSha}`)).body);
       if (ciSha(record(comparison.base_commit).sha) !== change.targetHeadSha || ciSha(record(comparison.merge_base_commit).sha) !== change.targetHeadSha) {
@@ -430,14 +483,6 @@ export class GitHubCiDiagnostics {
         return false;
       }
       return true;
-    }
-    const request = record((await this.http.request(`${this.path}/pulls/${change.number}`)).body);
-    if (integer(request.number) !== change.number || record(record(request.base).repo).full_name !== this.http.repository.projectPath)
-      throw new ForgeProviderError("GitHub did not confirm the tested request repository.");
-    if (request.state !== "open" || request.merged !== false || ciSha(record(request.head).sha) !== change.headSha ||
-        ciSha(record(request.base).sha) !== change.targetHeadSha) {
-      diagnostic.state = "obsolete"; diagnostic.reason = "The source or target changed before confirming the tested merge.";
-      return false;
     }
     if (request.mergeable === null) {
       diagnostic.state = "pending"; diagnostic.reason = "GitHub is still computing the current test merge.";

@@ -3,18 +3,21 @@ import type { ForgeCiAdmissionLease, ForgeCiAdmissionSnapshot } from "@cloudx/sh
 import { ForgeHttpClient } from "./ForgeHttpClient.js";
 import { ForgeMutationUncertainError, ForgeProviderError, ForgeProviderUnavailableError } from "./ForgeProvider.js";
 import { integer, record, string } from "./validation.js";
+import { readGitHubTargetHead } from "./githubTargetRef.js";
 
 export class GitHubCiAdmissionRequest {
   constructor(private readonly http: ForgeHttpClient) {}
 
   async inspect(lease: ForgeCiAdmissionLease): Promise<ForgeCiAdmissionSnapshot> {
     this.requireLease(lease);
+    await this.requireCurrentTarget(lease);
     const before = await this.readRequest(lease);
     const reviews = await this.http.all(`${this.path(lease)}/reviews`, { requireCompletePages: true });
     const reviewsDigest = digestReviews(reviews);
     const after = await this.readRequest(lease);
     if (before !== after)
       throw new ForgeProviderError("The pull request state changed while checking CI recovery. Reconcile it before continuing.", 409);
+    await this.requireCurrentTarget(lease);
     return { ...lease, state: after, merged: false, reviewsDigest };
   }
 
@@ -68,6 +71,12 @@ export class GitHubCiAdmissionRequest {
     return this.requireRequest((await this.http.request(this.path(lease))).body, lease);
   }
 
+  private async requireCurrentTarget(lease: ForgeCiAdmissionLease): Promise<void> {
+    const observed = await readGitHubTargetHead(this.http, lease.baseBranch);
+    if (observed !== lease.targetHeadSha)
+      throw new ForgeProviderError(`The target refs/heads/${lease.baseBranch} changed during CI recovery: expected ${lease.targetHeadSha}, observed ${observed}.`, 409);
+  }
+
   private requireRequest(value: unknown, lease: ForgeCiAdmissionLease): "open" | "closed" {
     const request = record(value);
     const head = record(request.head);
@@ -78,7 +87,7 @@ export class GitHubCiAdmissionRequest {
         string(record(head.repo).full_name).toLowerCase() !== repository ||
         string(record(base.repo).full_name).toLowerCase() !== repository ||
         head.ref !== lease.headBranch || base.ref !== lease.baseBranch ||
-        head.sha !== lease.headSha || base.sha !== lease.targetHeadSha)
+        head.sha !== lease.headSha)
       throw new ForgeProviderError("The pull request source, target, repository, or merge state changed before CI recovery.", 409);
     return request.state;
   }

@@ -48,7 +48,7 @@ const hubRequest = {
   draft: false,
   merged: false,
   head: { sha: headSha, ref: "fix-race", repo: { full_name: "owner/repo" } },
-  base: { ref: "main", sha: previousSha },
+  base: { ref: "main", sha: previousSha, repo: { full_name: "owner/repo" } },
 };
 const hubStatus = {
   number: 7,
@@ -164,6 +164,7 @@ function hubFixture(
     classicRule?: unknown;
     rulesets?: Record<number, Record<string, unknown>>;
     checks?: unknown[];
+    target?: unknown;
     intercept?: Handler;
   } = {},
 ) {
@@ -178,6 +179,11 @@ function hubFixture(
       return response(overrides.rulesets?.[Number(path.split("/").at(-1))] ?? {});
     if (path.endsWith("/check-runs")) return response({ check_runs: overrides.checks ?? [] });
     if (path === "/repos/owner/repo/actions/runs") return response({ workflow_runs: [] });
+    if (path.startsWith("/repos/owner/repo/git/ref/heads/"))
+      return response(overrides.target === undefined ? {
+        ref: `refs/heads/${decodeURIComponent(path.split("/git/ref/heads/")[1])}`,
+        object: { type: "commit", sha: previousSha },
+      } : overrides.target);
     if (options.method === "PUT" && path.endsWith("/merge"))
       return response({ merged: true, sha: "c".repeat(40) });
     if (path === "/graphql")
@@ -1014,16 +1020,27 @@ describe("conflict target revision snapshots", () => {
     let currentTarget = previousSha;
     const { provider } = harness(github, async (url, options) => {
       const value = await (await base.fetcher(url, options)).json();
-      if (url.pathname === "/graphql") value.data.repository.pullRequest.baseRefOid = currentTarget;
-      if (url.pathname.endsWith("/pulls/7")) value.base.sha = currentTarget;
+      if (url.pathname.includes("/git/ref/heads/")) value.object.sha = currentTarget;
       return response(value);
     });
     expect(await provider.getChangeRequest(7)).toMatchObject({ hasConflicts: true, headSha, targetHeadSha: previousSha });
     currentTarget = targetHeadSha;
-    expect(await provider.getChangeRequest(7)).toMatchObject({ hasConflicts: true, headSha, targetHeadSha });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ hasConflicts: true, headSha, baseSha: previousSha, targetHeadSha });
   });
 
-  it.each(["closingIssuesReferences", "reviewThreads"])("rejects GitHub target movement in %s evidence", async connection => {
+  it("reads the exact GitHub target branch separately from PR base metadata", async () => {
+    const { provider, calls } = hubFixture({
+      request: { base: { ...hubRequest.base, ref: "release/v1" } },
+      graphql: { baseRefName: "release/v1", baseRefOid: previousSha, mergeStateStatus: "DIRTY", mergeable: "CONFLICTING" },
+      target: { ref: "refs/heads/release/v1", object: { type: "commit", sha: targetHeadSha } },
+    });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ hasConflicts: true, headSha, baseSha: previousSha, targetHeadSha });
+    expect(calls.filter(call => call.url.pathname.includes("/git/ref/")).map(call => call.url.pathname)).toEqual(
+      Array(4).fill("/repos/owner/repo/git/ref/heads/release%2Fv1"),
+    );
+  });
+
+  it.each(["closingIssuesReferences", "reviewThreads"])("does not treat GitHub %s base metadata as the current target", async connection => {
     const base = hubFixture({ graphql: { mergeStateStatus: "DIRTY", mergeable: "CONFLICTING" } });
     const { provider } = harness(github, async (url, options) => {
       const value = await (await base.fetcher(url, options)).json();
@@ -1031,17 +1048,18 @@ describe("conflict target revision snapshots", () => {
         value.data.repository.pullRequest.baseRefOid = targetHeadSha;
       return response(value);
     });
-    const error = await provider.getChangeRequest(7).catch(error => error);
-    expect(error).not.toBeInstanceOf(ForgeHeadChangedError);
-    expect(error).toMatchObject({ statusCode: 409, message: expect.stringContaining("target branch changed") });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ hasConflicts: true, baseSha: previousSha, targetHeadSha: previousSha });
   });
 
   it.each(["closingIssuesReferences", "reviewThreads"])("rejects GitHub target movement while paginating %s", async connection => {
     const base = hubFixture({ graphql: { mergeStateStatus: "DIRTY" } });
+    let currentTarget = previousSha;
     const { provider } = harness(github, async (url, options) => {
       const value = await (await base.fetcher(url, options)).json();
+      if (url.pathname.includes("/git/ref/heads/")) value.object.sha = currentTarget;
       if (url.pathname === "/graphql" && JSON.parse(String(options.body)).query.includes(connection)) {
         const { cursor } = JSON.parse(String(options.body)).variables;
+        if (cursor) currentTarget = targetHeadSha;
         Object.assign(value.data.repository.pullRequest, {
           baseRefOid: cursor ? targetHeadSha : previousSha,
           [connection]: { nodes: [], pageInfo: { hasNextPage: !cursor, endCursor: "next" } },
@@ -1052,9 +1070,41 @@ describe("conflict target revision snapshots", () => {
     await expect(provider.getChangeRequest(7)).rejects.toThrow("target branch changed");
   });
 
-  it.each([undefined, null, "", "invalid", 12])("rejects malformed GitHub target revision %s", async baseRefOid => {
-    const { provider } = hubFixture({ graphql: { baseRefOid, mergeStateStatus: "DIRTY" } });
+  it.each([
+    null, [], { ref: "refs/heads/other", object: { type: "commit", sha: previousSha } },
+    { ref: "refs/tags/main", object: { type: "commit", sha: previousSha } },
+    { ref: "refs/heads/main", object: { type: "tag", sha: previousSha } },
+    ...[undefined, null, "", "invalid", 12].map(sha => ({ ref: "refs/heads/main", object: { type: "commit", sha } })),
+  ])("rejects incomplete or mismatched GitHub target evidence %j", async target => {
+    const { provider } = hubFixture({ target, graphql: { mergeStateStatus: "DIRTY" } });
     await expect(provider.getChangeRequest(7)).rejects.toThrow("invalid or incomplete");
+  });
+
+  it.each([403, 404, 503])("does not retry or use GitHub PR base metadata after target lookup returns %s", async status => {
+    const base = hubFixture({ graphql: { mergeStateStatus: "DIRTY" } });
+    const { provider, calls } = harness(github, (url, options) => url.pathname.includes("/git/ref/heads/")
+      ? new Response(null, { status }) : base.fetcher(url, options));
+    await expect(provider.getChangeRequest(7)).rejects.toMatchObject({ diagnostic: { httpStatus: status } });
+    expect(calls.filter(call => call.url.pathname.includes("/git/ref/heads/"))).toHaveLength(1);
+  });
+
+  it("reports expected and observed GitHub target identities when the ref moves during readiness", async () => {
+    const base = hubFixture({ graphql: { mergeStateStatus: "DIRTY" } });
+    let reads = 0;
+    const { provider } = harness(github, (url, options) => url.pathname.includes("/git/ref/heads/")
+      ? response({ ref: "refs/heads/main", object: { type: "commit", sha: ++reads === 1 ? previousSha : targetHeadSha } })
+      : base.fetcher(url, options));
+    const error = await provider.getChangeRequest(7).catch(error => error);
+    expect(error).not.toBeInstanceOf(ForgeHeadChangedError);
+    expect(error).toMatchObject({ statusCode: 409 });
+    expect(error.message).toContain(`expected ${previousSha}`);
+    expect(error.message).toContain(`observed ${targetHeadSha}`);
+  });
+
+  it("rejects a GitHub PR from a different target repository", async () => {
+    const { provider, calls } = hubFixture({ request: { base: { ...hubRequest.base, repo: { full_name: "other/repo" } } } });
+    await expect(provider.getChangeRequest(7)).rejects.toMatchObject({ statusCode: 409 });
+    expect(calls.some(call => call.url.pathname.includes("/git/ref/"))).toBe(false);
   });
 
   it.each([{ headRefName: "other" }, { baseRefName: "release" }, { state: "CLOSED" }])("rejects changed GitHub readiness branches or state %j", async change => {
@@ -1529,7 +1579,7 @@ describe("GitHub merge method selection", () => {
   });
 
   it("reads the exact classic base-branch protection using the worker identity", async () => {
-    const base = hubFixture({ request: { base: { ref: "release/v1", sha: previousSha } }, graphql: { baseRefName: "release/v1" }, classicRule: { requiresLinearHistory: true } });
+    const base = hubFixture({ request: { base: { ...hubRequest.base, ref: "release/v1" } }, graphql: { baseRefName: "release/v1" }, classicRule: { requiresLinearHistory: true } });
     const { provider, calls } = harness(github, base.fetcher, "reviewer");
     await provider.merge(7, headSha);
     const protections = calls.filter(call => String(call.options.body).includes("requiresLinearHistory"));
@@ -1609,7 +1659,7 @@ describe("GitHub merge method selection", () => {
   });
 
   it("includes later pages when choosing a method for the encoded base branch", async () => {
-    const base = hubFixture({ request: { base: { ref: "release/v1", sha: previousSha } }, graphql: { baseRefName: "release/v1" } });
+    const base = hubFixture({ request: { base: { ...hubRequest.base, ref: "release/v1" } }, graphql: { baseRefName: "release/v1" } });
     const { provider, calls } = harness(github, (url, options) => url.pathname.includes("/rules/branches/")
       ? response([{ type: "pull_request", parameters: { allowed_merge_methods: url.searchParams.get("page") === "1" ? ["squash", "merge"] : ["merge"] } }], url.searchParams.get("page") === "1" ? { link: '<https://api.github.com/next>; rel="next"' } : {})
       : base.fetcher(url, options));
@@ -1694,7 +1744,7 @@ describe("GitHub permission to merge through an update-only restriction", () => 
   );
 
   it("requires the exact base branch's classic check requirements under the worker identity", async () => {
-    const base = absentChecks({ request: { base: { ref: "release/v1", sha: previousSha } }, graphql: { baseRefName: "release/v1", mergeStateStatus: "BLOCKED", headRef: { target: { oid: headSha, statusCheckRollup: null } } } });
+    const base = absentChecks({ request: { base: { ...hubRequest.base, ref: "release/v1" } }, graphql: { baseRefName: "release/v1", mergeStateStatus: "BLOCKED", headRef: { target: { oid: headSha, statusCheckRollup: null } } } });
     const { provider, calls } = harness(github, base.fetcher, "reviewer");
     expect((await provider.getChangeRequest(7)).mergeable).toBe(true);
     const query = calls.find(call => String(call.options.body).includes("requiredStatusCheckContexts"))!;

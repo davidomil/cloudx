@@ -16,6 +16,22 @@ Forge setup screen from the isolated demo. No provider account is connected.
 
 Auto review coordinates the loop; manual work pauses for review and Resume. [Diagram source](diagrams/forge.mmd).
 
+## Provider safety or access stops
+
+The worker card retains a redacted provider incident with the failed
+worker, attempt, execution, conversation and turn, timestamp, available
+request ID and model. Policy and access stops do not enter Forge's model
+capacity retry mechanism. Unknown diagnostics stay unclassified.
+
+Use the support and access links in the incident to investigate a possible
+false positive. After resolving access, select **Resume** deliberately.
+Forge verifies the failed receipt and continues the same saved conversation
+with its original model and account settings. It preserves the checkout
+and existing evidence. Resume does not prove provider acceptance; a
+subsequent successful native completion confirms recovery. Cancellation
+and stale or unrelated completions leave the incident unresolved. A
+missing required review still prevents merge.
+
 ## Set up
 
 1.  Create implementation and review templates in [Rules &
@@ -99,6 +115,14 @@ it cannot replenish the automatic budget. Pending publication, merge,
 review or uncertain native launch outcomes must be reconciled first.
 A manual repair still requires publication, review and fresh passing CI
 before merge.
+
+If Forge preserves an unknown producer failure, inspect its failed step and
+original logs first. **Continue CI repair** can start a deliberate repair when
+the collector proves the current checkout, dependencies and run attempt,
+even when the error text has no code classification. Forge retains the
+completed exact-head reviewer draft and gives its findings to the repair
+turn. Missing or ambiguous evidence, infrastructure, credential and policy
+failures remain blocked. Unknown failures never start an automatic repair.
 
 ## Recover missing PR CI
 
@@ -253,6 +277,40 @@ If an execution is still active, wait for it to finish and select **Resume**.
 If a legacy tab has no durable execution binding, preserve the hold until the
 original termination evidence is restored or a host reboot changes the boot
 identity. Restarting only CloudX cannot prove that its descendants stopped.
+
+After Forge publishes a branch, normal continuations preserve that published
+history. The worker commits further changes on the same branch and merges the
+current target branch when integration is needed. It must not independently
+rebase, amend or reset published commits. Use **Rebase and resolve conflicts**
+for Forge-recorded conflict recovery.
+
+If a completed continuation has already rewritten its published history,
+**Resume** checks its ancestry and retains the exact completed handoff. The
+card shows the original published commit and the completed commit. Select
+**Publish completed rewrite** to authorize publication of that saved result.
+Forge checks the owned repository and branch, completed attempt, unchanged
+local head and original remote head before replacing the branch with an exact
+source lease. Changed identities or working files remain blocked. The report,
+validation evidence and local files remain available.
+
+If the publication outcome is uncertain, select **Reconcile rewrite
+publication**. Forge checks the saved intent before it publishes again. A
+restart preserves that intent. The new commit requires fresh Forge review and
+passing hosted CI. This recovery does not consume or reset the CI repair budget
+and does not start another implementation turn.
+
+If the server stops before the leased push is sent, Forge keeps its original
+source and completed handoff. Reconciliation can release the pending execution
+after its process ownership proves it ended. The unchanged source can then be
+published with the same lease. A delivered push is confirmed without another
+push. An active or unproven execution remains blocked.
+
+Closing the issue retires the rewrite's publication authority. Forge keeps its
+original and completed commit identities with any retained files and Git
+history. If terminal cleanup fails, select **Resume** to finish retirement,
+even if the issue has reopened. This does not resume implementation or publish
+the retired rewrite. Saved evidence remains available after restart. Recover
+the retained files and start a new worker for reopened work.
 
 If a completed issue worker has pushed its commit but has no PR/MR,
 select **Check publication**. Forge checks the saved repository, owned

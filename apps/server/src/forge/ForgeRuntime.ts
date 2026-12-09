@@ -51,6 +51,8 @@ import type { RulesSkillsCatalogService } from "../rulesSkills/RulesSkillsCatalo
 import type { SessionStore } from "../sessionStore.js";
 import type { WorkspaceCommandService } from "../workspace/WorkspaceCommandService.js";
 import type { WorkspaceLayoutStore } from "../workspace/WorkspaceLayoutStore.js";
+import { TerminalSupervisor } from "../terminal/TerminalSupervisor.js";
+import { terminalSupervisorSource } from "../terminal/TerminalSupervisorRuntime.js";
 import { forgeLog, type ForgeLogger } from "./ForgeLog.js";
 import { validateRepository } from "./providers/ForgeCredentials.js";
 import { ForgeReviewConversation, forgeConversationContext, isReviewConversationBinding, retireReviewSessionView, type ReviewConversationBinding } from "./ForgeReviewConversation.js";
@@ -81,6 +83,28 @@ export interface ForgeWorkspace {
 export interface ForgePublicationLease {
   purpose: "ci_repair" | "rebase";
   expectedRemoteHeadSha: string;
+}
+
+export interface ForgeContinuationPublication {
+  repository: ForgeRepository;
+  branch: string;
+  attemptId: string;
+  previousHeadSha: string;
+}
+
+interface OwnedCompletedRewrite {
+  attemptId: string;
+  previousHeadSha: string;
+  headSha: string;
+  confirmed: boolean;
+  retired?: true;
+  dispatch?: OwnedRewriteDispatch;
+}
+
+interface OwnedRewriteDispatch {
+  owner: { bootId: string; pidNamespace: string; pid: number; started: string };
+  execution: ForgeExecution;
+  phase: "prepared" | "dispatched";
 }
 
 export interface ForgeRuntimeDependencies {
@@ -195,6 +219,13 @@ export class ForgeHandoffError extends Error {
   }
 }
 
+export class ForgeCompletedRewriteError extends Error {
+  constructor(readonly previousHeadSha: string, readonly headSha: string) {
+    super("The completed continuation rewrites its previously published commit. Use Publish completed rewrite to publish the exact saved handoff with a source lease. The completed work and validation evidence were preserved.");
+    this.name = "ForgeCompletedRewriteError";
+  }
+}
+
 interface OwnedWorkspace extends ForgeWorkspace {
   diagnosticSnapshots?: OwnedDiagnosticSnapshot[];
   snapshotRetirement?: true;
@@ -241,7 +272,8 @@ interface OwnedWorkspace extends ForgeWorkspace {
   publicationAttemptId?: string;
   publicationHandoffs?: Record<string, OwnedPublicationHandoff>;
   retainedWorkspace?: ForgeRetainedWorkspace;
-  branchPublication?: { headSha: string; confirmed: boolean; lease?: ForgePublicationLease };
+  branchPublication?: { headSha: string; confirmed: boolean; attemptId?: string; lease?: ForgePublicationLease; continuation?: ForgeContinuationPublication };
+  completedRewrite?: OwnedCompletedRewrite;
 }
 
 interface OwnedTab {
@@ -1043,6 +1075,7 @@ export class ForgeRuntime {
       accountId?: string;
       claudeLaunchMode?: ClaudeLaunchMode;
       preserveConversation?: true;
+      expectedThreadId?: string;
       cooperationContinuationOf?: string;
       recordFailure?: (error: unknown) => Promise<void>;
       prompt: string;
@@ -1059,6 +1092,8 @@ export class ForgeRuntime {
     if ((owned.batchConversation || owned.claudeConversation?.key === "batchConversation") && !input.preserveConversation)
       throw new Error("Resume this issue with its preserved conversation.");
     const conversationKey = owned.role === "reviewer" ? "reviewConversation" : input.preserveConversation ? "batchConversation" : undefined;
+    if (input.expectedThreadId && (!conversationKey || owned[conversationKey]?.threadId !== input.expectedThreadId))
+      throw new Error("Provider incident recovery requires its exact saved Codex conversation.");
     const providerId = isClaudeModel(input.model) ? "claude" : "codex";
     if (conversationKey && providerId === "claude" && owned[conversationKey])
       throw new Error("This worker's preserved conversation runs on Codex. Choose a Codex model in Forge settings to resume it.");
@@ -1202,7 +1237,7 @@ export class ForgeRuntime {
     };
     const prepareAgentSession = conversationKey && providerId === "claude" ? prepareClaudeSession : conversationKey ? async (launch: PreparedTabAgentLaunch) => {
       await claimConversationTab(launch);
-      return this.reviewConversations.prepare({ ...launch, prepareExecution: () => prepareExecution(launch.tabId), recordExecutionNotDispatched: executionId => recordExecutionNotDispatched(launch.tabId, executionId) }, {
+      const threadId = await this.reviewConversations.prepare({ ...launch, prepareExecution: () => prepareExecution(launch.tabId), recordExecutionNotDispatched: executionId => recordExecutionNotDispatched(launch.tabId, executionId) }, {
         purpose: conversationKey === "batchConversation" ? "batch" : "review",
         binding: owned[conversationKey],
         model: input.model,
@@ -1213,6 +1248,9 @@ export class ForgeRuntime {
           await this.manifest(owned.id).write(owned);
         },
       }, signal);
+      if (input.expectedThreadId && threadId !== input.expectedThreadId)
+        throw new PluginSessionNotStartedError(new Error("Prepared provider recovery selected a different conversation than its saved incident."));
+      return threadId;
     } : undefined;
     const recordFailureBeforeCleanup = async (error: unknown): Promise<void> => {
       try { await input.recordFailure?.(error); }
@@ -1646,6 +1684,8 @@ export class ForgeRuntime {
     return this.serialize(id, "recover", undefined, async () => {
       const stored = await this.manifest(id).read<OwnedWorkspace>();
       const owned = stored ? await this.readOwned(id) : undefined;
+      if (owned && !owned.cleaned && owned.gitPending && owned.completedRewrite && !owned.completedRewrite.confirmed)
+        await this.reconcilePendingCompletedRewritePush(owned);
       if (owned && !owned.cleaned && owned.gitPending && owned.issueRebase?.publication && !owned.issueRebase.publication.confirmed)
         await this.reconcilePendingRebasePush(owned);
       if (owned && !owned.cleaned && owned.gitPending && owned.branchPublication && !owned.branchPublication.confirmed)
@@ -1796,7 +1836,10 @@ export class ForgeRuntime {
     signal?: AbortSignal,
     expectedHeadSha?: string,
     lease?: ForgePublicationLease,
+    continuation?: ForgeContinuationPublication,
   ): Promise<string> {
+    if (continuation !== undefined) continuation = copyContinuationPublication(continuation);
+    if (lease && continuation) throw new Error("A normal continuation cannot use the CI repair or recorded rebase publication purpose.");
     if (lease !== undefined) {
       if (!isPublicationLease(lease)) throw new Error("Publication requires an explicit purpose and exact source lease.");
       lease = { purpose: lease.purpose, expectedRemoteHeadSha: lease.expectedRemoteHeadSha };
@@ -1804,11 +1847,19 @@ export class ForgeRuntime {
     return this.serialize(workspace.id, "publishBranch", signal, async () => {
       signal?.throwIfAborted();
       const owned = await this.matchOwned(workspace);
+      if (continuation) this.requireContinuationPublication(owned, continuation, expectedHeadSha);
       if (lease?.purpose === "rebase")
         return this.publishRebasedBranch(owned, expectedHeadSha, lease.expectedRemoteHeadSha, signal);
       const saved = owned.branchPublication;
       const requestedHeadSha = expectedHeadSha ?? this.publicationHandoff(owned)?.headSha ?? saved?.headSha;
+      const savedAttemptId = saved?.attemptId ?? saved?.continuation?.attemptId;
+      const freshContinuation = continuation && saved?.confirmed && saved.headSha === continuation.previousHeadSha &&
+        savedAttemptId && savedAttemptId !== continuation.attemptId;
+      if (saved?.continuation && (saved.headSha === requestedHeadSha || !saved.confirmed) &&
+          !freshContinuation && (!continuation || !sameContinuationPublication(saved.continuation, continuation)))
+        throw new Error("The saved continuation publication identity changed or was omitted. Resume its exact repository, branch, attempt and original head.");
       if (saved && (saved.headSha === requestedHeadSha || !saved.confirmed) &&
+          !freshContinuation &&
           (saved.lease?.purpose !== lease?.purpose || saved.lease?.expectedRemoteHeadSha !== lease?.expectedRemoteHeadSha))
         throw new Error("The saved publication source lease changed or was omitted. Resume with its exact publication purpose and source.");
       if (lease && (!isCommitSha(expectedHeadSha) || this.publicationHandoff(owned)?.headSha !== expectedHeadSha))
@@ -1819,6 +1870,8 @@ export class ForgeRuntime {
         throw new Error("Only an owned issue branch can be published.");
       if (owned.issueRebase && !owned.issueRebase.publication?.confirmed)
         throw new Error("Publish the recorded rebase through its exact-head lease before publishing other work.");
+      if (owned.completedRewrite && !owned.completedRewrite.confirmed)
+        throw new ForgeCompletedRewriteError(owned.completedRewrite.previousHeadSha, owned.completedRewrite.headSha);
       if (owned.gitPending && owned.branchPublication && !owned.branchPublication.confirmed)
         await this.reconcilePendingBranchPush(owned, signal);
       await this.assertQuiescent(owned);
@@ -1831,6 +1884,12 @@ export class ForgeRuntime {
       if (lease && (intendedHeadSha === lease.expectedRemoteHeadSha ||
           !await this.isAncestor(owned, lease.expectedRemoteHeadSha, intendedHeadSha, signal)))
         throw new Error("The completed CI repair must advance its exact diagnostic source commit.");
+      const previousHeadSha = continuation?.previousHeadSha ?? (!lease && saved?.confirmed && saved.headSha !== headSha ? saved.headSha : undefined);
+      if (previousHeadSha) {
+        await this.preserveContinuationHead(owned, previousHeadSha, signal);
+        if (!await this.isAncestor(owned, previousHeadSha, intendedHeadSha, signal))
+          throw new ForgeCompletedRewriteError(previousHeadSha, intendedHeadSha);
+      }
       const access = await this.access(
         owned.expectedRepository,
         "worker",
@@ -1841,17 +1900,29 @@ export class ForgeRuntime {
           "Repository origin changed while the worker was running.",
         );
       await this.verifyPublicationHead(owned, intendedHeadSha, signal, owned.branchPublication?.headSha !== intendedHeadSha);
-      const remoteHead = lease || owned.branchPublication?.headSha === headSha
+      if (!lease) await this.preserveContinuationHead(owned, headSha, signal);
+      const remoteHead = lease || previousHeadSha || owned.branchPublication?.headSha === headSha
         ? await this.publishedBranchHeadOrMissing(owned, access, signal) : undefined;
+      if (lease || previousHeadSha || saved?.headSha === headSha)
+        await this.verifyPublicationHead(owned, intendedHeadSha, signal, saved?.headSha !== intendedHeadSha);
       if (owned.branchPublication?.headSha === headSha && remoteHead === headSha) {
         owned.branchPublication.confirmed = true;
+        if (continuation) {
+          owned.branchPublication.continuation = continuation;
+          owned.branchPublication.attemptId = continuation.attemptId;
+          delete owned.branchPublication.lease;
+        }
         await this.settleRecoveredBaseUpdate(owned, headSha, signal);
         await this.manifest(owned.id).write(owned);
         return headSha;
       }
       if (lease && (remoteHead !== lease.expectedRemoteHeadSha || saved?.headSha === headSha && saved.confirmed))
         throw new Error("The published branch changed during CI repair. The exact-head lease was rejected; concurrent remote work was preserved.");
-      owned.branchPublication = { headSha, confirmed: false, ...(lease ? { lease: { ...lease } } : {}) };
+      if (previousHeadSha && remoteHead !== previousHeadSha)
+        throw new Error("The published branch changed during continuation. Refresh the saved publication source before publishing; concurrent remote work was preserved.");
+      owned.branchPublication = { headSha, confirmed: false,
+        ...(this.publicationHandoff(owned)?.headSha === headSha ? { attemptId: owned.publicationAttemptId } : {}),
+        ...(lease ? { lease: { ...lease } } : {}), ...(continuation ? { continuation } : {}) };
       await this.manifest(owned.id).write(owned);
       await this.runOwnedGit(
         owned,
@@ -1860,14 +1931,107 @@ export class ForgeRuntime {
         signal,
         access.authorization,
       );
-      if (lease && await this.publishedBranchHead(owned, access, signal) !== headSha)
-        throw new Error("The repaired published head could not be confirmed. Its publication intent and local work were preserved.");
+      if ((lease || previousHeadSha) && await this.publishedBranchHead(owned, access, signal) !== headSha)
+        throw new Error("The intended published head could not be confirmed. Its publication intent and local work were preserved.");
       await this.verifyPublicationHead(owned, headSha, signal);
       owned.branchPublication.confirmed = true;
       await this.settleRecoveredBaseUpdate(owned, headSha, signal);
       await this.manifest(owned.id).write(owned);
       return headSha;
     });
+  }
+
+  async publishCompletedRewrite(
+    workspace: ForgeWorkspace,
+    continuation: ForgeContinuationPublication,
+    expectedHeadSha: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    continuation = copyContinuationPublication(continuation);
+    return this.serialize(workspace.id, "publishCompletedRewrite", signal, async () => {
+      signal?.throwIfAborted();
+      const owned = await this.matchOwned(workspace);
+      this.requireCompletedRewritePublication(owned, continuation, expectedHeadSha);
+      if (owned.gitPending) await this.reconcilePendingCompletedRewritePush(owned, signal);
+      await this.verifyCompletedRewriteWorkspace(owned, expectedHeadSha, signal);
+      if (await this.isAncestor(owned, continuation.previousHeadSha, expectedHeadSha, signal))
+        throw new Error("The completed continuation preserves published history. Publish it through the normal continuation path.");
+      await this.preserveContinuationHead(owned, continuation.previousHeadSha, signal);
+      await this.runGit(owned.worktreePath, ["update-ref", "--no-deref", `refs/cloudx/completed-continuation-rewrite/${expectedHeadSha}`, expectedHeadSha], signal);
+      const access = await this.workerAccess(owned, signal);
+      await this.verifyCompletedRewriteWorkspace(owned, expectedHeadSha, signal);
+      const remoteHead = await this.publishedBranchHead(owned, access, signal);
+      const rewrite = owned.completedRewrite;
+      const matchingRewrite = rewrite?.attemptId === continuation.attemptId && rewrite.previousHeadSha === continuation.previousHeadSha && rewrite.headSha === expectedHeadSha;
+      const savedTarget = owned.branchPublication?.headSha === expectedHeadSha;
+      if (remoteHead === expectedHeadSha && (matchingRewrite || savedTarget)) {
+        await this.confirmCompletedRewrite(owned, continuation, expectedHeadSha, signal);
+        return expectedHeadSha;
+      }
+      if (remoteHead !== continuation.previousHeadSha || matchingRewrite && rewrite.confirmed)
+        throw new Error("The published branch changed during completed rewrite recovery. The exact-head lease was rejected; concurrent remote work was preserved.");
+      await this.verifyCompletedRewriteWorkspace(owned, expectedHeadSha, signal);
+      owned.completedRewrite = { attemptId: continuation.attemptId, previousHeadSha: continuation.previousHeadSha, headSha: expectedHeadSha, confirmed: false };
+      await this.manifest(owned.id).write(owned);
+      await this.runCompletedRewriteGit(owned, ["push", `--force-with-lease=refs/heads/${owned.branch}:${continuation.previousHeadSha}`,
+        access.cloneUrl, `${expectedHeadSha}:refs/heads/${owned.branch}`], signal, access.authorization);
+      if (await this.publishedBranchHead(owned, access, signal) !== expectedHeadSha)
+        throw new Error("The completed rewrite could not be confirmed. Its exact publication intent, original history and completion handoff were preserved.");
+      await this.confirmCompletedRewrite(owned, continuation, expectedHeadSha, signal);
+      signal?.throwIfAborted();
+      return expectedHeadSha;
+    });
+  }
+
+  private requireContinuationPublication(owned: OwnedWorkspace, continuation: ForgeContinuationPublication, expectedHeadSha: string | undefined): void {
+    if (!owned.prepared || !owned.branchOwned || !owned.branch || owned.cleaned || owned.role !== "worker")
+      throw new Error("Continuation publication requires an owned prepared issue branch.");
+    if (!sameContinuationRepository(continuation, owned.expectedRepository, owned.branch))
+      throw new Error("Continuation publication repository or branch does not match the owned workspace.");
+    if (!isCommitSha(expectedHeadSha) || owned.publicationAttemptId !== continuation.attemptId ||
+        this.publicationHandoff(owned)?.headSha !== expectedHeadSha)
+      throw new Error("Continuation publication requires the exact saved attempt and completed handoff head.");
+    const saved = owned.branchPublication;
+    if (!saved || saved.headSha !== continuation.previousHeadSha && saved.headSha !== expectedHeadSha ||
+        saved.headSha === continuation.previousHeadSha && !saved.confirmed)
+      throw new Error("Continuation publication does not match its saved original published commit or exact pending target.");
+  }
+
+  private requireCompletedRewritePublication(owned: OwnedWorkspace, continuation: ForgeContinuationPublication, expectedHeadSha: string): void {
+    if (owned.completedRewrite?.retired)
+      throw new Error("The completed rewrite was retired after issue closure. Its preserved checkout is available for recovery, not publication.");
+    this.requireContinuationPublication(owned, continuation, expectedHeadSha);
+    const saved = owned.branchPublication!;
+    if (saved.lease && (saved.headSha === expectedHeadSha || !saved.confirmed) ||
+        saved.continuation && saved.headSha === expectedHeadSha && !sameContinuationPublication(saved.continuation, continuation))
+      throw new Error("Completed rewrite recovery cannot replace a saved CI repair, rebase or different continuation publication purpose.");
+    if (owned.issueRebase && (!owned.issueRebase.publication?.confirmed || owned.issueRebase.headSha === expectedHeadSha) ||
+        owned.baseUpdate && !owned.baseUpdate.headSha)
+      throw new Error("Complete the recorded branch update or rebase through its existing recovery purpose before publishing a continuation rewrite.");
+    const rewrite = owned.completedRewrite;
+    if (rewrite && (rewrite.attemptId !== continuation.attemptId || rewrite.previousHeadSha !== continuation.previousHeadSha || rewrite.headSha !== expectedHeadSha) &&
+        (!rewrite.confirmed || saved.headSha !== continuation.previousHeadSha || !saved.confirmed))
+      throw new Error("The saved completed rewrite identity changed. Resume its exact attempt, original published head and completed handoff.");
+  }
+
+  private async verifyCompletedRewriteWorkspace(owned: OwnedWorkspace, headSha: string, signal?: AbortSignal): Promise<void> {
+    await this.assertQuiescent(owned);
+    await this.verifyPublicationHead(owned, headSha, signal);
+    if ((await this.workingFiles(owned, signal)).length)
+      throw new ForgeHandoffError("Completed rewrite publication requires a clean checkout. The completion handoff and working files were preserved.");
+  }
+
+  private async preserveContinuationHead(owned: OwnedWorkspace, headSha: string, signal?: AbortSignal): Promise<void> {
+    // SHA-keyed refs are idempotent. A restarted process can repeat the exact write without an unresolved checkout or push operation.
+    await this.runGit(owned.worktreePath, ["update-ref", "--no-deref", `refs/cloudx/before-continuation-rewrite/${headSha}`, headSha], signal);
+  }
+
+  private async confirmCompletedRewrite(owned: OwnedWorkspace, continuation: ForgeContinuationPublication, headSha: string, signal?: AbortSignal): Promise<void> {
+    await this.verifyCompletedRewriteWorkspace(owned, headSha, signal);
+    owned.completedRewrite = { attemptId: continuation.attemptId, previousHeadSha: continuation.previousHeadSha, headSha, confirmed: true };
+    owned.branchPublication = { headSha, confirmed: true, attemptId: continuation.attemptId, continuation };
+    owned.gitPending = false;
+    await this.manifest(owned.id).write(owned);
   }
 
   syncPublishedBranch(
@@ -1884,8 +2048,8 @@ export class ForgeRuntime {
         throw new Error("Only an idle owned issue branch can be synchronized.");
       if (owned.issueRebase && !owned.issueRebase.publication?.confirmed)
         throw new Error("Resume the unfinished rebase before synchronizing its branch.");
-      if (owned.branchPublication && !owned.branchPublication.confirmed)
-        throw new Error("Reconcile the unfinished branch publication before synchronizing its branch.");
+      if (owned.branchPublication && !owned.branchPublication.confirmed || owned.completedRewrite && !owned.completedRewrite.confirmed)
+        throw new Error("Resume the saved publication intent before synchronizing its branch.");
       await this.assertQuiescent(owned);
       await this.assertCheckout(owned);
       await this.requireNoGitOperation(owned);
@@ -1914,7 +2078,9 @@ export class ForgeRuntime {
         throw new Error("The published branch changed during synchronization. Refresh and sync again.");
       await this.verifyCleanHead(owned, expectedRemoteHeadSha);
       await this.requireNoGitOperation(owned);
+      await this.preserveContinuationHead(owned, expectedRemoteHeadSha, signal);
       owned.publishedSync!.confirmed = true;
+      owned.branchPublication = { headSha: expectedRemoteHeadSha, confirmed: true };
       owned.baseUpdate = undefined;
       owned.issueRebase = undefined;
       await this.manifest(owned.id).write(owned);
@@ -2057,6 +2223,7 @@ export class ForgeRuntime {
     expectedHeadSha: string,
     baseBranch: string,
     signal?: AbortSignal,
+    saved?: { originalHeadSha: string; targetHeadSha: string },
   ): Promise<{ targetHeadSha: string; originalHeadSha: string }> {
     return this.serialize(workspace.id, "prepareIssueRebase", signal, async () => {
       signal?.throwIfAborted();
@@ -2069,6 +2236,9 @@ export class ForgeRuntime {
       await this.assertCheckout(owned);
       await this.runGit(owned.worktreePath, ["check-ref-format", "--branch", baseBranch], signal);
       const previous = owned.issueRebase;
+      if (saved && (!previous || previous.expectedHeadSha !== expectedHeadSha || previous.baseBranch !== baseBranch ||
+          previous.originalHeadSha !== saved.originalHeadSha || previous.targetHeadSha !== saved.targetHeadSha))
+        throw new Error("The saved rebase does not match the existing owned recovery checkpoint. Inspect the retained work before resuming.");
       if (previous?.expectedHeadSha === expectedHeadSha && previous.baseBranch === baseBranch) {
         await this.verifyRebaseRecovery(owned, previous, signal);
         return { targetHeadSha: previous.targetHeadSha, originalHeadSha: previous.originalHeadSha };
@@ -2145,6 +2315,13 @@ export class ForgeRuntime {
   }
 
   private async verifyRebaseRecovery(owned: OwnedWorkspace, rebase: OwnedIssueRebase, signal?: AbortSignal): Promise<void> {
+    for (const [ref, headSha] of [
+      [`refs/cloudx/before-rebase/${rebase.originalHeadSha}`, rebase.originalHeadSha],
+      [`refs/cloudx/rebase-targets/${rebase.targetHeadSha}`, rebase.targetHeadSha],
+    ]) {
+      const saved = (await this.runGit(owned.worktreePath, ["rev-parse", "--verify", `${ref}^{commit}`], signal)).trim();
+      if (saved !== headSha) throw new Error("The saved rebase recovery ref changed. Inspect the retained checkpoint before resuming.");
+    }
     const directory = path.join(owned.worktreePath, ".git", "rebase-merge");
     const running = await optionalIdentity(directory);
     if (!running) {
@@ -2211,6 +2388,76 @@ export class ForgeRuntime {
     await this.manifest(owned.id).write(owned);
   }
 
+  private async reconcilePendingCompletedRewritePush(owned: OwnedWorkspace, signal?: AbortSignal): Promise<void> {
+    const rewrite = owned.completedRewrite;
+    if (!rewrite || rewrite.confirmed)
+      throw new Error("The interrupted Git operation has no pending completed rewrite intent.");
+    const continuation = { repository: { ...owned.expectedRepository }, branch: owned.branch,
+      attemptId: rewrite.attemptId, previousHeadSha: rewrite.previousHeadSha };
+    this.requireCompletedRewritePublication(owned, continuation, rewrite.headSha);
+    const idle = { ...owned, gitPending: false };
+    await this.verifyCompletedRewriteWorkspace(idle, rewrite.headSha, signal);
+    const access = await this.workerAccess(owned, signal);
+    const remoteHead = await this.publishedBranchHead(owned, access, signal);
+    if (remoteHead !== rewrite.headSha && remoteHead !== rewrite.previousHeadSha)
+      throw new Error("The published branch changed during interrupted completed rewrite recovery. Its exact source lease and local work were preserved.");
+    if (remoteHead === rewrite.previousHeadSha && !rewrite.dispatch)
+      throw new Error("The interrupted completed rewrite publication remains uncertain. Its previous Git execution has no durable completion proof; local work was preserved.");
+    // Even an already delivered push must not release a live supervised dispatch.
+    if (rewrite.dispatch) await this.assertCompletedRewriteDispatchEnded(rewrite.dispatch);
+    await this.verifyCompletedRewriteWorkspace(idle, rewrite.headSha, signal);
+    if (await this.publishedBranchHead(owned, access, signal) !== remoteHead)
+      throw new Error("The published branch changed while interrupted rewrite execution was reconciled. Local work was preserved.");
+    owned.gitPending = false;
+    const dispatch = rewrite.dispatch;
+    delete rewrite.dispatch;
+    if (remoteHead === rewrite.headSha) await this.confirmCompletedRewrite(owned, continuation, rewrite.headSha, signal);
+    else await this.manifest(owned.id).write(owned);
+    if (dispatch) await this.executions.remove(dispatch.execution);
+  }
+
+  private async assertCompletedRewriteDispatchEnded(dispatch: OwnedRewriteDispatch): Promise<void> {
+    if (dispatch.phase === "dispatched") return this.executions.assertEnded(dispatch.execution);
+    await this.assertIdentity(dispatch.execution.receiptDirectory);
+    const environment = await executionEnvironment();
+    if (dispatch.owner.bootId !== environment.bootId) return;
+    if (dispatch.owner.pidNamespace === environment.pidNamespace) {
+      const current = await gitOwnerIdentity(dispatch.owner.pid);
+      // A dead exact owner cannot release a gate still durably marked prepared.
+      if (current?.started !== dispatch.owner.started || current.state === "Z") return;
+    }
+    await this.executions.assertEnded(dispatch.execution);
+  }
+
+  private async runCompletedRewriteGit(owned: OwnedWorkspace, args: string[], signal: AbortSignal | undefined, authorization: string): Promise<string> {
+    if (this.dependencies.git) return this.runOwnedGit(owned, args, signal, authorization);
+    const owner = await gitOwnerIdentity(process.pid);
+    if (!owner) throw new Error("Completed rewrite dispatch requires an exact Linux process identity.");
+    const execution = await this.executions.prepare();
+    const dispatch: OwnedRewriteDispatch = {
+      owner: { ...await executionEnvironment(), pid: process.pid, started: owner.started }, execution, phase: "prepared",
+    };
+    owned.completedRewrite!.dispatch = dispatch;
+    owned.gitPending = true;
+    await this.manifest(owned.id).write(owned);
+    const supervision: GitSupervision = {
+      execution,
+      release: async () => {
+        dispatch.phase = "dispatched";
+        await this.manifest(owned.id).write(owned);
+      },
+    };
+    try {
+      return await this.runGit(owned.worktreePath, args, signal, this.gitAuthorization(owned, authorization), "https", supervision);
+    } finally {
+      if (supervision.launched) await this.executions.assertEnded(execution);
+      owned.gitPending = false;
+      delete owned.completedRewrite!.dispatch;
+      await this.manifest(owned.id).write(owned);
+      await this.executions.remove(execution);
+    }
+  }
+
   private async settleRecoveredBaseUpdate(owned: OwnedWorkspace, headSha: string, signal?: AbortSignal): Promise<void> {
     const update = owned.baseUpdate;
     if (!update || update.headSha || update.expectedHeadSha === headSha ||
@@ -2230,7 +2477,9 @@ export class ForgeRuntime {
     const access = await this.workerAccess(owned, signal);
     if (await this.publishedBranchHead(owned, access, signal) !== publication.headSha)
       throw new Error("The interrupted rebase publication remains uncertain. Confirm the previous Git process has stopped and inspect the remote branch before resuming; local work was preserved.");
+    await this.preserveContinuationHead(owned, publication.headSha, signal);
     publication.confirmed = true;
+    owned.branchPublication = { headSha: publication.headSha, confirmed: true };
     owned.gitPending = false;
     owned.baseUpdate = undefined;
     await this.manifest(owned.id).write(owned);
@@ -2251,14 +2500,17 @@ export class ForgeRuntime {
     const publication = rebase.publication;
     if (publication && remoteHead === expectedHeadSha) {
       await this.verifyPublicationHead(owned, expectedHeadSha, signal);
+      await this.preserveContinuationHead(owned, expectedHeadSha, signal);
       if (!publication.confirmed) owned.baseUpdate = undefined;
       publication.confirmed = true;
+      owned.branchPublication = { headSha: expectedHeadSha, confirmed: true };
       await this.manifest(owned.id).write(owned);
       return expectedHeadSha;
     }
     if (remoteHead !== expectedRemoteHeadSha || publication?.confirmed)
       throw new Error("The published branch changed during rebase recovery. The exact-head lease was rejected; concurrent remote work was preserved.");
     await this.verifyPublicationHead(owned, expectedHeadSha, signal);
+    await this.preserveContinuationHead(owned, expectedHeadSha, signal);
     rebase.publication = { headSha: expectedHeadSha, expectedRemoteHeadSha, confirmed: false };
     await this.manifest(owned.id).write(owned);
     await this.runOwnedGit(owned, ["push", `--force-with-lease=refs/heads/${owned.branch}:${expectedRemoteHeadSha}`,
@@ -2267,6 +2519,7 @@ export class ForgeRuntime {
       throw new Error("The rewritten published head could not be confirmed. Its publication intent and local work were preserved.");
     await this.verifyPublicationHead(owned, expectedHeadSha, signal);
     rebase.publication.confirmed = true;
+    owned.branchPublication = { headSha: expectedHeadSha, confirmed: true };
     owned.baseUpdate = undefined;
     await this.manifest(owned.id).write(owned);
     signal?.throwIfAborted();
@@ -2334,7 +2587,9 @@ export class ForgeRuntime {
     if (owned.launchPending || owned.gitPending ||
         owned.baseUpdate && !owned.baseUpdate.headSha ||
         owned.issueRebase && !owned.issueRebase.publication?.confirmed ||
-        owned.branchPublication && !owned.branchPublication.confirmed)
+        owned.branchPublication && !owned.branchPublication.confirmed &&
+          !(owned.completedRewrite?.retired && owned.completedRewrite.headSha === owned.branchPublication.headSha) ||
+        owned.completedRewrite && !owned.completedRewrite.confirmed && !owned.completedRewrite.retired)
       throw new Error("An unfinished workspace operation still needs this checkout.");
     if (owned.publishedSync && !owned.publishedSync.confirmed) {
       await this.assertCheckout(owned);
@@ -2396,11 +2651,13 @@ export class ForgeRuntime {
           const headSha = await this.requireBranchHead(owned, signal);
           if (workspace.issueClosed && headSha !== (workspace.expectedHeadSha ?? owned.baseCommit)) {
             await this.assertCheckout(owned);
+            await this.requireNoGitOperation(owned);
             await this.retireDiagnosticSnapshots(owned, signal);
             const retainedPaths = [...new Set([".git", ...await this.filesRequiringRetention(owned, signal, owned.explicitRetainedPaths)])].sort();
             owned.retainedWorkspace = { worktreePath: owned.worktreePath, retainedPaths,
               reason: "The assigned issue closed before these commits were published. Recover the unpublished Git history before discarding this checkout." };
             owned.cleaned = true;
+            if (owned.completedRewrite && !owned.completedRewrite.confirmed) owned.completedRewrite.retired = true;
             await this.manifest(owned.id).write(owned);
             return owned.retainedWorkspace;
           }
@@ -2981,7 +3238,7 @@ export class ForgeRuntime {
       unpublished.add(ref);
     }
     const generated = [...unpublished].filter(ref => generatedGitHistoryCommit(ref) &&
-      (owned.role === "reviewer" || ref.startsWith("refs/cloudx/before-rebase/"))).sort();
+      (owned.role === "reviewer" || ["refs/cloudx/before-rebase/", "refs/cloudx/before-sync/", "refs/cloudx/before-continuation-rewrite/", "refs/cloudx/completed-continuation-rewrite/"].some(prefix => ref.startsWith(prefix)))).sort();
     if (owned.evidenceRetirement && generated.length) {
       await new ForgeGitHistory(this.dependencies.dataDir).preserve({
         workerId: owned.id, attemptId: owned.evidenceRetirement.attemptId, commitSha: owned.evidenceRetirement.commitSha,
@@ -3193,7 +3450,19 @@ export class ForgeRuntime {
       (value.branchPublication !== undefined &&
         (value.role !== "worker" || !value.branchPublication || !isCommitSha(value.branchPublication.headSha) ||
           typeof value.branchPublication.confirmed !== "boolean" ||
-          value.branchPublication.lease !== undefined && !isPublicationLease(value.branchPublication.lease))) ||
+          value.branchPublication.attemptId !== undefined && (typeof value.branchPublication.attemptId !== "string" ||
+            !publicationAttemptMatchesHead(value, value.branchPublication.attemptId, value.branchPublication.headSha, value.branchPublication.confirmed)) ||
+          value.branchPublication.lease !== undefined && !isPublicationLease(value.branchPublication.lease) ||
+          value.branchPublication.continuation !== undefined && (!isContinuationPublication(value.branchPublication.continuation) ||
+            value.branchPublication.lease !== undefined || value.branchPublication.attemptId !== value.branchPublication.continuation.attemptId ||
+            !sameContinuationRepository(value.branchPublication.continuation, value.expectedRepository, value.branch)))) ||
+      (value.completedRewrite !== undefined &&
+        (value.role !== "worker" || !isOwnedCompletedRewrite(value.completedRewrite) ||
+          value.completedRewrite.retired && (!value.cleaned || value.gitPending || value.completedRewrite.confirmed || value.completedRewrite.dispatch !== undefined) ||
+          value.completedRewrite.dispatch !== undefined && (!value.gitPending ||
+            value.completedRewrite.dispatch.execution.directory !== path.join(path.resolve(this.dependencies.dataDir), "forge-workers", "executions", value.completedRewrite.dispatch.execution.executionId)) ||
+          !value.publicationHandoffs?.[value.completedRewrite.attemptId] ||
+          !value.completedRewrite.confirmed && value.publicationHandoffs[value.completedRewrite.attemptId]!.headSha !== value.completedRewrite.headSha)) ||
       (value.retainedWorkspace !== undefined &&
         (!value.cleaned || !value.retainedWorkspace || value.retainedWorkspace.worktreePath !== value.worktreePath ||
           (value.retainedWorkspace.reason !== undefined && (typeof value.retainedWorkspace.reason !== "string" || !value.retainedWorkspace.reason.trim() || value.retainedWorkspace.reason.length > 4096)) ||
@@ -3230,6 +3499,7 @@ export class ForgeRuntime {
     signal?: AbortSignal,
     environment?: NodeJS.ProcessEnv,
     transport: ForgeGitTransport = "https",
+    supervision?: GitSupervision,
   ): Promise<string> {
     if (args[0] === "status") environment = { ...environment, GIT_OPTIONAL_LOCKS: "0" };
     const fields = { ...ForgeRuntime.logContext.getStore(), command: args[0] };
@@ -3239,7 +3509,7 @@ export class ForgeRuntime {
     try {
       const result = this.dependencies.git
         ? await this.dependencies.git(cwd, args, signal, transport === "owned_file" ? { ...environment, GIT_ALLOW_PROTOCOL: "file" } : environment)
-        : await git(cwd, args, signal, environment, diagnostic, transport);
+        : await git(cwd, args, signal, environment, diagnostic, transport, supervision);
       forgeLog(this.dependencies.logger, "debug", "git.completed", {
         ...fields, durationMs: Math.round(performance.now() - started),
       });
@@ -3662,6 +3932,12 @@ function isPublicationOwnership(value: OwnedWorkspace): boolean {
     typeof handoff.fingerprint === "string" && /^[a-f0-9]{64}$/u.test(handoff.fingerprint));
 }
 
+function publicationAttemptMatchesHead(owned: OwnedWorkspace, attemptId: string, headSha: string, confirmed: boolean): boolean {
+  const handoffHead = owned.publicationHandoffs?.[attemptId]?.headSha;
+  return handoffHead === headSha || Boolean(confirmed && owned.baseUpdate?.expectedHeadSha === headSha &&
+    owned.baseUpdate.headSha && owned.baseUpdate.headSha === handoffHead);
+}
+
 function isOwnedBaseUpdate(value: unknown): value is OwnedBaseUpdate {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const update = value as Partial<OwnedBaseUpdate>;
@@ -3831,6 +4107,15 @@ interface GitDiagnostic {
   exitCode?: number | null;
 }
 
+interface GitSupervision {
+  execution: ForgeExecution;
+  launched?: true;
+  release(): Promise<void>;
+}
+
+// No Git process can start until its owner durably records the dispatched phase.
+const gitLaunchGate = 'import os, sys\nif os.read(0, 1) != b"1": sys.exit(125)\nos.dup2(os.open(os.devnull, os.O_RDONLY), 0)\nos.execvpe("git", ["git", *sys.argv[1:]], os.environ)';
+
 async function git(
   cwd: string,
   args: string[],
@@ -3838,6 +4123,7 @@ async function git(
   environment?: NodeJS.ProcessEnv,
   diagnostic: GitDiagnostic = {},
   transport: ForgeGitTransport = "https",
+  supervision?: GitSupervision,
 ): Promise<string> {
   signal?.throwIfAborted();
   const env: NodeJS.ProcessEnv = {
@@ -3864,36 +4150,52 @@ async function git(
   ]) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
+  const gitArgs = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "credential.interactive=false",
+    "-c",
+    "http.followRedirects=false",
+    "-c",
+    "http.sslVerify=true",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
+    ...args,
+  ];
   const child = spawn(
-    "git",
-    [
-      "-c",
-      "core.hooksPath=/dev/null",
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "credential.helper=",
-      "-c",
-      "credential.interactive=false",
-      "-c",
-      "http.followRedirects=false",
-      "-c",
-      "http.sslVerify=true",
-      "-c",
-      "maintenance.auto=false",
-      "-c",
-      "gc.auto=0",
-      ...args,
-    ],
+    supervision ? "python3" : "git",
+    supervision ? ["-I", "-S", "-c", terminalSupervisorSource, supervision.execution.directory,
+      String(process.pid), JSON.stringify(supervision.execution), "python3", "-I", "-S", "-c", gitLaunchGate, ...gitArgs] : gitArgs,
     {
       cwd,
       env,
       shell: false,
       detached: process.platform !== "win32",
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [supervision ? "pipe" : "ignore", "pipe", "pipe"],
     },
   );
+  if (supervision && child.pid) supervision.launched = true;
+  const supervisor = supervision && child.pid ? new TerminalSupervisor({
+    pid: child.pid,
+    onExit: listener => {
+      const exited = (exitCode: number | null) => listener({ exitCode: exitCode ?? 125 });
+      child.once("exit", exited);
+      return { dispose: () => { child.off("exit", exited); } };
+    },
+    kill: requestedSignal => { child.kill(requestedSignal as NodeJS.Signals); },
+  }, supervision.execution.directory, supervision.execution) : undefined;
+  child.stdin?.on("error", () => undefined);
+  let rejectOwnership: ((error: unknown) => void) | undefined;
+  const unresolvedOwnership = new Promise<never>((_resolve, reject) => { rejectOwnership = reject; });
+  void unresolvedOwnership.catch(() => undefined);
   const output: Buffer[] = [];
   const errorOutput: Buffer[] = [];
   let bytes = 0;
@@ -3902,7 +4204,8 @@ async function git(
     if (failure) return;
     diagnostic.outcome = outcome;
     failure = reason ?? new Error("Git command was cancelled.");
-    if (child.pid) {
+    if (supervisor) void supervisor.terminate().catch(error => { rejectOwnership!(error); });
+    else if (child.pid) {
       try {
         process.kill(
           process.platform === "win32" ? child.pid : -child.pid,
@@ -3919,8 +4222,8 @@ async function git(
       stop(new Error("Git command exceeded its output limit."), "output_limit");
     else (retain ? output : errorOutput).push(chunk);
   };
-  child.stdout.on("data", (chunk: Buffer) => collect(chunk, true));
-  child.stderr.on("data", (chunk: Buffer) => collect(chunk, false));
+  child.stdout!.on("data", (chunk: Buffer) => collect(chunk, true));
+  child.stderr!.on("data", (chunk: Buffer) => collect(chunk, false));
   const abort = (): void => stop(signal?.reason, "cancelled");
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
@@ -3928,20 +4231,36 @@ async function git(
     () => stop(new Error("Git command exceeded its five minute deadline."), "timeout"),
     300_000,
   );
-  try {
-    const code = await new Promise<number | null>((resolve) => {
-      child.once("error", (error) => {
-        diagnostic.outcome = "spawn_failed";
-        failure = error;
-      });
-      child.once("close", resolve);
+  const closed = new Promise<number | null>((resolve) => {
+    child.once("error", (error) => {
+      diagnostic.outcome = "spawn_failed";
+      failure = error;
     });
+    child.once("close", resolve);
+  });
+  try {
+    if (supervision && supervisor) {
+      try {
+        await supervisor.ready();
+        if (failure) throw failure;
+        await supervision.release();
+        if (failure) throw failure;
+        await new Promise<void>((resolve, reject) => child.stdin!.end("1", (error?: Error | null) => error ? reject(error) : resolve()));
+      } catch (error) {
+        stop(error, diagnostic.outcome ?? "spawn_failed");
+      }
+    }
+    const code = await Promise.race([closed, unresolvedOwnership]);
+    const supervisedExit = await supervisor?.completion;
+    if (supervisedExit?.error) throw supervisedExit.error;
     diagnostic.exitCode = code;
     if (failure) throw failure;
     if (code !== 0) {
       diagnostic.outcome = "exit_code";
       if (args[0] === "push" && /refusing to allow a GitHub App to create or update workflow\b/iu.test(Buffer.concat(errorOutput).toString("utf8")))
         throw new Error("GitHub rejected workflow changes. Grant the worker App Workflows: write permission and approve it for this installation, then retry publishing.");
+      if (args[0] === "push" && /\[(?:remote )?rejected\].*\((?:non-fast-forward|fetch first|stale info)\)/iu.test(Buffer.concat(errorOutput).toString("utf8")))
+        throw new Error("Git rejected publication because the remote branch no longer matches the expected history or exact source lease. Refresh the published head before continuing; local work was preserved.");
       throw Object.assign(new Error(`Git ${args[0]} failed with exit code ${code}.`), { code });
     }
     return Buffer.concat(output).toString("utf8");
@@ -3965,4 +4284,56 @@ function isClaudeConversationBinding(value: unknown, role: unknown): value is Cl
 
 function isPublicationLease(value: unknown): value is ForgePublicationLease {
   return isRecord(value) && ["ci_repair", "rebase"].includes(String(value.purpose)) && isCommitSha(value.expectedRemoteHeadSha);
+}
+
+function isContinuationPublication(value: unknown): value is ForgeContinuationPublication {
+  return isRecord(value) && isRecord(value.repository) &&
+    ["github", "gitlab"].includes(String(value.repository.provider)) && typeof value.repository.apiUrl === "string" &&
+    typeof value.repository.projectPath === "string" && typeof value.branch === "string" && Boolean(value.branch) &&
+    typeof value.attemptId === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(value.attemptId) && isCommitSha(value.previousHeadSha);
+}
+
+function copyContinuationPublication(value: ForgeContinuationPublication): ForgeContinuationPublication {
+  if (!isContinuationPublication(value)) throw new Error("Continuation publication requires its exact repository, branch, attempt and original commit.");
+  validateRepository(value.repository);
+  return { repository: { ...value.repository }, branch: value.branch, attemptId: value.attemptId, previousHeadSha: value.previousHeadSha };
+}
+
+function sameContinuationRepository(value: ForgeContinuationPublication, repository: ForgeRepository, branch: string): boolean {
+  return value.repository.provider === repository.provider && value.repository.apiUrl === repository.apiUrl &&
+    value.repository.projectPath === repository.projectPath && value.branch === branch;
+}
+
+function sameContinuationPublication(left: ForgeContinuationPublication, right: ForgeContinuationPublication): boolean {
+  return sameContinuationRepository(left, right.repository, right.branch) && left.attemptId === right.attemptId && left.previousHeadSha === right.previousHeadSha;
+}
+
+function isOwnedCompletedRewrite(value: unknown): value is OwnedCompletedRewrite {
+  return isRecord(value) && typeof value.attemptId === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(value.attemptId) &&
+    isCommitSha(value.previousHeadSha) && isCommitSha(value.headSha) && value.previousHeadSha !== value.headSha && typeof value.confirmed === "boolean" &&
+    (value.retired === undefined || value.retired === true) &&
+    (value.dispatch === undefined || !value.confirmed && !value.retired && isRecord(value.dispatch) &&
+      ["prepared", "dispatched"].includes(String(value.dispatch.phase)) && isRecord(value.dispatch.owner) &&
+      isUuid(value.dispatch.owner.bootId) && typeof value.dispatch.owner.pidNamespace === "string" && /^pid:\[\d+\]$/u.test(value.dispatch.owner.pidNamespace) &&
+      Number.isSafeInteger(value.dispatch.owner.pid) && (value.dispatch.owner.pid as number) > 0 &&
+      typeof value.dispatch.owner.started === "string" && /^\d+$/u.test(value.dispatch.owner.started) &&
+      isRecord(value.dispatch.execution) && isUuid(value.dispatch.execution.executionId) &&
+      value.dispatch.execution.bootId === value.dispatch.owner.bootId && value.dispatch.execution.pidNamespace === value.dispatch.owner.pidNamespace &&
+      typeof value.dispatch.execution.directory === "string" && isRecord(value.dispatch.execution.receiptDirectory) &&
+      value.dispatch.execution.receiptDirectory.path === value.dispatch.execution.directory &&
+      typeof value.dispatch.execution.receiptDirectory.dev === "string" && /^\d+$/u.test(value.dispatch.execution.receiptDirectory.dev) &&
+      typeof value.dispatch.execution.receiptDirectory.ino === "string" && /^\d+$/u.test(value.dispatch.execution.receiptDirectory.ino) &&
+      (value.dispatch.execution.receiptDirectory.durable === undefined || isDurableDirectoryIdentity(value.dispatch.execution.receiptDirectory.durable)));
+}
+
+async function gitOwnerIdentity(pid: number): Promise<{ started: string; state: string } | undefined> {
+  try {
+    const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (!fields[19] || !fields[0]) throw new Error("Completed rewrite dispatch owner identity could not be read.");
+    return { started: fields[19], state: fields[0] };
+  } catch (error) {
+    if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return undefined;
+    throw error;
+  }
 }

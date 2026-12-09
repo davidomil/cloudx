@@ -1,5 +1,7 @@
 import { parseCiAdmission, parseCiAdmissionRecovery } from "./ForgeCiAdmissionValidation.js";
-import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, FORGE_EXECUTION_PRECONDITION_REASONS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH, isForgeTurnCompletion } from "@cloudx/shared";
+import { isCodexNativeError, parseCodexNativeError } from "@cloudx/shared";
+import { CLAUDE_LAUNCH_MODES, CODEX_REASONING_EFFORTS, FORGE_EXECUTION_ERROR_CODES, FORGE_EXECUTION_ERROR_TYPES, FORGE_EXECUTION_PRECONDITION_REASONS, FORGE_PUBLICATION_CONFIRMATION_WINDOW_MS, MAX_FORGE_BATCH_ISSUES, MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES, MAX_FORGE_MODEL_CAPACITY_RETRIES, MAX_FORGE_REVIEW_DRAFT_BODY_LENGTH, MAX_FORGE_REVIEW_HISTORY, MAX_FORGE_REVIEW_REPORT_BODY_LENGTH, hasManualCiRepairEvidence, isForgeTurnCompletion } from "@cloudx/shared";
+import { createHash } from "node:crypto";
 import type {
   ForgeAutoReview,
   ForgeBatchIssueResult,
@@ -470,7 +472,27 @@ function parseRebaseRecovery(value: unknown, worker: ForgeWorker): NonNullable<F
     worker.branch !== branch || worker.baseBranch !== baseBranch ||
     !worker.headSha || ![expectedHeadSha.toLowerCase(), headSha?.toLowerCase()].includes(worker.headSha.toLowerCase()))
     throw new Error("Rebase recovery requires the matching owned issue checkout, published request, and commit.");
-  return { branch, baseBranch, expectedHeadSha, originalHeadSha, targetHeadSha, phase, ...(headSha ? { headSha } : {}) };
+  let launch: NonNullable<ForgeWorker["rebaseRecovery"]>["launch"];
+  if (input.launch !== undefined) {
+    const saved = object(input.launch);
+    const repository = object(saved.repository);
+    if (repository.provider !== worker.repository.provider || repository.apiUrl !== worker.repository.apiUrl ||
+        repository.projectPath !== worker.repository.projectPath || saved.changeNumber !== worker.changeNumber ||
+        !["prepared", "dispatching", "dispatched"].includes(String(saved.state)) ||
+        saved.state !== "dispatched" && phase !== "resolving" ||
+        saved.state === "prepared" && (saved.attemptId !== undefined || worker.tabId !== undefined || worker.pendingContinuation?.deliveryAttemptId !== undefined) ||
+        saved.state === "dispatching" && (saved.attemptId !== worker.attemptId || saved.attemptId !== worker.completion?.attemptId) ||
+        saved.modelCapacityRecovery !== undefined && !["automatic", "manual", "continuation"].includes(String(saved.modelCapacityRecovery)) ||
+        saved.state !== "prepared" && (typeof saved.attemptId !== "string" ||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(saved.attemptId)))
+      throw new Error("Invalid rebase recovery launch identity.");
+    launch = { repository: { ...worker.repository }, changeNumber: worker.changeNumber,
+      state: saved.state as NonNullable<typeof launch>["state"],
+      ...(saved.attemptId === undefined ? {} : { attemptId: saved.attemptId as string }),
+      ...(saved.modelCapacityRecovery === undefined ? {} : { modelCapacityRecovery: saved.modelCapacityRecovery as NonNullable<typeof launch>["modelCapacityRecovery"] }) };
+  }
+  return { branch, baseBranch, expectedHeadSha, originalHeadSha, targetHeadSha, phase,
+    ...(headSha ? { headSha } : {}), ...(launch ? { launch } : {}) };
 }
 
 function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnostic {
@@ -540,12 +562,16 @@ function parseCiDiagnostic(value: unknown, worker: ForgeWorker): ForgeCiDiagnost
     !["failure", "failed", "timed_out"].includes(job.conclusion) ||
     testedSha !== undefined && job.testedSha.toLowerCase() !== testedSha.toLowerCase())))
     throw new Error("Actionable CI diagnostics require code failures, bounded logs and matching tested commits.");
-  return {
+  const diagnostic: ForgeCiDiagnostic = {
     repository: { ...worker.repository }, changeNumber: worker.changeNumber!,
     sourceHeadSha: commitSha(input.sourceHeadSha, "CI source head"), targetHeadSha: commitSha(input.targetHeadSha, "CI target head"),
     ...(testedSha === undefined ? {} : { testedSha }), failureKey: nonblankText(input.failureKey, "CI failure identity", 4096),
     state, ...(input.reason === undefined ? {} : { reason: nonblankText(input.reason, "CI diagnostic reason", 4096) }), jobs,
+    ...(input.manualRepairEligible === true ? { manualRepairEligible: true } : {}),
   };
+  if (input.manualRepairEligible !== undefined && (input.manualRepairEligible !== true || !hasManualCiRepairEvidence(diagnostic)))
+    throw new Error("Manual CI repair eligibility requires complete pinned unknown failure evidence.");
+  return diagnostic;
 }
 
 function parseCiRecovery(value: unknown, worker: ForgeWorker): NonNullable<ForgeWorker["ciRecovery"]> {
@@ -643,7 +669,7 @@ function parseCiRepair(value: unknown, worker: ForgeWorker): ForgeCiRepair {
   if (attemptId !== undefined && (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(attemptId) || !attempts && !manual))
     throw new Error("Invalid CI repair attempt identity.");
   const repairedHeadSha = input.repairedHeadSha === undefined ? undefined : commitSha(input.repairedHeadSha, "CI repaired head");
-  if (phase !== "diagnosing" && phase !== "blocked" && diagnostic?.state !== "actionable" ||
+  if (phase !== "diagnosing" && phase !== "blocked" && diagnostic?.state !== "actionable" && !(manual && diagnostic && hasManualCiRepairEvidence(diagnostic)) ||
     phase === "diagnosing" && diagnostic?.state === "actionable" && diagnosticStatus !== "stale" ||
     ["launching", "repairing", "publishing", "reviewing"].includes(phase) && !attempts && !manual ||
     ["launching", "repairing", "publishing", "reviewing"].includes(phase) && !manual &&
@@ -1046,8 +1072,8 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
     }
     if (worker.status === "draft" && (!parsed.batch || [
       "repositoryPath", "worktreePath", "branch", "tabId", "attemptId", "completion", "retainedWorkspace",
-      "publicationState", "publicationFailure", "publicationRecovery", "pendingPublication", "changeNumber", "changeUrl", "headSha", "mergeAttempted",
-      "mergeConflict", "ciRepair", "ciRecovery", "ciAdmission", "ciAdmissionRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "humanWait", "humanContinuation",
+      "publicationState", "publicationFailure", "publicationRecovery", "completedRewrite", "pendingPublication", "changeNumber", "changeUrl", "headSha", "mergeAttempted",
+      "mergeConflict", "ciRepair", "ciRecovery", "ciAdmission", "ciAdmissionRecovery", "rebaseRecovery", "issueWorkerId", "providerRetryAt", "resourceCleanupNotificationDigest", "executionSettings", "modelCapacityRecovery", "providerIncident", "providerIncidentResolvedByTurnId", "humanWait", "humanContinuation",
     ].some(key => worker[key] !== undefined) || parsed.batch.results !== undefined || parsed.batch.recovery !== undefined))
       throw new Error("A draft batch cannot own execution or publication state.");
     if (worker.completion !== undefined) {
@@ -1070,7 +1096,10 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
         throw new Error("A completion handoff requires a valid report and successful native turn before its deadline.");
       if (report && (report.kind !== worker.kind || worker.attemptId !== undefined && report.kind === "review" && report.headSha !== worker.headSha))
         throw new Error("Saved completion report must match the worker revision.");
-      parsed.completion = { attemptId, deadlineAt, ...(readyAt ? { readyAt } : {}), ...(turn === undefined ? {} : { turn: turn as NonNullable<ForgeWorker["completion"]>["turn"] }), ...(report ? { report } : {}), ...(reportError ? { reportError } : {}), ...(continuationRequired ? { continuationRequired } : {}) };
+      parsed.completion = { attemptId, deadlineAt, ...(readyAt ? { readyAt } : {}), ...(turn === undefined ? {} : { turn: {
+        ...turn as NonNullable<NonNullable<ForgeWorker["completion"]>["turn"]>,
+        ...(isForgeTurnCompletion(turn) && turn.providerIncident ? { providerIncident: parseCodexNativeError(turn.providerIncident) } : {})
+      } }), ...(report ? { report } : {}), ...(reportError ? { reportError } : {}), ...(continuationRequired ? { continuationRequired } : {}) };
       if (completion.reviewScope !== undefined) {
         const scope = parseReviewScope(completion.reviewScope);
         if (worker.kind !== "review" || worker.attemptId !== undefined && scope.current.headSha !== worker.headSha ||
@@ -1111,6 +1140,18 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
         ...(settings.accountId === undefined ? {} : { accountId: nonblankText(settings.accountId, "worker account", 256) }),
         ...(settings.claudeLaunchMode === undefined ? {} : { claudeLaunchMode: settings.claudeLaunchMode as NonNullable<ForgeWorker["executionSettings"]>["claudeLaunchMode"] }),
       };
+    }
+    if (worker.providerIncident !== undefined) {
+      if (!isCodexNativeError(worker.providerIncident) || worker.providerIncident.workerId !== parsed.id ||
+          !["policy", "access", "unclassified"].includes(worker.providerIncident.classification ?? ""))
+        throw new Error("Invalid saved provider incident.");
+      parsed.providerIncident = parseCodexNativeError(worker.providerIncident);
+    }
+    if (worker.providerIncidentResolvedByTurnId !== undefined) {
+      if (!parsed.providerIncident || typeof worker.providerIncidentResolvedByTurnId !== "string" ||
+          !/^[a-zA-Z0-9_-]{1,128}$/u.test(worker.providerIncidentResolvedByTurnId))
+        throw new Error("Invalid saved provider incident completion.");
+      parsed.providerIncidentResolvedByTurnId = worker.providerIncidentResolvedByTurnId;
     }
     if (worker.modelCapacityRecovery !== undefined) {
       const recovery = object(worker.modelCapacityRecovery);
@@ -1186,6 +1227,8 @@ export function parseWorkers(value: unknown): ForgeWorker[] {
       parsed.ciRecovery = parseCiRecovery(worker.ciRecovery, parsed);
     if (worker.ciAdmission !== undefined) parsed.ciAdmission = parseCiAdmission(worker.ciAdmission);
     if (worker.ciAdmissionRecovery !== undefined) parsed.ciAdmissionRecovery = parseCiAdmissionRecovery(worker.ciAdmissionRecovery, parsed);
+    if (worker.completedRewrite !== undefined)
+      parsed.completedRewrite = parseCompletedRewrite(worker.completedRewrite, parsed);
     if (parsed.providerRetryAt && (
       parsed.kind !== "issue" || parsed.status !== "paused" || !parsed.autoReview?.enabled ||
       parsed.mergeAttempted || ["creating", "uncertain"].includes(parsed.publicationState ?? "") ||
@@ -1214,6 +1257,53 @@ function requirePublicationRepository(value: unknown, worker: ForgeWorker): void
   const repository = object(value);
   if (repository.provider !== worker.repository.provider || repository.apiUrl !== worker.repository.apiUrl || repository.projectPath !== worker.repository.projectPath)
     throw new Error("Publication recovery evidence must belong to the worker repository.");
+}
+
+export function completedRewriteHandoffDigest(worker: ForgeWorker): string {
+  const handoff = worker.pendingPublication?.handoff;
+  return createHash("sha256").update(JSON.stringify({
+    attemptId: worker.completion?.attemptId,
+    report: worker.completion?.report && parseWorkerReport(worker.completion.report),
+    handoff: handoff && { headSha: handoff.headSha, retainedPaths: handoff.retainedPaths,
+      ...(handoff.retainedEvidencePaths === undefined ? {} : { retainedEvidencePaths: handoff.retainedEvidencePaths }) },
+  })).digest("hex");
+}
+
+function parseCompletedRewrite(value: unknown, worker: ForgeWorker): NonNullable<ForgeWorker["completedRewrite"]> {
+  const input = object(value);
+  requirePublicationRepository(input.repository, worker);
+  const phase = input.phase;
+  const branch = nonblankText(input.branch, "completed rewrite branch", 1024);
+  const attemptId = nonblankText(input.attemptId, "completed rewrite attempt", 36);
+  const previousHeadSha = commitSha(input.previousHeadSha, "completed rewrite original head");
+  const headSha = commitSha(input.headSha, "completed rewrite handoff head");
+  const handoffDigest = nonblankText(input.handoffDigest, "completed rewrite handoff digest", 64);
+  if (worker.kind !== "issue" || !Number.isSafeInteger(input.changeNumber) || Number(input.changeNumber) < 1 ||
+      input.changeNumber !== worker.changeNumber || !["blocked", "publishing", "reviewing", "retired"].includes(String(phase)) ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(attemptId) || !/^[a-f0-9]{64}$/.test(handoffDigest) || headSha === previousHeadSha)
+    throw new Error("Invalid completed rewrite recovery identity.");
+  if (phase === "retired") {
+    const attached = worker.worktreePath !== undefined || worker.branch !== undefined;
+    if (!["completed", "cleanup_failed"].includes(worker.status) || worker.pendingPublication ||
+        attached && (!worker.repositoryPath || worker.branch !== branch ||
+          !worker.worktreePath || worker.worktreePath !== worker.retainedWorkspace?.worktreePath))
+      throw new Error("A retired completed rewrite can only retain historical evidence or its matching workspace for terminal cleanup.");
+  } else if (phase !== "reviewing") {
+    const publication = worker.pendingPublication;
+    const completion = worker.completion;
+    const digest = completedRewriteHandoffDigest(worker);
+    if (!worker.repositoryPath || !worker.worktreePath || worker.branch !== branch ||
+        !completion?.readyAt || completion.turn?.status !== "completed" || completion.report?.kind !== "issue" ||
+        completion.reportError || completion.continuationRequired || completion.attemptId !== attemptId ||
+        publication?.handoff?.headSha !== headSha || publication.previousHeadSha !== previousHeadSha ||
+        !publication.headSha && JSON.stringify(parseWorkerReport(publication.report)) !== JSON.stringify(parseWorkerReport(completion.report)) ||
+        publication.headSha && publication.headSha !== headSha || publication.baseUpdate || digest !== handoffDigest ||
+        worker.rebaseRecovery && worker.rebaseRecovery.phase !== "reviewing" ||
+        worker.ciRepair && ["launching", "repairing", "publishing"].includes(worker.ciRepair.phase))
+      throw new Error("Completed rewrite recovery must match the owned checkout and exact saved completion handoff.");
+  }
+  return { repository: { ...worker.repository }, branch, changeNumber: Number(input.changeNumber), attemptId,
+    previousHeadSha, headSha, handoffDigest, phase: phase as NonNullable<ForgeWorker["completedRewrite"]>["phase"] };
 }
 
 function parsePublicationFailure(value: unknown, worker: ForgeWorker): NonNullable<ForgeWorker["publicationFailure"]> {

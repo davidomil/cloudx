@@ -7,6 +7,7 @@ import type { AgentUsageSummary, DirectoryOwnershipAvailability, DirectoryOwners
 
 import { AgentSwitchMenu, useAgentSwitchMenu } from "./AgentSwitchMenu.js";
 import { openNativeWorkDetails } from "./nativeWorkDetails.js";
+import { ProviderIncidentDetails, ProviderAccessGuidance, needsProviderAccessReview } from "./ProviderIncidentDetails.js";
 import { useCooperationBoards } from "./cooperation/cooperationBoards.js";
 import { ControlButton } from "./Control.js";
 import { DirectoryOwnershipRecovery } from "./DirectoryOwnershipRecovery.js";
@@ -451,7 +452,9 @@ function AutoReviewToggle({ enabled, disabled, onChange }: { enabled: boolean; d
 function autoReviewProgress(worker: ForgeWorker) {
   if (!worker.autoReview?.enabled) return undefined;
   if (worker.completion?.continuationRequired) return "Auto review is waiting for implementation. Continue with message to finish the work.";
-  const action = canRecoverPublication(worker) ? "Check publication" : worker.pendingPublication ? "Retry publication" : "Resume";
+  const rewrite = completedRewriteSelection(worker);
+  const action = rewrite ? rewrite.phase === "publishing" ? "Reconcile rewrite publication" : "Publish completed rewrite"
+    : canRecoverPublication(worker) ? "Check publication" : worker.pendingPublication ? "Retry publication" : "Resume";
   if (["paused", "stopped"].includes(worker.status) && worker.ciRepair?.phase === "blocked") return "Auto review is waiting for CI repair. Continue CI repair to start implementation; Resume only rechecks the loop.";
   if (["paused", "stopped"].includes(worker.status)) return `Auto review is enabled. ${action} to continue the loop.`;
   if (["failed", "cleanup_failed"].includes(worker.status)) return `Auto review is waiting for attention. ${action} after resolving the error.`;
@@ -462,6 +465,24 @@ function canRecoverPublication(worker: ForgeWorker) {
   return worker.kind === "issue" && !worker.changeNumber && !!worker.pendingPublication?.headSha &&
     ["creating", "uncertain", "not_started", "rejected"].includes(worker.publicationState ?? "") &&
     ["failed", "paused", "stopped"].includes(worker.status);
+}
+
+function completedRewriteSelection(worker: ForgeWorker) {
+  const rewrite = worker.completedRewrite;
+  const publication = worker.pendingPublication;
+  if (worker.kind !== "issue" || !rewrite || !["blocked", "publishing"].includes(rewrite.phase) ||
+      !["failed", "paused", "stopped"].includes(worker.status) || worker.mergeAttempted || publication?.baseUpdate ||
+      worker.rebaseRecovery && worker.rebaseRecovery.phase !== "reviewing" ||
+      worker.ciRepair && ["launching", "repairing", "publishing"].includes(worker.ciRepair.phase) ||
+      rewrite.repository.provider !== worker.repository.provider || rewrite.repository.apiUrl !== worker.repository.apiUrl ||
+      rewrite.repository.projectPath !== worker.repository.projectPath || rewrite.branch !== worker.branch ||
+      rewrite.changeNumber !== worker.changeNumber || rewrite.attemptId !== worker.completion?.attemptId ||
+      worker.completion.turn?.status !== "completed" || !worker.completion.readyAt || worker.completion.report?.kind !== "issue" ||
+      worker.completion.reportError || worker.completion.continuationRequired ||
+      publication?.handoff?.headSha !== rewrite.headSha || publication.previousHeadSha !== rewrite.previousHeadSha ||
+      publication.headSha && publication.headSha !== rewrite.headSha)
+    return undefined;
+  return rewrite;
 }
 
 type WorkerCardProps = {
@@ -681,7 +702,10 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
   const reviewRunning = reviews.some(review => ["starting", "running"].includes(review.status));
   const canPause = !!worker.modelCapacityRecovery?.retryAt || ["starting", "running", "awaiting_publication", "awaiting_merge"].includes(worker.status) || (worker.status === "awaiting_review" && automaticReview);
   const recoverPublication = canRecoverPublication(worker) && !reviewRunning;
-  const canResume = !recoverPublication && !reviewRunning && !worker.completion?.continuationRequired && ["paused", "failed", "stopped", "cleanup_failed", "awaiting_review", "awaiting_merge"].includes(worker.status);
+  const completedRewrite = completedRewriteSelection(worker);
+  const recoverRewrite = completedRewrite && reviews.every(review => review.status === "completed" &&
+    (!review.draft || !["posting", "post_failed"].includes(review.draft.status)));
+  const canResume = !recoverPublication && !completedRewrite && !reviewRunning && !worker.completion?.continuationRequired && ["paused", "failed", "stopped", "cleanup_failed", "awaiting_review", "awaiting_merge"].includes(worker.status);
   const pendingPublication = worker.pendingPublication;
   const reportedHandoff = worker.completion?.report?.kind === "issue" && worker.completion.report.handoff?.status === "ready"
     ? worker.completion.report.handoff : undefined;
@@ -702,6 +726,7 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     reviews.every(review => review.status === "completed");
   const canStop = ["starting", "running", "waiting_for_answer", "awaiting_publication", "awaiting_merge", "paused", "awaiting_review", "failed"].includes(worker.status);
   const progress = worker.providerRetryAt || worker.modelCapacityRecovery?.retryAt ? undefined : autoReviewProgress(worker);
+  const providerIncident = worker.providerIncident ?? worker.completion?.turn?.providerIncident;
   const draft = archivedDraft ?? worker.draft;
   const card = <article className="forge-worker" aria-label={worker.batch ? `Batch worker ${worker.title}` : `${worker.kind} worker #${worker.number}`}>
     <div className="forge-worker-heading"><strong>{worker.batch ? "Batch" : `${worker.kind === "issue" ? "Issue" : "Review"} #${worker.number}`} · {worker.title}</strong>{!archivedDraft ? <span className={`forge-status forge-status-${worker.status}`}>{forgeWorkerStatusLabel(worker)}</span> : null}</div>
@@ -711,6 +736,16 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
     {!archivedDraft && worker.activity ? <p role="status" className="forge-notice">{activityText(worker.activity)}</p> : null}
     {!archivedDraft && !worker.activity && busy ? <p role="status" className="forge-muted">Worker action pending. Waiting for Forge to report its phase.</p> : null}
     {!archivedDraft && worker.error && worker.status !== "awaiting_publication" ? <p role="alert" className="forge-notice">{worker.error}</p> : null}
+    {!archivedDraft && providerIncident ? <details open={!worker.providerIncidentResolvedByTurnId} aria-label="Provider incident">
+      <summary>{worker.providerIncidentResolvedByTurnId ? "Resolved provider incident" : "Provider incident"}</summary>
+      <ProviderIncidentDetails incident={providerIncident} />
+      {worker.providerIncidentResolvedByTurnId ? <p>Provider recovery confirmed by native completion of turn <code>{worker.providerIncidentResolvedByTurnId}</code>. The failed attempt remains recorded.</p>
+        : needsProviderAccessReview(providerIncident) ? <>
+          <ProviderAccessGuidance />
+          <p>After resolving access, use Resume to deliberately continue the same conversation with the saved model and account. A manual request does not establish provider acceptance. Recovery requires a subsequent successful native completion.</p>
+          {["starting", "running"].includes(worker.status) ? <p role="status">Same-conversation resume requested. Waiting for native completion.</p> : null}
+        </> : null}
+    </details> : null}
     {!archivedDraft ? (["launch", "cleanup"] as const).map(phase => {
       const failure = worker.executionFailures?.[phase];
       const label = phase === "launch" ? "Launch failure" : "Cleanup failure";
@@ -759,6 +794,19 @@ function ActiveWorkerCard({ worker, workers, archivedDraft, request, placement, 
       }))}>Omit reply</ControlButton>
     </section> : null}
     {!archivedDraft && worker.publicationFailure ? <PublicationFailure failure={worker.publicationFailure} /> : null}
+    {!archivedDraft && worker.completedRewrite ? <section aria-label="Completed rewrite recovery">
+      <p><strong>Completed rewrite recovery</strong> · {worker.completedRewrite.phase}</p>
+      <p>Original published commit: <code>{worker.completedRewrite.previousHeadSha}</code></p>
+      <p>Completed commit: <code>{worker.completedRewrite.headSha}</code></p>
+      {worker.completedRewrite.phase === "retired"
+        ? <p>The issue closed and this rewrite was retired. Recover any retained files from Saved evidence. Start a new worker if the issue reopens.</p>
+        : <p>Forge preserves the completed report, validation and local files. Publication replaces only the unchanged original head on this owned branch. The new commit requires fresh Forge review and passing hosted CI.</p>}
+      {worker.completedRewrite.phase === "publishing" ? <p role="status">Publication may have reached the remote. Reconcile the saved publication before authorizing further work.</p> : null}
+      {recoverRewrite ? <ControlButton size="compact" disabled={busy || controlling} onClick={() => void runAction(() => request("forge.worker.recoverCompletedRewrite", {
+        workerId: worker.id, attemptId: completedRewrite.attemptId,
+        previousHeadSha: completedRewrite.previousHeadSha, headSha: completedRewrite.headSha, ...placement,
+      }))}>{completedRewrite.phase === "publishing" ? "Reconcile rewrite publication" : "Publish completed rewrite"}</ControlButton> : null}
+    </section> : null}
     {!archivedDraft && (recoverPublication || worker.publicationRecovery) ? <section aria-label="Publication recovery">
       <p><strong>Publication recovery</strong>{worker.publicationRecovery ? ` · ${worker.publicationRecovery.phase}` : ""}</p>
       <p>Check the saved repository, owned branch, target branch and pushed commit. Forge can adopt a matching request and continue publication without another implementation turn.</p>

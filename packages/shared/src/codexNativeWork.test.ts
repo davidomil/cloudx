@@ -40,6 +40,21 @@ describe("native work contracts", () => {
     expect(parseCodexNativeWork(resolved)).toEqual(resolved);
   });
 
+  it("retains redacted policy incident origin when the current execution and turn change", () => {
+    const incident = { ...work.lastError!, classification: "policy" as const, observedAt: work.updatedAt, model: "gpt-6.1-sol",
+      executionId: work.executionId, threadId: work.threadId, turnId: work.turnId, workerId: "worker-1", attemptId: "attempt-1" };
+    const resumed = { ...work, executionId: "restarted-execution", turnId: "next-turn", lastError: incident };
+    expect(parseCodexNativeWork({ ...resumed, lastError: { ...incident, prompt: "private request" } })).toEqual(resumed);
+  });
+
+  it.each([
+    { classification: "retryable" }, { observedAt: "unknown" }, { observedAt: "1".repeat(65) },
+    { model: "private prompt content" }, { model: "a".repeat(129) }, { model: null },
+    { executionId: "../execution" }, { threadId: "" }, { turnId: null }, { workerId: "with spaces" }, { attemptId: "a".repeat(129) }
+  ])("rejects malformed incident metadata: %j", metadata => {
+    expect(isCodexNativeWork({ ...work, lastError: { ...work.lastError, ...metadata } })).toBe(false);
+  });
+
   it.each([
     { version: 2 }, { tabId: "../tab" }, { executionId: "" }, { threadId: null }, { updatedAt: "unknown" },
     { turnStatus: "idle" }, { goalStatus: "failed" }, { recoveryStatus: "ready" },
@@ -52,4 +67,30 @@ describe("native work contracts", () => {
     expect(isCodexNativeWork({ ...work, ...patch })).toBe(false);
     expect(() => parseCodexNativeWork({ ...work, ...patch })).toThrow("Invalid Codex native work");
   });
+});
+
+it("projects attachment size metadata without original content", () => {
+  const rejection = { id: "attachment-1", encodedBytes: 33_554_433, maxEncodedBytes: 33_554_432 };
+  expect(parseCodexNativeWork({ ...work, attachmentRejection: { ...rejection, path: "/private/image.png", dataBase64: "private" } })).toEqual({ ...work, attachmentRejection: rejection });
+});
+
+it("preserves provider incident origin alongside a rejected attachment without private content", () => {
+  const lastError = { ...work.lastError!, classification: "policy" as const, observedAt: work.updatedAt,
+    model: "gpt-6.1-sol", executionId: "original-execution", threadId: work.threadId, turnId: "original-turn",
+    workerId: "worker-1", attemptId: "attempt-1" };
+  const attachmentRejection = { id: "attachment-1", encodedBytes: 33_554_433, maxEncodedBytes: 33_554_432 };
+  const expected = { ...work, lastError, attachmentRejection };
+  expect(parseCodexNativeWork({ ...expected,
+    lastError: { ...lastError, prompt: "private prompt" },
+    attachmentRejection: { ...attachmentRejection, path: "/private/image.png", dataBase64: "private image" }
+  })).toEqual(expected);
+  expect(isCodexNativeWork({ ...expected, lastError: { ...lastError, model: "private prompt" } })).toBe(false);
+  expect(isCodexNativeWork({ ...expected, attachmentRejection: { ...attachmentRejection, encodedBytes: 0 } })).toBe(false);
+});
+
+it.each([null, {}, { encodedBytes: 1, maxEncodedBytes: 2 }, { encodedBytes: 2, maxEncodedBytes: 2 },
+  { encodedBytes: 2, maxEncodedBytes: 0 }, { encodedBytes: Infinity, maxEncodedBytes: 1 },
+  { encodedBytes: 2.5, maxEncodedBytes: 1 }, { encodedBytes: 2, maxEncodedBytes: "1" }])("rejects invalid attachment size metadata: %j", attachmentRejection => {
+  const rejection = attachmentRejection && typeof attachmentRejection === "object" ? { id: "attachment-1", ...attachmentRejection } : attachmentRejection;
+  expect(isCodexNativeWork({ ...work, attachmentRejection: rejection })).toBe(false);
 });

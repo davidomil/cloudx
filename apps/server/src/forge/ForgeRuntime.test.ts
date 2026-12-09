@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { create as createTar, extract as extractTar } from "tar";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -20,8 +20,10 @@ import { PluginRegistry } from "../pluginRegistry.js";
 import { SessionStore } from "../sessionStore.js";
 import { JsonStateFile } from "../jsonStateFile.js";
 import { ForgeDiagnosticPersistenceError } from "./ForgeExecution.js";
+import { TerminalSupervisor } from "../terminal/TerminalSupervisor.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
 import { RetainedSnapshotFixture } from "./fixtures/RetainedSnapshotFixture.js";
+import { ForgeExecutionRecovery } from "./ForgeExecution.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
 import { WorkspaceCleanupService } from "../workspace/WorkspaceCleanupService.js";
 import * as filesystemEvidence from "../filesystemIdentity.js";
@@ -38,10 +40,12 @@ import { BlackboardService } from "../cooperation/BlackboardService.js";
 import {
   ForgeRuntime,
   ForgeBranchConflictError,
+  ForgeCompletedRewriteError,
   ForgeHandoffError,
   assertForgeOrigin,
   type ForgeRuntimeDependencies,
   type ForgeWorkspace,
+  type ForgeContinuationPublication,
 } from "./ForgeRuntime.js";
 
 const execute = promisify(execFile);
@@ -1538,7 +1542,8 @@ describe("ForgeRuntime publication recovery verification", () => {
     await fs.writeFile(manifestPath, JSON.stringify(manifest));
     runtime = new ForgeRuntime(dependencies());
 
-    await expect(runtime.verifyPublicationBranch(workspace, headSha, expectedRepository)).rejects.toThrow("exact saved handoff and confirmed published commit");
+    await expect(runtime.verifyPublicationBranch(workspace, headSha, expectedRepository)).rejects.toThrow(evidence === "unconfirmed push"
+      ? "exact saved handoff and confirmed published commit" : "ownership record is missing or invalid");
   });
 
   it("rejects retained evidence changed during remote inspection", async () => {
@@ -2535,6 +2540,714 @@ describe("ForgeRuntime owned branch updates", () => {
     return { workspace, publishedHead, repairedHead, lease: { purpose: "ci_repair" as const, expectedRemoteHeadSha: publishedHead } };
   }
 
+  async function completedContinuation(rewrite = true) {
+    const { workspace, publishedHead } = await publishedIssue();
+    if (rewrite) {
+      await advanceTarget();
+      await git(workspace.worktreePath, "fetch", origin, "main");
+      await git(workspace.worktreePath, "rebase", "FETCH_HEAD");
+    }
+    await fs.writeFile(path.join(workspace.worktreePath, "review-fix.txt"), "Completed review feedback\n");
+    await git(workspace.worktreePath, "add", "review-fix.txt");
+    await git(workspace.worktreePath, "commit", "-m", "TEST: address review feedback");
+    const completedHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    await fs.mkdir(path.join(workspace.worktreePath, ".git/info"), { recursive: true });
+    await fs.appendFile(path.join(workspace.worktreePath, ".git/info/exclude"), "\nvalidation.log\n");
+    await fs.writeFile(path.join(workspace.worktreePath, "validation.log"), "Completed rewritten head passes focused validation\n");
+    await runtime.preparePublication(workspace, "review-continuation", { headSha: completedHead, status: "ready", retainedPaths: [],
+      retainedEvidencePaths: ["validation.log"], details: "Review fixes validated at the completed head." });
+    const continuation: ForgeContinuationPublication = { repository: { ...expectedRepository }, branch: workspace.branch,
+      attemptId: "review-continuation", previousHeadSha: publishedHead };
+    return { workspace, publishedHead, completedHead, continuation };
+  }
+
+  async function interruptRewriteProcess(
+    workspace: ForgeWorkspace,
+    continuation: ForgeContinuationPublication,
+    completedHead: string,
+    checkpoint: "prepared" | "dispatched" | "delivered",
+  ) {
+    const reached = path.join(root, "rewrite-checkpoint");
+    const source = `
+      import fs from "node:fs";
+      import { ForgeRuntime } from ${JSON.stringify(new URL("./ForgeRuntime.ts", import.meta.url).href)};
+      import { PathPolicy } from ${JSON.stringify(new URL("../pathPolicy.ts", import.meta.url).href)};
+      import { JsonStateFile } from ${JSON.stringify(new URL("../jsonStateFile.ts", import.meta.url).href)};
+      const checkpoint = ${JSON.stringify(checkpoint)};
+      const stop = () => {
+        fs.writeFileSync(${JSON.stringify(reached)}, "reached");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      };
+      const write = JsonStateFile.prototype.write;
+      JsonStateFile.prototype.write = async function(value) {
+        await write.call(this, value);
+        if (value?.gitPending && value?.completedRewrite?.dispatch?.phase === checkpoint) stop();
+      };
+      const runtime = new ForgeRuntime({
+        dataDir: ${JSON.stringify(path.join(root, "data"))}, pathPolicy: new PathPolicy([${JSON.stringify(root)}]),
+        sessions: { listTabs: () => [], getTab: () => undefined }, workspace: {}, workspaceCommands: {}, rulesSkills: {},
+        gitAccess: async () => ({ cloneUrl: "https://github.com/cloudx/test.git", authorization: "Basic fixture-secret" }),
+        logger: { info() {}, warn() {}, error() {}, debug(fields) {
+          if (checkpoint === "delivered" && fields.event === "git.completed" && fields.command === "push") stop();
+        } },
+      });
+      await runtime.publishCompletedRewrite(${JSON.stringify(workspace)}, ${JSON.stringify(continuation)}, ${JSON.stringify(completedHead)});
+    `;
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", source], {
+      cwd: process.cwd(), env: process.env, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let errors = "";
+    child.stderr.on("data", chunk => { errors += chunk.toString(); });
+    const closed = new Promise<void>(resolve => { child.once("close", () => resolve()); });
+    try {
+      await vi.waitFor(async () => {
+        if (child.exitCode !== null) throw new Error(`Rewrite child exited before its ${checkpoint} checkpoint: ${errors}`);
+        expect(await fs.readFile(reached, "utf8")).toBe("reached");
+      }, { timeout: 10_000, interval: 20 });
+    } catch (error) {
+      child.kill("SIGKILL"); await closed;
+      throw error;
+    }
+    return { async kill() { child.kill("SIGKILL"); await closed; } };
+  }
+
+  it.each(["prepared", "dispatched", "delivered"] as const)("recovers an exact completed rewrite after the owner process dies at the %s dispatch checkpoint", async checkpoint => {
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const before = (await ownership(workspace.id)).value;
+    const { records } = await installGitFixture();
+    const child = await interruptRewriteProcess(workspace, continuation, completedHead, checkpoint);
+    const deps = dependencies(); delete deps.git;
+    runtime = new ForgeRuntime(deps);
+    try {
+      const pending = (await ownership(workspace.id)).value;
+      expect(pending).toMatchObject({ gitPending: true, completedRewrite: {
+        attemptId: continuation.attemptId, previousHeadSha: publishedHead, headSha: completedHead, confirmed: false,
+        dispatch: { phase: checkpoint === "prepared" ? "prepared" : "dispatched", owner: { pid: expect.any(Number), started: expect.any(String) } },
+      } });
+      await expect(runtime.cleanup({ ...workspace, expectedHeadSha: publishedHead, issueClosed: true })).rejects.toThrow(/Git operation/);
+      if (checkpoint !== "delivered") {
+        const unresolved = checkpoint === "prepared" ? /launch receipt is missing or invalid/ : /still alive/;
+        await expect(runtime.recover(workspace.id)).rejects.toThrow(unresolved);
+        await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow(unresolved);
+        expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+      }
+    } finally { await child.kill(); }
+
+    await vi.waitFor(async () => { await runtime.recover(workspace.id); }, { timeout: 10_000, interval: 20 });
+    expect((await ownership(workspace.id)).value).toMatchObject({ gitPending: false,
+      completedRewrite: { confirmed: checkpoint === "delivered" }, publicationHandoffs: before.publicationHandoffs });
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(checkpoint === "delivered" ? completedHead : publishedHead);
+    expect(await runtime.publishCompletedRewrite(workspace, continuation, completedHead)).toBe(completedHead);
+    const pushes = (await fs.readFile(records, "utf8")).trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.args.includes("push"));
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0].args).toContain(`--force-with-lease=refs/heads/${workspace.branch}:${publishedHead}`);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
+    expect((await ownership(workspace.id)).value.completedRewrite).toEqual({ attemptId: continuation.attemptId, previousHeadSha: publishedHead,
+      headSha: completedHead, confirmed: true });
+  }, 30_000);
+
+  it.each(["remote head", "local head", "completion receipt", "receipt directory", "owner identity", "execution path"] as const)("preserves interrupted rewrite ownership when the %s changes after the real owner exits", async changed => {
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const { records } = await installGitFixture();
+    const child = await interruptRewriteProcess(workspace, continuation, completedHead, changed === "completion receipt" ? "dispatched" : "prepared");
+    await child.kill();
+    const saved = await ownership(workspace.id);
+    const dispatch = saved.value.completedRewrite.dispatch;
+    if (changed === "remote head") {
+      await git(repositoryPath, "commit", "--allow-empty", "-m", "TEST: concurrent remote work");
+      await git(repositoryPath, "push", `--force-with-lease=refs/heads/${workspace.branch}:${publishedHead}`, origin, `HEAD:refs/heads/${workspace.branch}`);
+    }
+    if (changed === "local head") await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: later local work");
+    if (changed === "completion receipt") {
+      const receipt = path.join(dispatch.execution.directory, "complete.json");
+      await vi.waitFor(async () => { expect(JSON.parse(await fs.readFile(receipt, "utf8"))).toHaveProperty("exitCode"); }, { timeout: 10_000 });
+      await fs.writeFile(receipt, JSON.stringify({ executionId: "different execution", exitCode: 0 }));
+    }
+    if (changed === "receipt directory") {
+      await fs.rename(dispatch.execution.directory, dispatch.execution.directory + "-original");
+      await fs.mkdir(dispatch.execution.directory);
+    }
+    if (changed === "owner identity" || changed === "execution path") {
+      if (changed === "owner identity") dispatch.owner.pid = 0;
+      else dispatch.execution.directory = root;
+      await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    }
+    const deps = dependencies(); delete deps.git;
+    runtime = new ForgeRuntime(deps);
+
+    await expect(runtime.recover(workspace.id)).rejects.toThrow(/changed|ownership|completion evidence|HEAD/iu);
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow();
+
+    expect((await ownership(workspace.id)).value).toMatchObject({ gitPending: true, completedRewrite: { confirmed: false, dispatch } });
+    expect((await fs.readFile(records, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(entry => entry.args.includes("push")))
+      .toHaveLength(changed === "remote head" ? 1 : 0);
+    if (changed !== "remote head") expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+  }, 30_000);
+
+  it("cancels a supervised rewrite only after the Git process and its descendants have ended", async () => {
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const { children } = await installGitFixture(false, undefined, undefined, true);
+    const deps = dependencies(); delete deps.git;
+    runtime = new ForgeRuntime(deps);
+    const controller = new AbortController();
+    const pending = runtime.publishCompletedRewrite(workspace, continuation, completedHead, controller.signal);
+    // Observe the rejection immediately while waiting for the real subprocess boundary.
+    void pending.catch(() => undefined);
+    try {
+      let pids: number[] = [];
+      await vi.waitFor(async () => { pids = JSON.parse(await fs.readFile(children, "utf8")); expect(pids).toHaveLength(2); }, { timeout: 10_000 });
+      controller.abort(new Error("Stop completed rewrite dispatch"));
+      await expect(pending).rejects.toThrow("Stop completed rewrite dispatch");
+      for (const pid of pids) {
+        const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => undefined);
+        expect(stat === undefined || stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ")).toBe(true);
+      }
+      expect((await ownership(workspace.id)).value).toMatchObject({ gitPending: false, completedRewrite: { confirmed: false } });
+      expect((await ownership(workspace.id)).value.completedRewrite.dispatch).toBeUndefined();
+      expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+      expect(await runtime.recover(workspace.id)).toMatchObject({ workspace });
+    } finally { controller.abort(); await pending.catch(() => undefined); }
+  }, 30_000);
+
+  it.each(["recover", "publishCompletedRewrite"] as const)("retains an uncertain prepared rewrite, then accepts exact supervisor completion through %s in the same server process", async recovery => {
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const before = (await ownership(workspace.id)).value;
+    const { records } = await installGitFixture();
+    const deps = dependencies(); delete deps.git;
+    runtime = new ForgeRuntime(deps);
+    const ready = TerminalSupervisor.prototype.ready;
+    const terminate = TerminalSupervisor.prototype.terminate;
+    let supervisor: TerminalSupervisor | undefined;
+    const startup = vi.spyOn(TerminalSupervisor.prototype, "ready").mockImplementation(async function (this: TerminalSupervisor) {
+      supervisor = this;
+      await ready.call(this);
+      throw new Error("Startup acknowledgement unavailable");
+    });
+    const shutdown = vi.spyOn(TerminalSupervisor.prototype, "terminate").mockRejectedValue(new Error("Shutdown deadline expired without descendant proof"));
+    try {
+      await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow(/still alive/);
+      const saved = (await ownership(workspace.id)).value;
+      expect(saved).toMatchObject({ gitPending: true, completedRewrite: { confirmed: false, dispatch: { phase: "prepared", owner: { pid: process.pid } } } });
+      expect((await fs.stat(saved.completedRewrite.dispatch.execution.directory)).isDirectory()).toBe(true);
+      await expect(runtime.recover(workspace.id)).rejects.toThrow(/still alive/);
+      await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow(/still alive/);
+      await expect(runtime.cleanup({ ...workspace, expectedHeadSha: publishedHead, issueClosed: true })).rejects.toThrow(/Git operation/);
+      expect((await fs.readFile(records, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)).some(entry => entry.args.includes("push"))).toBe(false);
+      expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+
+      startup.mockRestore(); shutdown.mockRestore();
+      await terminate.call(supervisor!);
+      await new ForgeExecutionRecovery(deps.dataDir).assertEnded(saved.completedRewrite.dispatch.execution);
+      expect(saved.completedRewrite.dispatch.owner.pid).toBe(process.pid);
+      if (recovery === "recover") {
+        await expect(runtime.recover(workspace.id)).resolves.toMatchObject({ workspace });
+        expect((await ownership(workspace.id)).value).toMatchObject({ gitPending: false, completedRewrite: {
+          attemptId: continuation.attemptId, previousHeadSha: publishedHead, headSha: completedHead, confirmed: false,
+        }, branchPublication: before.branchPublication, publicationHandoffs: before.publicationHandoffs });
+        expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+      }
+      await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).resolves.toBe(completedHead);
+      await expect(runtime.recover(workspace.id)).resolves.toMatchObject({ workspace });
+      await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).resolves.toBe(completedHead);
+      const pushes = (await fs.readFile(records, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(entry => entry.args.includes("push"));
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0].args).toContain(`--force-with-lease=refs/heads/${workspace.branch}:${publishedHead}`);
+      expect(pushes[0].args).toContain(`${completedHead}:refs/heads/${workspace.branch}`);
+      expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
+      expect((await ownership(workspace.id)).value).toMatchObject({ gitPending: false, completedRewrite: {
+        attemptId: continuation.attemptId, previousHeadSha: publishedHead, headSha: completedHead, confirmed: true,
+      }, publicationHandoffs: before.publicationHandoffs });
+    } finally {
+      startup.mockRestore(); shutdown.mockRestore();
+      if (supervisor) await terminate.call(supervisor);
+    }
+  }, 30_000);
+
+  it("retires an unconfirmed completed rewrite only after closed-issue history retention, then permits inspection and discard", async () => {
+    const deps = dependencies();
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const executeGit = deps.git!;
+    deps.git = async (...args) => {
+      if (args[1][0] === "push") throw new Error("Rewrite transport did not dispatch");
+      return executeGit(...args);
+    };
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("did not dispatch");
+    await expect(runtime.inspectWorkspaceCleanup(workspace.id)).rejects.toThrow("unfinished workspace operation");
+    await fs.writeFile(path.join(workspace.worktreePath, "review-fix.txt"), "Keep later work\n");
+    expect(await runtime.cleanup({ ...workspace, expectedHeadSha: publishedHead, issueClosed: true }))
+      .toMatchObject({ retainedPaths: expect.arrayContaining([".git", "review-fix.txt"]), reason: expect.stringContaining("unpublished Git history") });
+    runtime = new ForgeRuntime(dependencies());
+    expect((await ownership(workspace.id)).value.completedRewrite).toEqual({ attemptId: continuation.attemptId, previousHeadSha: publishedHead,
+      headSha: completedHead, confirmed: false, retired: true });
+    expect(await runtime.inspectWorkspaceCleanup(workspace.id)).toMatchObject({ path: workspace.worktreePath });
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("retired");
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+    expect(await fs.readFile(path.join(workspace.worktreePath, "review-fix.txt"), "utf8")).toBe("Keep later work\n");
+    await runtime.discardWorkspace(workspace.id, async (directory, deleting) => { await deleting(); await fs.rm(directory, { recursive: true }); });
+    expect(await runtime.inspectWorkspaceCleanup(workspace.id)).toMatchObject({ path: workspace.worktreePath });
+  });
+
+  it.each([false, true])("detects a completed continuation rewrite before an ordinary push (explicit continuation: %s)", async explicit => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const before = (await ownership(workspace.id)).value;
+    vi.mocked(deps.git).mockClear();
+
+    await expect(runtime.publishBranch(workspace, undefined, completedHead, undefined, explicit ? continuation : undefined))
+      .rejects.toMatchObject({ name: "ForgeCompletedRewriteError", previousHeadSha: publishedHead, headSha: completedHead });
+    await expect(runtime.publishBranch(workspace, undefined, completedHead, undefined, explicit ? continuation : undefined))
+      .rejects.toThrow("Publish completed rewrite");
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+    expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-continuation-rewrite/${publishedHead}`)).toBe(publishedHead);
+    expect((await ownership(workspace.id)).value).toMatchObject({ branchPublication: before.branchPublication, publicationHandoffs: before.publicationHandoffs });
+  });
+
+  it("publishes a forward continuation normally and pins its original published head", async () => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation(false);
+    vi.mocked(deps.git).mockClear();
+
+    expect(await runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation)).toBe(completedHead);
+
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
+    expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-continuation-rewrite/${publishedHead}`)).toBe(publishedHead);
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "push").map(([, args]) => args)).toEqual([
+      ["push", "https://github.com/cloudx/test.git", `${completedHead}:refs/heads/${workspace.branch}`],
+    ]);
+    expect((await ownership(workspace.id)).value.completedRewrite).toBeUndefined();
+  });
+
+  it.each(["repository", "branch", "attempt", "original head", "handoff"] as const)("rejects a changed continuation %s before either publication path", async changed => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    if (changed === "repository") continuation.repository.projectPath = "cloudx/other";
+    if (changed === "branch") continuation.branch = "cloudx/forge/other";
+    if (changed === "attempt") continuation.attemptId = "other-attempt";
+    if (changed === "original head") continuation.previousHeadSha = headSha;
+    if (changed === "handoff") {
+      const saved = await ownership(workspace.id);
+      delete saved.value.publicationAttemptId;
+      delete saved.value.publicationHandoffs;
+      await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    }
+    vi.mocked(deps.git).mockClear();
+
+    await expect(runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation)).rejects.toThrow();
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow();
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(completedHead);
+  });
+
+  it("publishes only the exact completed rewrite with its original source lease and preserved evidence", async () => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    await expect(runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation)).rejects.toBeInstanceOf(ForgeCompletedRewriteError);
+    const before = (await ownership(workspace.id)).value;
+    vi.mocked(deps.git).mockClear();
+
+    expect(await runtime.publishCompletedRewrite(workspace, continuation, completedHead)).toBe(completedHead);
+
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
+    expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-continuation-rewrite/${publishedHead}`)).toBe(publishedHead);
+    expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/completed-continuation-rewrite/${completedHead}`)).toBe(completedHead);
+    expect(await fs.readFile(path.join(workspace.worktreePath, "validation.log"), "utf8")).toContain("passes focused validation");
+    expect((await ownership(workspace.id)).value).toMatchObject({ publicationAttemptId: continuation.attemptId,
+      publicationHandoffs: before.publicationHandoffs, completedRewrite: { attemptId: continuation.attemptId, previousHeadSha: publishedHead, headSha: completedHead, confirmed: true },
+      branchPublication: { headSha: completedHead, confirmed: true, continuation } });
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "push").map(([, args]) => args)).toEqual([
+      ["push", `--force-with-lease=refs/heads/${workspace.branch}:${publishedHead}`, "https://github.com/cloudx/test.git", `${completedHead}:refs/heads/${workspace.branch}`],
+    ]);
+  });
+
+  it.each(["dirty files", "changed evidence", "changed local head", "active worker", "missing branch ownership", "unprepared checkout"] as const)("preserves a completed rewrite with %s", async changed => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    if (changed === "dirty files") await fs.writeFile(path.join(workspace.worktreePath, "notes.txt"), "Keep working notes\n");
+    if (changed === "changed evidence") await fs.writeFile(path.join(workspace.worktreePath, "validation.log"), "Changed validation result\n");
+    if (changed === "changed local head") await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: unexpected local change");
+    if (changed === "active worker") {
+      const directory = path.join(root, "data", "forge-workers", "tabs");
+      await fs.mkdir(directory, { recursive: true });
+      await fs.writeFile(path.join(directory, "active-tab.json"), JSON.stringify({ tabId: "active-tab", workerId: workspace.id, closed: false, quiescent: false }));
+    }
+    if (["missing branch ownership", "unprepared checkout"].includes(changed)) {
+      const saved = await ownership(workspace.id);
+      if (changed === "missing branch ownership") saved.value.branchOwned = false;
+      else saved.value.prepared = false;
+      await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    }
+    vi.mocked(deps.git).mockClear();
+
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow();
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+    expect((await ownership(workspace.id)).value.completedRewrite).toBeUndefined();
+  });
+
+  it("rejects a ready handoff with declared working files for completed rewrite publication", async () => {
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    await fs.writeFile(path.join(workspace.worktreePath, "notes.txt"), "Deliberately retained working notes\n");
+    continuation.attemptId = "declared-working-files";
+    await runtime.preparePublication(workspace, continuation.attemptId, { headSha: completedHead, status: "ready", retainedPaths: ["notes.txt"], details: "Retain notes." });
+
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("requires a clean checkout");
+
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+    expect(await fs.readFile(path.join(workspace.worktreePath, "notes.txt"), "utf8")).toContain("Deliberately retained");
+  });
+
+  it("keeps forward continuations out of completed rewrite recovery", async () => {
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation(false);
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("normal continuation path");
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+  });
+
+  it("preserves the completed rewrite when credentials are unavailable", async () => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    vi.mocked(deps.gitAccess).mockRejectedValue(new Error("Worker credentials unavailable"));
+    vi.mocked(deps.git).mockClear();
+
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("credentials unavailable");
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+    expect((await ownership(workspace.id)).value.publicationHandoffs[continuation.attemptId].headSha).toBe(completedHead);
+  });
+
+  it.each(["before inspection", "during push", "after push"] as const)("preserves concurrent remote commits changed %s during completed rewrite publication", async when => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, completedHead, continuation } = await completedContinuation();
+    const concurrentHead = await advanceTarget("concurrent.txt", "Concurrent publication\n");
+    const advanceRemote = () => git(repositoryPath, "push", "--force", "origin", `${concurrentHead}:refs/heads/${workspace.branch}`);
+    if (when === "before inspection") await advanceRemote();
+    deps.git = vi.fn(async (...args: Parameters<NonNullable<ForgeRuntimeDependencies["git"]>>) => {
+      if (when === "during push" && args[1][0] === "push") await advanceRemote();
+      const result = await executeGit(...args);
+      if (when === "after push" && args[1][0] === "push") await advanceRemote();
+      return result;
+    });
+
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow();
+
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(concurrentHead);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(completedHead);
+    expect((await ownership(workspace.id)).value.completedRewrite?.confirmed).not.toBe(true);
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "push")).toHaveLength(when === "before inspection" ? 0 : 1);
+  });
+
+  it.each([false, true])("reconciles a completed rewrite after a lost acknowledgement and restart without a second push (interrupted ownership: %s)", async interrupted => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    deps.git = async (...args) => {
+      const result = await executeGit(...args);
+      if (args[1][0] === "push") throw new Error("Completed rewrite push response was lost");
+      return result;
+    };
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("response was lost");
+    const saved = await ownership(workspace.id);
+    expect(saved.value.completedRewrite).toEqual({ attemptId: continuation.attemptId, previousHeadSha: publishedHead, headSha: completedHead, confirmed: false });
+    if (interrupted) {
+      saved.value.gitPending = true;
+      await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    }
+    deps.git = vi.fn(executeGit);
+    runtime = new ForgeRuntime(deps);
+    await runtime.recover(workspace.id);
+
+    expect(await runtime.publishCompletedRewrite(workspace, continuation, completedHead)).toBe(completedHead);
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect((await ownership(workspace.id)).value.completedRewrite.confirmed).toBe(true);
+    expect((await ownership(workspace.id)).value.gitPending).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
+  });
+
+  it("preserves unresolved rewrite publication ownership when the exact target is not remote", async () => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    deps.git = async (...args) => {
+      if (args[1][0] === "push") throw new Error("Publication process ownership was lost");
+      return executeGit(...args);
+    };
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("ownership was lost");
+    const saved = await ownership(workspace.id);
+    saved.value.gitPending = true;
+    await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    deps.git = vi.fn(executeGit);
+    runtime = new ForgeRuntime(deps);
+
+    await expect(runtime.recover(workspace.id)).rejects.toThrow("completed rewrite publication remains uncertain");
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("remains uncertain");
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect((await ownership(workspace.id)).value).toMatchObject({ gitPending: true, completedRewrite: { confirmed: false } });
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+  });
+
+  it.each([false, true])("recovers an older generic failed rewrite intent with its exact handoff (target already remote: %s)", async published => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const saved = await ownership(workspace.id);
+    saved.value.branchPublication = { headSha: completedHead, confirmed: false };
+    await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    if (published) await git(workspace.worktreePath, "push", `--force-with-lease=refs/heads/${workspace.branch}:${publishedHead}`, origin, `${completedHead}:refs/heads/${workspace.branch}`);
+    vi.mocked(deps.git).mockClear();
+    runtime = new ForgeRuntime(deps);
+
+    expect(await runtime.publishCompletedRewrite(workspace, continuation, completedHead)).toBe(completedHead);
+
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "push")).toHaveLength(published ? 0 : 1);
+    expect((await ownership(workspace.id)).value.completedRewrite).toMatchObject({ previousHeadSha: publishedHead, headSha: completedHead, confirmed: true });
+  });
+
+  it.each(["ci_repair", "rebase"] as const)("never converts a saved %s publication to completed rewrite recovery", async purpose => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    const saved = await ownership(workspace.id);
+    saved.value.branchPublication = { headSha: completedHead, confirmed: false, lease: { purpose, expectedRemoteHeadSha: publishedHead } };
+    await fs.writeFile(saved.file, JSON.stringify(saved.value));
+    vi.mocked(deps.git).mockClear();
+
+    await expect(runtime.publishCompletedRewrite(workspace, continuation, completedHead)).rejects.toThrow("cannot replace a saved CI repair");
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+  });
+
+  it("rejects changed remote history before an ordinary forward continuation push", async () => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, completedHead, continuation } = await completedContinuation(false);
+    const concurrentHead = await advanceTarget();
+    await git(repositoryPath, "push", "--force", "origin", `${concurrentHead}:refs/heads/${workspace.branch}`);
+    vi.mocked(deps.git).mockClear();
+
+    await expect(runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation)).rejects.toThrow("published branch changed during continuation");
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(concurrentHead);
+  });
+
+  it.each([false, true])("rejects a local head changed during remote inspection (rewritten history: %s)", async rewrite => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation(rewrite);
+    deps.git = vi.fn(async (...args: Parameters<NonNullable<ForgeRuntimeDependencies["git"]>>) => {
+      const result = await executeGit(...args);
+      if (args[1][0] === "ls-remote") await git(workspace.worktreePath, "commit", "--allow-empty", "-m", "TEST: local head changes during inspection");
+      return result;
+    });
+
+    await expect(rewrite ? runtime.publishCompletedRewrite(workspace, continuation, completedHead)
+      : runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation)).rejects.toThrow("head differs");
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+    expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).not.toBe(completedHead);
+  });
+
+  it.each([false, true])("requires the saved source after a lost acknowledgement (rewritten history: %s)", async rewrite => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const { workspace, completedHead, continuation } = await completedContinuation(rewrite);
+    deps.git = async (...args) => {
+      const result = await executeGit(...args);
+      if (args[1][0] === "push") throw new Error("Publication response was lost");
+      return result;
+    };
+    const publish = (source: ForgeContinuationPublication) => rewrite
+      ? runtime.publishCompletedRewrite(workspace, source, completedHead)
+      : runtime.publishBranch(workspace, undefined, completedHead, undefined, source);
+    await expect(publish(continuation)).rejects.toThrow("response was lost");
+    deps.git = vi.fn(executeGit);
+    runtime = new ForgeRuntime(deps);
+
+    await expect(publish({ ...continuation, previousHeadSha: headSha })).rejects.toThrow();
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect((await ownership(workspace.id)).value[rewrite ? "completedRewrite" : "branchPublication"].confirmed).toBe(false);
+    expect(await publish(continuation)).toBe(completedHead);
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+  });
+
+  it("pins an initially published source before a worker rewrites it and Git prunes its reflogs", async () => {
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    await git(workspace.worktreePath, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all");
+    await git(workspace.worktreePath, "gc", "--prune=now");
+
+    expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-continuation-rewrite/${publishedHead}`)).toBe(publishedHead);
+    expect(await git(workspace.worktreePath, "cat-file", "-t", publishedHead)).toBe("commit");
+    expect(await runtime.publishCompletedRewrite(workspace, continuation, completedHead)).toBe(completedHead);
+  });
+
+  it("allows a later forward review continuation after an explicitly published rewrite", async () => {
+    const { workspace, completedHead, continuation } = await completedContinuation();
+    await runtime.publishCompletedRewrite(workspace, continuation, completedHead);
+    await fs.writeFile(path.join(workspace.worktreePath, "next-review.txt"), "Fresh review feedback\n");
+    await git(workspace.worktreePath, "add", "next-review.txt");
+    await git(workspace.worktreePath, "commit", "-m", "TEST: address fresh review");
+    const nextHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    const nextContinuation = { ...continuation, attemptId: "next-review", previousHeadSha: completedHead };
+    await runtime.preparePublication(workspace, nextContinuation.attemptId, { headSha: nextHead, status: "ready", retainedPaths: [], details: "New review fixes pass." });
+
+    expect(await runtime.publishBranch(workspace, undefined, nextHead, undefined, nextContinuation)).toBe(nextHead);
+
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(nextHead);
+    expect((await ownership(workspace.id)).value.completedRewrite).toMatchObject({ headSha: completedHead, confirmed: true });
+  });
+
+  it.each([false, true])("uses the confirmed synchronized head as the next continuation source (checkout already published: %s)", async alreadyPublished => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, publishedHead, nextHead: synchronizedHead } = alreadyPublished
+      ? await alreadyPublishedIssue()
+      : { ...await publishedIssue(), nextHead: await advanceTarget() };
+    if (!alreadyPublished)
+      await git(repositoryPath, "push", "--force", "origin", `${synchronizedHead}:refs/heads/${workspace.branch}`);
+    await runtime.syncPublishedBranch(workspace, publishedHead, synchronizedHead);
+    runtime = new ForgeRuntime(deps);
+    await fs.writeFile(path.join(workspace.worktreePath, "review-fix.txt"), "Review feedback after sync\n");
+    await git(workspace.worktreePath, "add", "review-fix.txt");
+    await git(workspace.worktreePath, "commit", "-m", "TEST: continue synchronized issue");
+    const completedHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    const continuation = { repository: expectedRepository, branch: workspace.branch, attemptId: "after-sync", previousHeadSha: synchronizedHead };
+    await runtime.preparePublication(workspace, continuation.attemptId, { headSha: completedHead, status: "ready", retainedPaths: [], details: "Forward review fixes validated." });
+    vi.mocked(deps.git).mockClear();
+
+    expect(await runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation)).toBe(completedHead);
+
+    const pushes = vi.mocked(deps.git).mock.calls.map(([, args]) => args).filter(args => args[0] === "push");
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]!.some(arg => arg.startsWith("--force"))).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
+    expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-continuation-rewrite/${synchronizedHead}`)).toBe(synchronizedHead);
+    expect(await runtime.cleanup({ ...workspace, expectedHeadSha: completedHead,
+      retireEvidence: { attemptId: continuation.attemptId, commitSha: completedHead, paths: [] } })).toBeUndefined();
+    if (alreadyPublished) {
+      expect(await git(origin, "merge-base", "--is-ancestor", publishedHead, completedHead)).toBe("");
+    } else {
+      const archived = (await ownership(workspace.id)).value.gitHistory;
+      expect(archived).toMatchObject({ publication: "complete", commitSha: completedHead });
+      expect(archived.refs).toContainEqual({ name: `refs/cloudx/before-sync/${publishedHead}`, commitSha: publishedHead });
+    }
+    await expect(fs.lstat(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps confirmed rewrite history through later target updates, a new continuation and archive cleanup", async () => {
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation();
+    await runtime.publishCompletedRewrite(workspace, continuation, completedHead);
+    await advanceTarget("later-target.txt", "Target advances after rewrite\n");
+    const mergedHead = await runtime.updateIssueBranch(workspace, completedHead, "main");
+    runtime = new ForgeRuntime(dependencies());
+    expect(await runtime.publishBranch(workspace, undefined, mergedHead)).toBe(mergedHead);
+    await fs.writeFile(path.join(workspace.worktreePath, "later-review.txt"), "Further review feedback\n");
+    await git(workspace.worktreePath, "add", "later-review.txt");
+    await git(workspace.worktreePath, "commit", "-m", "TEST: continue after later target merge");
+    const nextHead = await git(workspace.worktreePath, "rev-parse", "HEAD");
+    const nextContinuation = { ...continuation, attemptId: "after-target-update", previousHeadSha: mergedHead };
+    await runtime.preparePublication(workspace, nextContinuation.attemptId, { headSha: nextHead, status: "ready", retainedPaths: [],
+      retainedEvidencePaths: ["validation.log"], details: "Fresh target update and review fixes validated." });
+    runtime = new ForgeRuntime(dependencies());
+
+    expect(await runtime.publishBranch(workspace, undefined, nextHead, undefined, nextContinuation)).toBe(nextHead);
+    expect((await ownership(workspace.id)).value.completedRewrite).toEqual({ attemptId: continuation.attemptId, previousHeadSha: publishedHead, headSha: completedHead, confirmed: true });
+    expect(await runtime.cleanup({ ...workspace, expectedHeadSha: nextHead,
+      retireEvidence: { attemptId: nextContinuation.attemptId, commitSha: nextHead, paths: ["validation.log"] } })).toBeUndefined();
+
+    expect((await ownership(workspace.id)).value.gitHistory).toMatchObject({ publication: "complete", commitSha: nextHead });
+    await expect(fs.lstat(workspace.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("accepts a fresh completed continuation with no commit change after a confirmed continuation", async () => {
+    const { workspace, completedHead, continuation } = await completedContinuation(false);
+    await runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation);
+    const nextContinuation = { ...continuation, attemptId: "unchanged-review", previousHeadSha: completedHead };
+    await runtime.preparePublication(workspace, nextContinuation.attemptId, { headSha: completedHead, status: "ready", retainedPaths: [], details: "Fresh review confirms the same exact commit." });
+
+    expect(await runtime.publishBranch(workspace, undefined, completedHead, undefined, nextContinuation)).toBe(completedHead);
+
+    expect((await ownership(workspace.id)).value.branchPublication).toMatchObject({ headSha: completedHead, confirmed: true, continuation: nextContinuation });
+  });
+
+  it("accepts a new no-op ordinary continuation after confirmed CI repair without reusing its lease", async () => {
+    const deps = dependencies();
+    deps.git = vi.fn(deps.git!);
+    runtime = new ForgeRuntime(deps);
+    const { workspace, repairedHead, lease } = await completedCiRepair();
+    await runtime.publishBranch(workspace, undefined, repairedHead, lease);
+    const sameAttempt = { repository: expectedRepository, branch: workspace.branch, attemptId: "ci-repair", previousHeadSha: repairedHead };
+    await expect(runtime.publishBranch(workspace, undefined, repairedHead, undefined, sameAttempt)).rejects.toThrow("source lease changed or was omitted");
+    const continuation = { ...sameAttempt, attemptId: "ordinary-noop-review" };
+    await runtime.preparePublication(workspace, continuation.attemptId, { headSha: repairedHead, status: "ready", retainedPaths: ["validation.log"], details: "Fresh review confirms the completed repair." });
+    vi.mocked(deps.git).mockClear();
+
+    expect(await runtime.publishBranch(workspace, undefined, repairedHead, undefined, continuation)).toBe(repairedHead);
+
+    expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect((await ownership(workspace.id)).value.branchPublication).toEqual({ headSha: repairedHead, confirmed: true, attemptId: continuation.attemptId, continuation });
+  });
+
+  it.each(["ordinary source", "ordinary target", "rewrite source", "rewrite target"] as const)("can restart after preserving the immutable %s ref", async stage => {
+    const deps = dependencies();
+    const executeGit = deps.git!;
+    runtime = new ForgeRuntime(deps);
+    const rewrite = stage.startsWith("rewrite");
+    const { workspace, publishedHead, completedHead, continuation } = await completedContinuation(rewrite);
+    const ref = stage === "rewrite target" ? `refs/cloudx/completed-continuation-rewrite/${completedHead}`
+      : `refs/cloudx/before-continuation-rewrite/${stage === "ordinary target" ? completedHead : publishedHead}`;
+    deps.git = async (...args) => {
+      const result = await executeGit(...args);
+      if (args[1][0] === "update-ref" && args[1][2] === ref) throw new Error("Ref preservation response was lost");
+      return result;
+    };
+    const publish = () => rewrite ? runtime.publishCompletedRewrite(workspace, continuation, completedHead)
+      : runtime.publishBranch(workspace, undefined, completedHead, undefined, continuation);
+    await expect(publish()).rejects.toThrow("Ref preservation response was lost");
+    expect((await ownership(workspace.id)).value.gitPending).toBe(false);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(publishedHead);
+    deps.git = vi.fn(executeGit);
+    runtime = new ForgeRuntime(deps);
+    await runtime.recover(workspace.id);
+
+    expect(await publish()).toBe(completedHead);
+
+    expect(vi.mocked(deps.git).mock.calls.filter(([, args]) => args[0] === "push")).toHaveLength(1);
+    expect(await git(origin, "rev-parse", workspace.branch)).toBe(completedHead);
+  });
+
   it("publishes the exact completed forward CI repair with retained evidence and its explicit source lease", async () => {
     const deps = dependencies();
     deps.git = vi.fn(deps.git!);
@@ -2628,7 +3341,7 @@ describe("ForgeRuntime owned branch updates", () => {
 
     expect(await runtime.publishBranch(workspace, undefined, repairedHead, lease)).toBe(repairedHead);
     expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
-    expect((await ownership(workspace.id)).value.branchPublication).toEqual({ headSha: repairedHead, confirmed: true, lease });
+    expect((await ownership(workspace.id)).value.branchPublication).toEqual({ headSha: repairedHead, confirmed: true, attemptId: "ci-repair", lease });
   });
 
   it.each(["omitted argument", "changed argument", "omitted saved lease", "changed saved lease", "omitted exact head"] as const)("rejects %s while resuming CI repair publication", async mutation => {
@@ -2693,7 +3406,7 @@ describe("ForgeRuntime owned branch updates", () => {
     runtime = new ForgeRuntime(deps);
     await expect(runtime.publishBranch(workspace, undefined, repairedHead, lease)).rejects.toBeInstanceOf(ForgeHandoffError);
     expect(vi.mocked(deps.git).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
-    expect((await ownership(workspace.id)).value.branchPublication).toEqual({ headSha: repairedHead, confirmed: false, lease });
+    expect((await ownership(workspace.id)).value.branchPublication).toEqual({ headSha: repairedHead, confirmed: false, attemptId: "ci-repair", lease });
     expect(await git(origin, "rev-parse", workspace.branch)).toBe(repairedHead);
   });
 
@@ -2717,7 +3430,6 @@ describe("ForgeRuntime owned branch updates", () => {
     deps.git = vi.fn(deps.git);
     runtime = new ForgeRuntime(deps);
     const { workspace, publishedHead, nextHead } = await alreadyPublishedIssue();
-    const previousPublication = (await ownership(workspace.id)).value.branchPublication;
     expect((await ownership(workspace.id)).value.publishedSync).toBeUndefined();
     vi.mocked(deps.git).mockClear();
 
@@ -2726,9 +3438,10 @@ describe("ForgeRuntime owned branch updates", () => {
       await runtime.syncPublishedBranch(workspace, publishedHead, nextHead);
       expect(await git(workspace.worktreePath, "rev-parse", "HEAD")).toBe(nextHead);
       expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-sync/${publishedHead}`)).toBe(publishedHead);
+      expect(await git(workspace.worktreePath, "rev-parse", `refs/cloudx/before-continuation-rewrite/${nextHead}`)).toBe(nextHead);
       expect((await ownership(workspace.id)).value).toMatchObject({
         publishedSync: { expectedLocalHeadSha: publishedHead, expectedRemoteHeadSha: nextHead, confirmed: true },
-        branchPublication: previousPublication,
+        branchPublication: { headSha: nextHead, confirmed: true },
       });
     }
     expect(vi.mocked(deps.git).mock.calls.some(([, args]) => ["reset", "push"].includes(args[0]!))).toBe(false);
@@ -3249,7 +3962,9 @@ describe("ForgeRuntime owned branch updates", () => {
     expect(await runtime.completeIssueRebase(workspace, { expectedHeadSha: publishedHead, targetHeadSha: targetHead })).toBe(rebasedHead);
     expect(await runtime.publishBranch(workspace, undefined, rebasedHead, { purpose: "rebase", expectedRemoteHeadSha: publishedHead })).toBe(rebasedHead);
     expect(await git(origin, "rev-parse", workspace.branch)).toBe(rebasedHead);
-    expect(await runtime.cleanup({ ...workspace, expectedHeadSha: rebasedHead })).toEqual({ worktreePath: workspace.worktreePath, retainedPaths: ["notes.bin"] });
+    expect(await runtime.cleanup({ ...workspace, expectedHeadSha: rebasedHead,
+      retireEvidence: { attemptId: "rebase-attempt", commitSha: rebasedHead, paths: [] } })).toEqual({ worktreePath: workspace.worktreePath, retainedPaths: ["notes.bin"] });
+    expect((await ownership(workspace.id)).value.gitHistory).toMatchObject({ publication: "complete", commitSha: rebasedHead });
     expect(await fs.readFile(path.join(workspace.worktreePath, "notes.bin"))).toEqual(bytes);
   });
 
@@ -3833,6 +4548,23 @@ describe("ForgeRuntime owned branch updates", () => {
 describe.skipIf(process.platform !== "linux")(
   "ForgeRuntime Git subprocesses",
   () => {
+    it.each(["non-fast-forward", "fetch first", "stale info"])("identifies a rejected %s push without disclosing Git stderr", async reason => {
+      const privateDetails = "https://private-token@github.com/cloudx/test.git /home/private-user/checkout";
+      await installGitFixture(false, `! [rejected] HEAD -> issue (${reason})\n${privateDetails}`);
+      const { logger, records } = captureRuntimeLogs();
+      const deps = { ...dependencies(), logger };
+      delete deps.git;
+      runtime = new ForgeRuntime(deps);
+      const workspace = await prepare();
+
+      const failure = await runtime.publishBranch(workspace).catch(error => error as Error);
+
+      expect(failure).toBeInstanceOf(Error);
+      expect(String(failure)).toContain("remote branch no longer matches the expected history or exact source lease");
+      expect(String(failure)).not.toContain(privateDetails);
+      expect(JSON.stringify(records)).not.toContain(privateDetails);
+    });
+
     it("identifies a Git spawn failure without exposing executable paths", async () => {
       const { logger, records } = captureRuntimeLogs();
       const deps = { ...dependencies(), logger };
@@ -4313,7 +5045,7 @@ describe.skipIf(process.platform !== "linux")(
   },
 );
 
-async function installGitFixture(hangFetch: boolean | "review-base" | "merge" = false, pushError?: string, acceptedPushAuthorization?: string) {
+async function installGitFixture(hangFetch: boolean | "review-base" | "merge" = false, pushError?: string, acceptedPushAuthorization?: string, hangPush = false) {
   const actualGit = (await execute("which", ["git"])).stdout.trim();
   const bin = path.join(root, "bin");
   const records = path.join(root, "git-processes.jsonl");
@@ -4335,7 +5067,8 @@ if (args.includes("push") && ${JSON.stringify(pushError)} !== undefined &&
 }
 const hangMerge = ${JSON.stringify(hangFetch)} === "merge" && args.includes("merge") && !args.includes("--abort");
 const hangFetch = (${JSON.stringify(hangFetch)} === true || ${JSON.stringify(hangFetch)} === "review-base" && args.some(arg => arg.endsWith(":refs/cloudx/review-base"))) && args.includes("fetch");
-if (hangMerge || hangFetch) {
+const hangPush = ${JSON.stringify(hangPush)} && args.includes("push");
+if (hangMerge || hangFetch || hangPush) {
   if (hangMerge) {
     const staged = [...mapped];
     staged.splice(staged.indexOf("merge") + 1, 0, "--no-commit");
@@ -4723,6 +5456,31 @@ describe("ForgeRuntime Codex tabs", () => {
     await expect(fs.stat(secondView)).rejects.toMatchObject({ code: "ENOENT" });
     expect((await fs.readdir(firstView)).sort()).toEqual([".cloudx-source.json", "archived_sessions", "sessions"]);
     await expect(runtime.launch({ ...request, model: "claude-opus-5-5" })).rejects.toThrow("runs on Codex");
+  });
+
+  it.each(["review", "issue"] as const)("requires the exact saved provider incident conversation for %s recovery", async purpose => {
+    const deps = dependencies({ trustRepository: true });
+    deps.reviewConversations = { prepare: vi.fn(async (launch, options) => {
+      const binding = options.binding ?? { ...conversationBinding(launch.tabId), threadId: randomUUID() };
+      await options.save(binding);
+      return binding.threadId!;
+    }) };
+    runtime = new ForgeRuntime(deps);
+    const workspace = await prepare(`provider-${purpose}`, purpose === "review");
+    const fixture = installReviewTabs(deps, workspace);
+    const request = { ...fixture.request, ...(purpose === "issue" ? { preserveConversation: true as const } : {}) };
+    const first = await runtime.launch(request);
+    const threadId = fixture.resumedIds[0]!;
+    await runtime.close(first);
+    const recovery = { ...request, attemptId: "attempt-2", expectedThreadId: threadId };
+    await expect(runtime.launch({ ...recovery, expectedThreadId: randomUUID() })).rejects.toThrow("exact saved Codex conversation");
+    expect(deps.workspaceCommands.createTab).toHaveBeenCalledOnce();
+    vi.mocked(deps.reviewConversations.prepare).mockResolvedValueOnce(randomUUID());
+    await expect(runtime.launch(recovery)).rejects.toThrow("different conversation than its saved incident");
+    expect(fixture.resumedIds).toEqual([threadId]);
+    const resumed = await runtime.launch({ ...recovery, attemptId: "attempt-3" });
+    expect(fixture.resumedIds).toEqual([threadId, threadId]);
+    await runtime.close(resumed);
   });
 
   it.each(["review", "batch", "issue"] as const)("keeps one Claude %s conversation id across launches without the Codex app server", async purpose => {

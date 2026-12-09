@@ -37,6 +37,7 @@ function fixture(options: {
   runs?: unknown[]; contexts?: unknown[]; rollup?: string | null;
   rules?: unknown[]; classic?: unknown; graph?: Record<string, unknown>;
   finalPull?: Record<string, unknown>; deny?: number; incompleteContexts?: boolean;
+  pull?: Record<string, unknown>;
   merge?: Record<string, unknown> | null; mergeRef?: string; finalMergeRef?: string; mergeStateStatus?: string; identityChecks?: unknown[];
   intercept?: (url: URL, init: RequestInit) => Response | undefined;
 } = {}) {
@@ -47,7 +48,9 @@ function fixture(options: {
     const intercepted = options.intercept?.(url, init);
     if (intercepted) return intercepted;
     const path = url.pathname;
-    if (path === "/repos/owner/repo/pulls/7") return Response.json({ ...pull, ...(++pulls > 1 ? options.finalPull : {}) });
+    if (path === "/repos/owner/repo/pulls/7") return Response.json({ ...pull, ...options.pull, ...(++pulls > 1 ? options.finalPull : {}) });
+    if (path === "/repos/owner/repo/git/ref/heads/main")
+      return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: target } });
     if (path.endsWith("/comments")) return Response.json([]);
     if (path.endsWith("/reviews")) return Response.json([{ id: 1, state: "APPROVED", commit_id: source, user: { login: "reviewer" }, body: "", html_url: `${pull.html_url}#review` }]);
     if (path.endsWith("/check-runs")) return Response.json({ check_runs: options.identityChecks ?? [] });
@@ -91,6 +94,37 @@ function fixture(options: {
 }
 
 describe("GitHub PR CI event admission", () => {
+  it("admits exact current CI while PR base metadata remains historical", async () => {
+    const { provider } = fixture({ pull: { base: { ...pull.base, sha: other } }, graph: { baseRefOid: other } });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ baseSha: other, targetHeadSha: target,
+      mergeable: true, checks: { state: "passed", admission: { state: "eligible", targetHeadSha: target } },
+    });
+  });
+
+  it("fences target movement during CI admission even when PR metadata stays unchanged", async () => {
+    let refs = 0;
+    const { provider } = fixture({ intercept: url => {
+      if (url.pathname === "/repos/owner/repo/git/ref/heads/main")
+        return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: ++refs >= 3 ? other : target } });
+    } });
+    await expect(provider.getChangeRequest(7)).rejects.toMatchObject({ statusCode: 409,
+      message: expect.stringContaining(`expected ${target}, observed ${other}`),
+    });
+  });
+
+  it.each([403, 404, "malformed"])("keeps CI admission unknown if its final target confirmation is %s", async failure => {
+    let refs = 0;
+    const { provider } = fixture({ intercept: url => {
+      if (url.pathname !== "/repos/owner/repo/git/ref/heads/main" || ++refs !== 3) return;
+      return failure === "malformed"
+        ? Response.json({ ref: "refs/heads/other", object: { type: "commit", sha: target } })
+        : new Response(null, { status: Number(failure) });
+    } });
+    expect(await provider.getChangeRequest(7)).toMatchObject({ mergeable: false,
+      checks: { state: "unknown", admission: { state: "unknown", targetHeadSha: target } },
+    });
+  });
+
   it("keeps a successful manual run validation-only even when its suite lists this PR and the PR rollup is null", async () => {
     const { provider, fetcher } = fixture({ rollup: null, runs: [{ ...run, event: "workflow_dispatch" }] });
     const change = await provider.getChangeRequest(7);
@@ -309,12 +343,16 @@ describe("GitHub PR CI event admission", () => {
     expect((await provider.getChangeRequest(7)).checks?.admission).toMatchObject({ state: "unknown", reason: expect.stringContaining("source repository") });
   });
 
-  it.each([{ headRefOid: other }, { baseRefOid: other }, { headRefName: "moved" }, { baseRefName: "release" }])("rejects a changed admission snapshot: %j", async graph => {
+  it.each([{ headRefOid: other }, { headRefName: "moved" }, { baseRefName: "release" }])("rejects a changed admission snapshot: %j", async graph => {
     const { provider } = fixture({ rollup: null, runs: [], graph });
     expect((await provider.getChangeRequest(7)).checks?.admission).toMatchObject({ state: "unknown", reason: expect.stringContaining("changed") });
   });
 
-  it.each([{ head: { ...pull.head, sha: other } }, { base: { ...pull.base, sha: other } }])("rechecks source and target after run inspection: %j", async finalPull => {
+  it.each([
+    { head: { ...pull.head, sha: other } }, { base: { ...pull.base, ref: "release" } },
+    { head: { ...pull.head, repo: { full_name: "other/repo" } } },
+    { base: { ...pull.base, repo: { full_name: "other/repo" } } },
+  ])("rechecks source, target branch and repository after run inspection: %j", async finalPull => {
     const { provider } = fixture({ rollup: null, runs: [], finalPull });
     expect((await provider.getChangeRequest(7)).checks?.admission?.state).toBe("unknown");
   });

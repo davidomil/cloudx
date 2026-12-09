@@ -22,6 +22,7 @@ type Job = Record<string, unknown>;
 type Scope = "GitHub aggregate" | "GitHub direct" | "GitLab";
 interface Options {
   log?: (id: number) => string;
+  gateLog?: string;
   jobs?: (jobs: Job[], read: number) => Job[];
   request?: (read: number) => Job;
   run?: (read: number) => Job;
@@ -86,7 +87,9 @@ function failureSet(scope: Scope, count: number, options: Options = {}) {
         content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
     }
     if (url.pathname.endsWith("/pulls/7")) return Response.json({ number: 7, state: "open", merged: false, mergeable: true,
-      head: { sha: source }, base: { sha: target, repo: { full_name: "owner/repo" } } });
+      head: { sha: source, ref: "fix" }, base: { sha: target, ref: "main", repo: { full_name: "owner/repo" } } });
+    if (url.pathname.endsWith("/git/ref/heads/main"))
+      return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: target } });
     if (url.pathname.endsWith("/git/ref/pull/7/merge")) return Response.json({ ref: "refs/pull/7/merge", object: { type: "commit", sha: tested } });
     if (url.pathname.endsWith(`/git/commits/${tested}`)) return Response.json({ sha: tested, parents: [{ sha: target }, { sha: source }] });
     if (url.pathname.endsWith("/merge_requests/7")) return Response.json({ iid: 7, state: "opened", sha: source,
@@ -101,7 +104,7 @@ function failureSet(scope: Scope, count: number, options: Options = {}) {
       const id = Number(log[1]);
       logIds.push(id);
       options.beforeLog?.(id);
-      if (aggregate && gates.some(gate => gate.id === id)) return new Response("Process completed with exit code 1.\n");
+      if (aggregate && gates.some(gate => gate.id === id)) return new Response(options.gateLog ?? "Process completed with exit code 1.\n");
       return new Response((scope === "GitLab" ? "" : checkout) + (options.log?.(id) ?? assertion));
     }
     throw new Error(`Unexpected request ${init.method ?? "GET"} ${url.pathname}`);
@@ -250,6 +253,23 @@ describe("GitHub complete-set final verification", () => {
 });
 
 describe("GitHub shared aggregate boundaries", () => {
+  it.each([1, 32])("keeps manual eligibility only while the complete %i-leaf evidence fits its retained budget", async count => {
+    const output = "Unrecognized tool failure\n" + "tool output\n".repeat(2_000);
+    const fixture = failureSet("GitHub aggregate", count, { gateLog: output, log: () => output,
+      jobs: jobs => jobs.map(job => ({ ...job, steps: [{ number: 1, name: "Run tool", status: "completed", conclusion: "failure" }] })),
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic.state).toBe("blocked");
+    if (count === 1) {
+      expect(diagnostic.manualRepairEligible).toBe(true);
+      expect(diagnostic.jobs).toHaveLength(1);
+    } else {
+      expect(diagnostic.reason).toContain("retained diagnostic budget");
+      expect(diagnostic.jobs).toEqual([]);
+      expect(diagnostic.manualRepairEligible).toBeUndefined();
+    }
+  });
+
   it("retains exactly thirty-two leaves shared by two failed required aggregates", async () => {
     const fixture = failureSet("GitHub aggregate", 32, { aggregateRoots: 2 });
     const diagnostic = await fixture.provider.getCiFailure(change);

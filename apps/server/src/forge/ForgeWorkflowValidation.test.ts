@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_FORGE_CANCELLED_CONTINUATIONS, MAX_FORGE_CI_DIAGNOSTIC_JOBS, MAX_FORGE_CI_DIAGNOSTIC_LOG_LENGTH, MAX_FORGE_CI_JOB_LOG_LENGTH, MAX_FORGE_CI_RECOVERY_ATTEMPTS, MAX_FORGE_CI_REPAIR_ATTEMPTS, MAX_FORGE_EXECUTION_FAILURE_CAUSES, MAX_FORGE_EXECUTION_FAILURE_FRAMES } from "@cloudx/shared";
 import type { ForgeCiDiagnostic, ForgeCiRepair, ForgeIssueCompletionReport, ForgeReviewScope, ForgeWorker } from "@cloudx/shared";
-import { parseReview, parseScopedReview, parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
+import { completedRewriteHandoffDigest, parseReview, parseScopedReview, parseWorkerReport, parseWorkers } from "./ForgeWorkflowValidation.js";
 import { reviewScopeSummary } from "./ForgeReviewScope.js";
 
 const report: ForgeIssueCompletionReport = {
@@ -166,6 +166,83 @@ describe("Persisted CI repair evidence", () => {
     expect(parse(ciRepair)).toEqual(ciRepair);
     expect(() => parse({ ...ciRepair, manual: false })).toThrow();
     expect(() => parse({ ...ciRepair, attempts: 3 })).toThrow();
+  });
+
+  const inspectable: ForgeCiDiagnostic = { ...diagnostic, state: "blocked", manualRepairEligible: true,
+    jobs: [{ ...diagnostic.jobs[0], classification: "unknown", failedStep: { name: "Run tests", number: 4 } }] };
+
+  it("retains a proved unknown producer alongside proved code failures for manual inspection", () => {
+    const mixed = { ...inspectable, jobs: [...inspectable.jobs,
+      { ...diagnostic.jobs[0], jobId: "job-2", failedStep: { name: "Check types", number: 5 } }] };
+    const ciRepair = { ...active, manual: true, diagnostic: mixed };
+    expect(parse(ciRepair)).toEqual(ciRepair);
+  });
+
+  const independentWorkflowFailures = ([
+    ["unknown", "code"], ["code", "unknown"], ["unknown", "unknown"],
+  ] as const).flatMap(([sourceClassification, mergeClassification]) => [false, true].map(reverse => ({
+    sourceClassification, mergeClassification, reverse,
+  })));
+
+  function independentWorkflowDiagnostic(sourceClassification: "code" | "unknown", mergeClassification: "code" | "unknown", reverse = false): ForgeCiDiagnostic {
+    const jobs: ForgeCiDiagnostic["jobs"] = [
+      { ...inspectable.jobs[0], runId: "source-run", classification: sourceClassification, testedSha: headSha },
+      { ...inspectable.jobs[0], runId: "merge-run", jobId: "job-2", classification: mergeClassification },
+    ];
+    return { ...inspectable, testedSha: undefined, jobs: reverse ? jobs.reverse() : jobs };
+  }
+
+  it.each(independentWorkflowFailures)(
+    "retains manual $sourceClassification/$mergeClassification workflow revisions without a common commit (reversed: $reverse)",
+    ({ sourceClassification, mergeClassification, reverse }) => {
+      const diagnostic = independentWorkflowDiagnostic(sourceClassification, mergeClassification, reverse);
+      for (const phase of ["blocked", "launching", "repairing", "publishing", "reviewing"] as const) {
+        const ciRepair = { ...active, phase, manual: true as const, diagnostic,
+          attempts: 2, attemptedHeads: ["d".repeat(40), "e".repeat(40)],
+          ...(["publishing", "reviewing"].includes(phase) ? { repairedHeadSha: "f".repeat(40) } : {}) };
+        expect(parse(ciRepair)).toEqual(ciRepair);
+        expect(parse(parse(ciRepair))).toEqual(ciRepair);
+        if (phase !== "blocked") expect(() => parse({ ...ciRepair, manual: undefined })).toThrow();
+      }
+    });
+
+  it.each(["one run with mixed revisions", "mismatched common commit", "missing checkout", "missing step", "missing logs"])(
+    "rejects manual independent workflow evidence with %s", mismatch => {
+      const diagnostic = independentWorkflowDiagnostic("unknown", "code");
+      if (mismatch === "one run with mixed revisions") diagnostic.jobs[1].runId = diagnostic.jobs[0].runId;
+      if (mismatch === "mismatched common commit") diagnostic.testedSha = diagnostic.jobs[0].testedSha;
+      if (mismatch === "missing checkout") delete diagnostic.jobs[1].testedSha;
+      if (mismatch === "missing step") delete diagnostic.jobs[1].failedStep;
+      if (mismatch === "missing logs") delete diagnostic.jobs[1].log;
+      expect(() => parse({ ...active, manual: true, diagnostic })).toThrow(/complete pinned unknown failure evidence/);
+    });
+
+  it("retains an explicitly requested unknown repair before any automatic attempt", () => {
+    const ciRepair = { ...active, manual: true, diagnostic: inspectable, attempts: 0, attemptedHeads: [] };
+    expect(parse(ciRepair)).toEqual(ciRepair);
+  });
+
+  it.each(["blocked", "launching", "repairing", "publishing", "reviewing"] as const)(
+    "retains manual-only unknown evidence during %s without resetting automatic history", phase => {
+      const ciRepair = { ...active, phase, manual: true as const, diagnostic: inspectable,
+        attempts: 2, attemptedHeads: ["d".repeat(40), "e".repeat(40)],
+        ...(["publishing", "reviewing"].includes(phase) ? { repairedHeadSha: "f".repeat(40) } : {}) };
+      expect(parse(ciRepair)).toEqual(ciRepair);
+      expect(parse(parse(ciRepair))).toEqual(ciRepair);
+      if (phase !== "blocked") expect(() => parse({ ...ciRepair, manual: undefined })).toThrow();
+    });
+
+  it.each([
+    { manualRepairEligible: false }, { manualRepairEligible: "true" },
+    ...["actionable", "pending", "obsolete"].map(state => ({ state })),
+    { jobs: [] },
+    ...[
+      { failedStep: undefined }, { log: undefined }, { log: " " }, { testedSha: undefined }, { testedSha: headSha },
+      ...["success", "cancelled", "skipped"].map(conclusion => ({ conclusion })),
+      ...["code", "infrastructure", "credentials", "policy"].map(classification => ({ classification })),
+    ].map(patch => ({ jobs: [{ ...inspectable.jobs[0], ...patch }] })),
+  ])("rejects an invalid manual-only eligibility marker %#", patch => {
+    expect(() => parse({ ...active, phase: "blocked", diagnostic: { ...inspectable, ...patch } })).toThrow();
   });
 
   it("retains the historical snapshot while refreshing and rejects invalid freshness", () => {
@@ -749,6 +826,34 @@ describe("Saved rebase recovery", () => {
       phase: "publishing", headSha: "D".repeat(64),
     } };
     expect(parseWorkers([saved])).toEqual([saved]);
+  });
+
+  it.each(["prepared", "dispatching", "dispatched"] as const)("retains a bound %s launch checkpoint", state => {
+    const attemptId = "22222222-2222-4222-8222-222222222222";
+    const saved = { ...recovering, attemptId, completion: { attemptId, deadlineAt: "2026-12-02T03:00:00.000Z" },
+      rebaseRecovery: { ...recovery, launch: { repository: { ...worker.repository }, changeNumber: 12, state,
+        ...(state === "prepared" ? {} : { attemptId }), modelCapacityRecovery: "continuation" } } };
+    const [parsed] = parseWorkers([saved]);
+    expect(parsed).toEqual(saved);
+    expect(parsed.rebaseRecovery!.launch!.repository).not.toBe(saved.rebaseRecovery.launch.repository);
+  });
+
+  it.each([
+    { state: "unknown" }, { changeNumber: 99 },
+    { repository: { ...worker.repository, projectPath: "other/repository" } },
+    { state: "prepared", attemptId: "22222222-2222-4222-8222-222222222222" },
+    { state: "dispatching", attemptId: "22222222-2222-4222-8222-222222222222" },
+    { state: "dispatched" }, { modelCapacityRecovery: "retry" },
+  ])("rejects inconsistent launch proof %#", patch => {
+    expect(() => parseWorkers([{ ...recovering, rebaseRecovery: { ...recovery, launch: {
+      repository: worker.repository, changeNumber: 12, state: "prepared", ...patch,
+    } } }])).toThrow(/launch/);
+  });
+
+  it.each([{ tabId: "tab" }, { pendingContinuation: { message: "Retained", deliveryAttemptId: reviewWorkerId } }])("rejects prepared proof with possible native ownership %#", patch => {
+    expect(() => parseWorkers([{ ...recovering, ...patch, rebaseRecovery: { ...recovery, launch: {
+      repository: worker.repository, changeNumber: 12, state: "prepared",
+    } } }])).toThrow(/launch/);
   });
 
   it.each(["expectedHeadSha", "originalHeadSha", "targetHeadSha", "headSha"])("rejects inexact or malformed %s commits", field => {
@@ -1494,5 +1599,104 @@ describe("Persisted publication recovery evidence", () => {
     { dispatchedAt: "bad date" }, { repository: { ...worker.repository, apiUrl: "https://other.example" } },
   ])("rejects malformed saved recovery decisions %#", patch => {
     expect(() => parseWorkers([{ ...worker, publicationRecovery: { ...recovery, ...patch } }])).toThrow();
+  });
+});
+
+describe("Completed rewrite recovery checkpoints", () => {
+  function checkpoint(phase: "blocked" | "publishing" | "reviewing" = "blocked"): ForgeWorker {
+    const attemptId = reviewWorkerId;
+    const handoff = { headSha: "c".repeat(40), retainedPaths: [] };
+    const completionReport: ForgeIssueCompletionReport = { ...report, handoff: { ...handoff, status: "ready", details: "Focused regression passed." } };
+    const completed: ForgeWorker = { ...worker, branch: "cloudx/forge/7", changeNumber: 12,
+      headSha, repositoryPath: "/owned/checkout", worktreePath: "/owned/checkout",
+      completion: { attemptId, deadlineAt: "2026-09-08T01:00:00.000Z", readyAt: "2026-09-08T00:01:00.000Z", report: completionReport,
+        turn: { workerId: worker.id, attemptId, threadId: "thread", turnId: "turn", status: "completed" } },
+      pendingPublication: { report: completionReport, handoff, previousHeadSha: headSha, repliedDiscussionIds: [] } };
+    completed.completedRewrite = { repository: { ...worker.repository }, branch: completed.branch!, changeNumber: 12, attemptId,
+      previousHeadSha: headSha, headSha: handoff.headSha, phase,
+      handoffDigest: completedRewriteHandoffDigest(completed) };
+    return completed;
+  }
+
+  it.each(["blocked", "publishing", "reviewing"] as const)("retains the exact %s selection through restart", phase => {
+    const saved = checkpoint(phase);
+    const parsed = parseWorkers([saved]);
+    expect(parsed[0].completedRewrite).toEqual(saved.completedRewrite);
+    expect(parseWorkers(parsed)).toEqual(parsed);
+  });
+
+  it.each(["repository", "branch", "changeNumber", "attemptId", "previousHeadSha", "headSha", "phase", "handoffDigest"] as const)("rejects changed selection %s", key => {
+    const saved = checkpoint();
+    const rewrite = saved.completedRewrite!;
+    const invalid = { repository: { ...worker.repository, projectPath: "other/repository" }, branch: "other", changeNumber: 13,
+      attemptId: worker.id, previousHeadSha: "d".repeat(40), headSha: "d".repeat(40), phase: "unknown", handoffDigest: "f".repeat(64) };
+    Object.assign(rewrite, { [key]: invalid[key] });
+    expect(() => parseWorkers([saved])).toThrow(/rewrite|repository/);
+  });
+
+  it.each(["missing handoff", "missing completion", "unfinished turn", "changed report", "missing checkout", "base update"])("rejects %s", missing => {
+    const saved = checkpoint();
+    if (missing === "missing handoff") saved.pendingPublication!.handoff = undefined;
+    if (missing === "missing completion") saved.completion = undefined;
+    if (missing === "unfinished turn") { saved.completion!.readyAt = undefined; saved.completion!.turn!.status = "running"; }
+    if (missing === "changed report") saved.pendingPublication!.report = { ...report, body: "Unvalidated replacement" };
+    if (missing === "missing checkout") saved.worktreePath = undefined;
+    if (missing === "base update") saved.pendingPublication!.baseUpdate = { expectedHeadSha: headSha, baseBranch: "main" };
+    expect(() => parseWorkers([saved])).toThrow(/rewrite|handoff/);
+  });
+
+  it("keeps the original recovery evidence during later review-fix attempts and retained cleanup", () => {
+    const saved = checkpoint("reviewing");
+    saved.completion = undefined;
+    saved.pendingPublication = undefined;
+    saved.headSha = "d".repeat(40);
+    saved.worktreePath = undefined;
+    saved.branch = undefined;
+    saved.status = "completed";
+    expect(parseWorkers([saved])[0].completedRewrite).toEqual(saved.completedRewrite);
+  });
+
+  function retiredCheckpoint(status: "completed" | "cleanup_failed" = "completed"): ForgeWorker {
+    const saved = checkpoint();
+    saved.completedRewrite!.phase = "retired";
+    saved.status = status;
+    saved.retainedWorkspace = { worktreePath: saved.worktreePath!, retainedPaths: [".git", "validation.log"] };
+    saved.worktreePath = undefined;
+    saved.branch = undefined;
+    saved.pendingPublication = undefined;
+    return saved;
+  }
+
+  it.each(["completed", "cleanup_failed"] as const)("reloads retired identities and retained work during %s", status => {
+    const saved = retiredCheckpoint(status);
+    expect(parseWorkers(parseWorkers([saved]))[0]).toMatchObject({
+      status, completedRewrite: saved.completedRewrite, retainedWorkspace: saved.retainedWorkspace,
+    });
+  });
+
+  it("accepts the exact retained workspace while terminal cleanup is retried", () => {
+    const saved = retiredCheckpoint("cleanup_failed");
+    saved.branch = saved.completedRewrite!.branch;
+    saved.worktreePath = saved.retainedWorkspace!.worktreePath;
+    expect(parseWorkers([saved])[0]).toMatchObject({ completedRewrite: saved.completedRewrite, worktreePath: saved.worktreePath });
+  });
+
+  it("retains historical identities after all checkout evidence has been archived", () => {
+    const saved = retiredCheckpoint();
+    saved.retainedWorkspace = undefined;
+    saved.repositoryPath = undefined;
+    expect(parseWorkers([saved])[0].completedRewrite).toEqual(saved.completedRewrite);
+  });
+
+  it.each(["live status", "publication", "branch", "workspace", "partial attachment"])("rejects a retired checkpoint with %s", changed => {
+    const saved = retiredCheckpoint("cleanup_failed");
+    if (changed === "live status") saved.status = "starting";
+    if (changed === "publication") saved.pendingPublication = checkpoint().pendingPublication;
+    if (changed === "branch" || changed === "workspace") {
+      saved.branch = changed === "branch" ? "other" : saved.completedRewrite!.branch;
+      saved.worktreePath = changed === "workspace" ? "/other/checkout" : saved.retainedWorkspace!.worktreePath;
+    }
+    if (changed === "partial attachment") saved.branch = saved.completedRewrite!.branch;
+    expect(() => parseWorkers([saved])).toThrow(/retired|retained checkout/i);
   });
 });

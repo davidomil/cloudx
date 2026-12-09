@@ -3,6 +3,7 @@ import { AlertTriangle } from "lucide-react";
 import { type CodexNativeWork, type RecoverTabRequest, type WorkspaceTab } from "@cloudx/shared";
 
 import { ControlButton } from "./Control.js";
+import { needsProviderAccessReview, ProviderAccessGuidance, ProviderIncidentDetails } from "./ProviderIncidentDetails.js";
 import { nativeWorkPresentationKey, onOpenNativeWorkDetails, readNativeWorkPresentation, saveNativeWorkPresentation } from "./nativeWorkDetails.js";
 
 export function CodexNativeWorkPanel({ tab, onRecover, onDismiss }: {
@@ -24,6 +25,7 @@ function NativeWork({ tab, work, onRecover, onDismiss }: {
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState<string>();
   const incidentResolved = Boolean(work.incidentResolvedByTurnId);
+  const providerAccessStop = Boolean(work.lastError && needsProviderAccessReview(work.lastError));
   const recoveryFailed = work.recoveryStatus === "failed" && !incidentResolved;
   const needsAttention = tab.status === "failed" || work.goalStatus === "blocked" || work.turnStatus === "failed" || recoveryFailed;
   const recoveryPending = work.recoveryStatus === "awaiting_goal_resume" || work.recoveryStatus === "awaiting_turn" || work.recoveryStatus === "running";
@@ -77,6 +79,7 @@ function NativeWork({ tab, work, onRecover, onDismiss }: {
 
   if (!visible) return null;
   const heading = work.turnStatus === "running" ? "Native turn running"
+    : providerAccessStop && !incidentResolved ? work.lastError?.classification === "unclassified" ? "Unclassified provider stop" : "Provider safety or access stop"
     : work.turnStatus === "failed" ? "Native turn failed"
     : recoveryFailed ? "Native recovery failed" : "Codex native work";
   return <section className="codex-native-work" aria-label={`Native work for ${tab.title}`} aria-busy={busy}>
@@ -89,22 +92,20 @@ function NativeWork({ tab, work, onRecover, onDismiss }: {
       {tab.status === "failed" ? <p role="alert">{tab.recovery?.message ?? tab.statusMessage ?? "The terminal process failed."}</p> : null}
       {work.recoveryStatus === "failed" && incidentResolved ? <p>Previous recovery attempt failed. A later native turn completed and resolved the provider incident.</p>
         : work.recoveryStatus ? <p role="status">{recoveryMessage(work.recoveryStatus)}</p> : null}
+      {work.attachmentRejection ? <p role="alert">Attachment upload is too large ({work.attachmentRejection.encodedBytes.toLocaleString()} encoded bytes; limit {work.attachmentRejection.maxEncodedBytes.toLocaleString()}). Keep this client open. Press Up in the terminal to recall the editable goal draft, then resize or remove the image and submit again.</p> : null}
       {work.lastError ? <details open={!incidentResolved}>
         <summary>{incidentResolved ? "Resolved provider incident diagnostics" : work.lastError.kind === "retry" ? "Provider retry notice" : "Last terminal provider error"}</summary>
-        <p>{work.lastError.message}</p>
-        <p className="codex-native-diagnostics">
-          {work.lastError.code ? <span>Error code: <code>{work.lastError.code}</code></span> : null}
-          {work.lastError.requestId ? <span>Request ID: <code>{work.lastError.requestId}</code></span> : null}
-          {work.lastError.httpStatusCode !== undefined ? <span>HTTP status: {work.lastError.httpStatusCode}; a transport response does not establish native completion.</span> : null}
-        </p>
+        <ProviderIncidentDetails incident={work.lastError} />
+        {providerAccessStop ? <ProviderAccessGuidance /> : null}
       </details> : null}
       {needsAttention || recoveryPending || busy || submitted ? <>
-        <p>Restart only this client in the saved conversation and workspace. This resets local client transport state; it is not a proven fix for provider failures.</p>
+        {providerAccessStop ? <p>After you resolve access with the provider, deliberately continue in this same terminal and saved conversation. Preparing resume only restarts the local client; it sends no prompt and does not confirm restored access. Recovery requires a subsequent completed native turn.</p>
+          : <p>Restart only this client in the saved conversation and workspace. This resets local client transport state; it is not a proven fix for provider failures.</p>}
         {goalNeedsResume ? <p>{work.turnStatus === "running" ? "After the running turn finishes, enter " : "Enter "}<code>/goal resume</code> in this terminal to explicitly reactivate the saved goal with its existing objective, budget and token/time accounting. Conversation resume alone leaves a blocked goal inactive. Hiding these details does not require a restart or change the goal.</p>
           : work.recoveryStatus === "awaiting_turn" ? <p>Send your next message in this terminal. Recovery is confirmed after the native turn completes.</p> : null}
         <details><summary>Recovery target</summary><p>Conversation: <code>{work.threadId}</code><br />Execution: <code>{work.executionId}</code><br />Workspace: <code>{tab.cwd}</code></p></details>
       </> : null}
-      {needsAttention && !recoveryPending && !submitted ? <ControlButton size="compact" disabled={busy || Boolean(restartUnavailable)} onClick={() => void restart()}>Restart this Codex client</ControlButton> : null}
+      {needsAttention && !recoveryPending && !submitted ? <ControlButton size="compact" disabled={busy || Boolean(restartUnavailable)} onClick={() => void restart()}>{providerAccessStop ? "Prepare same-conversation resume" : "Restart this Codex client"}</ControlButton> : null}
       {needsAttention && restartUnavailable ? <p className="codex-native-unavailable">{restartUnavailable}</p> : null}
       {busy ? <p role="status">Restarting this client…</p> : submitted && !recoveryPending ? <p role="status">Client restart requested. Waiting for recorded native state.</p> : null}
     </div>
@@ -114,6 +115,7 @@ function NativeWork({ tab, work, onRecover, onDismiss }: {
 
 function currentIncidents(tab: WorkspaceTab, work: CodexNativeWork): string[] {
   const incidents: string[] = [];
+  if (work.attachmentRejection) incidents.push(`attachment:${JSON.stringify(work.attachmentRejection)}`);
   if (!work.incidentResolvedByTurnId) {
     if (work.lastError) incidents.push(`provider:${work.lastError.incidentId ?? JSON.stringify(work.lastError)}`);
     if (work.recoveryStatus === "failed") incidents.push("recovery:failed");

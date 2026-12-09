@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { constants, closeSync, fsyncSync, openSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -11,14 +12,15 @@ import { CodexWorkspaceScope } from "./codex-workspace-scope.mjs";
 import { CodexRemotePermissions } from "./codex-remote-permissions.mjs";
 import { forwardNativeOutput } from "./codex-worker-output.mjs";
 import { CodexCommandDetailsCapture, saveCommandDetails } from "./codex-command-details.mjs";
-import { CodexNativeWorkObservation } from "./codex-native-work.mjs";
+import { CodexNativeWorkObservation, nativeWorkError, retainProviderIncident } from "./codex-native-work.mjs";
 import { CodexBackendDiagnostics } from "./codex-backend-diagnostics.mjs";
 import { CodexResumeTimings } from "./codex-resume-timings.mjs";
 import { CooperationNativeControl } from "./cooperation-native-control.mjs";
 import { CodexCooperationFeedback } from "./cooperation-codex-feedback.mjs";
 import { CodexHumanRequests } from "./codex-human-requests.mjs";
+import { CodexBridgeInput, attachmentSizeError, MAX_ENCODED_INPUT_BYTES } from "./codex-bridge-input.mjs";
+import { CodexWebSocketTransport } from "./codex-websocket-transport.mjs";
 
-const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 const MAX_AUXILIARY_THREADS = 32;
 const TOKEN_ENV = "CLOUDX_CODEX_WORKER_TOKEN";
 
@@ -30,7 +32,8 @@ export class CodexWorkerTurn {
     this.saveFinal = saveFinal;
     this.request = undefined;
     this.turn = undefined;
-    this.earlyCompletions = [];
+    this.model = undefined;
+    this.earlyEvents = [];
     this.auxiliaryThreadRequests = new Set();
     this.auxiliaryThreads = new Set();
   }
@@ -55,10 +58,13 @@ export class CodexWorkerTurn {
     if (this.request) throw new Error("A Forge attempt cannot start another Codex turn.");
     if (this.binding.expectedThreadId && threadId !== this.binding.expectedThreadId)
       throw new Error("Native worker selected a different conversation than its prepared thread.");
-    this.request = { id: message.id, threadId };
+    this.request = { id: message.id, threadId,
+      model: typeof message.params?.model === "string" ? message.params.model : this.model };
   }
 
   fromServer(message) {
+    if (!message.method && !message.error && message.result?.thread?.id === this.binding.expectedThreadId &&
+        typeof message.result.model === "string") this.model = message.result.model;
     // Only the reply to an observed ephemeral system-thread request can admit
     // auxiliary turns. Request-ID prefixes and thread notifications are not proof.
     if (!message.method && this.auxiliaryThreadRequests.delete(message.id)) {
@@ -74,23 +80,34 @@ export class CodexWorkerTurn {
     if (!this.turn && message.id === this.request.id && !message.method) {
       const turnId = message.result?.turn?.id;
       if (typeof turnId !== "string" || !turnId)
-        throw new Error(`Native worker turn/start failed: ${message.error?.message ?? "missing turn identity"}`);
+        throw new Error(`Native worker turn/start failed: ${message.error ? nativeWorkError(message.error, "terminal").message : "missing turn identity"}`);
       this.turn = {
         workerId: this.binding.workerId, attemptId: this.binding.attemptId,
         ...(this.binding.executionId ? { executionId: this.binding.executionId } : {}),
         threadId: this.request.threadId, turnId, status: "running"
       };
       this.save(this.turn);
-      for (const completion of this.earlyCompletions) this.complete(completion);
-      this.earlyCompletions = [];
+      for (const event of this.earlyEvents)
+        if (event.method === "error") this.observeError(event.params);
+        else this.complete(event.params);
+      this.earlyEvents = [];
     }
     if (message.method === "item/completed" && message.params?.threadId === this.turn?.threadId && message.params?.turnId === this.turn?.turnId && message.params?.item?.phase === "final_answer")
       this.preserveFinal(message.params.item);
+    if (message.method === "error" && message.id == null && typeof message.params?.willRetry === "boolean" &&
+        typeof message.params?.error?.message === "string") {
+      if (this.turn) this.observeError(message.params);
+      else if (message.params.threadId === this.request.threadId) {
+        if (this.earlyEvents.length >= 32) throw new Error("Native worker completion queue exceeded its limit.");
+        this.earlyEvents.push(message);
+      }
+      return;
+    }
     if (message.method !== "turn/completed" || message.id != null) return;
     if (!this.turn) {
       if (message.params?.threadId === this.request.threadId) {
-        if (this.earlyCompletions.length >= 32) throw new Error("Native worker completion queue exceeded its limit.");
-        this.earlyCompletions.push(message.params);
+        if (this.earlyEvents.length >= 32) throw new Error("Native worker completion queue exceeded its limit.");
+        this.earlyEvents.push(message);
       }
       return;
     }
@@ -101,14 +118,32 @@ export class CodexWorkerTurn {
     if (!this.turn || this.turn.status !== "running" || params?.threadId !== this.turn.threadId || params?.turn?.id !== this.turn.turnId) return;
     const status = params.turn.status;
     if (!["completed", "interrupted", "failed"].includes(status)) return;
-    const error = params.turn.error?.message;
+    const observedError = params.turn.error ? this.interpretError(params.turn.error, "terminal") : undefined;
+    const providerIncident = retainProviderIncident(this.turn.providerIncident, observedError);
+    const terminalStop = ["policy", "access", "unclassified"].includes(providerIncident?.classification) && providerIncident.kind === "terminal";
     // Native turn/completed contains only the final agent message summary.
     for (const item of params.turn.items ?? []) this.preserveFinal(item);
-    const code = params.turn.error?.codexErrorInfo ?? params.turn.error?.codex_error_info;
-    const nativeError = typeof code === "string" && code.trim() && code.length <= 256
-      ? { code } : undefined;
-    this.turn = { ...this.turn, status, ...(typeof error === "string" ? { error } : {}), ...(nativeError ? { nativeError } : {}) };
+    const nativeError = providerIncident?.code ? { code: providerIncident.code } : undefined;
+    this.turn = { ...this.turn, status: observedError || terminalStop ? "failed" : status,
+      ...(providerIncident ? { providerIncident, error: providerIncident.message } : {}), ...(nativeError ? { nativeError } : {}) };
     this.save(this.turn);
+  }
+
+  observeError(params) {
+    if (!this.turn || this.turn.status !== "running" || params.threadId !== this.turn.threadId || params.turnId !== this.turn.turnId) return;
+    const incident = this.interpretError(params.error, params.willRetry ? "retry" : "terminal");
+    if (!["policy", "access", "unclassified"].includes(incident.classification)) return;
+    const providerIncident = retainProviderIncident(this.turn.providerIncident, incident);
+    if (providerIncident === this.turn.providerIncident) return;
+    this.turn = { ...this.turn, providerIncident };
+    this.save(this.turn);
+  }
+
+  interpretError(error, kind) {
+    return nativeWorkError(error, kind, {
+      workerId: this.turn.workerId, attemptId: this.turn.attemptId, executionId: this.turn.executionId,
+      threadId: this.turn.threadId, turnId: this.turn.turnId, observedAt: new Date().toISOString(), model: this.request.model
+    });
   }
 
   preserveFinal(item) {
@@ -179,11 +214,23 @@ export async function runWorkerBridge(launch) {
   let phase = launch.startupPicker ? "picker" : "conversation";
   let retiredBackend = Promise.resolve();
   let handoffTimer;
-  const server = new WebSocketServer({
-    host: "127.0.0.1", port: 0, maxPayload: MAX_INPUT_BYTES,
-    verifyClient: ({ req }) => !frontend && phase !== "finishing" && !req.headers.origin && req.headers.authorization === `Bearer ${token}`
+  const server = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_ENCODED_INPUT_BYTES });
+  const listener = createServer((request, response) => { response.writeHead(404); response.end(); });
+  listener.on("upgrade", (request, raw, head) => {
+    raw.on("error", () => raw.destroy());
+    if (frontend || phase === "finishing" || request.headers.origin || request.headers.authorization !== `Bearer ${token}`) {
+      raw.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", () => raw.destroy());
+      return;
+    }
+    const transport = new CodexWebSocketTransport(raw);
+    transport.on("protocolError", fail);
+    server.handleUpgrade(request, transport, Buffer.alloc(0), socket => {
+      connectClient(socket, transport);
+      // Upgrade head must pass the same frame gate as all subsequent bytes.
+      transport.start(head);
+    });
   });
-  await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+  await new Promise((resolve, reject) => { listener.once("error", reject); listener.listen(0, "127.0.0.1", resolve); });
   const turn = launch.binding ? new CodexWorkerTurn(launch.binding,
     value => saveTurnReceipt(launch.binding.receiptPath, value),
     value => saveTurnReceipt(`${launch.binding.receiptPath}.final.json`, value)) : undefined;
@@ -271,19 +318,18 @@ export async function runWorkerBridge(launch) {
     setTimeout(() => fail(new Error("Native visible client disconnected without exiting.")), 5_000);
   };
   server.on("error", fail);
-  server.on("connection", socket => {
+  listener.on("error", fail);
+  const connectClient = (socket, transport) => {
     if (frontend || phase === "finishing") { socket.close(); return; }
     frontend = socket;
     const picker = phase === "picker";
     if (phase === "handoff") phase = "conversation";
     let native;
     let retiring = false;
-    let queuedBytes = 0;
-    const queued = [];
+    const input = new CodexBridgeInput(socket);
     const forward = line => {
       if (finishing || retiring) return;
-      if (native.stdin.writableLength + Buffer.byteLength(line) > MAX_INPUT_BYTES) throw new Error("Native worker input exceeds the size limit.");
-      native.stdin.write(line);
+      input.write(line);
     };
     controlForward = line => {
       if (!native || retiring || finishing) throw new Error("The original Codex broker is not at an input boundary.");
@@ -292,6 +338,12 @@ export async function runWorkerBridge(launch) {
     socket.on("error", error => {
       if (["EPIPE", "ECONNRESET"].includes(error.code) && socket.readyState === WebSocket.CLOSING) return;
       fail(error);
+    });
+    transport.on("oversize", ({ request, encodedBytes }, replied) => {
+      if (finishing || retiring) { replied(); return; }
+      const error = attachmentSizeError(request, encodedBytes);
+      workHealth?.rejectAttachment(error.data);
+      socket.send(JSON.stringify({ id: request.id, error }), replied);
     });
     socket.on("message", data => {
       if (finishing || retiring) return;
@@ -310,15 +362,11 @@ export async function runWorkerBridge(launch) {
         activity?.fromClient(message);
         commands?.fromClient(message);
         const line = `${JSON.stringify(message)}\n`;
-        if (native) forward(line);
-        else {
-          queuedBytes += Buffer.byteLength(line);
-          if (queuedBytes > MAX_INPUT_BYTES) throw new Error("Native picker handoff input exceeds the size limit.");
-          queued.push(line);
-        }
+        forward(line);
       } catch (error) { fail(error); }
     });
     socket.on("close", () => {
+      input.close();
       controlForward = undefined;
       cooperation?.close();
       humanRequests?.close();
@@ -420,13 +468,12 @@ export async function runWorkerBridge(launch) {
         humanRequests?.fromServer(message);
         return cooperation?.fromServer(message);
       }).catch(fail);
-      for (const line of queued) forward(line);
-      queued.length = 0;
+      input.attach(native.stdin);
     }).catch(fail);
-  });
+  };
   const startTui = args => {
     const child = spawn(launch.command, [
-      "--remote", `ws://127.0.0.1:${server.address().port}`,
+      "--remote", `ws://127.0.0.1:${listener.address().port}`,
       "--remote-auth-token-env", TOKEN_ENV, ...args
     ], { stdio: "inherit", env: { ...process.env, [TOKEN_ENV]: token } });
     tui = child;

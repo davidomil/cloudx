@@ -47,6 +47,22 @@ session’s rules, skills, and Codex settings.
     `.cloudx/pasted-images/` in the tab directory and inserts an `@`
     file reference.
 
+## Goal images
+
+Goal attachment uploads support complete requests up to 32 MiB after base64
+encoding, including JSON and file-path overhead. Images upload individually;
+the limit applies to each request. The bridge pauses incoming traffic while
+native stdin drains and bounds pending input to 64 MiB and 64 queued messages.
+
+If CloudX shows an attachment-size error, keep the client open. Press **Up**
+in the terminal to recall the editable goal draft. Resize or remove the image,
+then submit the goal again. The alert clears when a native turn starts.
+
+Oversized uploads are validated and discarded as they arrive. CloudX returns
+the attachment-size error without buffering the whole request or closing the
+client, including uploads larger than the former 128 MiB transport ceiling.
+The same draft recovery works before a new conversation has a saved transcript.
+
 ## Resume and lifecycle
 
 Choose **Resume picker** to select a saved conversation, **Resume last**
@@ -79,3 +95,25 @@ Closing the terminal tab stops its process. Use [Files](file-browser.md)
 to review the resulting changes and [Terminal](standard-terminal.md) for
 independent commands. [Rules & Skills](rules-skills.md) explains
 personality templates.
+
+## Provider safety or access stops
+
+Native work details show a redacted incident when the native protocol
+reports a provider error. Typed safety and access codes take priority over
+message keywords. An error without a supported code remains unclassified.
+The incident keeps the failed execution, conversation and turn, timestamp,
+available request ID and model. A later client restart does not replace
+that origin. Closing the details only hides them; use the native work
+details control to inspect them again.
+
+Check the linked [OpenAI support guidance](https://help.openai.com/en/articles/20001326-additional-safety-checks-for-biological-and-cybersecurity-requests-in-chatgpt-codex-and-the-api)
+and [Daybreak access guidance](https://help.openai.com/en/articles/20001259-daybreak-trusted-access-troubleshooting).
+After resolving access with the provider, continue in the same terminal.
+**Prepare same-conversation resume** restarts only the local client and
+sends no prompt. If the saved goal is blocked, enter `/goal resume`
+explicitly to retain its objective, budget and accounting. Neither a
+restart nor a manual request proves restored access. CloudX confirms
+recovery only after a subsequent observed native turn completes.
+
+These observations cover the native events CloudX receives. CloudX does
+not infer hidden delegated-agent failures from terminal text.

@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
@@ -89,23 +90,37 @@ it.skipIf(!claude)("native reviewed version auth readback preserves selected rou
   expect(JSON.parse(await fs.readFile(path.join(configDir, "settings.json"), "utf8"))).toEqual(user);
 });
 
-it.skipIf(!claude)("native reviewed version settings readback observes disabled hooks and source identity without a model request", async () => {
+it.skipIf(!claude).each(["default", "loopback"] as const)("native reviewed version settings readback observes disabled hooks and source identity without a model request (%s endpoint)", async endpoint => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-native-hook-readback-")); roots.push(root);
   const settingsPath = path.join(root, "launch.json");
   const marker = path.join(root, "hook-ran");
   const hooks = { SessionStart: [{ hooks: [{ type: "command", command: `touch ${marker}` }] }] };
-  const env = { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: path.join(root, "config"), ANTHROPIC_API_KEY: "fake-no-model", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" };
-  await fs.writeFile(settingsPath, JSON.stringify({ disableAllHooks: true, hooks }));
-  const disabled = await inspectClaudeNativeSettings({ command: claude!, settingsPath, cwd: root, env });
-  expect(disabled.version).toBe(expectedNativeVersion);
-  expect(disabled.effective.disableAllHooks).toBe(true);
-  expect(disabled.hooks.policy).toMatchObject({ allDisabled: true });
-  await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
-  await fs.writeFile(settingsPath, JSON.stringify({ hooks }));
-  const enabled = await inspectClaudeNativeSettings({ command: claude!, settingsPath, cwd: root, env });
-  expect(enabled.hooks.policy).toMatchObject({ allDisabled: false });
-  expect(enabled.sources.map(source => source.source)).toContain("flagSettings");
-  await expect(fs.stat(marker)).resolves.toBeTruthy();
+  let requests = 0;
+  const server = http.createServer((_request, response) => { requests++; response.writeHead(400); response.end("{}"); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const env = { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: path.join(root, "config"), ANTHROPIC_API_KEY: "fake-no-model",
+      ...(endpoint === "loopback" ? { ANTHROPIC_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` } : {}),
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" };
+    const inspect = () => inspectClaudeNativeSettings({ command: claude!, settingsPath, cwd: root, env,
+      diagnosticsDirectory: process.env.CLOUDX_CLAUDE_SETTINGS_DIAGNOSTICS_DIR });
+    await fs.writeFile(settingsPath, JSON.stringify({ disableAllHooks: true, hooks }));
+    const disabled = await inspect();
+    expect(disabled.version).toBe(expectedNativeVersion);
+    expect(disabled.effective.disableAllHooks).toBe(true);
+    expect(disabled.hooks.policy).toMatchObject({ allDisabled: true });
+    expect(disabled.sources.some(source => source.source === "flagSettings" && source.settings.disableAllHooks === true)).toBe(true);
+    await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+    await fs.writeFile(settingsPath, JSON.stringify({ hooks }));
+    const enabled = await inspect();
+    expect(enabled.version).toBe(expectedNativeVersion);
+    expect(enabled.hooks.policy).toMatchObject({ allDisabled: false });
+    expect(enabled.sources.map(source => source.source)).toContain("flagSettings");
+    await expect(fs.stat(marker)).resolves.toBeTruthy();
+    expect(requests).toBe(0);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 }, 40_000);
 
 it.skipIf(!claude).each([
@@ -128,7 +143,7 @@ it.skipIf(!claude).each([
   const settingsPath = path.join(root, "launch.json");
   await fs.writeFile(settingsPath, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: `touch ${marker}` }] }] } }));
   // Exact @anthropic-ai/claude-agent-sdk 0.3.316 transport passes managedSettings with this native flag.
-  const result = await inspectClaudeNativeSettings({ command: claude!, settingsPath, cwd: root,
+  const result = await inspectClaudeNativeSettings({ command: claude!, settingsPath, cwd: root, diagnosticsDirectory: process.env.CLOUDX_CLAUDE_SETTINGS_DIAGNOSTICS_DIR,
     configurationArgs: ["--managed-settings", JSON.stringify(managed)],
     env: { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: path.join(root, "config"), ANTHROPIC_API_KEY: "fake-no-model", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" }
   });
@@ -145,7 +160,7 @@ it.skipIf(!claude)("native reviewed version respects a user disableAllHooks sett
   const settingsPath = path.join(root, "launch.json");
   const marker = path.join(root, "hook-ran");
   await fs.writeFile(settingsPath, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: `touch ${marker}` }] }] } }));
-  const result = await inspectClaudeNativeSettings({ command: claude!, settingsPath, cwd: root,
+  const result = await inspectClaudeNativeSettings({ command: claude!, settingsPath, cwd: root, diagnosticsDirectory: process.env.CLOUDX_CLAUDE_SETTINGS_DIAGNOSTICS_DIR,
     env: { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_API_KEY: "fake-no-model", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" }
   });
   expect(result.hooks.policy).toMatchObject({ allDisabled: true });

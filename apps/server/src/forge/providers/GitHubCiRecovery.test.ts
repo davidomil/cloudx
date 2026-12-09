@@ -31,6 +31,7 @@ function fixture(options: {
   mergeRefSha?: string;
   parents?: string[];
   mergeBaseSha?: string;
+  targetSha?: string;
   signal?: AbortSignal;
   intercept?: (url: URL, init: RequestInit) => Response | undefined;
   mutation?: () => Response;
@@ -42,6 +43,8 @@ function fixture(options: {
     if (intercepted) return intercepted;
     if (url.pathname === "/repos/owner/repo/pulls/7") return Response.json({ ...pull, ...options.pull });
     if (url.pathname === "/repos/owner/repo/actions/runs/100") return Response.json({ ...run, ...options.run });
+    if (url.pathname === "/repos/owner/repo/git/ref/heads/main")
+      return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: options.targetSha ?? target } });
     if (url.pathname === "/repos/owner/repo/git/ref/pull/7/merge")
       return Response.json({ ref: "refs/pull/7/merge", object: { type: "commit", sha: options.mergeRefSha ?? tested } });
     if (url.pathname === `/repos/owner/repo/git/commits/${tested}`)
@@ -78,9 +81,31 @@ describe("GitHub failed-job recovery", () => {
     expect(posts).toHaveBeenCalledOnce();
   });
 
+  it("uses the exact target ref and tested parents when PR and workflow base metadata are old", async () => {
+    const { provider, posts } = fixture({ pull: { base: { ...pull.base, sha: other } },
+      run: { pull_requests: [{ number: 7, head: { sha: source }, base: { sha: other } }] },
+    });
+    await provider.rerunFailedCi!(change, "100", 2, tested);
+    expect(posts).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a changed exact target ref before dispatch", async () => {
+    const { provider, posts } = fixture({ targetSha: other });
+    await expect(provider.rerunFailedCi!(change, "100", 2, tested)).rejects.toMatchObject({ statusCode: 409 });
+    expect(posts).not.toHaveBeenCalled();
+  });
+
+  it("rejects historical tested parents even when PR and workflow base metadata agree with them", async () => {
+    const { provider, posts } = fixture({ pull: { base: { ...pull.base, sha: other } },
+      run: { pull_requests: [{ number: 7, head: { sha: source }, base: { sha: other } }] }, parents: [other, source],
+    });
+    await expect(provider.rerunFailedCi!(change, "100", 2, tested)).rejects.toMatchObject({ statusCode: 409 });
+    expect(posts).not.toHaveBeenCalled();
+  });
+
   it.each([
     { state: "closed" }, { merged: true }, { number: 8 },
-    { head: { ...pull.head, sha: other } }, { base: { ...pull.base, sha: other } },
+    { head: { ...pull.head, sha: other } },
     { head: { ...pull.head, ref: "other" } }, { base: { ...pull.base, ref: "release" } },
     { base: { ...pull.base, repo: { full_name: "other/repo" } } },
   ])("rejects changed request identity before dispatch: %j", async current => {
@@ -94,7 +119,6 @@ describe("GitHub failed-job recovery", () => {
     { event: "pull_request_target" }, { event: "pull_request", pull_requests: [] },
     { pull_requests: [{ number: 8, head: { sha: source }, base: { sha: target } }] },
     { pull_requests: [{ number: 7, head: { sha: other }, base: { sha: target } }] },
-    { pull_requests: [{ number: 7, head: { sha: source }, base: { sha: other } }] },
     { event: "push", pull_requests: [], head_branch: "other" },
   ])("rejects an unrelated run before dispatch: %j", async current => {
     const { provider, posts } = fixture({ run: current });
@@ -139,6 +163,16 @@ describe("GitHub failed-job recovery", () => {
     const { provider, posts } = fixture({ intercept: url => {
       if (url.pathname === "/repos/owner/repo/pulls/7" && ++pulls === 2)
         return Response.json({ ...pull, state: "closed" });
+    } });
+    await expect(provider.rerunFailedCi!(change, "100", 2, tested)).rejects.toMatchObject({ statusCode: 409 });
+    expect(posts).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the exact target ref after confirming the tested commit", async () => {
+    let reads = 0;
+    const { provider, posts } = fixture({ intercept: url => {
+      if (url.pathname === "/repos/owner/repo/git/ref/heads/main" && ++reads === 2)
+        return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: other } });
     } });
     await expect(provider.rerunFailedCi!(change, "100", 2, tested)).rejects.toMatchObject({ statusCode: 409 });
     expect(posts).not.toHaveBeenCalled();

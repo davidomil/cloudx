@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { InstallerRunner } from './install-cloudx.mjs';
+import { SERVICE_NAMES } from './install-update.mjs';
 import { SettingsUpdater } from './settings-update.mjs';
 import { launchManagedUpdate, parseUpdateArguments } from './update-cloudx.mjs';
 
@@ -13,6 +14,7 @@ const targetCommit = 'a'.repeat(40);
 const runId = 'b1440a6d-90c8-4679-b638-f1b230ab3701';
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   process.exitCode = previousExitCode;
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -82,6 +84,95 @@ it('keeps noninteractive interruption confirmation pending without silently acce
   expect(start).toHaveBeenCalledTimes(1);
   expect(start.mock.calls[0][1].confirmInterruption).toBeUndefined();
   expect(process.exitCode).toBe(1);
+});
+
+it.each(['drop-in', 'internal failure'])('refuses the requested target and labels an old successful run as retained history (%s)', async refusal => {
+  const fixture = installedCliFixture();
+  const historicalTarget = 'b'.repeat(40);
+  const record = {
+    repoRoot: fixture.repoRoot, home: fixture.home, dataDir: fixture.dataDir, envPath: fixture.envPath,
+    targetCommit: historicalTarget,
+    run: { id: runId, targetCommit: historicalTarget, state: 'succeeded', message: 'Historical success',
+      startedAt: '2026-10-14T12:00:00.000Z', finishedAt: '2026-10-14T12:10:00.000Z',
+      capacity: { checkedAt: '2026-10-14T12:00:00.000Z', stage: 'build-staging', filesystems: [] } },
+  };
+  const updater = new SettingsUpdater(fixture);
+  updater.publish(record);
+  const evidence = path.join(updater.stateDir, runId, 'recovery-evidence.txt');
+  fs.mkdirSync(path.dirname(evidence), { recursive: true });
+  fs.writeFileSync(evidence, 'retained recovery evidence');
+  const retained = [updater.recordPath(runId), path.join(updater.stateDir, 'latest.json'), evidence];
+  const before = retained.map(file => fs.readFileSync(file));
+  const inspect = vi.spyOn(InstallerRunner.prototype, 'inspect').mockImplementation((command, args) => {
+    if (refusal === 'internal failure' && args[2] !== 'cloudx-settings-update.service')
+      throw Object.assign(new Error('SECRET_TOKEN=private\nprivate stack and command output'), { publicMessage: 'SECRET_TOKEN=private' });
+    expect(command).toBe('systemctl');
+    const name = args[2];
+    return Object.entries(name === 'cloudx-settings-update.service'
+      ? { LoadState: 'not-found', ActiveState: 'inactive' }
+      : { Id: name, LoadState: 'loaded', WorkingDirectory: fixture.repoRoot,
+        EnvironmentFiles: `${fixture.envPath} (ignore_errors=no)`, FragmentPath: path.join(fixture.systemdDir, name),
+        NeedDaemonReload: 'no', DropInPaths: name === 'cloudx-documentation.service' ? '/private/50-cloudx-source.conf' : '' })
+      .map(([key, value]) => `${key}=${value}`).join('\n');
+  });
+  const stage = vi.spyOn(SettingsUpdater.prototype, 'stage');
+  const status = await launchManagedUpdate({ ...fixture, targetCommit, noStart: true, nonInteractive: true });
+  expect(status).toMatchObject({ available: false, run: record.run });
+  const output = console.log.mock.calls[0][0];
+  const displayed = JSON.parse(output);
+  expect(displayed).toMatchObject({ requestedTargetCommit: targetCommit, retainedRun: record.run });
+  expect(displayed.run).toBeUndefined();
+  expect(displayed.unavailableReason).toBe(refusal === 'drop-in'
+    ? 'cloudx-documentation.service does not match the standard Cloudx unit and environment file. Use --service and --port to preserve a custom web service definition.'
+    : 'Settings updates require the standard installed CloudX user services running from this checkout. Use the installer manually for development or custom services.');
+  expect(console.log).toHaveBeenCalledTimes(1);
+  expect(output).not.toMatch(/SECRET_TOKEN|private|coordinator continues|--resume/);
+  expect(process.exitCode).toBe(1);
+  expect(stage).not.toHaveBeenCalled();
+  expect(inspect.mock.calls.some(([command]) => command === 'systemd-run')).toBe(false);
+  expect(fs.existsSync(path.join(updater.stateDir, 'attempt.json'))).toBe(false);
+  expect(retained.map(file => fs.readFileSync(file))).toEqual(before);
+});
+
+it.each([
+  { name: 'active applicable run', state: 'running', active: true, ongoing: true },
+  { name: 'running journal without a live unit', state: 'running', active: false },
+  { name: 'unit inspection failure', state: 'running', inspectionFails: true },
+  { name: 'another live coordinator', state: 'running', active: true, foreignUnit: true },
+  { name: 'active unrelated target', state: 'running', active: true, unrelated: true },
+  { name: 'refused applicable run', state: 'running', active: true, refused: true },
+  { name: 'pending consent', state: 'prepared', resumable: true, confirmation: true },
+  { name: 'Forge blocker', state: 'failed', resumable: true, forgeBlocker: true },
+  { name: 'applicable failed run', state: 'failed', resumable: true, resume: true },
+  { name: 'applicable prepared run', state: 'prepared', resumable: true, resume: true },
+  { name: 'nonresumable failure', state: 'failed' },
+  { name: 'completed run with a stale resumable flag', state: 'succeeded', resumable: true },
+  { name: 'unrelated resumable run', state: 'failed', resumable: true, unrelated: true },
+])('prints truthful guidance for $name', async scenario => {
+  const fixture = cliFixture();
+  const run = { id: runId, targetCommit: scenario.unrelated ? 'b'.repeat(40) : targetCommit,
+    state: scenario.state, resumable: scenario.resumable === true };
+  vi.spyOn(SettingsUpdater.prototype, 'start').mockReturnValue({ available: !scenario.refused, run,
+    ...(scenario.confirmation ? { confirmation: { targetCommit, message: 'Consent required.' } } : {}),
+    ...(scenario.forgeBlocker ? { forgeBlocker: { message: 'Worker requires recovery.' } } : {}),
+  });
+  const unit = vi.spyOn(SettingsUpdater.prototype, 'unit').mockImplementation(() => {
+    if (scenario.inspectionFails) throw new Error('private systemd output');
+    return { running: scenario.active, id: scenario.foreignUnit ? 'c1440a6d-90c8-4679-b638-f1b230ab3701' : runId };
+  });
+  await launchManagedUpdate({ ...fixture, targetCommit, nonInteractive: true });
+  const output = console.log.mock.calls.map(([message]) => message).join('\n');
+  expect(output.includes('coordinator continues')).toBe(scenario.ongoing === true);
+  expect(output.includes(`--resume ${runId}`)).toBe(scenario.resume === true);
+  expect(output.includes(' --status')).toBe(scenario.ongoing === true || scenario.resume === true);
+  expect(output).not.toContain('private systemd output');
+  if (scenario.unrelated || scenario.refused || scenario.confirmation || scenario.forgeBlocker) {
+    const displayed = JSON.parse(console.log.mock.calls[0][0]);
+    expect(displayed.retainedRun).toEqual(run);
+    expect(displayed.run).toBeUndefined();
+    expect(process.exitCode).toBe(1);
+    expect(unit).not.toHaveBeenCalled();
+  }
 });
 
 it('hands current installer updates to the managed launcher before invoking Git or installation commands', () => {
@@ -157,6 +248,17 @@ function cliFixture() {
   fs.writeFileSync(path.join(home, '.config/cloudx/cloudx.env'), `CLOUDX_DATA_DIR=${path.join(root, 'data')}\n`);
   vi.spyOn(console, 'log').mockImplementation(() => {});
   return { home, repoRoot };
+}
+function installedCliFixture() {
+  const fixture = cliFixture();
+  const envPath = path.join(fixture.home, '.config/cloudx/cloudx.env');
+  const dataDir = path.join(fixture.repoRoot, '.cloudx');
+  fs.writeFileSync(envPath, `CLOUDX_DATA_DIR=${dataDir}\n`);
+  const systemdDir = path.join(fixture.home, '.config/systemd/user');
+  fs.mkdirSync(systemdDir, { recursive: true });
+  for (const name of SERVICE_NAMES) fs.writeFileSync(path.join(systemdDir, name), 'installed unit\n');
+  vi.stubEnv('XDG_RUNTIME_DIR', path.join(fixture.home, 'runtime'));
+  return { ...fixture, envPath, dataDir, systemdDir };
 }
 function shellFixture() {
   const root = temporaryRoot(), bin = path.join(root, 'bin'), trace = path.join(root, 'calls.jsonl');

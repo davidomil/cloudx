@@ -20,10 +20,16 @@ export interface AgentCliResult {
   stderr: string;
 }
 
+export class AgentCliError extends Error {
+  constructor(readonly reason: "timeout" | "cancelled" | "output-limit" | "spawn", message: string) { super(message); }
+}
+
 export interface AgentCliOptions {
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   stdin?: string;
+  /** Keep input open until the bounded stdout contains the required reply. */
+  closeStdinWhen?: (stdout: string) => boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
   maxOutputBytes?: number;
@@ -58,7 +64,7 @@ async function runSupervisedAgentCli(command: string, args: string[], options: A
   let interrupt!: (error: Error) => void;
   const interrupted = new Promise<never>((_resolve, reject) => { interrupt = reject; });
   const stop = (error: Error) => { failure ??= error; interrupt(error); };
-  const abort = () => stop(new Error("The provider command was cancelled."));
+  const abort = () => stop(new AgentCliError("cancelled", "The provider command was cancelled."));
   let notDispatched = true;
   try {
     options.signal?.throwIfAborted();
@@ -82,19 +88,24 @@ async function runSupervisedAgentCli(command: string, args: string[], options: A
     }, execution.directory, execution);
     const collect = (stream: "stdout" | "stderr", chunks: Buffer[]) => (chunk: Buffer) => {
       if (bytes[stream] + chunk.length > maxOutput) {
-        if (stream === "stdout") stop(new Error(`Provider command produced more than ${maxOutput} bytes of output.`));
+        if (stream === "stdout") stop(new AgentCliError("output-limit", `Provider command produced more than ${maxOutput} bytes of output.`));
         return;
       }
       bytes[stream] += chunk.length;
       chunks.push(chunk);
+      if (stream === "stdout" && options.closeStdinWhen && !child.stdin.writableEnded) {
+        try { if (options.closeStdinWhen(Buffer.concat(stdout).toString("utf8"))) child.stdin.end(); }
+        catch (error) { stop(error instanceof Error ? error : new Error("Provider output inspection failed.")); }
+      }
     };
     child.stdout.on("data", collect("stdout", stdout));
     child.stderr.on("data", collect("stderr", stderr));
     child.stdin.on("error", () => undefined);
-    child.stdin.end(options.stdin ?? "");
+    if (options.closeStdinWhen) child.stdin.write(options.stdin ?? "");
+    else child.stdin.end(options.stdin ?? "");
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
-    timer = setTimeout(() => stop(new Error(`Provider command did not finish within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} seconds.`)), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    timer = setTimeout(() => stop(new AgentCliError("timeout", `Provider command did not finish within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} seconds.`)), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     readiness = supervisor.ready();
     await Promise.race([readiness, interrupted]);
     const result = await Promise.race([supervisor.completion, interrupted]);
@@ -133,7 +144,7 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
   const maxOutput = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
-      reject(options.joinClose ? options.signal.reason : new Error("The provider command was cancelled."));
+      reject(options.joinClose ? options.signal.reason : new AgentCliError("cancelled", "The provider command was cancelled."));
       return;
     }
     const child = spawn(command, args, {
@@ -178,14 +189,22 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
       else if (error) reject(error);
       else resolve({ code, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
     };
-    const onAbort = () => { kill(); finish(options.joinClose ? options.signal!.reason : new Error("The provider command was cancelled.")); };
-    const timer = setTimeout(() => { kill(); finish(new Error(`${command} did not finish within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} seconds.`)); },
+    const onAbort = () => { kill(); finish(options.joinClose ? options.signal!.reason : new AgentCliError("cancelled", "The provider command was cancelled.")); };
+    const timer = setTimeout(() => { kill(); finish(new AgentCliError("timeout", `${command} did not finish within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} seconds.`)); },
       options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => {
-      if (stdoutBytes + chunk.length > maxOutput) { kill(); finish(new Error(`${command} produced more than ${maxOutput} bytes of output.`)); return; }
+      if (stdoutBytes + chunk.length > maxOutput) { kill(); finish(new AgentCliError("output-limit", `${command} produced more than ${maxOutput} bytes of output.`)); return; }
       stdoutBytes += chunk.length;
       stdout.push(chunk);
+      if (options.closeStdinWhen && !child.stdin.writableEnded) {
+        try { if (options.closeStdinWhen(Buffer.concat(stdout).toString("utf8"))) child.stdin.end(); }
+        catch (error) {
+          if (options.joinClose) failure ??= { error };
+          kill();
+          finish(error instanceof Error ? error : new Error("Provider output inspection failed."));
+        }
+      }
     });
     child.stderr.on("data", (chunk: Buffer) => {
       if (stderrBytes + chunk.length > maxOutput) return;
@@ -198,7 +217,7 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
           failure = { error: new PluginSessionLaunchCleanupError(failure.error, cleanupFailure.error, "Original provider command and child cleanup failed.") };
         cleanupFailure = { error };
       }
-      finish(options.joinClose ? error : (error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(`${command} is not installed or not on PATH.`) : error);
+      finish(options.joinClose ? error : new AgentCliError("spawn", (error as NodeJS.ErrnoException).code === "ENOENT" ? `${command} is not installed or not on PATH.` : error.message));
     });
     child.on("close", (code) => { closed = true; finish(undefined, code); });
     if (options.joinClose) child.on("exit", () => { leaderExited = true; });
@@ -206,7 +225,9 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
       if (options.joinClose) { kill(); finish(error); }
     });
     if (options.joinClose && options.signal?.aborted) onAbort();
-    child.stdin.end(options.joinClose && (terminationRequested || failure) ? "" : options.stdin ?? "");
+    if (options.joinClose && (terminationRequested || failure)) child.stdin.end("");
+    else if (options.closeStdinWhen) child.stdin.write(options.stdin ?? "");
+    else child.stdin.end(options.stdin ?? "");
   });
 }
 

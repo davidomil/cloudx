@@ -123,6 +123,117 @@ async function observe(page: Page, work: Partial<CodexNativeWork>) {
   );
 }
 
+test("distinguishes provider access stops from transport restart and retains the original incident until native completion", async ({
+  page,
+}, testInfo) => {
+  const incident = {
+    kind: "terminal" as const,
+    classification: "policy" as const,
+    code: "cyberPolicy",
+    message:
+      "The provider stopped this native turn for a cybersecurity safety or access check.",
+    requestId: "req_policy",
+    observedAt: "2026-12-05T04:00:00Z",
+    model: "gpt-6.1-sol",
+    executionId: "affected-execution",
+    threadId: "exact-conversation",
+    turnId: "policy-turn",
+  };
+  const requests: unknown[] = [];
+  await page.route("**/api/tabs/*/recover", (route) => {
+    requests.push(route.request().postDataJSON());
+    const restored = restoredTab();
+    return route.fulfill({
+      json: {
+        ...restored,
+        nativeWork: { ...restored.nativeWork!, lastError: incident },
+      },
+    });
+  });
+  const { input } = await openFixture(page);
+  await observe(page, { turnId: "policy-turn", lastError: incident });
+  const panel = page.getByRole("region", {
+    name: "Native work for Affected Codex",
+  });
+  await expect(panel.getByRole("heading")).toHaveText(
+    "Provider safety or access stop · Goal blocked",
+  );
+  await expect(panel).toContainText(
+    "A client restart does not remove a provider restriction",
+  );
+  await expect(panel).toContainText("req_policy");
+  await expect(panel).toContainText("2026-12-05T04:00:00Z");
+  await expect(panel).toContainText("gpt-6.1-sol");
+  await expect(
+    panel.getByRole("link", {
+      name: "Report a possible false positive through OpenAI Support",
+    }),
+  ).toHaveAttribute("href", /help\.openai\.com\/en\/articles\/20001326/);
+  await expect(
+    panel.getByRole("button", { name: "Restart this Codex client" }),
+  ).toHaveCount(0);
+  expect(requests).toHaveLength(0);
+  expect(input.affected).toHaveLength(0);
+  await page.screenshot({
+    path: testInfo.outputPath("provider-access-stop.png"),
+  });
+  await panel
+    .getByRole("button", { name: "Close native work details" })
+    .click();
+  await expect(panel).toHaveCount(0);
+  await page
+    .getByRole("button", {
+      name: "Open native work details for Affected Codex",
+    })
+    .click();
+  await panel
+    .getByRole("button", { name: "Prepare same-conversation resume" })
+    .click();
+  await expect(panel).toContainText("Waiting for explicit goal resume");
+  await expect(panel).toContainText("affected-execution");
+  await expect(panel).toContainText("policy-turn");
+  await expect(panel).not.toContainText("Recovery succeeded");
+  await observe(page, {
+    turnId: "cancelled-resume",
+    turnStatus: "interrupted",
+    recoveryStatus: "failed",
+  });
+  await expect(panel).not.toContainText("Recovery succeeded");
+  await expect(panel).toContainText("req_policy");
+  await observe(page, {
+    turnId: "manual-resume",
+    turnStatus: "running",
+    goalStatus: "active",
+    recoveryStatus: "running",
+  });
+  await expect(panel).not.toContainText("Recovery succeeded");
+  await observe(page, {
+    turnStatus: "completed",
+    recoveryStatus: "succeeded",
+    incidentResolvedByTurnId: "manual-resume",
+  });
+  await expect(panel).toHaveCount(0);
+  await page
+    .getByRole("button", {
+      name: "Open native work details for Affected Codex",
+    })
+    .click();
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText(
+    "Recovery succeeded: a subsequent native turn completed",
+  );
+  await panel.getByText("Resolved provider incident diagnostics").click();
+  await expect(panel).toContainText("policy-turn");
+  expect(requests).toEqual([
+    {
+      action: "restart-native",
+      executionId: "affected-execution",
+      sessionId: "exact-conversation",
+    },
+  ]);
+  expect(input.affected).toHaveLength(0);
+});
+
 test("keeps failure diagnostics and input live, binds restart through tab switching, and waits for native completion", async ({
   page,
 }, testInfo) => {
@@ -587,4 +698,57 @@ test("healthy fresh and restored tabs have no native header; button and keyboard
   }
 
   expect(requests).toHaveLength(0);
+});
+
+test("attachment size errors keep the same terminal available for native draft recall", async ({
+  page,
+}, testInfo) => {
+  const restarts: unknown[] = [];
+  await page.route("**/api/tabs/*/recover", (route) => {
+    restarts.push(route.request().postDataJSON());
+    return route.abort();
+  });
+  const { input } = await openFixture(page, true);
+  await observe(page, {
+    turnId: undefined,
+    turnStatus: undefined,
+    goalStatus: undefined,
+    attachmentRejection: {
+      id: "attachment-1",
+      encodedBytes: 33_554_433,
+      maxEncodedBytes: 33_554_432,
+    },
+  });
+  const panel = page.getByRole("region", {
+    name: "Native work for Affected Codex",
+  });
+  await expect(
+    panel
+      .getByRole("alert")
+      .filter({ hasText: "Attachment upload is too large" }),
+  ).toBeVisible();
+  await expect(panel).toContainText(
+    "Press Up in the terminal to recall the editable goal draft",
+  );
+  await expect(panel).toContainText("resize or remove the image");
+  await expect(panel).toContainText("Terminal process: Running");
+  await expect(
+    panel.getByRole("button", { name: "Restart this Codex client" }),
+  ).toHaveCount(0);
+  await page.screenshot({
+    path: testInfo.outputPath("attachment-size-error.png"),
+  });
+  await panel
+    .getByRole("button", { name: "Close native work details" })
+    .click();
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(() => input.affected.join("")).toContain("\u001b[A");
+  await observe(page, {
+    attachmentRejection: undefined,
+    turnStatus: "running",
+    turnId: "accepted-goal",
+    goalStatus: "active",
+  });
+  await expect(panel).toHaveCount(0);
+  expect(restarts).toEqual([]);
 });

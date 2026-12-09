@@ -9,7 +9,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type TestContext } from "vitest";
 import { PluginSessionOwnershipError, type PreparedTabAgentLaunch } from "@cloudx/plugin-api";
 import type {
   ForgeChangeRequest,
@@ -29,6 +29,7 @@ import type {
 
 import { TabContextService } from "../context/TabContextService.js";
 import { ForgeCheckoutEvidence } from "./ForgeCheckoutEvidence.js";
+import { ForgeGitHistory } from "./ForgeGitHistory.js";
 import { ConfigService } from "../configService.js";
 import { PathPolicy } from "../pathPolicy.js";
 import { PluginRegistry } from "../pluginRegistry.js";
@@ -52,6 +53,7 @@ import { ForgeSettingsService } from "./ForgeSettingsService.js";
 import { ForgeWorkflowService, type ForgeSettings, type ForgeWorkflowDependencies } from "./ForgeWorkflowService.js";
 import { ForgeWorkerReports, ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 import { ForgeRequestFailures } from "./providers/ForgeRequestFailures.js";
+import { ForgeLifecycleDiagnostics } from "./fixtures/ForgeLifecycleDiagnostics.js";
 import { ForgeProviderUnavailableError, type ForgeProvider } from "./providers/ForgeProvider.js";
 // @ts-expect-error The standalone update coordinator intentionally has no built-package dependency.
 import { assertTerminalMigrationSafe } from "../../../../scripts/terminal-upgrade-recovery.mjs";
@@ -64,10 +66,17 @@ const repository: ForgeRepository = {
   projectPath: "fixture/cloudx",
 };
 const fixtures: LifecycleFixture[] = [];
+let testContext: TestContext;
+beforeEach(context => { testContext = context; });
 
 afterEach(async () => {
   try {
-    for (const fixture of fixtures.splice(0)) await fixture.dispose();
+    const failures: unknown[] = [];
+    for (const fixture of fixtures.splice(0)) {
+      try { await fixture.dispose(); }
+      catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new AggregateError(failures, "Forge lifecycle fixture cleanup failed.");
   } finally {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
@@ -1359,6 +1368,387 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     await fixture.expectFinishedAttempt(receipt);
   }, 25_000);
 
+  it("publishes an ordinary continuation that merges the target without replacing published history", async () => {
+    const fixture = await LifecycleFixture.create();
+    const started = await fixture.workflow.startIssue(repository, 1, fixture.placement);
+    const first = await fixture.completedAssistantTurn(started);
+    await fixture.workflow.poll();
+    const targetHead = await fixture.advanceMain();
+    await git(started.worktreePath!, "fetch", fixture.origin, "main");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_INTEGRATION", "merge");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_TARGET", targetHead);
+
+    const continued = await fixture.workflow.continueWorker(started.id, "Include the current target and address the review feedback.", fixture.placement);
+    const second = await fixture.completedAssistantTurn(continued);
+    expect(second.args.at(-1)).toContain(first.headSha);
+    expect(await git(started.worktreePath!, "merge-base", first.headSha, second.headSha)).toBe(first.headSha);
+    expect(await git(started.worktreePath!, "merge-base", targetHead, second.headSha)).toBe(targetHead);
+    await fixture.workflow.poll();
+
+    expect(await fixture.worker(started.id)).toMatchObject({ status: "awaiting_review", headSha: second.headSha });
+    expect((await fixture.worker(started.id)).completedRewrite).toBeUndefined();
+    expect(await git(fixture.origin, "rev-parse", started.branch!)).toBe(second.headSha);
+    expect(fixture.gitPushes).toHaveLength(2);
+    expect(fixture.gitPushes[1]!.some(argument => argument.startsWith("--force") || argument.startsWith("+"))).toBe(false);
+    expect(fixture.factory.processes).toHaveLength(2);
+  }, 25_000);
+
+  it.each(["blocked", "publishing", "reviewing"] as const)("retires a completed rewrite when its issue closes during %s without blocking other workers", async phase => {
+    const fixture = await LifecycleFixture.create();
+    const started = await fixture.workflow.startIssue(repository, 1, fixture.placement);
+    const first = await fixture.completedAssistantTurn(started);
+    await fixture.workflow.poll();
+    const targetHead = await fixture.advanceMain();
+    await git(started.worktreePath!, "fetch", fixture.origin, "main");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_INTEGRATION", "rebase");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_TARGET", targetHead);
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_EVIDENCE", "true");
+    const continued = await fixture.workflow.continueWorker(started.id, "Include the current target and retain the validation evidence.", fixture.placement);
+    const second = await fixture.completedAssistantTurn(continued);
+    await fixture.workflow.poll();
+    expect(await fixture.worker(started.id)).toMatchObject({ status: "failed", completedRewrite: { phase: "blocked" } });
+    if (phase !== "blocked") {
+      const runGit = fixture.runtimeDependencies.git!;
+      let rejectedRewriteDispatches = 0;
+      const transport = vi.spyOn(fixture.runtimeDependencies, "git").mockImplementation(async (...args) => {
+        if (phase === "publishing" && args[1][0] === "push" && args[1].some(argument => argument.startsWith("--force-with-lease="))) {
+          rejectedRewriteDispatches += 1;
+          throw new Error("Fixture Git transport rejected the rewrite before dispatch.");
+        }
+        return runGit(...args);
+      });
+      const recovered = await fixture.workflow.recoverCompletedRewrite(started.id, {
+        attemptId: continued.attemptId!, previousHeadSha: first.headSha, headSha: second.headSha,
+      }, fixture.placement);
+      transport.mockRestore();
+      expect(recovered).toMatchObject({ status: phase === "publishing" ? "failed" : "awaiting_review", completedRewrite: { phase } });
+      expect(rejectedRewriteDispatches).toBe(phase === "publishing" ? 1 : 0);
+      if (phase === "publishing") {
+        const owned = await fixture.workspaceRecord(started.id);
+        expect(owned).toMatchObject({ completedRewrite: {
+          attemptId: continued.attemptId, previousHeadSha: first.headSha, headSha: second.headSha, confirmed: false,
+        } });
+        expect(owned.gitPending).not.toBe(true);
+      }
+    }
+    const beforeClosure = await fixture.worker(started.id);
+    expect(beforeClosure.completedRewrite).toMatchObject({
+      repository, branch: started.branch, changeNumber: 7, attemptId: continued.attemptId,
+      previousHeadSha: first.headSha, headSha: second.headSha, handoffDigest: expect.stringMatching(/^[a-f0-9]{64}$/), phase,
+    });
+    const checkout = started.worktreePath!;
+    const unpublished = Buffer.from([0, 255, 1, 128]);
+    await fs.writeFile(path.join(checkout, "solution.txt"), "Uncommitted investigation after the completed handoff\n");
+    await fs.writeFile(path.join(checkout, "unpublished-notes.bin"), unpublished);
+    const workingFiles = await git(checkout, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames");
+    fixture.provider.issue.state = "closed";
+    fixture.advanceCleanupInterval();
+
+    await fixture.workflow.poll();
+
+    const retired = await fixture.worker(started.id);
+    expect(retired, retired.error).toMatchObject({
+      status: "completed", completion: beforeClosure.completion,
+      completedRewrite: { ...beforeClosure.completedRewrite, phase: "retired" },
+      retainedWorkspace: { worktreePath: checkout, retainedPaths: expect.arrayContaining([
+        "solution.txt", "unpublished-notes.bin", ...(phase === "reviewing" ? [] : [".git"]),
+      ]) },
+    });
+    expect(retired.error).toBeUndefined();
+    expect(retired.worktreePath).toBeUndefined();
+    expect(retired.branch).toBeUndefined();
+    expect(retired.pendingPublication).toBeUndefined();
+    expect((await fixture.store.read()).find(worker => worker.id === started.id)).toMatchObject({
+      status: "completed", completion: beforeClosure.completion,
+      completedRewrite: retired.completedRewrite, retainedWorkspace: retired.retainedWorkspace,
+    });
+    expect(await git(checkout, "rev-parse", "HEAD")).toBe(second.headSha);
+    for (const commit of [first.headSha, second.headSha])
+      expect(await git(checkout, "show", `${commit}:solution.txt`)).toBe("Issue resolved");
+    expect(await git(checkout, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")).toBe(workingFiles);
+    expect(await fs.readFile(path.join(checkout, "solution.txt"), "utf8")).toBe("Uncommitted investigation after the completed handoff\n");
+    expect(await fs.readFile(path.join(checkout, "unpublished-notes.bin"))).toEqual(unpublished);
+    if (phase === "reviewing") {
+      const evidence = new ForgeCheckoutEvidence(fixture.dataDir);
+      const manifest = (await evidence.list()).find(archive => archive.workerId === started.id)!;
+      expect(manifest).toMatchObject({ attemptId: continued.attemptId, commitSha: second.headSha });
+      const chunks: Buffer[] = [];
+      for await (const chunk of await evidence.fileStream(manifest.archiveId, ".cache/continuation-validation.log")) chunks.push(chunk);
+      expect(Buffer.concat(chunks).toString()).toBe("Issue fix and target behavior passed.\n");
+    } else {
+      expect(await fs.readFile(path.join(checkout, ".cache/continuation-validation.log"), "utf8")).toBe("Issue fix and target behavior passed.\n");
+    }
+    expect(await fixture.workflow.inspectWorkspaceCleanup(started.id)).toMatchObject({ path: checkout });
+    fixture.advanceCleanupInterval();
+    await fixture.workflow.poll();
+    expect(await fixture.worker(started.id)).toMatchObject({ status: "completed", completedRewrite: retired.completedRewrite, retainedWorkspace: retired.retainedWorkspace });
+    expect((await fixture.worker(started.id)).branch).toBeUndefined();
+    expect((await fixture.worker(started.id)).worktreePath).toBeUndefined();
+
+    const other = await fixture.workflow.startIssue(repository, 2, fixture.placement);
+    await fixture.completedAssistantTurn(other);
+    await fixture.workflow.pause(other.id);
+    expect((await fixture.store.read()).find(worker => worker.id === other.id)).toMatchObject({ status: "paused" });
+    await fixture.restartWorkflow();
+    expect(await fixture.worker(started.id)).toMatchObject({
+      status: "completed", completedRewrite: retired.completedRewrite, retainedWorkspace: retired.retainedWorkspace,
+    });
+    fixture.advanceCleanupInterval();
+    await fixture.workflow.poll();
+    expect(await fixture.workflow.inspectWorkspaceCleanup(started.id)).toMatchObject({ path: checkout });
+    await fixture.workflow.setAutoReview(other.id, false, fixture.placement);
+    const reloaded = await fixture.store.read();
+    expect(reloaded.find(worker => worker.id === started.id)).toMatchObject({ status: "completed", completedRewrite: retired.completedRewrite, retainedWorkspace: retired.retainedWorkspace });
+    expect(reloaded.find(worker => worker.id === other.id)).toMatchObject({ status: "paused", autoReview: { enabled: false } });
+    expect(await git(checkout, "rev-parse", "HEAD")).toBe(second.headSha);
+    for (const commit of [first.headSha, second.headSha])
+      expect(await git(checkout, "show", `${commit}:solution.txt`)).toBe("Issue resolved");
+    expect(await fs.readFile(path.join(checkout, "solution.txt"), "utf8")).toBe("Uncommitted investigation after the completed handoff\n");
+    expect(await fs.readFile(path.join(checkout, "unpublished-notes.bin"))).toEqual(unpublished);
+    if (phase !== "reviewing")
+      expect(await fs.readFile(path.join(checkout, ".cache/continuation-validation.log"), "utf8")).toBe("Issue fix and target behavior passed.\n");
+    fixture.provider.issue.state = "open";
+    await expect(fixture.workflow.resume(started.id, fixture.placement)).rejects.toThrow(/retired/i);
+    await expect(fixture.workflow.continueWorker(started.id, "Continue the reopened issue.", fixture.placement)).rejects.toThrow(/retired/i);
+    expect((await fixture.store.read()).find(worker => worker.id === started.id)).toMatchObject({ status: "completed", completedRewrite: retired.completedRewrite });
+    expect(await git(fixture.origin, "rev-parse", started.branch!)).toBe(phase === "reviewing" ? second.headSha : first.headSha);
+    expect(fixture.gitPushes).toHaveLength(phase === "reviewing" ? 2 : 1);
+    expect(fixture.factory.processes).toHaveLength(3);
+    expect(fixture.provider.merges).toEqual([]);
+  }, 30_000);
+
+  it("finishes retired cleanup after a terminal checkpoint write fails and the issue reopens", async () => {
+    const fixture = await LifecycleFixture.create();
+    const started = await fixture.workflow.startIssue(repository, 1, fixture.placement);
+    const first = await fixture.completedAssistantTurn(started);
+    await fixture.workflow.poll();
+    const targetHead = await fixture.advanceMain();
+    const checkout = started.worktreePath!;
+    await git(checkout, "fetch", fixture.origin, "main");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_INTEGRATION", "rebase");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_TARGET", targetHead);
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_EVIDENCE", "true");
+    const continued = await fixture.workflow.continueWorker(started.id, "Include the target and retain validation evidence.", fixture.placement);
+    const second = await fixture.completedAssistantTurn(continued);
+    await fixture.workflow.poll();
+    const blocked = await fixture.worker(started.id);
+    expect(blocked).toMatchObject({ status: "failed", completedRewrite: { phase: "blocked" } });
+    const unpublished = Buffer.from([0, 255, 1, 128]);
+    await fs.writeFile(path.join(checkout, "solution.txt"), "Uncommitted investigation before terminal cleanup\n");
+    await fs.writeFile(path.join(checkout, "unpublished-notes.bin"), unpublished);
+    const workingFiles = await git(checkout, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames");
+    const write = fixture.store.write.bind(fixture.store);
+    let rejectedTerminalWrites = 0;
+    const persistence = vi.spyOn(fixture.store, "write").mockImplementation(async workers => {
+      if (!rejectedTerminalWrites && workers.some(worker => worker.id === started.id &&
+          worker.status === "completed" && worker.completedRewrite?.phase === "retired" && worker.retainedWorkspace)) {
+        rejectedTerminalWrites += 1;
+        throw new Error("Fixture terminal checkpoint write failed once.");
+      }
+      await write(workers);
+    });
+    fixture.provider.issue.state = "closed";
+    fixture.advanceCleanupInterval();
+
+    await fixture.workflow.poll();
+
+    persistence.mockRestore();
+    expect(rejectedTerminalWrites).toBe(1);
+    const failed = (await fixture.store.read()).find(worker => worker.id === started.id)!;
+    expect(failed).toMatchObject({
+      status: "cleanup_failed", error: "Fixture terminal checkpoint write failed once.", completion: blocked.completion,
+      completedRewrite: { ...blocked.completedRewrite, phase: "retired" },
+      retainedWorkspace: { worktreePath: checkout, retainedPaths: expect.arrayContaining([".git", "solution.txt", "unpublished-notes.bin"]) },
+    });
+    expect(failed.worktreePath).toBeUndefined();
+    expect(failed.branch).toBeUndefined();
+    expect(failed.pendingPublication).toBeUndefined();
+    await fixture.restartWorkflow();
+    expect(await fixture.worker(started.id)).toMatchObject({ status: "cleanup_failed", completedRewrite: failed.completedRewrite, retainedWorkspace: failed.retainedWorkspace });
+    fixture.provider.issue.state = "open";
+
+    const completed = await fixture.workflow.resume(started.id, fixture.placement);
+
+    expect(fixture.provider.issue.state).toBe("open");
+    expect(completed, completed.error).toMatchObject({
+      status: "completed", completion: blocked.completion,
+      completedRewrite: failed.completedRewrite, retainedWorkspace: failed.retainedWorkspace,
+    });
+    expect(completed.error).toBeUndefined();
+    expect(completed.worktreePath).toBeUndefined();
+    expect(completed.branch).toBeUndefined();
+    expect(completed.pendingPublication).toBeUndefined();
+    expect(await fixture.workflow.inspectWorkspaceCleanup(started.id)).toMatchObject({ path: checkout });
+    expect(await git(checkout, "rev-parse", "HEAD")).toBe(second.headSha);
+    for (const commit of [first.headSha, second.headSha])
+      expect(await git(checkout, "show", `${commit}:solution.txt`)).toBe("Issue resolved");
+    expect(await git(checkout, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")).toBe(workingFiles);
+    expect(await fs.readFile(path.join(checkout, "solution.txt"), "utf8")).toBe("Uncommitted investigation before terminal cleanup\n");
+    expect(await fs.readFile(path.join(checkout, "unpublished-notes.bin"))).toEqual(unpublished);
+    expect(await fs.readFile(path.join(checkout, ".cache/continuation-validation.log"), "utf8")).toBe("Issue fix and target behavior passed.\n");
+    await expect(fixture.workflow.resume(started.id, fixture.placement)).rejects.toThrow(/retired/i);
+    await expect(fixture.workflow.continueWorker(started.id, "Continue reopened work.", fixture.placement)).rejects.toThrow(/retired/i);
+    await expect(fixture.workflow.recoverCompletedRewrite(started.id, {
+      attemptId: continued.attemptId!, previousHeadSha: first.headSha, headSha: second.headSha,
+    }, fixture.placement)).rejects.toThrow("Stop the issue worker before recovering its completed rewrite.");
+    expect(fixture.factory.processes).toHaveLength(2);
+    expect(fixture.gitPushes).toHaveLength(1);
+    expect(await git(fixture.origin, "rev-parse", started.branch!)).toBe(first.headSha);
+    expect(fixture.provider.merges).toEqual([]);
+
+    const replacement = await fixture.workflow.startIssue(repository, 1, fixture.placement);
+
+    expect(replacement).toMatchObject({ status: "running", number: 1 });
+    expect(replacement.id).not.toBe(started.id);
+    expect(replacement.worktreePath).not.toBe(checkout);
+    expect(replacement.branch).not.toBe(started.branch);
+    await fixture.completedAssistantTurn(replacement);
+    await fixture.workflow.pause(replacement.id);
+    const persisted = await fixture.store.read();
+    expect(persisted.find(worker => worker.id === started.id)).toMatchObject({ status: "completed", completedRewrite: failed.completedRewrite, retainedWorkspace: failed.retainedWorkspace });
+    expect(persisted.find(worker => worker.id === replacement.id)).toMatchObject({ status: "paused", number: 1 });
+    expect(await fixture.workflow.inspectWorkspaceCleanup(started.id)).toMatchObject({ path: checkout });
+    expect(await fs.readFile(path.join(checkout, "solution.txt"), "utf8")).toBe("Uncommitted investigation before terminal cleanup\n");
+    expect(await fs.readFile(path.join(checkout, "unpublished-notes.bin"))).toEqual(unpublished);
+    expect(fixture.provider.issue.state).toBe("open");
+    expect(fixture.factory.processes).toHaveLength(3);
+    expect(fixture.gitPushes).toHaveLength(1);
+  }, 30_000);
+
+  it.each([false, true])("recovers a completed ordinary-continuation rebase with its exact source lease and fresh review and CI (uncertain delivery: %s)", async uncertainDelivery => {
+    const fixture = await LifecycleFixture.create({ autoReview: true, approveFirst: true });
+    const started = await fixture.workflow.startIssue(repository, 1, fixture.placement, true);
+    const first = await fixture.completedAssistantTurn(started);
+    await fixture.workflow.poll();
+    const firstReview = await fixture.runningWorker("review");
+    await fixture.completedAssistantTurn(firstReview);
+    const change = fixture.provider.changes.get(7)!;
+    change.mergeable = false;
+    change.checks = { state: "passed", url: "https://github.com/fixture/cloudx/actions/runs/old-head" };
+    await fixture.workflow.poll();
+    expect(await fixture.worker(started.id)).toMatchObject({ status: "awaiting_merge" });
+    expect(fixture.provider.submissions).toEqual([expect.objectContaining({ event: "approve", headSha: first.headSha })]);
+
+    const targetHead = await fixture.advanceMain();
+    await git(started.worktreePath!, "fetch", fixture.origin, "main");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_INTEGRATION", "rebase");
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_TARGET", targetHead);
+    vi.stubEnv("FORGE_FIXTURE_CONTINUATION_EVIDENCE", "true");
+    const continued = await fixture.workflow.continueWorker(started.id, "Include the current target and address the review feedback.", fixture.placement);
+    const second = await fixture.completedAssistantTurn(continued);
+    const report = await fixture.reports.read(continued.attemptId!);
+    expect(second.args.at(-1)).toContain(first.headSha);
+    expect(second.context.rebaseRecovery).toBeUndefined();
+    expect(second.headSha).not.toBe(first.headSha);
+    expect(await git(started.worktreePath!, "merge-base", first.headSha, second.headSha)).not.toBe(first.headSha);
+    await fixture.workflow.poll();
+    const blocked = await fixture.worker(started.id);
+    const identity = { attemptId: continued.attemptId!, previousHeadSha: first.headSha, headSha: second.headSha };
+    expect(blocked, blocked.error).toMatchObject({
+      status: "failed", headSha: first.headSha,
+      completedRewrite: { ...identity, repository, branch: started.branch, changeNumber: 7, phase: "blocked" },
+      completion: { report, turn: { status: "completed" } },
+      pendingPublication: { previousHeadSha: first.headSha, handoff: { headSha: second.headSha } },
+    });
+    expect(blocked.error).toMatch(/publish completed rewrite/i);
+    expect(blocked.rebaseRecovery).toBeUndefined();
+    expect(blocked.ciRepair).toBeUndefined();
+    expect(await git(started.worktreePath!, "rev-parse", "HEAD")).toBe(second.headSha);
+    expect(await git(fixture.origin, "rev-parse", started.branch!)).toBe(first.headSha);
+    expect(fixture.gitPushes).toHaveLength(1);
+    expect(fixture.provider.merges).toEqual([]);
+    await fixture.restartWorkflow();
+    expect((await fixture.worker(started.id)).completedRewrite).toEqual(blocked.completedRewrite);
+    expect((await fixture.worker(started.id)).completion).toEqual(blocked.completion);
+    change.checks = undefined;
+    change.mergeable = true;
+    vi.stubEnv("FORGE_FIXTURE_HOLD_REVIEW", "true");
+
+    const runGit = fixture.runtimeDependencies.git!;
+    let delivered = false;
+    const gitTransport = vi.spyOn(fixture.runtimeDependencies, "git").mockImplementation(async (...args) => {
+      if (uncertainDelivery && delivered && args[1][0] === "ls-remote") throw new Error("Fixture Git response unavailable after delivery.");
+      const result = await runGit(...args);
+      if (uncertainDelivery && args[1][0] === "push" && args[1].some(argument => argument.startsWith("--force-with-lease="))) {
+        delivered = true;
+        throw new Error("Fixture connection lost after the exact leased push reached the remote.");
+      }
+      return result;
+    });
+    if (uncertainDelivery) {
+      expect(await fixture.workflow.recoverCompletedRewrite(started.id, identity, fixture.placement)).toMatchObject({ status: "failed", error: expect.stringContaining("Fixture connection lost") });
+      expect(await git(fixture.origin, "rev-parse", started.branch!)).toBe(second.headSha);
+      expect(await fixture.worker(started.id)).toMatchObject({ completedRewrite: { ...identity, phase: "publishing" }, completion: blocked.completion });
+      gitTransport.mockRestore();
+      await fixture.restartWorkflow();
+      await fixture.workflow.resume(started.id, fixture.placement);
+    } else {
+      await fixture.workflow.recoverCompletedRewrite(started.id, identity, fixture.placement);
+      gitTransport.mockRestore();
+    }
+    expect(await fixture.worker(started.id)).toMatchObject({ status: "awaiting_review", headSha: second.headSha, completedRewrite: { ...identity, phase: "reviewing" } });
+    expect((await fixture.worker(started.id)).pendingPublication).toBeUndefined();
+    expect(await git(fixture.origin, "rev-parse", started.branch!)).toBe(second.headSha);
+    expect(fixture.gitPushes).toHaveLength(2);
+    expect(fixture.gitPushes[1]).toContain(`--force-with-lease=refs/heads/${started.branch}:${first.headSha}`);
+    expect(await git(started.worktreePath!, "rev-parse", `refs/cloudx/before-continuation-rewrite/${first.headSha}`)).toBe(first.headSha);
+    expect(await git(started.worktreePath!, "rev-parse", `refs/cloudx/completed-continuation-rewrite/${second.headSha}`)).toBe(second.headSha);
+    expect(fixture.factory.processes).toHaveLength(3);
+    expect(fixture.provider.submissions).toEqual([expect.objectContaining({ event: "approve", headSha: first.headSha })]);
+
+    const secondReview = await fixture.runningWorker("review");
+    expect(secondReview).toMatchObject({ id: firstReview.id, headSha: second.headSha, reviewHistory: [expect.objectContaining({ headSha: first.headSha, event: "approve" })] });
+    await vi.waitFor(() => expect(fixture.sessions.getSession(secondReview.tabId!).snapshot().recentOutput).toContain("FORGE_FIXTURE_REVIEW_WAITING"));
+    fixture.advanceTime(5_001);
+    await fixture.workflow.poll();
+    expect(fixture.provider.merges).toEqual([]);
+    fixture.factory.processes.at(-1)!.write("review now\n");
+    const reviewed = await fixture.completedAssistantTurn(secondReview);
+    expect(reviewed.headSha).toBe(second.headSha);
+    await fixture.workflow.poll();
+    expect(fixture.provider.submissions.map(({ headSha }) => headSha)).toEqual([first.headSha, second.headSha]);
+    expect(fixture.provider.merges).toEqual([]);
+    expect(await fixture.worker(started.id)).toMatchObject({ autoReview: { ciWait: { headSha: second.headSha, targetHeadSha: targetHead } } });
+
+    change.checks = { state: "pending", url: "https://github.com/fixture/cloudx/actions/runs/new-head" };
+    fixture.advanceTime(5_001);
+    await fixture.workflow.poll();
+    expect(fixture.provider.merges).toEqual([]);
+    change.checks.state = "passed";
+    fixture.advanceTime(5_001);
+    await fixture.workflow.poll();
+    expect(fixture.provider.merges).toEqual([second.headSha]);
+    expect(await git(fixture.origin, "rev-parse", "main")).toBe(second.headSha);
+    expect(fixture.gitPushes).toHaveLength(2);
+    expect(fixture.factory.processes).toHaveLength(4);
+    expect(await fixture.store.read()).toEqual([]);
+    await expectMissing(started.worktreePath!, secondReview.worktreePath!);
+    const history = new ForgeGitHistory(fixture.dataDir);
+    const manifest = (await history.list()).find(current => current.workerId === started.id);
+    expect(manifest).toMatchObject({
+      workerId: started.id, attemptId: continued.attemptId, commitSha: second.headSha,
+      refs: [{ name: `refs/cloudx/before-continuation-rewrite/${first.headSha}`, commitSha: first.headSha }],
+    });
+    const historyFile = path.join(fixture.root, "retained-history.bundle");
+    const historyChunks: Buffer[] = [];
+    for await (const chunk of await history.fileStream(manifest!.archiveId)) historyChunks.push(chunk);
+    await fs.writeFile(historyFile, Buffer.concat(historyChunks));
+    expect(await git(fixture.root, "bundle", "list-heads", historyFile)).toBe(`${first.headSha} refs/cloudx/before-continuation-rewrite/${first.headSha}`);
+    const evidence = new ForgeCheckoutEvidence(fixture.dataDir);
+    const [evidenceManifest] = await evidence.list();
+    expect(evidenceManifest).toMatchObject({ attemptId: continued.attemptId, commitSha: second.headSha, files: [{ path: ".cache/continuation-validation.log" }] });
+    await fixture.restartWorkflow();
+    fixture.advanceCleanupInterval();
+    await fixture.workflow.poll();
+    expect(await fixture.store.read()).toEqual([]);
+    expect(await history.read(manifest!.archiveId)).toEqual(manifest);
+    const evidenceChunks: Buffer[] = [];
+    for await (const chunk of await evidence.fileStream(evidenceManifest!.archiveId, ".cache/continuation-validation.log")) evidenceChunks.push(chunk);
+    expect(Buffer.concat(evidenceChunks).toString()).toBe("Issue fix and target behavior passed.\n");
+    expect(fixture.provider.merges).toEqual([second.headSha]);
+    expect(fixture.gitPushes).toHaveLength(2);
+  }, 35_000);
+
   it("implements an issue, reconciles a delayed publication, replies to feedback, then merges the approved result", async () => {
     const fixture = await LifecycleFixture.create();
     const started = await fixture.workflow.startIssue(repository, 1, fixture.placement);
@@ -1607,6 +1997,18 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     expect(fixture.factory.processes).toHaveLength(3);
     expect(fixture.gitPushes).toHaveLength(1);
     expect(await fixture.store.read()).toEqual([]);
+    await expectMissing(started.worktreePath!, newReview.worktreePath!);
+    const history = new ForgeGitHistory(fixture.dataDir);
+    const manifest = (await history.list()).find(current => current.workerId === started.id);
+    const originalRefs = ["before-continuation-rewrite", "before-sync"].map(prefix => ({
+      name: `refs/cloudx/${prefix}/${implementation.headSha}`, commitSha: implementation.headSha,
+    }));
+    expect(manifest).toMatchObject({ workerId: started.id, attemptId: started.attemptId, commitSha: rewrittenHead, refs: originalRefs });
+    const historyFile = path.join(fixture.root, "synced-history.bundle");
+    const historyChunks: Buffer[] = [];
+    for await (const chunk of await history.fileStream(manifest!.archiveId)) historyChunks.push(chunk);
+    await fs.writeFile(historyFile, Buffer.concat(historyChunks));
+    expect((await git(fixture.root, "bundle", "list-heads", historyFile)).split("\n")).toEqual(originalRefs.map(ref => `${ref.commitSha} ${ref.name}`));
   }, 20_000);
 
   it("retains a one-hour provider reset across restart and resumes the completed approval automatically", async () => {
@@ -1741,7 +2143,8 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
       expect(resolution.previousMessages).toEqual(expect.arrayContaining([{ role: "assistant", content: expect.stringContaining('"issueResults"') }]));
       expect(resolution.context.issues).toEqual([...fixture.provider.issues.values()]);
     }
-    expect(resolution.context.rebaseRecovery).toEqual(resolving.rebaseRecovery);
+    expect(resolution.context.rebaseRecovery).toEqual({ ...resolving.rebaseRecovery,
+      launch: { repository, changeNumber: 7, state: "prepared" } });
     expect(resolution.context.item.body).toBe(fixture.provider.issue.body);
     expect(resolution.context.change?.comments).toEqual(expect.arrayContaining([expect.objectContaining({ body: expect.stringContaining("No actionable findings. The change is ready to merge.") })]));
     expect(await fixture.reports.read(resolving.attemptId!)).toMatchObject({
@@ -1787,6 +2190,23 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     expect(await fixture.worker(started.id)).toMatchObject({ status: "awaiting_merge" });
 
     fixture.provider.changes.get(7)!.mergeable = true;
+    fixture.advanceTime(5_001);
+    await fixture.workflow.poll();
+    expect(fixture.provider.merges).toEqual([]);
+    expect(await fixture.worker(started.id)).toMatchObject({
+      error: expect.stringContaining("fresh passing CI"),
+      autoReview: { ciWait: { headSha: resolution.headSha, targetHeadSha: targetHead } },
+    });
+    expect(await git(fixture.origin, "rev-parse", "main")).toBe(targetHead);
+    const change = fixture.provider.changes.get(7)!;
+    change.checks = { state: "pending", url: "https://github.com/fixture/cloudx/actions/runs/rebased-head" };
+    expect(await fixture.provider.getChangeRequest(7)).toMatchObject({
+      headSha: resolution.headSha, targetHeadSha: targetHead, checks: { state: "pending" },
+    });
+    fixture.advanceTime(5_001);
+    await fixture.workflow.poll();
+    expect(fixture.provider.merges).toEqual([]);
+    change.checks.state = "passed";
     fixture.advanceTime(5_001);
     await fixture.workflow.poll();
     expect(fixture.provider.merges).toEqual([resolution.headSha]);
@@ -1837,7 +2257,7 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
 
     const blocked = await fixture.worker(started.id);
     expect(blocked).toMatchObject({
-      status: "failed", error: expect.stringContaining("target branch changed"),
+      status: "paused", error: expect.stringContaining("target branch changed"),
       rebaseRecovery: { expectedHeadSha: implementation.headSha, originalHeadSha: implementation.headSha, targetHeadSha, phase: "resolving" },
     });
     expect(await fixture.workspaceRecord(started.id)).toMatchObject({ issueRebase: {
@@ -1854,7 +2274,8 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
     expect((await fixture.worker(started.id)).rebaseRecovery).toEqual(blocked.rebaseRecovery);
     expect(fixture.factory.processes).toHaveLength(2);
     const resumed = await fixture.workflow.resume(started.id, fixture.placement);
-    expect(resumed).toMatchObject({ status: "running", rebaseRecovery: blocked.rebaseRecovery });
+    expect(resumed).toMatchObject({ status: "running", rebaseRecovery: { ...blocked.rebaseRecovery,
+      launch: { ...blocked.rebaseRecovery!.launch, state: "dispatched", attemptId: resumed.attemptId } } });
     const resolution = await fixture.completedAssistantTurn(resumed);
     expect(resolution.context.rebaseRecovery).toEqual(blocked.rebaseRecovery);
     expect(await fs.readFile(notesPath, "utf8")).toBe("Preserve unfinished recovery notes\n");
@@ -2487,6 +2908,64 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
   }, 30_000);
 });
 
+// The collector regression launches this opt-in test in a separate Vitest run.
+// Its failures and deadlines must reach the real afterEach hook.
+if (process.env.CLOUDX_FORGE_LIFECYCLE_PROBE) {
+  it("Forge lifecycle diagnostic probe", async ({ signal }) => {
+    const scenario = process.env.CLOUDX_FORGE_LIFECYCLE_PROBE;
+    const fixture = await LifecycleFixture.create();
+    const evidence = path.resolve(process.env.CLOUDX_FORGE_LIFECYCLE_REPORTS!, "..", "probe.json");
+    await fs.writeFile(evidence, JSON.stringify({ root: fixture.root }));
+    const remove = fs.rm.bind(fs);
+    vi.spyOn(fs, "rm").mockImplementation(async (file, options) => {
+      if (file === fixture.root) {
+        let beforeRemoval;
+        try { beforeRemoval = JSON.parse(await fs.readFile(fixture.diagnostics.file, "utf8")); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        await fs.writeFile(evidence, JSON.stringify({ root: fixture.root, beforeRemoval }));
+      }
+      return remove(file, options);
+    });
+    if (scenario === "launch") {
+      vi.spyOn(OwnedAppServerTransport, "create").mockImplementation(async (owner, _launch, signal) => {
+        const operationSignal = signal ? AbortSignal.any([owner.signal, signal]) : owner.signal;
+        operationSignal.throwIfAborted();
+        await new Promise<void>(resolve => operationSignal.addEventListener("abort", () => resolve(), { once: true }));
+        throw new Error("Controlled launch released by shutdown.");
+      });
+      await fixture.workflow.startIssue(repository, 1, fixture.placement);
+      return;
+    }
+    if (scenario === "cleanup-timeout") {
+      const dispose = fixture.workflow.dispose.bind(fixture.workflow);
+      vi.spyOn(fixture.workflow, "dispose").mockImplementation(async () => {
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+        await dispose();
+      });
+      return;
+    }
+    if (scenario === "completion") vi.stubEnv("FORGE_FIXTURE_HOLD_COMPLETION", "true");
+    const started = await fixture.workflow.startIssue(repository, 1, fixture.placement);
+    if (scenario === "completion") {
+      // Keep the real report and assistant alive while native completion stalls.
+      // The fixture's wall clock must not affect diagnostic elapsed durations.
+      fixture.advanceTime(3_600_000);
+      await fixture.completedAssistantTurn(started);
+      return;
+    }
+    await fixture.completedAssistantTurn(started);
+    if (scenario === "body-and-cleanup") {
+      const dispose = fixture.workflow.dispose.bind(fixture.workflow);
+      vi.spyOn(fixture.workflow, "dispose").mockImplementation(async () => {
+        await dispose();
+        throw new Error("private cleanup detail: " + sourceAuth);
+      });
+      throw new Error("private body detail: " + sourceAuth);
+    }
+    if (scenario !== "pass") throw new Error("Unknown Forge diagnostic probe.");
+  });
+}
+
 interface AssistantReceipt {
   pid: number;
   ownedChildPid?: number;
@@ -2523,7 +3002,10 @@ class LifecycleFixture {
   readonly dataDir: string;
   readonly codexHome: string;
   readonly provider: LocalForgeProvider;
+  private readonly testContext = testContext;
+  readonly diagnostics = new ForgeLifecycleDiagnostics(process.env.CLOUDX_FORGE_LIFECYCLE_REPORTS);
   readonly factory = new RecordingTerminalFactory();
+  private observedWorkers: ForgeWorker[] = [];
   readonly notifications = new NotificationsPlugin();
   readonly providerRoles: ForgeCredentialRole[] = [];
   readonly gitAccessRoles: ForgeCredentialRole[] = [];
@@ -2578,7 +3060,12 @@ class LifecycleFixture {
         return executeGit(cwd, args.map((argument) => argument === "https://github.com/fixture/cloudx.git" && ["fetch", "push", "ls-remote"].includes(args[0]!) ? this.origin : argument), environment);
       },
     };
-    const runtime = new ForgeRuntime(this.runtimeDependencies);
+    const spawn = this.factory.spawn.bind(this.factory);
+    this.factory.spawn = (...args) => {
+      const owner = args[2].execution?.owner;
+      return this.diagnostics.phase("launch.terminal", () => spawn(...args), owner && "workerId" in owner ? owner : undefined);
+    };
+    const runtime = this.createRuntime();
     this.provider = new LocalForgeProvider(this.origin);
     this.store = new ForgeWorkflowStore(new PluginDataStore(this.dataDir));
     this.reports = new ForgeWorkerReports(this.dataDir);
@@ -2591,20 +3078,13 @@ class LifecycleFixture {
       settings: () => ({ repository, baseBranch: "main", workerTemplateId: "fixture-worker", reviewTemplateId: "fixture-review", ...this.models, maxRunMinutes: 1 }),
       notify: (title, body) => { this.notifications.send({ title, body }); },
     };
-    this.workflow = new ForgeWorkflowService(this.workflowDependencies);
+    this.workflow = this.observeWorkflow(new ForgeWorkflowService(this.workflowDependencies));
   }
 
   static async create({ largeOutput = false, autoReview = false, approveFirst = false } = {}): Promise<LifecycleFixture> {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-forge-lifecycle-"));
     const codexHome = path.join(root, "codex-home");
-    const imagegen = path.join(codexHome, "skills", ".system", "imagegen");
-    await fs.mkdir(imagegen, { recursive: true });
-    await fs.writeFile(path.join(imagegen, "SKILL.md"), "---\nname: imagegen\ndescription: Fixture image skill\n---\nFixture only.\n");
-    await fs.writeFile(path.join(codexHome, "config.toml"), sourceConfig);
-    await fs.writeFile(path.join(codexHome, "auth.json"), sourceAuth, { mode: 0o600 });
     const assistant = path.join(root, "fixture-assistant.mjs");
-    await fs.writeFile(assistant, fakeAssistant, { mode: 0o700 });
-    await fs.mkdir(path.join(root, "receipts"));
     vi.stubEnv("CODEX_HOME", codexHome);
     vi.stubEnv("CODEX_SQLITE_HOME", codexHome);
     vi.stubEnv("CLOUDX_ASSISTANT_BIN", assistant);
@@ -2615,23 +3095,64 @@ class LifecycleFixture {
     vi.stubEnv("FORGE_FIXTURE_APPROVE_FIRST", String(approveFirst));
     const fixture = new LifecycleFixture(root);
     fixtures.push(fixture);
-    await fixture.config.update({ plugins: { forge: { ...repository } } });
-    await fs.mkdir(fixture.repositoryPath);
-    await git(root, "init", "--bare", fixture.origin);
-    await git(fixture.repositoryPath, "init", "-b", "main");
-    await git(fixture.repositoryPath, "config", "user.name", "Forge Fixture");
-    await git(fixture.repositoryPath, "config", "user.email", "forge-fixture@example.invalid");
-    await fs.writeFile(path.join(fixture.repositoryPath, "README.md"), "Fixture project\n");
-    await git(fixture.repositoryPath, "add", "README.md");
-    await git(fixture.repositoryPath, "commit", "-m", "TEST: fixture project");
-    await git(fixture.repositoryPath, "remote", "add", "origin", fixture.origin);
-    await git(fixture.repositoryPath, "push", "origin", "main");
-    for (const [id, skillId] of [["fixture-worker", "fixture-implementation"], ["fixture-review", "fixture-reviewing"]]) {
-      await fixture.catalog.saveSkill({ id: skillId, name: skillId, description: "Fixture skill", instructions: "Complete only the fixture task." });
-      await fixture.catalog.saveTemplate({ id, name: id, color: "green", ruleIds: [], skillIds: [skillId] });
-    }
-    await fs.rm(fixture.repositoryPath, { recursive: true });
-    return fixture;
+    return fixture.diagnostics.phase("setup", async () => {
+      const imagegen = path.join(codexHome, "skills", ".system", "imagegen");
+      await fs.mkdir(imagegen, { recursive: true });
+      await fs.writeFile(path.join(imagegen, "SKILL.md"), "---\nname: imagegen\ndescription: Fixture image skill\n---\nFixture only.\n");
+      await fs.writeFile(path.join(codexHome, "config.toml"), sourceConfig);
+      await fs.writeFile(path.join(codexHome, "auth.json"), sourceAuth, { mode: 0o600 });
+      await fs.writeFile(assistant, fakeAssistant, { mode: 0o700 });
+      await fs.mkdir(path.join(root, "receipts"));
+      await fixture.config.update({ plugins: { forge: { ...repository } } });
+      await fs.mkdir(fixture.repositoryPath);
+      await git(root, "init", "--bare", fixture.origin);
+      await git(fixture.repositoryPath, "init", "-b", "main");
+      await git(fixture.repositoryPath, "config", "user.name", "Forge Fixture");
+      await git(fixture.repositoryPath, "config", "user.email", "forge-fixture@example.invalid");
+      await fs.writeFile(path.join(fixture.repositoryPath, "README.md"), "Fixture project\n");
+      await git(fixture.repositoryPath, "add", "README.md");
+      await git(fixture.repositoryPath, "commit", "-m", "TEST: fixture project");
+      await git(fixture.repositoryPath, "remote", "add", "origin", fixture.origin);
+      await git(fixture.repositoryPath, "push", "origin", "main");
+      for (const [id, skillId] of [["fixture-worker", "fixture-implementation"], ["fixture-review", "fixture-reviewing"]]) {
+        await fixture.catalog.saveSkill({ id: skillId, name: skillId, description: "Fixture skill", instructions: "Complete only the fixture task." });
+        await fixture.catalog.saveTemplate({ id, name: id, color: "green", ruleIds: [], skillIds: [skillId] });
+      }
+      await fs.rm(fixture.repositoryPath, { recursive: true });
+      return fixture;
+    });
+  }
+
+  private createRuntime(): ForgeRuntime {
+    const runtime = new ForgeRuntime(this.runtimeDependencies);
+    const launch = runtime.launch.bind(runtime);
+    runtime.launch = (input, signal) => this.diagnostics.phase("launch.readiness", () => launch(input, signal), { workerId: input.id, attemptId: input.attemptId });
+    const prepare = runtime.prepareWorkspace.bind(runtime);
+    runtime.prepareWorkspace = (input, signal) => this.diagnostics.phase(input.review ? "review.prepare" : "launch.checkout", () => prepare(input, signal), { workerId: input.id });
+    const rebase = runtime.prepareIssueRebase.bind(runtime);
+    runtime.prepareIssueRebase = (...args) => this.diagnostics.phase("rebase.prepare", () => rebase(...args), { workerId: args[0].id });
+    const update = runtime.updateIssueBranch.bind(runtime);
+    runtime.updateIssueBranch = (...args) => this.diagnostics.phase("rebase.update", () => update(...args), { workerId: args[0].id });
+    const review = runtime.prepareReviewScope.bind(runtime);
+    runtime.prepareReviewScope = (...args) => this.diagnostics.phase("review.scope", () => review(...args), { workerId: args[0].id });
+    return runtime;
+  }
+
+  private observeWorkflow(workflow: ForgeWorkflowService): ForgeWorkflowService {
+    workflow.onStateChange(workers => { this.observedWorkers = workers; });
+    const startIssue = workflow.startIssue.bind(workflow);
+    workflow.startIssue = (...args) => this.diagnostics.phase("issue.start", () => startIssue(...args));
+    const startReview = workflow.startReview.bind(workflow);
+    workflow.startReview = (...args) => this.diagnostics.phase("review.start", () => startReview(...args));
+    const resume = workflow.resume.bind(workflow);
+    workflow.resume = (...args) => this.diagnostics.phase("worker.resume", () => resume(...args), { workerId: args[0] });
+    const pause = workflow.pause.bind(workflow);
+    workflow.pause = (...args) => this.diagnostics.phase("worker.pause", () => pause(...args), { workerId: args[0] });
+    const stop = workflow.stop.bind(workflow);
+    workflow.stop = (...args) => this.diagnostics.phase("worker.stop", () => stop(...args), { workerId: args[0] });
+    const poll = workflow.poll.bind(workflow);
+    workflow.poll = () => this.diagnostics.phase("workflow.poll", poll);
+    return workflow;
   }
 
   get placement() {
@@ -2645,7 +3166,7 @@ class LifecycleFixture {
   }
 
   async runningWorker(kind: ForgeWorker["kind"]): Promise<ForgeWorker> {
-    return vi.waitFor(async () => {
+    return this.diagnostics.phase("worker.readiness", () => vi.waitFor(async () => {
       const running = () => this.workflow.dashboard().then(({ workers }) => workers.find(worker => worker.kind === kind && worker.status === "running"));
       const existing = await running();
       if (existing) return existing;
@@ -2654,7 +3175,7 @@ class LifecycleFixture {
       const started = await running();
       expect(started, JSON.stringify((await this.workflow.dashboard()).workers)).toBeDefined();
       return started!;
-    }, { timeout: 2_000, interval: 20 });
+    }, { timeout: 2_000, interval: 20 }));
   }
 
   advanceCleanupInterval(): void {
@@ -2694,18 +3215,20 @@ class LifecycleFixture {
     this.sessions = new SessionStore(this.plugins, new PathPolicy([this.root]), new TabContextService(this.dataDir), undefined, this.workspace, this.catalog);
     this.runtimeDependencies.sessions = this.sessions;
     this.runtimeDependencies.workspaceCommands = new WorkspaceCommandService(this.sessions, this.workspace);
-    this.workflow = new ForgeWorkflowService({ ...this.workflowDependencies, runtime: new ForgeRuntime(this.runtimeDependencies) });
+    this.workflow = this.observeWorkflow(new ForgeWorkflowService({ ...this.workflowDependencies, runtime: this.createRuntime() }));
     await this.workflow.dashboard();
   }
 
   async restartWorkflow(): Promise<void> {
-    await this.workflow.dispose();
-    await this.sessions.dispose();
-    this.sessions = new SessionStore(this.plugins, new PathPolicy([this.root]), new TabContextService(this.dataDir), undefined, this.workspace, this.catalog);
-    this.runtimeDependencies.sessions = this.sessions;
-    this.runtimeDependencies.workspaceCommands = new WorkspaceCommandService(this.sessions, this.workspace);
-    this.workflow = new ForgeWorkflowService({ ...this.workflowDependencies, runtime: new ForgeRuntime(this.runtimeDependencies) });
-    await this.workflow.dashboard();
+    return this.diagnostics.phase("restart", async () => {
+      await this.diagnostics.phase("restart.workflow-stop", () => this.workflow.dispose());
+      await this.diagnostics.phase("restart.sessions-stop", () => this.sessions.dispose());
+      this.sessions = new SessionStore(this.plugins, new PathPolicy([this.root]), new TabContextService(this.dataDir), undefined, this.workspace, this.catalog);
+      this.runtimeDependencies.sessions = this.sessions;
+      this.runtimeDependencies.workspaceCommands = new WorkspaceCommandService(this.sessions, this.workspace);
+      this.workflow = this.observeWorkflow(new ForgeWorkflowService({ ...this.workflowDependencies, runtime: this.createRuntime() }));
+      await this.diagnostics.phase("restart.recover", () => this.workflow.dashboard());
+    });
   }
 
   async startAwaitingPublication() {
@@ -2729,51 +3252,53 @@ class LifecycleFixture {
   async completedAssistantTurn(worker: ForgeWorker, waitForCompletion = true): Promise<AssistantReceipt> {
     expect(worker, worker.error).toMatchObject({ status: "running", tabId: expect.any(String), attemptId: expect.any(String) });
     const receiptPath = path.join(this.root, "receipts", `${worker.attemptId}.json`);
-    await vi.waitFor(async () => {
+    await this.diagnostics.phase("completion.report", () => vi.waitFor(async () => {
       const report = await this.reports.read(worker.attemptId!);
       if (!report) {
         const session = this.sessions.listTabs().find((tab) => tab.id === worker.tabId);
         const output = session ? this.sessions.getSession(session.id).snapshot().recentOutput : "The terminal closed.";
         throw new Error(`Waiting for fixture completion report: ${output}`);
       }
-    }, { timeout: 8_000, interval: 20 });
-    await vi.waitFor(async () => {
+    }, { timeout: 8_000, interval: 20 }), { workerId: worker.id, attemptId: worker.attemptId });
+    await this.diagnostics.phase("completion.native-turn", () => vi.waitFor(async () => {
       expect(await this.workflowDependencies.runtime.readTurnCompletion(worker.id, worker.attemptId!)).toMatchObject({ workerId: worker.id, attemptId: worker.attemptId, ...(waitForCompletion ? { status: "completed" } : {}) });
-    }, { timeout: 8_000, interval: 20 });
-    const receipt = JSON.parse(await fs.readFile(receiptPath, "utf8")) as AssistantReceipt;
-    receipt.tabContextPath = this.sessions.getTab(worker.tabId!).contextPath!;
-    expect(this.sessions.getTab(worker.tabId!).pluginMetadata?.["rules-skills"]?.selectedTemplateId).toBe(receipt.templateId);
-    expect(receipt.args.filter((argument) => argument.includes("forge-report.mjs"))).toHaveLength(1);
-    expect(receipt.trustedProjectPath).toBe(await fs.realpath(worker.worktreePath!));
-    expect(receipt.sessionId).toMatch(/^[a-f0-9-]{36}$/);
-    expect(receipt.resumedSessionId).toBe(receipt.sessionId);
-    expect(receipt.args.slice(receipt.args.indexOf("resume"), -1)).toEqual(["resume", receipt.sessionId, "--"]);
-    expect(receipt.previousMessages).toEqual(expect.any(Array));
-    const setup = receipt.previousMessages![0]!;
-    expect(setup).toEqual({ role: "user", content: expect.stringContaining(JSON.stringify(worker.worktreePath)) });
-    expect(setup.content).toContain(worker.kind === "review" ? "Wait for the review request before starting work." : "Wait for the batch request before starting work.");
-    expect(await this.workspaceRecord(worker.id)).toMatchObject({
-      [worker.kind === "review" ? "reviewConversation" : "batchConversation"]: {
-        creating: false, threadId: receipt.sessionId,
-        source: { sourceId: "shared", home: this.codexHome },
-      },
-    });
-    expect((await this.sessionRequests("thread/inject_items")).filter(request => request.threadId === receipt.sessionId)).toEqual([{
-      threadId: receipt.sessionId,
-      items: [{ type: "message", role: "user", content: [{ type: "input_text", text: setup.content }] }],
-    }]);
-    if (worker.kind === "review") {
-      expect(receipt.context.item).not.toHaveProperty("diff");
-      expect(receipt.localReview).toMatchObject({ baseSha: receipt.context.item.baseSha, headSha: worker.headSha });
-      expect(receipt.localReview!.mergeBaseSha).toMatch(/^[a-f0-9]{40,64}$/);
-    }
-    expect(await fs.readFile(path.join(receipt.codexHome, "auth.json"), "utf8")).toBe(sourceAuth);
-    expect(await fs.readFile(path.join(this.codexHome, "config.toml"), "utf8")).toBe(sourceConfig);
-    const state = await this.workspace.state(() => ({ tabs: this.sessions.listTabs(), activeTabId: this.sessions.getActiveTabId() }));
-    expect(state.tabs.find(tab => tab.id === worker.tabId)).toMatchObject({ ownerPluginId: "forge" });
-    expect(state.windows[0]!.layout.root).toMatchObject({ type: "pane", pane: { tabIds: [] } });
-    expect(this.sessions.getActiveTabId()).toBeUndefined();
-    return receipt;
+    }, { timeout: 8_000, interval: 20 }), { workerId: worker.id, attemptId: worker.attemptId });
+    return this.diagnostics.phase("completion.receipt", async () => {
+      const receipt = JSON.parse(await fs.readFile(receiptPath, "utf8")) as AssistantReceipt;
+      receipt.tabContextPath = this.sessions.getTab(worker.tabId!).contextPath!;
+      expect(this.sessions.getTab(worker.tabId!).pluginMetadata?.["rules-skills"]?.selectedTemplateId).toBe(receipt.templateId);
+      expect(receipt.args.filter((argument) => argument.includes("forge-report.mjs"))).toHaveLength(1);
+      expect(receipt.trustedProjectPath).toBe(await fs.realpath(worker.worktreePath!));
+      expect(receipt.sessionId).toMatch(/^[a-f0-9-]{36}$/);
+      expect(receipt.resumedSessionId).toBe(receipt.sessionId);
+      expect(receipt.args.slice(receipt.args.indexOf("resume"), -1)).toEqual(["resume", receipt.sessionId, "--"]);
+      expect(receipt.previousMessages).toEqual(expect.any(Array));
+      const setup = receipt.previousMessages![0]!;
+      expect(setup).toEqual({ role: "user", content: expect.stringContaining(JSON.stringify(worker.worktreePath)) });
+      expect(setup.content).toContain(worker.kind === "review" ? "Wait for the review request before starting work." : "Wait for the batch request before starting work.");
+      expect(await this.workspaceRecord(worker.id)).toMatchObject({
+        [worker.kind === "review" ? "reviewConversation" : "batchConversation"]: {
+          creating: false, threadId: receipt.sessionId,
+          source: { sourceId: "shared", home: this.codexHome },
+        },
+      });
+      expect((await this.sessionRequests("thread/inject_items")).filter(request => request.threadId === receipt.sessionId)).toEqual([{
+        threadId: receipt.sessionId,
+        items: [{ type: "message", role: "user", content: [{ type: "input_text", text: setup.content }] }],
+      }]);
+      if (worker.kind === "review") {
+        expect(receipt.context.item).not.toHaveProperty("diff");
+        expect(receipt.localReview).toMatchObject({ baseSha: receipt.context.item.baseSha, headSha: worker.headSha });
+        expect(receipt.localReview!.mergeBaseSha).toMatch(/^[a-f0-9]{40,64}$/);
+      }
+      expect(await fs.readFile(path.join(receipt.codexHome, "auth.json"), "utf8")).toBe(sourceAuth);
+      expect(await fs.readFile(path.join(this.codexHome, "config.toml"), "utf8")).toBe(sourceConfig);
+      const state = await this.workspace.state(() => ({ tabs: this.sessions.listTabs(), activeTabId: this.sessions.getActiveTabId() }));
+      expect(state.tabs.find(tab => tab.id === worker.tabId)).toMatchObject({ ownerPluginId: "forge" });
+      expect(state.windows[0]!.layout.root).toMatchObject({ type: "pane", pane: { tabIds: [] } });
+      expect(this.sessions.getActiveTabId()).toBeUndefined();
+      return receipt;
+    }, { workerId: worker.id, attemptId: worker.attemptId });
   }
 
   async seedReview(content = "A public return value\n"): Promise<string> {
@@ -2804,23 +3329,25 @@ class LifecycleFixture {
   }
 
   async conflictMainWithIssue(): Promise<string> {
-    await git(this.root, "clone", "--branch", "main", this.origin, this.repositoryPath);
-    await git(this.repositoryPath, "config", "user.name", "Forge Fixture");
-    await git(this.repositoryPath, "config", "user.email", "forge-fixture@example.invalid");
-    await fs.writeFile(path.join(this.repositoryPath, "solution.txt"), "Target behavior preserved\n");
-    await fs.writeFile(path.join(this.repositoryPath, "rebase-resolution.test.mjs"), `import assert from "node:assert/strict";
+    return this.diagnostics.phase("rebase.target-conflict", async () => {
+      await git(this.root, "clone", "--branch", "main", this.origin, this.repositoryPath);
+      await git(this.repositoryPath, "config", "user.name", "Forge Fixture");
+      await git(this.repositoryPath, "config", "user.email", "forge-fixture@example.invalid");
+      await fs.writeFile(path.join(this.repositoryPath, "solution.txt"), "Target behavior preserved\n");
+      await fs.writeFile(path.join(this.repositoryPath, "rebase-resolution.test.mjs"), `import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 test("retains the target behavior and issue fix", () => {
   assert.equal(fs.readFileSync("solution.txt", "utf8"), "Target behavior preserved\\nIssue resolved\\n");
 });
 `);
-    await git(this.repositoryPath, "add", "--", "solution.txt", "rebase-resolution.test.mjs");
-    await git(this.repositoryPath, "commit", "-m", "TEST: conflict with the issue fix");
-    await git(this.repositoryPath, "push", "origin", "main");
-    const headSha = await git(this.repositoryPath, "rev-parse", "HEAD");
-    await fs.rm(this.repositoryPath, { recursive: true });
-    return headSha;
+      await git(this.repositoryPath, "add", "--", "solution.txt", "rebase-resolution.test.mjs");
+      await git(this.repositoryPath, "commit", "-m", "TEST: conflict with the issue fix");
+      await git(this.repositoryPath, "push", "origin", "main");
+      const headSha = await git(this.repositoryPath, "rev-parse", "HEAD");
+      await fs.rm(this.repositoryPath, { recursive: true });
+      return headSha;
+    });
   }
 
   async advanceReview(content: string, file = "review.txt"): Promise<string> {
@@ -2886,15 +3413,23 @@ test("retains the target behavior and issue fix", () => {
   }
 
   async dispose(): Promise<void> {
-    try {
-      await this.workflow.dispose();
-    } finally {
-      await Promise.all(this.factory.processes.map((terminal) => terminal.terminate()));
-      await this.sessions.dispose();
-      for (const sessions of this.lostSessions) await sessions.dispose();
-      await this.sources.dispose();
-      await fs.rm(this.root, { recursive: true, force: true });
-    }
+    await this.diagnostics.teardown({
+      name: this.testContext.task.name,
+      failed: this.testContext.task.result?.state === "fail",
+      signal: this.testContext.signal,
+    }, { workers: this.observedWorkers, terminalCount: this.factory.processes.length }, async () => {
+      try {
+        await this.diagnostics.phase("teardown.workflow", () => this.workflow.dispose());
+      } finally {
+        await this.diagnostics.phase("teardown.terminals", () => Promise.all(this.factory.processes.map(terminal => terminal.terminate())));
+        await this.diagnostics.phase("teardown.sessions", async () => {
+          await this.sessions.dispose();
+          for (const sessions of this.lostSessions) await sessions.dispose();
+        });
+        await this.diagnostics.phase("teardown.sources", () => this.sources.dispose());
+        await this.diagnostics.phase("teardown.remove", () => fs.rm(this.root, { recursive: true, force: true }));
+      }
+    });
   }
 }
 
@@ -3213,6 +3748,15 @@ if (isReview && process.env.FORGE_FIXTURE_HOLD_REVIEW === "true") {
   process.stdin.pause();
 }
 const git = (...command) => execFileSync("git", command, { encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_EDITOR: "true" } }).trim();
+const continuationIntegration = !isReview && context.manualContinuation && context.change
+  ? process.env.FORGE_FIXTURE_CONTINUATION_INTEGRATION : undefined;
+if (continuationIntegration) {
+  const target = process.env.FORGE_FIXTURE_CONTINUATION_TARGET;
+  if (!target || context.rebaseRecovery || context.ciRepair) throw new Error("Ordinary continuation integration requires a pinned target without another recovery purpose.");
+  if (continuationIntegration === "rebase") git("rebase", target);
+  else if (continuationIntegration === "merge") git("merge", "--no-ff", "-m", "TEST: include the current target without rewriting", target);
+  else throw new Error("Unknown fixture continuation integration.");
+}
 let rebase;
 if (!isReview && context.rebaseRecovery) {
   const recovery = context.rebaseRecovery;
@@ -3251,6 +3795,17 @@ const review = process.env.FORGE_FIXTURE_AUTO_REVIEW === "true"
 const report = isReview
   ? review
   : { kind: "issue", title: "Handle empty input", body: "Implemented and verified the fixture changes.", rebase, discussionReplies: (context.change?.comments ?? []).filter(comment => comment.discussionId && comment.resolved === false).map(comment => ({ discussionId: comment.discussionId, body: "Added and verified the empty-input regression." })), resolvedDiscussionIds: (context.change?.comments ?? []).filter(comment => comment.discussionId && comment.resolved === false).map(comment => comment.discussionId) };
+if (continuationIntegration) {
+  const validation = execFileSync(process.execPath, ["--input-type=module", "--eval", 'import assert from "node:assert/strict"; import fs from "node:fs"; assert.equal(fs.readFileSync("solution.txt", "utf8"), "Issue resolved\\\\n"); assert.equal(fs.readFileSync("target.txt", "utf8"), "Target branch advanced\\\\n"); console.log("Issue fix and target behavior passed.");'], { encoding: "utf8" });
+  report.handoff = { headSha, status: "ready", retainedPaths: [], details: "node --input-type=module --eval: " + validation.trim() };
+  if (process.env.FORGE_FIXTURE_CONTINUATION_EVIDENCE === "true") {
+    fs.mkdirSync(".git/info", { recursive: true });
+    fs.appendFileSync(".git/info/exclude", "\\n.cache/\\n");
+    fs.mkdirSync(".cache", { recursive: true });
+    fs.writeFileSync(".cache/continuation-validation.log", validation);
+    report.handoff.retainedEvidencePaths = [".cache/continuation-validation.log"];
+  }
+}
 if (!isReview && context.batch) {
   report.title = context.batch.name;
   report.issueResults = context.issues.map(issue => ({ number: issue.number, status: "completed", changes: "Implemented shared input handling for #" + issue.number + ".", validation: "git show HEAD:solution.txt: " + git("show", "HEAD:solution.txt") }));

@@ -30,6 +30,7 @@ const check = {
 };
 const run = {
   id: 100, run_attempt: 2, head_sha: source, status: "completed", conclusion: "failure", repository: { full_name: "owner/repo" },
+  event: "pull_request", path: ".github/workflows/ci.yml", workflow_id: 88,
   pull_requests: [{ number: 7, head: { sha: source }, base: { sha: target } }],
 };
 const hubJob = {
@@ -66,6 +67,8 @@ function githubFixture(options: {
   mergeable?: boolean | null;
   mergeRefSha?: string;
   parents?: string[];
+  targetSha?: string;
+  pullBaseSha?: string;
   intercept?: Handler;
   jobs?: Record<string, unknown>[];
   logs?: Record<string, string>;
@@ -82,14 +85,16 @@ function githubFixture(options: {
       } } } }, ...options.request,
     } } } });
     if (url.pathname === "/repos/owner/repo/actions/runs/100") return Response.json({ ...run, ...options.run });
+    if (url.pathname === "/repos/owner/repo/git/ref/heads/main")
+      return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: options.targetSha ?? target } });
     if (url.pathname === "/repos/owner/repo/actions/runs/100/attempts/2/jobs") return Response.json({ jobs: options.jobs ?? [{ ...hubJob, ...options.job }] });
     const jobLog = /\/actions\/jobs\/(\d+)\/logs$/.exec(url.pathname);
     if (jobLog && options.logs) return new Response(options.logs[jobLog[1]] ?? "");
     const stepLog = /\/actions\/jobs\/(\d+)\/steps\/(\d+)\/logs$/.exec(url.pathname);
     if (stepLog && options.stepLogs) return new Response(options.stepLogs[`${stepLog[1]}/${stepLog[2]}`] ?? "");
     if (url.pathname === "/repos/owner/repo/contents/.github/workflows/ci.yml") {
-      expect(url.searchParams.get("ref")).toBe(tested);
-      const content = Buffer.from(options.workflow ?? "");
+      expect([source, tested]).toContain(url.searchParams.get("ref"));
+      const content = Buffer.from(options.workflow ?? "jobs: {test: {}}");
       return Response.json({ type: "file", path: ".github/workflows/ci.yml", encoding: "base64", size: content.length,
         content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
     }
@@ -107,7 +112,7 @@ function githubFixture(options: {
         },
       }));
     }
-    if (url.pathname === "/repos/owner/repo/pulls/7") return Response.json({ number: 7, state: "open", merged: false, mergeable: options.mergeable === undefined ? true : options.mergeable, head: { sha: source }, base: { sha: target, repo: { full_name: "owner/repo" } } });
+    if (url.pathname === "/repos/owner/repo/pulls/7") return Response.json({ number: 7, state: "open", merged: false, mergeable: options.mergeable === undefined ? true : options.mergeable, head: { sha: source, ref: "fix" }, base: { sha: options.pullBaseSha ?? target, ref: "main", repo: { full_name: "owner/repo" } } });
     if (url.pathname === "/repos/owner/repo/git/ref/pull/7/merge") return Response.json({ ref: "refs/pull/7/merge", object: { type: "commit", sha: options.mergeRefSha ?? tested } });
     if (url.pathname === `/repos/owner/repo/git/commits/${tested}`) return Response.json({ sha: tested, parents: (options.parents ?? [target, source]).map(sha => ({ sha })) });
     if (url.pathname === `/repos/owner/repo/compare/${target}...${source}`) return Response.json({ base_commit: { sha: target }, merge_base_commit: { sha: target } });
@@ -139,6 +144,71 @@ function gitlabFixture(options: {
 }
 
 describe("GitHub required CI diagnostics", () => {
+  it("accepts current tested merge parents when PR base metadata is old", async () => {
+    const fixture = githubFixture({ request: { baseRefOid: stale }, pullBaseSha: stale });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({
+      state: "actionable", sourceHeadSha: source, targetHeadSha: target, testedSha: tested,
+      jobs: [{ testedSha: tested, classification: "code" }],
+    });
+    expect(fixture.fetcher.mock.calls.some(([url]) => String(url).endsWith(`/git/commits/${tested}`))).toBe(true);
+  });
+
+  it.each(["denied", "missing", "malformed", "uncertain"])("blocks CI diagnostics when the exact target read is %s", async failure => {
+    const base = githubFixture();
+    const fixture = harness(github, (url, options) => {
+      if (url.pathname !== "/repos/owner/repo/git/ref/heads/main") return base.fetcher(url, options);
+      if (failure === "uncertain") throw new TypeError("Connection reset");
+      if (failure === "malformed") return Response.json({ ref: "refs/heads/other", object: { type: "commit", sha: target } });
+      return new Response(null, { status: failure === "denied" ? 403 : 404 });
+    });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "blocked", jobs: [], reason: expect.any(String) });
+    expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).includes("/git/ref/heads/"))).toHaveLength(1);
+    expect(base.fetcher.mock.calls.some(([url]) => String(url).endsWith("/logs"))).toBe(false);
+  });
+
+  it("invalidates CI diagnostics if the exact target moves while reading logs", async () => {
+    const base = githubFixture();
+    let downloaded = false;
+    const fixture = harness(github, async (url, options) => {
+      if (url.pathname === "/repos/owner/repo/git/ref/heads/main")
+        return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: downloaded ? stale : target } });
+      const result = await base.fetcher(url, options);
+      if (url.origin === "https://productionresults.blob.core.windows.net") downloaded = true;
+      return result;
+    });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "obsolete", reason: expect.stringContaining(`expected ${target}, observed ${stale}`) });
+  });
+
+  it.each(["merge", "source"])("invalidates a tested %s checkout if the PR retargets to another branch at the same SHA during logs", async checkoutKind => {
+    const revision = checkoutKind === "merge" ? tested : source;
+    const base = githubFixture({ checkout: checkout.replace(tested, revision) });
+    let downloaded = false;
+    const fixture = harness(github, async (url, options) => {
+      const result = await base.fetcher(url, options);
+      if (url.origin === "https://productionresults.blob.core.windows.net") downloaded = true;
+      if (url.pathname === "/repos/owner/repo/pulls/7" && downloaded) {
+        const request = await result.json();
+        request.base.ref = "release";
+        return Response.json(request);
+      }
+      return result;
+    });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "obsolete", reason: expect.stringContaining("target branch") });
+    expect(downloaded).toBe(true);
+  });
+
+  it("invalidates CI diagnostics if the REST source branch changes after logs", async () => {
+    const base = githubFixture();
+    const fixture = harness(github, async (url, options) => {
+      const result = await base.fetcher(url, options);
+      if (url.pathname !== "/repos/owner/repo/pulls/7") return result;
+      const request = await result.json();
+      request.head.ref = "other";
+      return Response.json(request);
+    });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "obsolete", reason: expect.stringContaining("source") });
+  });
+
   it.each([7, 1024])("diagnoses the captured multiline fixture timeout using actual provider identity across %i-byte chunks", async logChunkSize => {
     const noise = "successful build output\n".repeat(5_000);
     const fixture = githubFixture({ logChunkSize, log: noise + timestampCiLog(vitestExpectedObject) + noise,
@@ -295,8 +365,30 @@ describe("GitHub required CI diagnostics", () => {
     expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "actionable", targetHeadSha: target, testedSha: tested });
   });
 
-  it("proves a direct source checkout includes the current target", async () => {
-    expect(await githubFixture({ checkout: checkout.replace(tested, source) }).provider.getCiFailure(change)).toMatchObject({ state: "actionable", testedSha: source });
+  it("proves target ancestry and equal event/source workflows for a direct PR source checkout", async () => {
+    const fixture = githubFixture({ checkout: checkout.replace(tested, source) });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "actionable", testedSha: source });
+    const refs = fixture.fetcher.mock.calls.map(([input]) => new URL(String(input)))
+      .filter(url => url.pathname.includes("/contents/"))
+      .map(url => url.searchParams.get("ref"));
+    expect(refs).toEqual([tested, source]);
+  });
+
+  it.each(["workflow", "event base"])("rejects a source checkout with a different %s", async mismatch => {
+    const original = githubFixture({ checkout: checkout.replace(tested, source) });
+    const fixture = githubFixture({ intercept: (url, init) => {
+      if (mismatch === "event base" && url.pathname.endsWith("/actions/runs/100"))
+        return Response.json({ ...run, pull_requests: [{ number: 7, head: { sha: source }, base: { sha: stale } }] });
+      if (mismatch === "workflow" && url.pathname.includes("/contents/") && url.searchParams.get("ref") === source) {
+        const content = Buffer.from("jobs: {test: {needs: another}, another: {}}");
+        return Response.json({ type: "file", path: ".github/workflows/ci.yml", encoding: "base64", size: content.length,
+          content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
+      }
+      return original.fetcher(url, init);
+    } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.stringContaining(mismatch === "workflow" ? "workflow differs" : "current target") });
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
   });
 
   it("does not camouflage a direct source checkout behind the current target", async () => {
@@ -398,7 +490,7 @@ describe("GitHub required CI diagnostics", () => {
   });
 
   it.each([
-    { request: { headRefOid: stale } }, { request: { baseRefOid: stale } },
+    { request: { headRefOid: stale } }, { targetSha: stale },
     { request: { headRefName: "different" } }, { request: { state: "MERGED" } },
     { run: { head_sha: stale } }, { run: { run_attempt: 3 } },
     { run: { pull_requests: [{ number: 8, head: { sha: source }, base: { sha: target } }] } },
@@ -450,6 +542,243 @@ describe("GitHub required CI diagnostics", () => {
   ])("blocks $classification failures rather than requesting a code patch", async ({ log, classification }) => {
     expect(await githubFixture({ log }).provider.getCiFailure(change)).toMatchObject({ state: "blocked", jobs: [{ classification, log: `${checkout}${log}` }] });
   });
+});
+
+type RequiredWorkflow = "push" | "pull_request" | "push_gate";
+function independentWorkflowsFixture(required: RequiredWorkflow[], failures: Partial<Record<RequiredWorkflow, "code" | "unknown">> = {}) {
+  const workflows = required.map((kind, index) => {
+    const event: "push" | "pull_request" = kind === "pull_request" ? "pull_request" : "push";
+    const runId = event === "push" ? 100 : 200;
+    const runAttempt = event === "push" ? 2 : 3;
+    const testedSha = event === "push" ? source : tested;
+    const name = kind === "push_gate" ? "Push gate" : event === "push" ? "Push tests" : "PR tests";
+    const job = { ...hubJob, id: 501 + index, run_id: runId, run_attempt: runAttempt, name,
+      steps: [{ number: 4, name: "Run tests", status: "completed", conclusion: "failure" }],
+      check_run_url: `https://api.github.com/repos/owner/repo/check-runs/${901 + index}`,
+      html_url: `https://github.com/owner/repo/actions/runs/${runId}/job/${501 + index}` };
+    return { kind, event, runId, runAttempt, testedSha, job,
+      check: { ...check, databaseId: 901 + index, name, checkSuite: { workflowRun: { databaseId: runId, runAttempt } } },
+      log: kind === "push_gate" ? "Dependency failed\n" : checkout.replace(tested, testedSha) +
+        (failures[kind] === "unknown" ? "Unrecognized command failure\n" : codeFailure) };
+  });
+  const original = githubFixture({ checks: workflows.map(workflow => workflow.check),
+    logs: Object.fromEntries(workflows.map(workflow => [workflow.job.id, workflow.log])) });
+  const fixture = githubFixture({ intercept: (url, init) => {
+    const runRoute = /\/actions\/runs\/(100|200)$/.exec(url.pathname);
+    if (runRoute) {
+      const workflow = workflows.find(workflow => workflow.runId === Number(runRoute[1]))!;
+      return Response.json({ ...run, id: workflow.runId, run_attempt: workflow.runAttempt, event: workflow.event,
+        path: `.github/workflows/${workflow.event}.yml`,
+        ...(workflow.event === "push" ? { pull_requests: [], head_branch: "fix" } : {}) });
+    }
+    const jobsRoute = /\/actions\/runs\/(100|200)\/attempts\/(\d+)\/jobs$/.exec(url.pathname);
+    if (jobsRoute) {
+      const selected = workflows.filter(workflow => workflow.runId === Number(jobsRoute[1]));
+      expect(Number(jobsRoute[2])).toBe(selected[0].runAttempt);
+      return Response.json({ jobs: selected.map(workflow => workflow.job) });
+    }
+    const workflowRoute = /\/contents\/\.github\/workflows\/(push|pull_request)\.yml$/.exec(url.pathname);
+    if (workflowRoute) {
+      const push = workflowRoute[1] === "push";
+      expect(url.searchParams.get("ref")).toBe(push ? source : tested);
+      const content = Buffer.from(JSON.stringify({ jobs: push
+        ? { test: { name: "Push tests" }, gate: { name: "Push gate", needs: "test" } }
+        : { test: { name: "PR tests" } } }));
+      return Response.json({ type: "file", path: `.github/workflows/${workflowRoute[1]}.yml`, encoding: "base64", size: content.length,
+        content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
+    }
+    return original.fetcher(url, init);
+  } });
+  return { ...fixture, producers: workflows.filter(workflow => workflow.kind !== "push_gate") };
+}
+
+describe("GitHub independent required workflow revisions", () => {
+  it.each(["push", "pull_request"] as const)("admits an inspected unknown %s workflow alone", async kind => {
+    const fixture = independentWorkflowsFixture([kind], { [kind]: "unknown" });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", manualRepairEligible: true,
+      testedSha: fixture.producers[0].testedSha, jobs: [{ classification: "unknown", failedStep: { number: 4, name: "Run tests" } }] });
+    expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+  });
+
+  describe.each([
+    { required: ["push", "pull_request"] }, { required: ["pull_request", "push"] },
+    { required: ["push", "pull_request", "push_gate"] },
+  ] satisfies { required: RequiredWorkflow[] }[])("manual recovery across $required", ({ required }) => {
+    it.each([
+      { push: "unknown", pull_request: "code" }, { push: "code", pull_request: "unknown" },
+      { push: "unknown", pull_request: "unknown" },
+    ] as const)("retains individually proved $push / $pull_request failure evidence", async failures => {
+      const fixture = independentWorkflowsFixture(required, failures);
+      const diagnostic = await fixture.provider.getCiFailure(change);
+      expect(diagnostic).toMatchObject({ state: "blocked", manualRepairEligible: true,
+        sourceHeadSha: source, targetHeadSha: target,
+        jobs: fixture.producers.map(workflow => ({ runId: String(workflow.runId), runAttempt: workflow.runAttempt,
+          jobId: String(workflow.job.id), name: workflow.job.name, classification: failures[workflow.event],
+          testedSha: workflow.testedSha, log: workflow.log, failedStep: { number: 4, name: "Run tests" } })) });
+      expect(diagnostic.jobs).toHaveLength(2);
+      expect(diagnostic.testedSha).toBeUndefined();
+      expect(diagnostic.jobs.every(job => !job.retryableFailure)).toBe(true);
+    });
+  });
+
+  it.each(["checkout", "failed step", "run attempt"])("rejects incomplete independent workflow %s evidence", async missing => {
+    const original = independentWorkflowsFixture(["push", "pull_request"], { push: "unknown", pull_request: "unknown" });
+    let runReads = 0;
+    const fixture = harness(github, async (url, init) => {
+      const response = await original.fetcher(url, init);
+      if (missing === "checkout" && url.pathname.endsWith("/jobs/502/logs")) {
+        const log = await response.text();
+        expect(log).toContain(checkout);
+        return new Response(log.replace(checkout, ""));
+      }
+      if (missing === "failed step" && url.pathname.endsWith("/runs/200/attempts/3/jobs")) {
+        const body = await response.json();
+        return Response.json({ ...body, jobs: body.jobs.map((job: typeof hubJob) => ({ ...job, steps: [] })) });
+      }
+      if (missing === "run attempt" && url.pathname.endsWith("/runs/200") && ++runReads >= 2)
+        return Response.json({ ...await response.json(), run_attempt: 4 });
+      return response;
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic.state).toBe(missing === "run attempt" ? "obsolete" : "blocked");
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
+  it.each([
+    { required: ["push"] }, { required: ["pull_request"] }, { required: ["push", "pull_request"] },
+    { required: ["pull_request", "push"] }, { required: ["push", "pull_request", "push_gate"] },
+  ] satisfies { required: RequiredWorkflow[] }[])("retains proved producer revisions across required checks: $required", async ({ required }) => {
+    const fixture = independentWorkflowsFixture(required);
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "actionable", sourceHeadSha: source, targetHeadSha: target,
+      jobs: fixture.producers.map(workflow => ({ runId: String(workflow.runId), runAttempt: workflow.runAttempt,
+        jobId: String(workflow.job.id), name: workflow.job.name, classification: "code", testedSha: workflow.testedSha, log: workflow.log })) });
+    expect(diagnostic.jobs).toHaveLength(fixture.producers.length);
+    if (fixture.producers.length === 1) expect(diagnostic.testedSha).toBe(fixture.producers[0].testedSha);
+    else expect(JSON.parse(JSON.stringify(diagnostic))).not.toHaveProperty("testedSha");
+    expect(diagnostic.reason).toBeUndefined();
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+    if (required.includes("push_gate")) {
+      expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/jobs/501/logs"))).toHaveLength(1);
+      const lastCheckoutProof = fixture.fetcher.mock.calls.map(([url]) => new URL(String(url)))
+        .filter(url => url.pathname.includes("/compare/") || url.pathname.includes("/git/commits/")).at(-1)!;
+      expect(lastCheckoutProof.pathname).toBe(`/repos/owner/repo/compare/${target}...${source}`);
+    }
+  });
+});
+
+describe.each(["direct", "aggregate"] as const)("GitHub generated matrix leaves through %s checks", scope => {
+  it.each(["code", "unknown"] as const)("preserves %s failure evidence for an unnamed literal matrix", async classification => {
+    const name = "test (18)";
+    const gate = { ...hubJob, id: 502, name: "gate", check_run_url: "https://api.github.com/repos/owner/repo/check-runs/902",
+      html_url: "https://github.com/owner/repo/actions/runs/100/job/502" };
+    const log = classification === "code" ? codeFailure : "Unrecognized command failure\n";
+    const fixture = githubFixture({
+      checks: [{ ...check, name: scope === "direct" ? name : gate.name, databaseId: scope === "direct" ? 901 : 902 }],
+      jobs: [{ ...hubJob, name, steps: [{ number: 4, name: "Run tests", status: "completed", conclusion: "failure" }] }, gate],
+      workflow: "jobs: {test: {strategy: {matrix: {node: [18]}}}, gate: {needs: test}}",
+      logs: { "501": checkout + log, "502": "Dependency failed\n" },
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: classification === "code" ? "actionable" : "blocked", testedSha: tested,
+      jobs: [{ jobId: "501", name, classification, testedSha: tested, log: checkout + log,
+        failedStep: { number: 4, name: "Run tests" } }] });
+    expect(diagnostic.jobs).toHaveLength(1);
+    expect(diagnostic.manualRepairEligible).toBe(classification === "unknown" ? true : undefined);
+    expect(diagnostic.jobs[0].requiredGate?.name).toBe(scope === "aggregate" ? "gate" : undefined);
+    expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+  });
+});
+
+function sourceProducerFixture(scope: "direct" | "aggregate", options: Parameters<typeof githubFixture>[0] = {}) {
+  const gate = { ...hubJob, id: 502, name: "gate", check_run_url: "https://api.github.com/repos/owner/repo/check-runs/902",
+    html_url: "https://github.com/owner/repo/actions/runs/100/job/502" };
+  return githubFixture({ checks: [{ ...check, name: scope === "direct" ? "test" : "gate", databaseId: scope === "direct" ? 901 : 902 }],
+    jobs: [{ ...hubJob, steps: [{ number: 4, name: "Run tests", status: "completed", conclusion: "failure" }] }, gate],
+    workflow: "jobs: {test: {}, gate: {needs: test}}",
+    logs: { "501": checkout.replace(tested, source) + "Unrecognized command failure\n", "502": "Dependency failed\n" }, ...options });
+}
+
+describe.each(["direct", "aggregate"] as const)("GitHub source workflow equivalence through %s checks", scope => {
+  it.each(["code", "unknown"] as const)("proves the producer's source checkout for %s failure evidence", async classification => {
+    const log = classification === "code" ? codeFailure : "Unrecognized command failure\n";
+    const fixture = sourceProducerFixture(scope, { logs: { "501": checkout.replace(tested, source) + log, "502": "Dependency failed\n" } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: classification === "code" ? "actionable" : "blocked", testedSha: source,
+      jobs: [{ jobId: "501", classification, testedSha: source, log: checkout.replace(tested, source) + log }] });
+    expect(diagnostic.jobs).toHaveLength(1);
+    expect(diagnostic.manualRepairEligible).toBe(classification === "unknown" ? true : undefined);
+    expect(diagnostic.jobs[0].requiredGate?.name).toBe(scope === "aggregate" ? "gate" : undefined);
+    const refs = fixture.fetcher.mock.calls.map(([input]) => new URL(String(input)))
+      .filter(url => url.pathname.includes("/contents/")).map(url => url.searchParams.get("ref"));
+    expect(refs).toEqual([tested, source]);
+  });
+
+  it.each(["event base", "event"])("invalidates a changed %s after proving source equivalence", async movement => {
+    let runReads = 0;
+    const original = sourceProducerFixture(scope);
+    const fixture = sourceProducerFixture(scope, { intercept: (url, init) => {
+      if (url.pathname.endsWith("/actions/runs/100") && ++runReads === 2)
+        return Response.json({ ...run, ...(movement === "event" ? { event: "pull_request_target" } :
+          { pull_requests: [{ number: 7, head: { sha: source }, base: { sha: stale } }] }) });
+      return original.fetcher(url, init);
+    } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "obsolete", testedSha: source,
+      reason: expect.stringContaining("job or workflow identity changed"), jobs: [{ jobId: "501", testedSha: source }] });
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
+  it.each(["event base", "event"])("rechecks the source %s during complete-set verification", async movement => {
+    let runReads = 0;
+    const original = sourceProducerFixture(scope);
+    const fixture = sourceProducerFixture(scope, { intercept: (url, init) => {
+      if (url.pathname.endsWith("/actions/runs/100") && ++runReads >= 3)
+        return Response.json({ ...run, ...(movement === "event" ? { event: "pull_request_target" } :
+          { pull_requests: [{ number: 7, head: { sha: source }, base: { sha: stale } }] }) });
+      return original.fetcher(url, init);
+    } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "obsolete", testedSha: source,
+      reason: expect.stringContaining("complete failure set"), jobs: [{ jobId: "501", testedSha: source }] });
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
+  it.each(["workflow", "event base"])("blocks a different %s before granting repair eligibility", async mismatch => {
+    const original = sourceProducerFixture(scope);
+    const fixture = sourceProducerFixture(scope, { intercept: (url, init) => {
+      if (mismatch === "event base" && url.pathname.endsWith("/actions/runs/100"))
+        return Response.json({ ...run, pull_requests: [{ number: 7, head: { sha: source }, base: { sha: stale } }] });
+      if (mismatch === "workflow" && url.pathname.includes("/contents/") && url.searchParams.get("ref") === source) {
+        const content = Buffer.from("jobs: {test: {needs: other}, other: {}, gate: {needs: test}}");
+        return Response.json({ type: "file", path: ".github/workflows/ci.yml", encoding: "base64", size: content.length,
+          content: content.toString("base64"), sha: createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex") });
+      }
+      return original.fetcher(url, init);
+    } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.stringContaining(mismatch === "workflow" ? "workflow differs" : "current target") });
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+});
+
+it.each([source, tested])("retains one producer revision and checks source equivalence once for shared workflow %s", async siblingSha => {
+  const other = { ...hubJob, id: 503, name: "other", check_run_url: "https://api.github.com/repos/owner/repo/check-runs/903",
+    html_url: "https://github.com/owner/repo/actions/runs/100/job/503" };
+  const fixture = sourceProducerFixture("aggregate", {
+    jobs: [hubJob, { ...hubJob, id: 502, name: "gate", check_run_url: "https://api.github.com/repos/owner/repo/check-runs/902" }, other],
+    workflow: "jobs: {test: {}, other: {}, gate: {needs: [test, other]}}",
+    logs: { "501": checkout.replace(tested, source) + codeFailure, "502": "Dependency failed\n", "503": checkout.replace(tested, siblingSha) + codeFailure },
+  });
+  const diagnostic = await fixture.provider.getCiFailure(change);
+  if (siblingSha === source) expect(diagnostic).toMatchObject({ state: "actionable", testedSha: source,
+    jobs: [{ jobId: "501", testedSha: source }, { jobId: "503", testedSha: source }] });
+  else expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.stringContaining("one tested checkout revision") });
+  const refs = fixture.fetcher.mock.calls.map(([input]) => new URL(String(input)))
+    .filter(url => url.pathname.includes("/contents/")).map(url => url.searchParams.get("ref"));
+  expect(refs).toEqual([tested, source]);
+  expect(diagnostic.manualRepairEligible).toBeUndefined();
 });
 
 describe("GitLab required CI diagnostics", () => {
@@ -780,6 +1109,119 @@ function skippedCoverageFixture(options: Parameters<typeof githubFixture>[0] = {
       ? `${checkout}AssertionError: SshKeyRegistrationPhases.test.ts:90 expected 'inspecting key', received ''\n`
       : "Process completed with exit code 1.\n"])), ...options });
 }
+
+const heapFailure = "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\nError: [vitest-pool]: Worker forks emitted error.\n";
+const coverageStep = { number: 4, name: "Run with no network and read-only source", status: "completed", conclusion: "failure" };
+function unknownCoverageFixture(options: Parameters<typeof githubFixture>[0] = {}) {
+  const jobs = skippedCoverageJobs.map(job => ({ ...job,
+    conclusion: job.name === "Isolated verifier (coverage-3)" ? "success" :
+      job.name === "Isolated verifier (coverage-4)" ? "failure" : job.conclusion,
+    ...(job.name === "Isolated verifier (coverage-4)" ? { steps: [coverageStep] } : {}),
+  }));
+  return productionAggregateFixture({ jobs,
+    logs: Object.fromEntries(jobs.map(job => [job.id, job.name === "Isolated verifier (coverage-4)"
+      ? checkout + heapFailure : "Process completed with exit code 1.\n"])), ...options });
+}
+
+describe("GitHub pinned unknown leaf failures", () => {
+  it.each(["CI aggregate", "Isolated full verifier", "Isolated verifier (coverage-4)"])
+    ("retains the V8 heap failure through the required %s without offering automatic repair", async name => {
+      const gate = productionJobs.find(job => job.name === name)!;
+      const fixture = unknownCoverageFixture({ checks: [{ ...check, databaseId: Number(gate.check_run_url.split("/").at(-1)), name }] });
+      const diagnostic = await fixture.provider.getCiFailure(change);
+      expect(diagnostic).toMatchObject({ state: "blocked", testedSha: tested, sourceHeadSha: source, targetHeadSha: target,
+        manualRepairEligible: true, reason: expect.stringContaining("unknown failure evidence"),
+        jobs: [{ jobId: "517", name: "Isolated verifier (coverage-4)", runId: "100", runAttempt: 2,
+          classification: "unknown", testedSha: tested, failedStep: { number: 4, name: coverageStep.name },
+          log: expect.stringContaining(heapFailure.trim()) }] });
+      expect(diagnostic.jobs).toHaveLength(1);
+      expect(diagnostic.jobs[0].requiredGate?.name).toBe(name === "Isolated verifier (coverage-4)" ? undefined : name);
+      expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+      expect(diagnostic.reason).not.toContain("unambiguous");
+      expect(fixture.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/jobs/517/logs"))).toHaveLength(1);
+      expect(fixture.fetcher.mock.calls.every(([url, init]) => String(url).endsWith("/graphql") || !init?.method || init.method === "GET")).toBe(true);
+    });
+
+  it("uses the graph even when the checked-out gate prints recognizable code failure prose", async () => {
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => url.pathname.endsWith("/jobs/501/logs") || url.pathname.endsWith("/jobs/512/logs")
+      ? new Response(checkout + codeFailure) : original.fetcher(url, init) });
+    expect(await fixture.provider.getCiFailure(change)).toMatchObject({ state: "blocked", manualRepairEligible: true,
+      jobs: [{ jobId: "517", classification: "unknown", log: expect.stringContaining(heapFailure.trim()) }] });
+  });
+
+  it.each(["Unrecognized command failure", "OOMKilled: container exceeded its memory limit", heapFailure])
+    ("preserves the distinct unknown cause without claiming an OS OOM or code defect: %s", async cause => {
+      const fixture = unknownCoverageFixture({ logs: { "501": "gate failed\n", "510": "gate failed\n", "511": "gate failed\n", "512": "gate failed\n", "517": checkout + cause } });
+      const diagnostic = await fixture.provider.getCiFailure(change);
+      expect(diagnostic).toMatchObject({ state: "blocked", manualRepairEligible: true,
+        jobs: [{ classification: "unknown", log: expect.stringContaining(cause) }] });
+      expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+    });
+
+  it("retains resource output from the omitted middle without reclassifying it", async () => {
+    const noise = "successful build output\n".repeat(5_000);
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => url.pathname.endsWith("/jobs/517/logs")
+      ? new Response(checkout + noise + heapFailure + noise) : original.fetcher(url, init) });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", manualRepairEligible: true,
+      jobs: [{ classification: "unknown", testedSha: tested, log: expect.stringContaining(heapFailure) }] });
+    expect(diagnostic.jobs[0].log).toContain("[Resource-related output]");
+    expect(diagnostic.jobs[0].log!.length).toBeLessThanOrEqual(32_000);
+  });
+
+  it.each(["stdout", "stderr"])("does not turn resource text printed by a passing fixture on %s into an automatic repair", async stream => {
+    const log = checkout + `RUN v4.1.11 /work\n${stream} | resource.test.ts > prints an expected heap error\n${heapFailure}\nTests 1 passed\nProcess completed with exit code 1.\n`;
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => url.pathname.endsWith("/jobs/517/logs")
+      ? new Response(log) : original.fetcher(url, init) });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", jobs: [{ classification: "unknown", log: expect.stringContaining(heapFailure) }] });
+    expect(diagnostic.jobs[0].retryableFailure).toBeUndefined();
+  });
+
+  it("does not infer a leaf checkout from the pinned workflow alone", async () => {
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => url.pathname.endsWith("/jobs/517/logs")
+      ? new Response(heapFailure) : original.fetcher(url, init) });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", reason: expect.stringContaining("checkout revision") });
+    expect(diagnostic.testedSha).toBeUndefined();
+    expect(diagnostic.jobs[0].testedSha).toBeUndefined();
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
+  it("does not grant manual admission to an unknown gate without checkout proof after its dependencies passed", async () => {
+    const gate = productionJobs.find(job => job.name === "Isolated full verifier")!;
+    const fixture = productionAggregateFixture({
+      checks: [{ ...check, databaseId: Number(gate.check_run_url.split("/").at(-1)), name: gate.name }],
+      jobs: productionJobs.map(job => ({ ...job, conclusion: job.name === gate.name ? "failure" : "success",
+        ...(job.name === gate.name ? { steps: [coverageStep] } : {}) })),
+      logs: { [gate.id]: "Process completed with exit code 1.\n" },
+    });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic).toMatchObject({ state: "blocked", jobs: [{ jobId: String(gate.id), classification: "unknown" }] });
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+
+  it.each(["attempt", "identity", "unavailable"])("keeps late %s failures ineligible for manual repair even after checkout proof", async movement => {
+    let reads = 0;
+    const original = unknownCoverageFixture();
+    const fixture = unknownCoverageFixture({ intercept: (url, init) => {
+      if (url.pathname.endsWith("/attempts/2/jobs") && ++reads === 2) {
+        if (movement === "unavailable") return new Response(null, { status: 503 });
+        if (movement === "identity") return Response.json({ jobs: skippedCoverageJobs });
+      }
+      if (movement === "attempt" && reads === 1 && url.pathname.endsWith("/actions/runs/100"))
+        return Response.json({ ...run, event: "pull_request", path: ".github/workflows/ci.yml", workflow_id: 88, run_attempt: 3 });
+      return original.fetcher(url, init);
+    } });
+    const diagnostic = await fixture.provider.getCiFailure(change);
+    expect(diagnostic.state).toBe(movement === "unavailable" ? "blocked" : "obsolete");
+    expect(diagnostic.manualRepairEligible).toBeUndefined();
+  });
+});
 
 describe("GitHub failed coverage producers behind default skipped jobs", () => {
   it.each(["CI aggregate", "Isolated full verifier"])("resolves coverage-3 once through the required %s", async requiredName => {
