@@ -17,8 +17,8 @@ async function withReceivedHost(startup, inspect) {
     startup === "packaged"
       ? await fs.mkdtemp(
           path.join(
-            fileURLToPath(new URL("../../.cloudx/", import.meta.url)),
-            "rx-host-",
+            fileURLToPath(new URL("../../", import.meta.url)),
+            ".cloudx-rx-host-",
           ),
         )
       : undefined;
