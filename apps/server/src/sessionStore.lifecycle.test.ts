@@ -581,6 +581,10 @@ it("refuses retained plugin controls and app hooks before their first effects", 
   const input = f.plugin.createSession.mock.calls[0]![0];
   const hook = vi.fn(async () => ({ marker: "called" }));
   const emit = vi.fn(async () => ({}));
+  const closeReported = deferred();
+  f.reported.mockImplementation((_error, context: { operation: string }) => {
+    if (context.operation === "close plugin tab") closeReported.resolve();
+  });
   f.store.setHookRegistry({ call: hook } as never);
   f.store.setTriggerRegistry({ emit } as never);
   await f.saved.flush();
@@ -604,6 +608,7 @@ it("refuses retained plugin controls and app hooks before their first effects", 
   expect(() =>
     input.controls!.closeTab("retained terminal exit"),
   ).not.toThrow();
+  await closeReported.promise;
   expect(f.reported.mock.calls).toEqual([
     [
       expect.objectContaining({ statusCode: 503 }),

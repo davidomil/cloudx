@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { InstallationState } from "../../../scripts/release/journal.mjs";
 const fake = vi.hoisted(() => ({ state: null as any, load: vi.fn(), start: vi.fn(), close: vi.fn(), admission: vi.fn(), shutdown: vi.fn(), runtime: null as any }));
 vi.mock("./config.js", () => ({ loadConfig: fake.load }));
-vi.mock("../../../scripts/release/journal.mjs", () => ({ ReleaseJournal: class { async read() { return structuredClone(fake.state); } } }));
+vi.mock("../../../scripts/release/journal.mjs", () => ({ ReleaseJournal: class { readExisting<Result>(read: (state: InstallationState) => Result): Result { return read(structuredClone(fake.state)); } } }));
 vi.mock("./lifecycle/LifecycleServer.js", () => ({ startLifecycleServer: fake.start }));
 vi.mock("./lifecycle/ProcessShutdownController.js", () => ({ ProcessShutdownController: class { start() { fake.shutdown(); } } }));
 vi.mock("./lifecycle/LifecycleRuntime.js", () => ({ LifecycleRuntime: class {

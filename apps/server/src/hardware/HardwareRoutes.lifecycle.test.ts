@@ -280,16 +280,44 @@ it.each(["body parsing", "agent authentication"])(
   },
 );
 
-it("keeps the early closed-runtime 503 path before parsing or authentication", async () => {
+it.each([false, true])(
+  "keeps the early closed-runtime 503 path before parsing or authentication for agent=%s",
+  async (agent) => {
+    const f = await fixture(true);
+    const before = await f.observe();
+    const authenticate = vi.spyOn(f.contexts, "authenticate");
+    await expect(f.runtime.fence()).rejects.toThrow(
+      "writer settlement authority is unavailable",
+    );
+    const response = await f.action(agent);
+    await f.unchanged(before);
+    expect(response.statusCode, response.body).toBe(503);
+    expect(response.json()).toEqual({
+      code: "SERVICE_UNAVAILABLE",
+      error: "Lifecycle runtime admission is closed.",
+      message: "Lifecycle runtime admission is closed.",
+    });
+    expect(f.parsing).not.toHaveBeenCalled();
+    expect(f.passedEarlyAdmission).not.toHaveBeenCalled();
+    expect(authenticate).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps unexpected admission failures private before parsing or authentication", async () => {
   const f = await fixture(true);
   const before = await f.observe();
   const authenticate = vi.spyOn(f.contexts, "authenticate");
-  await expect(f.runtime.fence()).rejects.toThrow(
-    "writer settlement authority is unavailable",
+  vi.spyOn(f.runtime, "admit").mockRejectedValue(
+    new Error("private runtime selection failure"),
   );
   const response = await f.action(true);
   await f.unchanged(before);
-  expect(response.statusCode).toBe(503);
+  expect(response.statusCode, response.body).toBe(503);
+  expect(response.json()).toEqual({
+    code: "SERVICE_UNAVAILABLE",
+    error: "Lifecycle runtime admission is closed.",
+    message: "Lifecycle runtime admission is closed.",
+  });
   expect(f.parsing).not.toHaveBeenCalled();
   expect(f.passedEarlyAdmission).not.toHaveBeenCalled();
   expect(authenticate).not.toHaveBeenCalled();

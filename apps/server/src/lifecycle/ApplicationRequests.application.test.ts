@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { descriptorFromPlugin, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
+import { descriptorFromPlugin, type CloudxAppContext, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
 import { expect, it, vi } from "vitest";
 import { ApplicationRequests } from "./ApplicationRequests.js";
 import { ApplicationWebSocket } from "./ApplicationWebSocket.js";
@@ -41,13 +41,14 @@ async function fixture() {
       return work;
     },
   };
-  const requests = new ApplicationRequests(journal as never), created: PluginSession[] = [];
+  const requests = new ApplicationRequests(journal as never), created: PluginSession[] = [], applications: CloudxAppContext[] = [];
   const plugin: WorkspacePlugin = {
     id: "recording", acronym: "REC", displayName: "Recording", description: "No native actor", panelKind: "terminal",
     creatable: true, requiresDirectory: true,
     actions: [{ name: "record", description: "Record an original action", voiceExposed: false, inputSchema: { type: "object" } }],
     descriptor() { return descriptorFromPlugin(this); },
     createSession: input => {
+      applications.push(input.app!);
       const session: PluginSession = { tab: input.tab,
         snapshot: () => ({ tabId: input.tab.id, pluginId: "recording", title: input.tab.title, cwd: input.cwd, status: "running" }),
         voiceContext: () => ({ kind: "recording", cwd: input.cwd, summary: "Original source collaborator" }),
@@ -78,7 +79,7 @@ async function fixture() {
   async function checkpoint(source: ReturnType<typeof original>, completion: ApplicationCompletion) {
     await journal.withTransaction(value => { value.leases[`ingress:${source.binding.requestId}`].applicationCompletion = completion; });
   }
-  return { root, state, journal, requests, sessions, created, original, enter, checkpoint,
+  return { root, state, journal, requests, sessions, created, applications, original, enter, checkpoint,
     holdTransaction() {
       const started = deferred(), release = deferred();
       beforeTransaction = async () => { started.resolve(); await release.promise; };
@@ -87,6 +88,45 @@ async function fixture() {
     async close() { await sessions.dispose(); await fs.rm(root, { recursive: true }); },
   };
 }
+
+it("drains the original admitted action and receiving callback without admitting new work during disposal", async () => {
+  const f = await fixture(), source = f.original();
+  const started = deferred(), releaseAction = deferred(), triggered = deferred(), releaseTrigger = deferred();
+  let action: Promise<unknown> | undefined, closing: Promise<void> | undefined;
+  try {
+    const tab = await f.enter(source, () => f.sessions.createTab({ pluginId: "recording", cwd: f.root }));
+    const session = f.created[0]!, receiver = f.sessions.applicationReceiver(session)!;
+    const emit = vi.fn(async () => { triggered.resolve(); await releaseTrigger.promise; return { id: "finished" }; });
+    f.sessions.setTriggerRegistry({ emit } as never);
+    vi.spyOn(session, "handleAction").mockImplementation(async () => {
+      started.resolve();
+      await releaseAction.promise;
+      f.sessions.assertApplicationReceiver(receiver);
+      await f.applications[0]!.emitTrigger("recording.finished", {});
+      return { recorded: "finished" };
+    });
+    action = f.enter(f.original(), () => f.sessions.executePluginAction(tab.id, "record", {}));
+    await started.promise;
+    closing = f.sessions.dispose();
+    await expect(f.applications[0]!.emitTrigger("recording.unscoped", {})).rejects.toThrow("Session store is disposed.");
+    expect(emit).not.toHaveBeenCalled();
+    releaseAction.resolve();
+    await triggered.promise;
+    expect(session.stop).not.toHaveBeenCalled();
+    releaseTrigger.resolve();
+    await expect(action).resolves.toEqual({ recorded: "finished" });
+    await closing;
+    expect(session.stop).toHaveBeenCalledOnce();
+    expect(emit).toHaveBeenCalledOnce();
+    expect(f.state.leases[receiver.leaseId].components).toEqual(source.components);
+    expect(() => f.sessions.assertApplicationReceiver(receiver)).toThrow("Session store is disposed.");
+  } finally {
+    releaseAction.resolve();
+    releaseTrigger.resolve();
+    await Promise.allSettled([action, closing]);
+    await f.close();
+  }
+});
 
 it("retains complete roots in the actual SessionStore allocation before offering ordinary completion", async () => {
   const f = await fixture(), source = f.original();

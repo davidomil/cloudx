@@ -22,6 +22,9 @@ import { codexNativeWorkPath } from "./CodexNativeWork.js";
 import { AgentAccountStore } from "../agents/AgentAccountStore.js";
 import { readCodexLaunchPreferences, writeCodexLaunchPreferences, type CodexLaunchPreferences } from "./CodexLaunchPreferences.js";
 import { ForgeExecutionRecovery } from "../forge/ForgeExecution.js";
+import { ArtifactStore } from "../../../../scripts/release/artifact-store.mjs";
+import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
+import { InstallationOwner } from "../../../../scripts/release/release-owner.mjs";
 
 class FakeTerminalProcess implements TerminalProcess {
   written = "";
@@ -2519,6 +2522,10 @@ describe("targeted native client recovery", () => {
     await withProjectTrustFixture(async ({ root, home, factory }) => {
       const data = path.join(root, "data");
       const accounts = new AgentAccountStore(data, { CODEX_HOME: home });
+      accounts.bindInstallationOwner(new InstallationOwner({
+        journal: new ReleaseJournal(path.join(root, "installation")),
+        store: new ArtifactStore({ root: path.join(root, "artifacts") }),
+      }));
       const account = await accounts.create({ providerId: "codex", label: "Saved account", kind: "subscription" });
       const sources = new CodexStateSources(data, { CODEX_HOME: home });
       const plugin = new CodexTerminalPlugin(factory, undefined, data, sources, process.env, { accounts, claudeSettings: { read: vi.fn() } });

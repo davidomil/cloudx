@@ -10,9 +10,9 @@ import { ApplicationWebSocket } from "./lifecycle/ApplicationWebSocket.js";
 
 const binding = { tabId: "tab", sessionAllocationId: "session", attachmentId: "attachment", connectionId: "connection" };
 function fixture() {
-  const sends: Array<{ data: string; done: (error?: Error) => void }> = [];
+  const sends: Array<{ data: string; done: (error?: Error | null) => void }> = [];
   const socket = Object.assign(new EventEmitter(), { readyState: 1, bufferedAmount: 0,
-    send(data: string, done: (error?: Error) => void) { sends.push({ data, done }); } });
+    send(data: string, done: (error?: Error | null) => void) { sends.push({ data, done }); } });
   const owner = new ApplicationWebSocket(undefined, {} as IncomingMessage, socket), failed = vi.fn();
   const sender = new TerminalWebSocketSender(socket as unknown as WebSocket, 1024, failed, owner);
   const empty = JSON.stringify({ type: "data", data: "", ...binding, sequence: 1 });
@@ -29,17 +29,17 @@ it("counts the complete attached frame while its callback waits even after wire 
   expect(f.sends).toEqual([]);
 });
 
-it("returns the attached frame reservation only after its original send callback", async () => {
+it.each([undefined, null])("returns the attached frame reservation and joins successful output when its callback returns %s", async result => {
   const f = fixture();
   expect(f.sender.sendAttached(binding)).toBe(true);
   await vi.waitFor(() => expect(f.sends).toHaveLength(1));
   expect(JSON.parse(f.sends[0]!.data)).toMatchObject({ type: "attached", sequence: 0, ...binding });
-  f.sends[0]!.done();
+  f.sends[0]!.done(result);
   await new Promise(resolve => setImmediate(resolve));
   expect(f.sender.sendLive(f.full)).toBe(true);
   await vi.waitFor(() => expect(f.sends).toHaveLength(2));
   expect(Buffer.byteLength(f.sends[1]!.data)).toBe(TERMINAL_WS_MAX_BUFFERED_BYTES);
-  f.sends[1]!.done();
+  f.sends[1]!.done(result);
   await f.owner.close();
   expect(f.failed).not.toHaveBeenCalled();
 });

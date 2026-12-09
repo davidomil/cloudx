@@ -1624,7 +1624,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       }, rawDataByteLength(raw)).catch(error => {
         custody.fail(error); cleanup(); closeWebSocketSafely(ws, 1013, "Terminal control admission failed.");
       }).finally(() => {
-        if (--pendingControls === 0 && !disposed) ws.resume();
+        if (--pendingControls === 0) ws.resume();
       });
     });
     ws.on("close", cleanup);
@@ -2838,7 +2838,7 @@ export class TerminalWebSocketSender {
       };
       if (this.custody) {
         void this.transmitInOrder(() => new Promise<void>((resolve, reject) => {
-          finishLocal = error => error === undefined ? resolve() : reject(error);
+          finishLocal = error => error == null ? resolve() : reject(error);
           try { transmit(); } catch (error) { pending = false; reject(error); }
         })).catch(error => this.fail(error));
       } else transmit();

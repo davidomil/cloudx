@@ -1084,8 +1084,7 @@ describe.skipIf(process.platform !== "linux")("Forge lifecycle through real Code
       expect(rotated.ino).not.toBe(original.ino);
       expect(rotated.size).toBeLessThanOrEqual(64_000n);
       expect(await fs.readFile(contextPath, "utf8")).toContain("Trimmed to the latest 64000 bytes");
-      await fixture.workflow.dispose();
-      await fixture.sessions.dispose();
+      await fixture.restartWorkflow();
       const restarted = new ForgeRuntime(fixture.runtimeDependencies);
       expect((await restarted.recover(started.id)).tabIds).toEqual([started.tabId]);
       await restarted.close(started.tabId!);

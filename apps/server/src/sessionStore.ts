@@ -391,8 +391,10 @@ export class SessionStore {
   applicationOwnerId(): string { return this.observationInstanceId; }
 
   assertCurrentApplicationSession(session: PluginSession): void {
+    if (this.disposed && !this.actionAdmission.getStore()?.active)
+      throw new Error("Session store is disposed.");
     const allocation = this.currentSessionAllocation(session.tab.id);
-    if (this.disposed || !allocation || allocation.session !== session || allocation.preparing || !allocation.dispatched)
+    if (!allocation || allocation.session !== session || allocation.preparing || !allocation.dispatched)
       throw new Error("The original current session allocation changed.");
     for (const { domain, ownerInstanceId, generation } of allocation.domains) {
       const current = domain.snapshot();
@@ -425,7 +427,7 @@ export class SessionStore {
     this.assertCurrentApplicationSession(receiver.session);
     const allocation = this.sessionAllocations.get(receiver.allocationId);
     const lease = allocation?.lease;
-    if (this.disposed || !allocation || allocation.preparing || !allocation.dispatched || allocation.receiver !== receiver ||
+    if (!allocation || allocation.preparing || !allocation.dispatched || allocation.receiver !== receiver ||
       allocation.failure || receiver.ownerInstanceId !== this.observationInstanceId || allocation.tabId !== receiver.tabId ||
       allocation.session !== receiver.session || this.sessions.get(receiver.tabId) !== receiver.session ||
       this.sessionIdentities.get(receiver.session) !== receiver.allocationId || !lease || lease.leaseId !== receiver.leaseId ||
@@ -2252,6 +2254,8 @@ export class SessionStore {
   }
 
   private runSessionControl<T>(allocation: SessionAllocation | undefined, operation: () => T | Promise<T>): Promise<T> {
+    if (this.disposed && !this.actionAdmission.getStore()?.active)
+      return Promise.reject(new Error("Session store is disposed."));
     try {
       if (!allocation) throw new Error("Plugin control requires its original session allocation.");
       let result: Promise<T>;

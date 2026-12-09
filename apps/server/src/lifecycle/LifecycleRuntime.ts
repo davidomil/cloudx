@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { Readable } from "node:stream";
 import type { FastifyInstance } from "fastify";
-import { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
+import {
+  LifecycleAdmissionClosedError,
+  LifecycleDomainAdmission,
+} from "./LifecycleDomainAdmission.js";
 import { ApplicationRequests } from "./ApplicationRequests.js";
 import { readApplicationCompletion } from "../../../../scripts/release/application-request.mjs";
 import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
@@ -418,7 +421,7 @@ export function registerLifecycleAdmission(
           done();
         });
       } else done();
-    })().catch(error => done(Object.assign(new Error("Lifecycle admission is closed."), { statusCode: 503, cause: error })));
+    })().catch(error => done(Object.assign(new LifecycleAdmissionClosedError("runtime"), { cause: error })));
   });
 }
 

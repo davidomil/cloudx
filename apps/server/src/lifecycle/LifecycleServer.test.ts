@@ -228,7 +228,9 @@ describe("retained lifecycle composition", () => {
       pluginId: "local-web", cwd: fixture.root, windowId: window.id, paneId: window.layout.activePaneId,
     });
     const write = vi.fn();
-    fixture.services.sessions.getSession(tab.id).write = write;
+    const terminal = fixture.services.sessions.getSession(tab.id);
+    terminal.write = write;
+    terminal.onData = () => () => {};
     const socket = new WebSocket(`ws+unix://${fixture.socketPath}:/ws/terminal/${tab.id}`, {
       headers: { ...browserHeaders, "x-cloudx-web-generation": first.generation, "x-cloudx-web-manifest": first.manifestDigest },
     });
@@ -264,6 +266,7 @@ describe("retained lifecycle composition", () => {
     const original = fixture.services.sessions.getSession(tab.id);
     const originalWrite = vi.fn();
     original.write = originalWrite;
+    original.onData = () => () => {};
     const connect = () => new WebSocket(`ws+unix://${fixture.socketPath}:/ws/terminal/${tab.id}`, {
       headers: { ...browserHeaders, "x-cloudx-web-generation": first.generation, "x-cloudx-web-manifest": first.manifestDigest },
     });
@@ -288,6 +291,7 @@ describe("retained lifecycle composition", () => {
     const successor = fixture.services.sessions.getSession(tab.id);
     const successorWrite = vi.fn();
     successor.write = successorWrite;
+    successor.onData = () => () => {};
     expect(successor).not.toBe(original);
     expect((await closed)[0]).toBe(1011);
     expect(originalWrite).not.toHaveBeenCalled();
