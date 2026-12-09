@@ -1603,7 +1603,7 @@ describe("buildServer", () => {
     const config = testConfig(root);
     const services = buildServices(config);
     const originalState = services.workspace!.state.bind(services.workspace!);
-    vi.spyOn(services.workspace!, "state")
+    const readState = vi.spyOn(services.workspace!, "state")
       .mockRejectedValueOnce(new Error("workspace state failed"))
       .mockImplementation(originalState);
     const app = await buildServer(config, services);
@@ -1617,7 +1617,10 @@ describe("buildServer", () => {
         client!.once("error", reject);
       });
 
-      const nextMessage = readWebSocketJson(client);
+      await vi.waitFor(() => expect(readState).toHaveBeenCalledOnce());
+      expect(client.readyState).toBe(WebSocket.OPEN);
+
+      const nextMessage = readWebSocketJson(client).then(message => ({ message }), error => ({ error }));
       const created = await app.inject({
         method: "POST",
         url: "/api/windows",
@@ -1625,12 +1628,16 @@ describe("buildServer", () => {
       });
 
       expect(created.statusCode).toBe(201);
-      await expect(nextMessage).resolves.toMatchObject({
+      expect(created.json()).toMatchObject({ windows: expect.arrayContaining([expect.objectContaining({ name: "Recovered" })]) });
+      const received = await nextMessage;
+      expect(client.readyState).toBe(WebSocket.OPEN);
+      expect(readState).toHaveBeenCalledTimes(3);
+      expect(received).toMatchObject({ message: {
         type: "workspace",
         windows: expect.arrayContaining([
           expect.objectContaining({ name: "Recovered" }),
         ]),
-      });
+      } });
     } finally {
       client?.close();
       await app.close();

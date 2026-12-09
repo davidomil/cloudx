@@ -315,7 +315,7 @@ it.each(["durable", "ephemeral"] as const)("preserves startup abort until the %s
   });
 }, 15_000);
 
-it.each(["setup-error", "emitted-error"])("survives a receipt watcher %s through the production create consumer", async mode => {
+it.each(["setup-error", "emitted-error", "finish-error", "tampered-completion"])("preserves receipt watcher %s diagnostics and original cleanup evidence", async mode => {
   const evidence = await receiptObserverProbe(mode);
 
   expect(evidence.error).toContain("Terminal receipt observation failed");
@@ -323,10 +323,27 @@ it.each(["setup-error", "emitted-error"])("survives a receipt watcher %s through
   expect(evidence.helpers).toHaveLength(1);
   expect(evidence.living).toEqual([]);
   expect(evidence.receiptDirectories).toEqual([]);
-  if (mode === "emitted-error") {
+  expect(evidence.storeCleanupError).toBeUndefined();
+  if (mode === "emitted-error" || mode === "finish-error") {
     expect(evidence.commandPids).toHaveLength(2);
     expect(evidence.error).toContain("descendant cleanup was confirmed");
-  } else expect(evidence.error).toMatch(/descendant (cleanup was confirmed|ownership is unconfirmed)/u);
+    expect(evidence.operationOwnershipUnresolved).toBe(false);
+    expect(evidence.ownerCleanupError).toBeUndefined();
+    expect(evidence.completionReceipts.length).toBeGreaterThan(0);
+    expect(evidence.completionReceipts.every(receipt => receipt.pid === evidence.helpers[0] && Number.isInteger(receipt.exitCode))).toBe(true);
+  } else {
+    expect(evidence.error).toContain("descendant ownership is unconfirmed");
+    expect(evidence.operationOwnershipUnresolved).toBe(true);
+    expect(evidence.ownerCleanupError).toContain("process ownership is unresolved");
+    if (mode === "setup-error") {
+      expect(evidence.commandPids).toEqual([]);
+      expect(evidence.completionReceipts).toEqual([]);
+    } else {
+      expect(evidence.commandPids).toHaveLength(2);
+      expect(evidence.completionReceipts.length).toBeGreaterThan(0);
+      expect(evidence.completionReceipts.every(receipt => receipt.pid !== evidence.helpers[0])).toBe(true);
+    }
+  }
 });
 
 it("reconciles filename-less notifications and removes receipts after detached descendants are reaped", async () => {
@@ -338,11 +355,15 @@ it("reconciles filename-less notifications and removes receipts after detached d
   expect(evidence.living).toEqual([]);
   expect(evidence.receiptDirectories).toEqual([]);
   expect(evidence.nullNotifications).toBeGreaterThan(0);
+  expect(evidence.ownerCleanupError).toBeUndefined();
+  expect(evidence.storeCleanupError).toBeUndefined();
 });
 
 async function receiptObserverProbe(mode: string): Promise<{
   error?: string; hostContinued: boolean; helpers: number[]; commandPids: number[];
   living: number[]; receiptDirectories: string[]; nullNotifications: number;
+  operationOwnershipUnresolved?: boolean; ownerCleanupError?: string; storeCleanupError?: string;
+  completionReceipts: { pid: number; exitCode: number }[];
 }> {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-receipt-observer-test-"));
   directories.push(directory);
@@ -355,6 +376,7 @@ fs.writeFileSync(process.env.COMMAND_PIDS, JSON.stringify([process.pid, child.pi
 process.stdin.resume();
 process.stdin.on('end', () => process.exit(0));
 `, { mode: 0o755 });
+  const interpreter = mode === "setup-error" ? await startupInterpreter(directory) : undefined;
   const { stdout, stderr } = await execute(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
     import assert from 'node:assert/strict';
     import nativeFs from 'node:fs';
@@ -364,7 +386,8 @@ process.stdin.on('end', () => process.exit(0));
     const mode = ${JSON.stringify(mode)};
     const directory = ${JSON.stringify(directory)};
     const pidFile = directory + '/command-pids.json';
-    const helpers = [], receiptDirectories = [];
+    const helpers = [], receiptDirectories = [], completionReceipts = [];
+    let error, operationOwnershipUnresolved, ownerCleanupError, storeCleanupError;
     let watcher, injected = false, nullNotifications = 0;
     const watch = nativeFs.watch, readFile = fs.readFile, spawn = childProcess.spawn;
     childProcess.spawn = (...args) => {
@@ -382,7 +405,7 @@ process.stdin.on('end', () => process.exit(0));
       return watcher;
     };
     fs.readFile = async (file, ...args) => {
-      if (mode === 'emitted-error' && String(file).endsWith('/ready.json') && !injected) {
+      if (['emitted-error', 'tampered-completion'].includes(mode) && String(file).endsWith('/ready.json') && !injected) {
         const deadline = Date.now() + 3000;
         while (!nativeFs.existsSync(pidFile)) {
           assert.ok(Date.now() < deadline, 'The owned writer did not start');
@@ -391,28 +414,39 @@ process.stdin.on('end', () => process.exit(0));
         injected = true;
         watcher.emit('error', Object.assign(new Error('Injected watcher event failure'), { code: 'EIO' }));
       }
-      return readFile(file, ...args);
+      const contents = await readFile(file, ...args);
+      if (String(file).endsWith('/complete.json')) {
+        const receipt = JSON.parse(contents);
+        if (mode === 'tampered-completion') receipt.pid++;
+        completionReceipts.push(receipt);
+        return JSON.stringify(receipt);
+      }
+      return contents;
     };
     syncBuiltinESMExports();
     const { OwnedAppServerTransport } = await import(${JSON.stringify(new URL("./OwnedAppServerTransport.ts", import.meta.url).href)});
-    ${childOwnerScope()}
+    const { PluginSessionOwnershipError } = await import('@cloudx/plugin-api');
     const messages = error => [error.message, ...(error.errors ?? []).map(messages), ...(error.cause ? [messages(error.cause)] : [])].flat().join('; ');
-    let error;
+    ${childOwnerScope()}
     try {
-      const transport = await OwnedAppServerTransport.create(owner, { command: ${JSON.stringify(command)}, configurationArgs: [], env: { ...process.env, COMMAND_PIDS: pidFile }, cwd: directory, tabId: 'observer-failure' });
-      assert.equal(mode, 'null-filename', 'Observer failure must reject preparation');
+      const transport = await OwnedAppServerTransport.create(owner, { command: ${JSON.stringify(command)}, configurationArgs: [], env: { ...process.env, ...${JSON.stringify(interpreter ? { PATH: interpreter.env.PATH, CLOUDX_APP_SERVER_INTERPRETER_STARTED: interpreter.env.CLOUDX_APP_SERVER_INTERPRETER_STARTED, CLOUDX_APP_SERVER_INTERPRETER_RELEASE: interpreter.env.CLOUDX_APP_SERVER_INTERPRETER_RELEASE } : {})}, COMMAND_PIDS: pidFile }, cwd: directory, tabId: 'observer-failure' });
+      assert.ok(['null-filename', 'finish-error'].includes(mode), 'Observer failure must reject preparation');
       const deadline = Date.now() + 3000;
       while (!nativeFs.existsSync(pidFile)) {
         assert.ok(Date.now() < deadline, 'The owned writer did not start');
         await new Promise(resolve => setTimeout(resolve, 5));
       }
+      if (mode === 'finish-error') watcher.emit('error', Object.assign(new Error('Injected watcher finish failure'), { code: 'EIO' }));
       await transport.finish();
-    } catch (caught) { error = messages(caught); }
+    } catch (caught) { error = messages(caught); operationOwnershipUnresolved = caught instanceof PluginSessionOwnershipError; }
+      }).catch(caught => {
+        assert.ok(caught instanceof PluginSessionOwnershipError, 'Unexpected non-ownership teardown failure');
+        ownerCleanupError = messages(caught);
+      });
+    try { await localSessions.dispose(); } catch (caught) { storeCleanupError = messages(caught); }
     const commandPids = nativeFs.existsSync(pidFile) ? JSON.parse(await readFile(pidFile, 'utf8')) : [];
     const living = [...helpers, ...commandPids].filter(pid => nativeFs.existsSync('/proc/' + pid));
-    console.log(JSON.stringify({ error, hostContinued: true, helpers, commandPids, living, receiptDirectories: receiptDirectories.filter(target => nativeFs.existsSync(target)), nullNotifications }));
-      });
-    await localSessions.dispose();
+    console.log(JSON.stringify({ error, operationOwnershipUnresolved, ownerCleanupError, storeCleanupError, completionReceipts, hostContinued: true, helpers, commandPids, living, receiptDirectories: receiptDirectories.filter(target => nativeFs.existsSync(target)), nullNotifications }));
   `], { timeout: 12_000 });
   expect(withoutSqliteExperimentalWarning(stderr)).toBe("");
   const evidence = JSON.parse(stdout);
@@ -892,6 +926,34 @@ it("local ownership: failed helper access releases its original creation wait", 
   } finally {
     await f.sessions.dispose();
   }
+});
+
+it.each(["missing", "tampered", "diagnostic-lookalike"])("local ownership: refuses %s completion evidence without retrying cleanup", async evidence => {
+  const fixture = ownerFixture();
+  const effects = originalReceiptFixture();
+  const read = effects.read.getMockImplementation()!;
+  effects.read.mockImplementation(async (...args) => {
+    if (String(args[0]).endsWith("/complete.json")) {
+      if (evidence === "missing") throw Object.assign(new Error("Missing original receipt"), { code: "ENOENT" });
+      if (evidence === "diagnostic-lookalike") throw new Error("Terminal receipt observation failed; descendant cleanup was confirmed.");
+      return JSON.stringify({ ...JSON.parse(String(await read(...args))), pid: effects.native.pid + 1 });
+    }
+    return read(...args);
+  });
+  const operation = fixture.sessions.withAppServerContext(undefined, async owner => {
+    const transport = await OwnedAppServerTransport.create(owner, effects.launch);
+    const stopping = transport.terminate();
+    effects.native.emit("close", 0);
+    await expect(stopping).rejects.toBeInstanceOf(PluginSessionOwnershipError);
+    await expect(transport.finish()).rejects.toBeInstanceOf(PluginSessionOwnershipError);
+    const reads = effects.read.mock.calls.length;
+    expect(transport.terminate()).toBe(stopping);
+    await expect(transport.dispose()).rejects.toBeInstanceOf(PluginSessionOwnershipError);
+    expect(effects.read).toHaveBeenCalledTimes(reads);
+    expect(effects.remove).not.toHaveBeenCalled();
+  });
+  await expect(operation).rejects.toBeInstanceOf(PluginSessionOwnershipError);
+  await fixture.sessions.dispose();
 });
 
 it("local ownership: retains the first original cleanup failure without retrying receipt reads", async () => {

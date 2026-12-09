@@ -29,7 +29,10 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
           timer = setTimeout(() => reject(new Error("Codex conversation writer did not close before the shutdown deadline.")), 5_000);
         }),
       ]);
-      if (result.error) throw new AppServerOwnershipError("Codex conversation shutdown did not confirm descendant ownership.", { cause: result.error });
+      if (result.error) {
+        if (this.supervisor.isConfirmedCleanupDiagnostic(result.error)) throw result.error;
+        throw new AppServerOwnershipError("Codex conversation shutdown did not confirm descendant ownership.", { cause: result.error });
+      }
       if (result.event.exitCode !== 0 || result.event.signal)
         throw new Error("Codex conversation writer did not exit cleanly.");
     } finally { clearTimeout(timer); }
@@ -110,7 +113,8 @@ export class OwnedAppServerTransport extends StdioAppServerTransport {
     this.termination ??= (async () => {
       this.close();
       try { await this.supervisor.terminate(); } catch (error) {
-        throw new AppServerOwnershipError("Codex conversation process ownership is unresolved. Local resources were preserved.", { cause: error });
+        if (!this.supervisor.isConfirmedCleanupDiagnostic(error))
+          throw new AppServerOwnershipError("Codex conversation process ownership is unresolved. Local resources were preserved.", { cause: error });
       }
     })();
     return this.termination;

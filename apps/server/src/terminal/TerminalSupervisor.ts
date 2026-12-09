@@ -20,6 +20,7 @@ export class TerminalSupervisor {
   private termination: Promise<void> | undefined;
   private watcher: FSWatcher | undefined;
   private observationError: Error | undefined;
+  private observationFailure: { completion: SupervisorExit; error: Error } | undefined;
   private readonly execution: TerminalExecutionBinding | undefined;
 
   constructor(
@@ -37,10 +38,13 @@ export class TerminalSupervisor {
         this.exited = true;
         this.watcher?.close();
         void this.confirmExit().then(result => {
-          resolve(this.observationError ? { event: { exitCode: 125 }, error: new Error(
+          if (!this.observationError) { resolve(result); return; }
+          const error = new Error(
             result.error ? "Terminal receipt observation failed and descendant ownership is unconfirmed." : "Terminal receipt observation failed; descendant cleanup was confirmed.",
             { cause: result.error ? new AggregateError([this.observationError, result.error]) : this.observationError }
-          ) } : result);
+          );
+          this.observationFailure = { completion: result, error };
+          resolve({ event: { exitCode: 125 }, error });
         }, (error: Error) => resolve({ event: { exitCode: 125 }, error }));
       });
     });
@@ -54,6 +58,11 @@ export class TerminalSupervisor {
         this.failObservation(error);
       }
     }
+  }
+
+  isConfirmedCleanupDiagnostic(error: unknown): boolean {
+    return this.observationFailure !== undefined && this.observationFailure.error === error
+      && this.observationFailure.completion.error === undefined;
   }
 
   async ready(): Promise<void> {

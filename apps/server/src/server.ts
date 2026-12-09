@@ -1546,7 +1546,13 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     };
     const sendWorkspace = () => {
       const work = custody.enqueue(async () => {
-        const state = await workspaceState(services);
+        let state: WorkspaceStateResponse;
+        try {
+          state = await workspaceState(services);
+        } catch (error) {
+          request.log.debug({ err: serializeError(error) }, "workspace websocket state failed");
+          return;
+        }
         await send({ type: "workspace", ...state });
       }, 0);
       void work.catch(error => request.log.debug({ err: serializeError(error) }, "workspace websocket state failed"));

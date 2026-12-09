@@ -4,6 +4,7 @@ import type { IncomingMessage } from "node:http";
 import { expect, it, vi } from "vitest";
 import { ApplicationRequests } from "./ApplicationRequests.js";
 import { ApplicationWebSocket } from "./ApplicationWebSocket.js";
+import { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
 
 const deferred = () => {
   let resolve!: () => void;
@@ -93,4 +94,77 @@ it.each([undefined, false, 0])("refuses new standalone effects after its first r
   expect(() => owner.subscribe(() => { effect(); return () => {}; })).toThrow();
   expect(effect).not.toHaveBeenCalled();
   await expect(owner.close()).rejects.toBe(reason);
+});
+
+it.each([undefined, false, 0, new Error("original producer failed")])("retains original request custody after a generic producer rejects with %s", async reason => {
+  const original = fixture(), effect = vi.fn();
+  const lease = structuredClone(original.state.leases[`ingress:${original.binding.requestId}`]);
+  await expect(original.owner.run(async () => { throw reason; })).rejects.toBe(reason);
+  await expect(original.owner.run(async () => { effect(); })).rejects.toBe(reason);
+  await expect(original.owner.enqueue(async () => { effect(); }, 0)).rejects.toBe(reason);
+  expect(effect).not.toHaveBeenCalled();
+  await expect(original.owner.close()).rejects.toBe(reason);
+  await expect(original.requests.finish(original.request)).rejects.toBe(reason);
+  expect(original.requests.observe()[0]).toMatchObject({ local: "unknown", application: "retained", retained: ["browser", "websocket"] });
+  expect(original.state.leases[`ingress:${original.binding.requestId}`]).toEqual(lease);
+});
+
+it("refuses queued controls after failure and still joins an independent original producer", async () => {
+  const original = fixture(), producerStarted = deferred(), producerFinished = deferred();
+  const controlStarted = deferred(), controlFinished = deferred(), laterControl = vi.fn();
+  const reason = new Error("original control failed");
+  const producer = original.owner.run(async () => { producerStarted.resolve(); await producerFinished.promise; });
+  await producerStarted.promise;
+  const first = original.owner.enqueue(async () => { controlStarted.resolve(); await controlFinished.promise; throw reason; }, 1);
+  await controlStarted.promise;
+  const second = original.owner.enqueue(async () => { laterControl(); }, 1);
+  const controls = Promise.allSettled([first, second]);
+  controlFinished.resolve();
+  expect(await controls).toEqual([{ status: "rejected", reason }, { status: "rejected", reason }]);
+  let closed = false;
+  const closing = original.owner.close().catch(error => { closed = true; throw error; });
+  const completion = expect(closing).rejects.toBe(reason);
+  await Promise.resolve();
+  expect(closed).toBe(false);
+  expect(laterControl).not.toHaveBeenCalled();
+  expect(original.requests.observe()[0]).toMatchObject({ local: "unknown", application: "retained" });
+  producerFinished.resolve();
+  await producer;
+  await completion;
+  expect(original.state.leases[`ingress:${original.binding.requestId}`]).toBeDefined();
+});
+
+it.each([undefined, false, 0])("keeps an original cancellation %s when a later socket producer is refused", async reason => {
+  const original = fixture(), effect = vi.fn();
+  original.requests.cancel(original.request, reason);
+  await expect(original.owner.run(async () => { effect(); })).rejects.toThrow(/context expired/);
+  expect(effect).not.toHaveBeenCalled();
+  await expect(original.owner.close()).rejects.toBe(reason);
+  expect(original.requests.observe()[0]).toMatchObject({ local: "unknown", application: "retained" });
+  expect(original.state.leases[`ingress:${original.binding.requestId}`]).toBeDefined();
+});
+
+it("keeps failed subscription cleanup unknown without releasing original attachment custody", async () => {
+  const original = fixture(), reason = new Error("subscription cleanup failed");
+  const dispose = vi.fn(async () => { throw reason; });
+  original.owner.subscribe(() => dispose);
+  const closing = original.owner.close();
+  expect(original.owner.close()).toBe(closing);
+  await expect(closing).rejects.toBe(reason);
+  expect(dispose).toHaveBeenCalledOnce();
+  expect(original.requests.observe()[0]).toMatchObject({ local: "unknown", application: "retained" });
+  expect(original.state.leases[`ingress:${original.binding.requestId}`]).toBeDefined();
+});
+
+it("retains a nested domain failure even when its snapshot callback observes the rejection", async () => {
+  const original = fixture(), reason = new Error("workspace producer failed"), effect = vi.fn();
+  const workspace = new LifecycleDomainAdmission({ domainId: "workspace", ownerInstanceId: "original-owner", generation: "2" });
+  await original.owner.run(async () => {
+    await expect(workspace.run(async () => { throw reason; })).rejects.toBe(reason);
+  });
+  await expect(original.owner.run(async () => { effect(); })).rejects.toThrow(/context expired/);
+  expect(effect).not.toHaveBeenCalled();
+  await expect(original.owner.close()).rejects.toBe(reason);
+  expect(original.requests.observe()[0]).toMatchObject({ local: "unknown", application: "retained" });
+  expect(original.state.leases[`ingress:${original.binding.requestId}`]).toBeDefined();
 });

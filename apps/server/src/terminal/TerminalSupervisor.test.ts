@@ -1,4 +1,7 @@
 import fs from "node:fs/promises";
+import nativeFs from "node:fs";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import type { IPty } from "node-pty";
@@ -17,10 +20,42 @@ const serviceOwner = {
 afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  syncBuiltinESMExports();
   for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
 });
 
 describe("TerminalSupervisor ownership receipts", () => {
+  it.each(["confirmed", "missing", "tampered", "retained-directory", "cleanup-error"])("binds an observation diagnostic to original %s cleanup evidence", async evidence => {
+    const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+    vi.spyOn(nativeFs, "watch").mockReturnValue(watcher as never);
+    syncBuiltinESMExports();
+    const fixture = await supervisorFixture();
+    const observationFailure = new Error("Injected receipt observation failure");
+    if (evidence !== "missing") {
+      await fixture.receipt("complete", { pid: evidence === "tampered" ? 2_147_483_647 : process.pid, exitCode: 23 });
+    }
+    watcher.emit("error", observationFailure);
+    expect(fixture.supervisor.isConfirmedCleanupDiagnostic(observationFailure)).toBe(false);
+    if (evidence !== "missing") await fixture.acknowledged();
+    if (evidence !== "retained-directory") await fs.rm(fixture.directory, { recursive: true });
+    if (evidence === "cleanup-error") vi.spyOn(fs, "rm").mockRejectedValueOnce(new Error("Receipt cleanup failed"));
+    fixture.exit();
+
+    const result = await fixture.supervisor.completion;
+    expect(result.error).toBeInstanceOf(Error);
+    await expect(fixture.supervisor.terminate()).rejects.toBe(result.error);
+    expect(fixture.supervisor.isConfirmedCleanupDiagnostic(result.error)).toBe(evidence === "confirmed");
+    expect(fixture.supervisor.isConfirmedCleanupDiagnostic(new Error(result.error!.message))).toBe(false);
+    expect(fixture.supervisor.isConfirmedCleanupDiagnostic(undefined)).toBe(false);
+    if (evidence === "confirmed") {
+      expect(result.error).toMatchObject({ message: "Terminal receipt observation failed; descendant cleanup was confirmed.", cause: { cause: observationFailure } });
+      const other = await supervisorFixture(true);
+      other.exit();
+      await other.supervisor.completion;
+      expect(other.supervisor.isConfirmedCleanupDiagnostic(result.error)).toBe(false);
+    }
+  });
+
   it.each([
     { ...serviceOwner, lifecycleGeneration: "" },
     { ...serviceOwner, lifecycleGeneration: "a".repeat(129) },
