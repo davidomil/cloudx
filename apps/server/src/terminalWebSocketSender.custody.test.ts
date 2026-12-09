@@ -22,7 +22,7 @@ function fixture() {
 
 it("counts the complete attached frame while its callback waits even after wire bytes drain", async () => {
   const f = fixture();
-  expect(f.sender.sendAttached(binding)).toBe(true);
+  expect(f.sender.sendAttached(binding, null)).toBe(true);
   expect(f.sender.sendLive(f.full)).toBe(false);
   expect(f.failed).toHaveBeenCalledOnce();
   await expect(f.owner.close()).rejects.toThrow(/buffered output.*byte limit/);
@@ -31,9 +31,9 @@ it("counts the complete attached frame while its callback waits even after wire 
 
 it.each([undefined, null])("returns the attached frame reservation and joins successful output when its callback returns %s", async result => {
   const f = fixture();
-  expect(f.sender.sendAttached(binding)).toBe(true);
+  expect(f.sender.sendAttached(binding, null)).toBe(true);
   await vi.waitFor(() => expect(f.sends).toHaveLength(1));
-  expect(JSON.parse(f.sends[0]!.data)).toMatchObject({ type: "attached", sequence: 0, ...binding });
+  expect(JSON.parse(f.sends[0]!.data)).toEqual({ type: "attached", sequence: 0, ...binding, resumeIdentity: null });
   f.sends[0]!.done(result);
   await new Promise(resolve => setImmediate(resolve));
   expect(f.sender.sendLive(f.full)).toBe(true);
@@ -42,6 +42,19 @@ it.each([undefined, null])("returns the attached frame reservation and joins suc
   f.sends[1]!.done(result);
   await f.owner.close();
   expect(f.failed).not.toHaveBeenCalled();
+});
+
+it("snapshots the original broker process binding before attachment dispatch", async () => {
+  const output = fixture();
+  const resumeIdentity = { brokerInstanceId: "original-broker", allocationId: "original-native-allocation" };
+  expect(output.sender.sendAttached(binding, resumeIdentity)).toBe(true);
+  resumeIdentity.allocationId = "changed-after-queueing";
+  await vi.waitFor(() => expect(output.sends).toHaveLength(1));
+  expect(JSON.parse(output.sends[0]!.data)).toEqual({ type: "attached", sequence: 0, ...binding,
+    resumeIdentity: { brokerInstanceId: "original-broker", allocationId: "original-native-allocation" } });
+  output.sends[0]!.done(null);
+  await output.owner.close();
+  expect(output.failed).not.toHaveBeenCalled();
 });
 
 it.each([

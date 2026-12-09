@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import { parseTerminalOutputMessage } from "./terminalOutput.js";
 
 const binding = { tabId: "shell", sessionAllocationId: "session", attachmentId: "attachment", connectionId: "connection" };
+const attached = { ...binding, type: "attached", sequence: 0, resumeIdentity: null };
 
 describe("terminal output contract", () => {
   it.each([
-    { ...binding, type: "attached", sequence: 0 },
+    attached,
+    { ...attached, resumeIdentity: { brokerInstanceId: "original-broker", allocationId: "original-native-allocation" } },
     { ...binding, type: "screen", sequence: 1, data: "", cols: 120, rows: 40 },
     { ...binding, type: "data", sequence: 2, data: "live output" },
     { ...binding, type: "data", sequence: 3, data: "" }
@@ -18,8 +20,13 @@ describe("terminal output contract", () => {
     "invalid JSON",
     "[]",
     JSON.stringify({ type: "data", data: "legacy output" }),
-    ...["tabId", "sessionAllocationId", "attachmentId", "connectionId"].map(field => JSON.stringify({ ...binding, [field]: "", type: "attached", sequence: 0 })),
-    JSON.stringify({ ...binding, type: "attached", sequence: 1 }),
+    JSON.stringify({ ...binding, type: "attached", sequence: 0 }),
+    ...["tabId", "sessionAllocationId", "attachmentId", "connectionId"].map(field => JSON.stringify({ ...attached, [field]: "" })),
+    ...[{}, { brokerInstanceId: "broker" }, { allocationId: "allocation" }, { brokerInstanceId: "", allocationId: "allocation" },
+      { brokerInstanceId: "broker", allocationId: "" }, { brokerInstanceId: "broker", allocationId: "allocation", nonce: "not-a-resume-identity" },
+      { brokerInstanceId: "b".repeat(129), allocationId: "allocation" }, "broker", []]
+      .map(resumeIdentity => JSON.stringify({ ...attached, resumeIdentity })),
+    JSON.stringify({ ...attached, sequence: 1 }),
     JSON.stringify({ ...binding, type: "data", sequence: 0, data: "live output" }),
     JSON.stringify({ ...binding, type: "data", sequence: 1.5, data: "live output" }),
     JSON.stringify({ ...binding, type: "data", sequence: Number.MAX_SAFE_INTEGER + 1, data: "live output" }),

@@ -272,7 +272,7 @@ describe("TerminalPanel", () => {
       shortcutDisabled: true, controls: [], uploads: []
     });
 
-    act(() => socket.frame({ ...socket.binding, type: "attached", sequence: 0 }));
+    act(() => socket.frame({ ...socket.binding, type: "attached", sequence: 0, resumeIdentity: socket.resumeIdentity }));
     expect(button().disabled).toBe(false);
     expect(socket.sent.map(data => JSON.parse(data))).toEqual([{ type: "resize", cols: 80, rows: 24 }]);
     expect(inputMessages(socket)).toEqual([]);
@@ -298,7 +298,7 @@ describe("TerminalPanel", () => {
     act(() => button.click());
     expect(button.disabled).toBe(true);
     expect(socket.sent).toEqual([]);
-    act(() => socket.frame({ ...socket.binding, type: "attached", sequence: 0 }));
+    act(() => socket.frame({ ...socket.binding, type: "attached", sequence: 0, resumeIdentity: socket.resumeIdentity }));
     expect(button.disabled).toBe(false);
   });
 
@@ -459,7 +459,7 @@ describe("TerminalPanel", () => {
     act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
     const socket = TestWebSocket.latest!;
     socket.open();
-    socket.frame({ ...socket.binding, type: "attached", sequence: 0 });
+    socket.frame({ ...socket.binding, type: "attached", sequence: 0, resumeIdentity: socket.resumeIdentity });
     socket.output("output after repeated attachment");
 
     expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual([]);
@@ -481,7 +481,7 @@ describe("TerminalPanel", () => {
     replacement.open(false);
     terminal.inputHandlers.forEach(handler => handler("must not reach the replacement\r"));
     const sentBeforeValidation = [...replacement.sent];
-    replacement.frame({ ...replacement.binding, sessionAllocationId: "replacement-session", type: "attached", sequence: 0 });
+    replacement.frame({ ...replacement.binding, sessionAllocationId: "replacement-session", type: "attached", sequence: 0, resumeIdentity: replacement.resumeIdentity });
     replacement.output("replacement session output");
     vi.advanceTimersByTime(10_000);
 
@@ -504,11 +504,67 @@ describe("TerminalPanel", () => {
     vi.advanceTimersByTime(500);
     const replacement = TestWebSocket.latest!;
     replacement.open(false);
-    replacement.frame({ ...replacement.binding, [field]: original.binding[field as "attachmentId" | "connectionId"], type: "attached", sequence: 0 });
+    replacement.frame({ ...replacement.binding, [field]: original.binding[field as "attachmentId" | "connectionId"], type: "attached", sequence: 0, resumeIdentity: replacement.resumeIdentity });
     replacement.output("replayed connection output");
 
     expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual(["\x1bcoriginal screen"]);
     expect(replacement.closeCode).toBe(1003);
+  });
+
+  it("rebinds a restored session only to the same original broker allocation without replaying input", () => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const original = TestWebSocket.latest!;
+    original.resumeIdentity = { brokerInstanceId: "original-broker", allocationId: "original-native-allocation" };
+    const terminal = terminalPanelMocks.terminals[0]!;
+    original.open();
+    original.screen("before lifecycle restart");
+    original.close(1001);
+    terminal.inputHandlers.forEach(handler => handler("disconnected command\r"));
+    vi.advanceTimersByTime(500);
+    const restored = TestWebSocket.latest!;
+    restored.binding.sessionAllocationId = "restored-session";
+    restored.resumeIdentity = { ...original.resumeIdentity };
+    restored.open(false);
+    terminal.inputHandlers.forEach(handler => handler("before acknowledgement\r"));
+    expect(restored.sent).toEqual([]);
+    restored.frame({ ...restored.binding, type: "attached", sequence: 0, resumeIdentity: restored.resumeIdentity });
+    restored.screen("same running broker process");
+    original.frame({ ...original.binding, type: "data", sequence: 2, data: "stale output" });
+    terminal.inputHandlers.forEach(handler => handler("current command\r"));
+
+    expect(restored.closeCode).toBeUndefined();
+    expect(terminal.writeCalls).toEqual(["\x1bcbefore lifecycle restart", "\x1bcsame running broker process"]);
+    expect(inputMessages(original)).toEqual([]);
+    expect(inputMessages(restored)).toEqual([{ type: "input", data: "current command\r" }]);
+    expect(terminalPanelMocks.terminals).toHaveLength(1);
+    expect(terminal.disposed).toBe(false);
+    restored.frame({ ...original.binding, type: "data", sequence: 2, data: "foreign allocation on current socket" });
+    expect(restored.closeCode).toBe(1003);
+    expect(terminal.writeCalls).toHaveLength(2);
+  });
+
+  it.each(["missing", "broker", "allocation", "reused-connection", "reused-attachment"])("refuses restored session rebinding after %s identity drift", fault => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const original = TestWebSocket.latest!;
+    original.resumeIdentity = { brokerInstanceId: "original-broker", allocationId: "original-native-allocation" };
+    original.open();
+    original.screen("original process");
+    original.close(1001);
+    vi.advanceTimersByTime(500);
+    const restored = TestWebSocket.latest!;
+    restored.binding.sessionAllocationId = "restored-session";
+    restored.resumeIdentity = fault === "missing" ? null : { ...original.resumeIdentity,
+      ...(fault === "broker" ? { brokerInstanceId: "replacement-broker" } : fault === "allocation" ? { allocationId: "replacement-native-allocation" } : {}) };
+    if (fault === "reused-connection") restored.binding.connectionId = original.binding.connectionId;
+    if (fault === "reused-attachment") restored.binding.attachmentId = original.binding.attachmentId;
+    restored.open();
+    restored.output("unverified process output");
+    terminalPanelMocks.terminals[0]!.inputHandlers.forEach(handler => handler("must not send\r"));
+    expect(restored.closeCode).toBe(1003);
+    expect(inputMessages(restored)).toEqual([]);
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual(["\x1bcoriginal process"]);
   });
 
   it("rejects unbound legacy frames without scheduling another connection", () => {
@@ -1239,6 +1295,7 @@ class TestWebSocket extends EventTarget {
   readyState = TestWebSocket.CONNECTING;
   readonly sent: string[] = [];
   readonly binding: { tabId: string; sessionAllocationId: string; attachmentId: string; connectionId: string };
+  resumeIdentity: { brokerInstanceId: string; allocationId: string } | null = null;
   closeCode?: number;
   private sequence = 0;
 
@@ -1254,7 +1311,7 @@ class TestWebSocket extends EventTarget {
   open(attach = true): void {
     this.readyState = TestWebSocket.OPEN;
     this.dispatchEvent(new Event("open"));
-    if (attach) this.frame({ ...this.binding, type: "attached", sequence: 0 });
+    if (attach) this.frame({ ...this.binding, type: "attached", sequence: 0, resumeIdentity: this.resumeIdentity });
   }
 
   send(data: string): void {

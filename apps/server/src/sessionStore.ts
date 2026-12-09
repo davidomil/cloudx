@@ -6,7 +6,7 @@ import path from "node:path";
 import { PluginSessionLaunchCleanupError, PluginSessionMissingError, PluginSessionOwnershipError, pluginActionHookId } from "@cloudx/plugin-api";
 import type { CloudxAppContext, CreatePluginSessionInput, HookCaller, PluginActionDefinition, PluginSession, PluginSessionLaunchOptions, PluginTabControls, TerminalBrokerAttachment, WorkspacePlugin } from "@cloudx/plugin-api";
 import { AGENT_ACCOUNTS_PLUGIN_ID, AGENT_TERMINAL_PLUGIN_ID, isAgentTab, isRecord, listTabLayoutPanes, readAgentSelection, type AgentProviderId, type AgentSwitchRequest } from "@cloudx/shared";
-import type { CodexNativeWork, ConfigValue, DirectoryOwnershipAvailability, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, RecoverTabRequest, TabRecovery } from "@cloudx/shared";
+import type { CodexNativeWork, ConfigValue, DirectoryOwnershipAvailability, DirectoryOwnershipPreview, DirectoryOwnershipReconciliation, RecoverTabRequest, TabRecovery, TerminalResumeIdentity } from "@cloudx/shared";
 import type { HookId, PluginId, PluginMetadata, PluginMetadataMap, TabIndicator, TabIndicatorUpdate, VoiceAction, WorkspaceRuntimeContext, WorkspaceSnapshot, WorkspaceTab, WorkspaceTabsUpdate, WorkspaceWindow } from "@cloudx/shared";
 
 import { PathPolicy } from "./pathPolicy.js";
@@ -58,6 +58,10 @@ interface SessionAllocation {
   tabId: string;
   preparing: boolean;
   dispatched: boolean;
+  successful?: true;
+  localStopCompleted?: true;
+  preparingAttachments: number;
+  pendingCleanup: Set<Promise<unknown>>;
   domains: Array<{ domain: LifecycleDomainAdmission; ownerInstanceId: string; generation: string }>;
   lease?: { leaseId: string; components: string[] };
   session?: PluginSession;
@@ -69,6 +73,7 @@ export interface SessionTerminalSubscription {
   (): void;
   readonly sessionAllocationId: string;
   readonly attachmentId: string;
+  readonly resumeIdentity: TerminalResumeIdentity | null;
 }
 
 export interface SessionTerminalAttachment {
@@ -76,6 +81,7 @@ export interface SessionTerminalAttachment {
   dispose: SessionTerminalSubscription;
   sessionAllocationId: string;
   attachmentId: string;
+  resumeIdentity: TerminalResumeIdentity | null;
 }
 
 interface ActionAdmission {
@@ -449,7 +455,8 @@ export class SessionStore {
   private async reserveSessionAllocation(tabId: string): Promise<SessionAllocation> {
     if (this.sessionAllocations.size >= 512) throw new Error("Original session allocations reached their bounded admission limit.");
     const allocation: SessionAllocation = {
-      allocationId: crypto.randomUUID(), tabId, preparing: true, dispatched: false,
+      allocationId: crypto.randomUUID(), tabId, preparing: true, dispatched: false, preparingAttachments: 0,
+      pendingCleanup: new Set(),
       domains: [this.lifecycleAdmission, this.workspaceAdmission].filter((domain): domain is LifecycleDomainAdmission => Boolean(domain))
         .map(domain => ({ domain, ownerInstanceId: domain.snapshot().ownerInstanceId, generation: domain.snapshot().generation })),
     };
@@ -478,8 +485,16 @@ export class SessionStore {
   private async withSessionAllocation<T>(tabId: string, operation: (allocation: SessionAllocation) => Promise<T>): Promise<T> {
     const allocation = await this.reserveSessionAllocation(tabId);
     let failure: { reason: unknown } | undefined;
-    try { return await operation(allocation); }
-    catch (reason) { failure = { reason }; throw reason; }
+    try {
+      const result = await operation(allocation);
+      allocation.successful = true;
+      return result;
+    }
+    catch (reason) {
+      failure = { reason };
+      if (allocation.dispatched) allocation.failure ??= { reason };
+      throw reason;
+    }
     finally {
       allocation.preparing = false;
       if (!allocation.dispatched && !allocation.failure) {
@@ -526,6 +541,45 @@ export class SessionStore {
   private currentSessionAllocation(tabId: string): SessionAllocation | undefined {
     const session = this.sessions.get(tabId), allocationId = session && this.sessionIdentities.get(session);
     return allocationId ? this.sessionAllocations.get(allocationId) : undefined;
+  }
+
+  private async completeOrdinarySessionStop(allocation: SessionAllocation | undefined, stopped: boolean, cleanup: Promise<unknown>[]): Promise<void> {
+    if (!stopped || !allocation?.successful || allocation.preparing || allocation.failure ||
+      allocation.domains.length || allocation.lease || this.applicationRequests) return;
+    try {
+      for (const work of cleanup) this.retainOrdinarySessionCleanup(allocation, work);
+      await this.savedSessions?.flush();
+      await this.contextService.flush();
+      if (allocation.failure) return;
+      allocation.localStopCompleted = true;
+      this.retireOrdinarySessionAllocation(allocation);
+    } catch (reason) {
+      allocation.failure ??= { reason };
+      throw reason;
+    }
+  }
+
+  private retainOrdinarySessionCleanup(allocation: SessionAllocation, work: Promise<unknown>): void {
+    if (allocation.pendingCleanup.has(work)) return;
+    allocation.pendingCleanup.add(work);
+    void work.then(() => {
+      allocation.pendingCleanup.delete(work);
+      this.retireOrdinarySessionAllocation(allocation);
+    }, reason => {
+      allocation.pendingCleanup.delete(work);
+      allocation.failure ??= { reason };
+    });
+  }
+
+  private retireOrdinarySessionAllocation(allocation: SessionAllocation): void {
+    if (!allocation.successful || !allocation.localStopCompleted || !allocation.session || allocation.preparing ||
+      allocation.preparingAttachments || allocation.pendingCleanup.size || allocation.failure || allocation.domains.length || allocation.lease || allocation.receiver ||
+      this.applicationRequests || this.sessions.get(allocation.tabId) === allocation.session ||
+      this.sessionAllocations.get(allocation.allocationId) !== allocation) return;
+    for (const attachment of this.terminalAttachments.values()) {
+      if (attachment.session === allocation.session) return;
+    }
+    this.sessionAllocations.delete(allocation.allocationId);
   }
 
   withAppServerContext<T>(
@@ -1424,16 +1478,17 @@ export class SessionStore {
   attachTerminal(tabId: string, expectedSession: PluginSession, listener: (data: string) => void): Promise<SessionTerminalAttachment> {
     if (ApplicationRequests.ownerScopeRequired(this)) return this.runApplication("attachTerminal", [tabId, expectedSession, listener]);
     return this.admitAction(undefined, async () => {
-      this.assertOriginalTerminalSession(tabId, expectedSession);
+      const allocation = this.assertOriginalTerminalSession(tabId, expectedSession);
       if (!expectedSession.attachTerminal) throw new Error("The original session has no terminal attachment.");
       this.assertTerminalAttachmentBudget();
       const originalTerminal = this.observeSessionTerminal(expectedSession);
+      allocation.preparingAttachments++;
       this.preparingTerminalAttachments++;
       this.observationRevision++;
       try {
         let attachment;
-        try { attachment = await expectedSession.attachTerminal(listener); }
-        catch (error) { this.recordTerminalAttachmentFailure(error); throw error; }
+        try { attachment = await expectedSession.attachTerminal(data => this.forwardTerminalOutput(tabId, expectedSession, data, listener)); }
+        catch (error) { this.recordTerminalAttachmentFailure(error, expectedSession); throw error; }
         let dispose: SessionTerminalSubscription | undefined;
         try {
           this.assertOriginalTerminalSession(tabId, expectedSession);
@@ -1445,15 +1500,17 @@ export class SessionStore {
           try { if (dispose) dispose(); else attachment.dispose(); }
           catch (cleanup) {
             const failure = new AggregateError([error, cleanup], "Terminal attachment changed and original cleanup failed.");
-            this.recordTerminalAttachmentFailure(failure);
+            this.recordTerminalAttachmentFailure(failure, expectedSession);
             throw failure;
           }
           throw error;
         }
-        return { screen: attachment.screen, dispose: dispose!, sessionAllocationId: dispose!.sessionAllocationId, attachmentId: dispose!.attachmentId };
+        return { screen: attachment.screen, dispose: dispose!, sessionAllocationId: dispose!.sessionAllocationId, attachmentId: dispose!.attachmentId, resumeIdentity: dispose!.resumeIdentity };
       } finally {
+        allocation.preparingAttachments--;
         this.preparingTerminalAttachments--;
         this.observationRevision++;
+        this.retireOrdinarySessionAllocation(allocation);
       }
     });
   }
@@ -1464,26 +1521,30 @@ export class SessionStore {
     this.assertTerminalAttachmentBudget();
     this.observeSessionTerminal(expectedSession);
     let dispose;
-    try { dispose = expectedSession.onData?.(listener); }
-    catch (error) { this.recordTerminalAttachmentFailure(error); throw error; }
+    try { dispose = expectedSession.onData?.(data => this.forwardTerminalOutput(tabId, expectedSession, data, listener)); }
+    catch (error) { this.recordTerminalAttachmentFailure(error, expectedSession); throw error; }
     if (!dispose) return undefined;
     try { return this.retainTerminalAttachment(tabId, expectedSession, dispose); }
     catch (error) {
       try { dispose(); }
       catch (cleanup) {
         const failure = new AggregateError([error, cleanup], "Terminal output attachment changed and original cleanup failed.");
-        this.recordTerminalAttachmentFailure(failure); throw failure;
+        this.recordTerminalAttachmentFailure(failure, expectedSession); throw failure;
       }
       throw error;
     }
   }
 
-  private assertOriginalTerminalSession(tabId: string, session: PluginSession): void {
-    if (this.disposed || this.sessions.get(tabId) !== session)
+  private assertOriginalTerminalSession(tabId: string, session: PluginSession): SessionAllocation {
+    const allocation = this.currentSessionAllocation(tabId);
+    if (this.disposed || this.sessions.get(tabId) !== session || !allocation || allocation.session !== session)
       throw new Error("Terminal attachment requires its original session.");
+    return allocation;
   }
 
   private retainTerminalAttachment(tabId: string, session: PluginSession, release: () => void): SessionTerminalSubscription {
+    const sessionAllocationId = this.sessionIdentities.get(session);
+    if (!sessionAllocationId) throw new Error("Original terminal allocation is missing.");
     const terminal = this.observeSessionTerminal(session);
     const attachmentId = crypto.randomUUID();
     this.terminalAttachments.set(attachmentId, { tabId, session, terminal });
@@ -1495,13 +1556,14 @@ export class SessionStore {
       if (disposed) return;
       disposed = true;
       try { release(); }
-      catch (error) { failure = { error }; this.recordTerminalAttachmentFailure(error); throw error; }
+      catch (error) { failure = { error }; this.recordTerminalAttachmentFailure(error, session); throw error; }
       this.terminalAttachments.delete(attachmentId);
       this.observationRevision++;
+      const allocation = this.sessionAllocations.get(sessionAllocationId);
+      if (allocation) this.retireOrdinarySessionAllocation(allocation);
     };
-    const sessionAllocationId = this.sessionIdentities.get(session);
-    if (!sessionAllocationId) throw new Error("Original terminal allocation is missing.");
-    return Object.freeze(Object.assign(dispose, { sessionAllocationId, attachmentId }));
+    const resumeIdentity = terminal === null ? null : Object.freeze({ brokerInstanceId: terminal.brokerInstanceId, allocationId: terminal.allocationId });
+    return Object.freeze(Object.assign(dispose, { sessionAllocationId, attachmentId, resumeIdentity }));
   }
 
   private assertTerminalAttachmentBudget(): void {
@@ -1523,10 +1585,12 @@ export class SessionStore {
       if (!this.sessionTerminals.has(session) || !sameOptionalAttachment(current, this.sessionTerminals.get(session)!))
         throw new Error("The original plugin session changed its broker/client attachment.");
       return current;
-    } catch (error) { this.recordTerminalAttachmentFailure(error); throw error; }
+    } catch (error) { this.recordTerminalAttachmentFailure(error, session); throw error; }
   }
 
-  private recordTerminalAttachmentFailure(error: unknown): void {
+  private recordTerminalAttachmentFailure(error: unknown, session: PluginSession): void {
+    const identity = this.sessionIdentities.get(session), allocation = identity && this.sessionAllocations.get(identity);
+    if (allocation) allocation.failure ??= { reason: error };
     const previous = this.terminalAttachmentFailure;
     this.terminalAttachmentFailure = { error: previous && previous.error !== error && !(error instanceof AggregateError && error.errors.includes(previous.error))
       ? new AggregateError([previous.error, error], "Original terminal attachment cleanup failed.") : error };
@@ -1785,19 +1849,27 @@ export class SessionStore {
     if (this.tabRecoveries.has(tabId)) await this.tabRecoveries.get(tabId)!.catch(() => {});
     if (this.tabOwnershipActions.has(tabId)) await this.tabOwnershipActions.get(tabId)!.catch(() => {});
     let session = this.sessions.get(tabId);
+    let allocation = this.currentSessionAllocation(tabId), locallyStopped = false;
     try {
       const tab = this.tabs.get(tabId);
       if (!session && tab && !this.unpublishedTabIds.has(tabId) && this.plugins.get(tab.pluginId).panelKind === "terminal") {
         try {
           session = await this.restoreTabSession(tab);
           this.bindSession(tabId, session);
+          allocation = this.currentSessionAllocation(tabId);
         } catch (error) {
           if (!(error instanceof PluginSessionMissingError)) throw error;
         }
       }
-      if (session?.terminate) await session.terminate();
-      else if (stopSession) session?.stop?.();
+      if (session?.terminate) {
+        await session.terminate();
+        locallyStopped = true;
+      } else {
+        if (stopSession) session?.stop?.();
+        locallyStopped = session?.hasExited?.() === true;
+      }
     } catch (error) {
+      if (allocation) allocation.failure ??= { reason: error };
       const message = `Could not close tab: ${error instanceof Error ? error.message : String(error)}`;
       this.updateTab(tabId, { status: "failed", statusMessage: message, indicator: indicatorForStatus("failed", message) });
       await this.savedSessions?.flush();
@@ -1815,8 +1887,9 @@ export class SessionStore {
       this.activeTabId = this.listTabs().find((tab) => !tab.ownerPluginId)?.id;
     }
     const failures: unknown[] = [];
+    const cleanup: Promise<unknown>[] = [];
     if (wasPublished) {
-      this.emitTabsChange();
+      cleanup.push(...this.emitTabsChange());
       try { await this.savedSessions?.flush(); } catch (error) { failures.push(error); }
     }
     if (closingTab) {
@@ -1826,6 +1899,7 @@ export class SessionStore {
     }
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, "The tab was removed, but its persistence or removal cleanup failed.");
+    if (wasPublished) await this.completeOrdinarySessionStop(allocation, locallyStopped, cleanup);
   }
 
   dispose(): Promise<void> {
@@ -1957,6 +2031,8 @@ export class SessionStore {
     if (current.ownerPluginId === "forge") throw new Error("Resume the worker through Forge to start a new execution.");
     const plugin = this.plugins.get(current.pluginId);
     const oldSession = this.sessions.get(tabId);
+    const oldAllocation = this.currentSessionAllocation(tabId);
+    const wasPublished = !this.unpublishedTabIds.has(tabId);
     if (oldSession?.terminateOnShutdown) {
       await oldSession.terminate?.();
       throw new PluginSessionOwnershipError("The original login allocation remains unresolved. General restart cannot replace it.");
@@ -1964,14 +2040,20 @@ export class SessionStore {
     this.assertCodexConversationAvailable(plugin.id, oldSession?.restoreInput?.() ?? this.initialInputs.get(tabId));
     this.disposeSessionListeners(tabId);
     this.sessions.delete(tabId);
-    if (oldSession?.terminate) await oldSession.terminate();
-    else oldSession?.stop?.();
+    let locallyStopped = false;
+    if (oldSession?.terminate) {
+      await oldSession.terminate();
+      locallyStopped = true;
+    } else {
+      oldSession?.stop?.();
+      locallyStopped = oldSession?.hasExited?.() === true;
+    }
     if (oldSession?.hasExited?.() === true) await this.notifyExecutionEnded(current);
 
     const window = this.workspace?.findWindowForTab(tabId) ?? this.workspace?.getActiveWindow();
     const runtimeContext = await this.runtimeContextResolver?.runtimeContextFor(current, window);
     const templateIndicator = await this.runtimeContextResolver?.tabIndicatorFor(current, window);
-    this.updateTab(tabId, {
+    const cleanup = this.updateTab(tabId, {
       status: "starting",
       statusMessage: reason,
       indicator: templateIndicator ? createTabIndicator(templateIndicator) : createTabIndicator({ color: "yellow", label: "Restarting", message: reason })
@@ -1996,7 +2078,7 @@ export class SessionStore {
         config: this.configProvider.getPluginConfig(plugin.id),
         getConfig: () => this.configProvider.getPluginConfig(plugin.id)
       }));
-      this.bindSession(tabId, session, templateIndicator);
+      cleanup.push(...this.bindSession(tabId, session, templateIndicator));
     } catch (error) {
       this.updateTab(tabId, {
         status: "failed",
@@ -2010,6 +2092,7 @@ export class SessionStore {
       throw error;
     }
 
+    if (wasPublished) await this.completeOrdinarySessionStop(oldAllocation, locallyStopped, cleanup);
     return this.getTab(tabId);
   }
 
@@ -2070,12 +2153,13 @@ export class SessionStore {
     return Promise.all(tabs.map(tab => this.applyRuntimeContext(tab.id, reason)));
   }
 
-  private updateTab(tabId: string, patch: Partial<WorkspaceTab>): void {
+  private updateTab(tabId: string, patch: Partial<WorkspaceTab>): Promise<unknown>[] {
     const current = this.getTab(tabId);
     this.tabs.set(tabId, { ...current, ...patch, updatedAt: new Date().toISOString() });
     if (!this.unpublishedTabIds.has(tabId)) {
-      this.emitTabsChange();
+      return this.emitTabsChange();
     }
+    return [];
   }
 
   private markTabInteracted(tabId: string): void {
@@ -2139,18 +2223,26 @@ export class SessionStore {
     }
   }
 
-  private bindSession(tabId: string, session: PluginSession, templateIndicator?: TabIndicatorUpdate): void {
+  private bindSession(tabId: string, session: PluginSession, templateIndicator?: TabIndicatorUpdate): Promise<unknown>[] {
     const allocationId = this.sessionIdentities.get(session);
     const allocation = allocationId ? this.sessionAllocations.get(allocationId) : undefined;
     if (!allocation || allocation.tabId !== tabId || allocation.session !== session || allocation.preparing)
       throw new Error("Session binding requires its original reserved allocation.");
+    try { return this.bindAllocatedSession(tabId, session, templateIndicator); }
+    catch (reason) {
+      allocation.failure ??= { reason };
+      throw reason;
+    }
+  }
+
+  private bindAllocatedSession(tabId: string, session: PluginSession, templateIndicator?: TabIndicatorUpdate): Promise<unknown>[] {
     const agentInput = isAgentTab(session.tab) ? session.restoreInput?.() : undefined;
     this.assertCodexConversationAvailable(session.tab.pluginId, agentInput);
     if (agentInput) this.initialInputs.set(tabId, structuredClone(agentInput));
     this.sessions.set(tabId, session);
     if (!this.sessionTerminals.has(session)) {
       try { this.sessionTerminals.set(session, this.readSessionTerminal(session)); }
-      catch (error) { this.recordTerminalAttachmentFailure(error); }
+      catch (error) { this.recordTerminalAttachmentFailure(error, session); }
     }
     this.applicationRequests?.useSession(this, session);
     this.observationRevision++;
@@ -2209,7 +2301,7 @@ export class SessionStore {
     const nativeWork = session.nativeWork?.() ?? current.nativeWork;
     const status = current.status === "starting" ? "running" : current.status;
     const statusMessage = current.status === "starting" ? undefined : current.statusMessage;
-    this.updateTab(tabId, {
+    return this.updateTab(tabId, {
       status,
       statusMessage,
       nativeWork: nativeWork?.tabId === tabId ? structuredClone(nativeWork) : undefined,
@@ -2236,6 +2328,11 @@ export class SessionStore {
     } else this.sessionDisposers.delete(tabId);
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, "Original session listeners failed to stop.");
+  }
+
+  private forwardTerminalOutput(tabId: string, session: PluginSession, data: string, listener: (data: string) => void): void {
+    const receive = this.actionAdmission.getStore()?.active ? AsyncLocalStorage.bind(listener) : listener;
+    this.applySessionCallback(tabId, session, "forward terminal output", () => receive(data));
   }
 
   private applySessionCallback(tabId: string, session: PluginSession, operation: string, apply: () => void): void {
@@ -2351,9 +2448,17 @@ export class SessionStore {
     return pending;
   }
 
-  private emitTabsChange(): void {
-    if (this.preservingSessions || this.restoring) return;
-    this.persistSessions();
+  private emitTabsChange(): Promise<unknown>[] {
+    if (this.preservingSessions || this.restoring) return [];
+    const cleanup: Promise<unknown>[] = [];
+    const allocations = this.applicationRequests ? [] : [...this.sessions.keys()].map(tabId => this.currentSessionAllocation(tabId))
+      .filter((allocation): allocation is SessionAllocation => allocation !== undefined && !allocation.domains.length);
+    const retain = (work: Promise<unknown>) => {
+      cleanup.push(work);
+      for (const allocation of allocations) this.retainOrdinarySessionCleanup(allocation, work);
+    };
+    const saving = this.persistSessions();
+    if (saving) retain(saving);
     const update: WorkspaceTabsUpdate = {
       type: "tabs",
       activeTabId: this.activeTabId,
@@ -2363,6 +2468,7 @@ export class SessionStore {
       try {
         const work = listener(update);
         if (work instanceof Promise) {
+          retain(work);
           const observed = ApplicationRequests.observePromise(work);
           if (observed !== work) void observed.catch(error => this.reportBackgroundError(error, "admit tab listener work", this.activeTabId ?? "workspace"));
           this.producerActions.add(work);
@@ -2373,11 +2479,13 @@ export class SessionStore {
         }
       } catch (error) {
         const failure = Promise.reject(error);
+        retain(failure);
         void ApplicationRequests.observePromise(failure).catch(() => {});
         void failure.catch(() => {});
         this.reportBackgroundError(error, "notify tab listeners", this.activeTabId ?? "workspace");
       }
     }
+    return cleanup;
   }
 
   private async notifyExecutionEnded(tab: WorkspaceTab): Promise<void> {
@@ -2387,7 +2495,7 @@ export class SessionStore {
     if (lineage.executionId && providerId) await this.runtimeContextResolver?.executionEnded?.(tab, { ...lineage, providerId, executionId: lineage.executionId });
   }
 
-  private persistSessions(): void {
+  private persistSessions(): Promise<void> | undefined {
     if (!this.savedSessions || this.restoring || this.preservingSessions) return;
     const tabs = this.listTabs().filter(tab => !tab.ownerPluginId);
     const state = {
@@ -2395,7 +2503,9 @@ export class SessionStore {
       activeTabId: tabs.some(tab => tab.id === this.activeTabId) ? this.activeTabId : undefined,
       sessions: tabs.map(tab => ({ tab, initialInput: isAgentTab(tab) ? this.initialInputs.get(tab.id) : this.sessions.get(tab.id)?.restoreInput?.() ?? this.initialInputs.get(tab.id) }))
     };
-    void this.savedSessions.save(state).catch(error => this.reportBackgroundError(error, "persist open tabs", "workspace"));
+    const saving = this.savedSessions.save(state);
+    void saving.catch(error => this.reportBackgroundError(error, "persist open tabs", "workspace"));
+    return saving;
   }
 
   private reportBackgroundError(error: unknown, operation: string, tabId: string): void {

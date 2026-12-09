@@ -3,7 +3,7 @@ import { Info } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 
-import { isAgentTab, terminalInputMessages, parseTerminalOutputMessage, agentProviderLabel, type TerminalCapabilities, type TerminalOutputBinding, type RecoverTabRequest, type TabRecovery, type WorkspaceTab } from "@cloudx/shared";
+import { isAgentTab, terminalInputMessages, parseTerminalOutputMessage, agentProviderLabel, type TerminalCapabilities, type TerminalOutputBinding, type TerminalResumeIdentity, type RecoverTabRequest, type TabRecovery, type WorkspaceTab } from "@cloudx/shared";
 import { installTerminalMobileScroller } from "./terminalMobileScroll.js";
 import { bottomRevealScrollDelta, rowsFittingTerminalViewport, shouldFocusTerminalAfterFit, visualViewportBottomInset } from "./terminalSizing.js";
 import { readTerminalColorTheme } from "./theme.js";
@@ -33,6 +33,7 @@ interface TerminalView {
   fit: FitAddon;
   socket: WebSocket;
   outputBinding?: TerminalOutputBinding;
+  resumeIdentity: TerminalResumeIdentity | null;
   attachment?: { socket: WebSocket; binding: TerminalOutputBinding };
   reconnectTimer?: number;
   reconnectAttempt: number;
@@ -275,7 +276,7 @@ function getTerminalView(tab: WorkspaceTab, container: HTMLDivElement, uiScale: 
   terminal.loadAddon(fit);
 
   const socket = createTerminalSocket(tab.id);
-  const view: TerminalView = { tabId: tab.id, tabUpdatedAt: tab.updatedAt, executionId, providerId: capabilities?.providerId, pluginId: tab.pluginId, terminal, fit, socket, uiScale, reconnectAttempt: 0, disposed: false, active: true };
+  const view: TerminalView = { tabId: tab.id, tabUpdatedAt: tab.updatedAt, executionId, providerId: capabilities?.providerId, pluginId: tab.pluginId, terminal, fit, socket, uiScale, reconnectAttempt: 0, disposed: false, active: true, resumeIdentity: null };
   terminalViews.set(tab.id, view);
   view.links = new TerminalLinks(terminal, { tabId: tab.id, cwd: tab.cwd });
   terminal.attachCustomKeyEventHandler(event => {
@@ -341,12 +342,16 @@ function subscribeTerminalSocket(view: TerminalView): void {
     if (!message) { rejectOutput(); return; }
     if (message.type === "attached") {
       const previous = view.outputBinding;
+      const sameBrokerProcess = view.resumeIdentity !== null && message.resumeIdentity !== null &&
+        view.resumeIdentity.brokerInstanceId === message.resumeIdentity.brokerInstanceId && view.resumeIdentity.allocationId === message.resumeIdentity.allocationId;
+      const unchangedProcessBinding = sameBrokerProcess || view.resumeIdentity === null && message.resumeIdentity === null;
       if (attachment || message.tabId !== view.tabId || previous && (
-        previous.sessionAllocationId !== message.sessionAllocationId ||
+        !unchangedProcessBinding || previous.sessionAllocationId !== message.sessionAllocationId && !sameBrokerProcess ||
         previous.attachmentId === message.attachmentId || previous.connectionId === message.connectionId
       )) { rejectOutput(); return; }
       attachment = { tabId: message.tabId, sessionAllocationId: message.sessionAllocationId, attachmentId: message.attachmentId, connectionId: message.connectionId };
       view.outputBinding = attachment;
+      view.resumeIdentity = message.resumeIdentity;
       view.attachment = { socket, binding: attachment };
       view.reconnectAttempt = 0;
       view.onConnectionChange?.(true);

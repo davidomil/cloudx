@@ -8025,7 +8025,7 @@ function terminalRouteTestServices(
         expect(tabId).toBe("tab-1");
         expect(target).toBe(session);
         const dispose = target.onData?.(listener);
-        return dispose && Object.assign(dispose, { sessionAllocationId: "test-session", attachmentId: `test-attachment-${++attachmentSequence}` });
+        return dispose && Object.assign(dispose, { sessionAllocationId: "test-session", attachmentId: `test-attachment-${++attachmentSequence}`, resumeIdentity: null });
       },
       acceptsInput: () => true,
       writeInput: (_tabId: string, data: string, target: { write?(data: string): void }) => target.write?.(data),
@@ -8051,6 +8051,7 @@ function terminalAttachedBinding(message: Record<string, unknown>): TestTerminal
     type: "attached", tabId: "tab-1", sessionAllocationId: "test-session",
     attachmentId: expect.stringMatching(/^test-attachment-\d+$/),
     connectionId: expect.stringMatching(/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/), sequence: 0,
+    resumeIdentity: null,
   });
   const { tabId, sessionAllocationId, attachmentId, connectionId } = message as TestTerminalBinding;
   return { tabId, sessionAllocationId, attachmentId, connectionId };

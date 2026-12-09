@@ -73,6 +73,11 @@ describe("large terminal input through public transports", () => {
           new Promise<void>(resolve => socket!.once("open", resolve)),
           evidence.failed
         ]);
+        await vi.waitFor(() => expect(evidence!.attachments).toHaveLength(1), { timeout: 5000 });
+        const original = services.sessions.getSession(tab.id).terminalAttachment!()!;
+        expect(evidence.attachments[0]).toMatchObject({ type: "attached", tabId: tab.id,
+          resumeIdentity: { brokerInstanceId: original.brokerInstanceId, allocationId: original.allocationId } });
+        expect(Object.keys(evidence.attachments[0]!.resumeIdentity as object).sort()).toEqual(["allocationId", "brokerInstanceId"]);
       }
       const send = async (text: string) => {
         if (socket) for (const message of terminalInputMessages(text)) socket.send(message);
@@ -168,6 +173,7 @@ describe("large terminal input through public transports", () => {
 
 function observeTerminalSocket(socket: WebSocket, terminal: RecordingTerminal) {
   const events: Array<{ type: string; code?: number; reason?: string; message?: string }> = [];
+  const attachments: Array<Record<string, unknown>> = [];
   let rejectSocket!: (error: Error) => void;
   const failed = new Promise<never>((_resolve, reject) => { rejectSocket = reject; });
   void failed.catch(() => {});
@@ -179,7 +185,11 @@ function observeTerminalSocket(socket: WebSocket, terminal: RecordingTerminal) {
   };
   socket.on("error", error => fail({ type: "error", message: error.message }));
   socket.on("close", (code, reason) => fail({ type: "close", code, reason: reason.toString() }));
-  return { events, failed };
+  socket.on("message", bytes => {
+    const message = JSON.parse(bytes.toString()) as Record<string, unknown>;
+    if (message.type === "attached") attachments.push(message);
+  });
+  return { events, attachments, failed };
 }
 
 function terminalInputServices(config: ReturnType<typeof loadConfig>) {

@@ -130,6 +130,27 @@ The [standalone web entrypoint](../../apps/server/src/web-generation.ts) imports
 
 The private `/internal/lifecycle/attachments` route reads original SessionStore allocations and broker attachments. Both terminal screen attachments and output listeners retain opaque original identities. Pending setup, unknown cleanup, replaced sessions and changes during the broker read refuse a complete observation. The broker's closed `observe` action reads bounded metadata without spawning, attaching, replaying input or settling work. These facts do not prove role artifact provenance, stable ingress selection, browser reconnection or writer release. The release-host factory now composes original role, ingress and attachment observations. It refuses nonempty session/broker snapshots until their genuine cross-owner join exists. Attachment facts alone cannot activate a release or retire protected roots.
 
+Retained terminal output enters its original registered session callback owner.
+An active action keeps its original source context and receiving checks. A retired
+creation request cannot become the owner of later broker output.
+
+The unshipped attached-frame contract now requires explicit nullable
+`resumeIdentity`. The SessionStore derives its broker instance and native allocation
+IDs from the original acknowledged broker attachment. It exposes no native path or
+connection nonce. A browser can accept a new SessionStore allocation on its current
+socket only when this original broker-process binding matches and both connection
+and attachment IDs are fresh. Later frames still require the complete new binding
+and sequence. No original broker identity means no cross-allocation restoration.
+Approved component compatibility must require this producer before independently
+updating the web consumer; there is no old-frame compatibility parser. Parser,
+browser and inert broker transport cases are not native crash/restoration proof.
+
+Ordinary session metadata retires only after successful construction, joined local
+termination or explicit exit, cleanup and all original terminal subscriptions.
+Creation, persistence, listener and disposal failures retain their allocation.
+Lifecycle domains, application receiving leases and unresolved ownership remain
+protected. Reclaiming ordinary local metadata grants no native writer settlement.
+
 The execution contract distinguishes the historical private `voice-context` owner from a `voice-planner` owner with an explicit attempt. Private query and prepared service launch admission remain restricted to `voice-context`. Planner identity alone grants no native launch, account access or private RPC permission. Ordinary voice now has a separate closed operation intent in the same FULL journal. Its original caller reserves the complete approved writer closure and domain count before preparation. Genuine managed credential/source/policy and launch/settlement producers remain unfinished.
 
 The real-composition fixture retains SessionStore, Forge and synthetic Hardware stores while replacing two gateways. It checks original records, accepted action counts, WebSocket continuity and disposer counts. A separate process fixture preserves and reattaches a real broker-owned shell across child-gateway replacement, using a synthetic backend. Neither fixture is a supported-host production adoption receipt.

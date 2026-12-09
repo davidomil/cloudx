@@ -28,6 +28,7 @@ import type {
   SearchWorkspaceWindowsRequest,
   StatePersistenceStatus,
   TerminalOutputBinding,
+  TerminalResumeIdentity,
   TabLayoutNode,
   WorkspaceStateResponse,
   UpdateWorkspaceLayoutTemplateRequest,
@@ -1659,7 +1660,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
       custody.subscribe(() => dispose);
       custody.assertReceiving();
       const binding = { tabId, sessionAllocationId: attachment.sessionAllocationId, attachmentId: attachment.attachmentId, connectionId: custody.connectionId };
-      if (!sender.sendAttached(binding)) return () => {};
+      if (!sender.sendAttached(binding, attachment.resumeIdentity)) return () => {};
       const screen = typeof attachment === "function" ? undefined : attachment.screen;
       const replay = screen?.data ?? target.snapshot().recentOutput ?? "";
       if (!sender.sendReplay(replay, screen) || disposed) return () => {};
@@ -2713,10 +2714,10 @@ export class TerminalWebSocketSender {
     private readonly custody?: ApplicationWebSocket,
   ) {}
 
-  sendAttached(binding: TerminalOutputBinding): boolean {
+  sendAttached(binding: TerminalOutputBinding, resumeIdentity: TerminalResumeIdentity | null): boolean {
     if (this.binding || this.isInvalidated()) return false;
     this.binding = Object.freeze({ ...binding });
-    const payload = { type: "attached", ...this.binding, sequence: 0 };
+    const payload = { type: "attached", ...this.binding, sequence: 0, resumeIdentity: resumeIdentity === null ? null : { ...resumeIdentity } };
     const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8"), wireBytes = terminalFrameWireBytes(bytes);
     if (Math.max(this.pendingLiveBytes, this.ws.bufferedAmount) + bytes > TERMINAL_WS_MAX_BUFFERED_BYTES) {
       this.fail(new Error(`Terminal websocket buffered output exceeded the ${TERMINAL_WS_MAX_BUFFERED_BYTES} byte limit.`));
