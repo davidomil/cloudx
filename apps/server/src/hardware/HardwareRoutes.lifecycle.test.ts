@@ -304,22 +304,22 @@ it.each([false, true])(
 );
 
 it("keeps unexpected admission failures private before parsing or authentication", async () => {
-  const f = await fixture(true);
-  const before = await f.observe();
-  const authenticate = vi.spyOn(f.contexts, "authenticate");
-  vi.spyOn(f.runtime, "admit").mockRejectedValue(
+  const request = await fixture(true);
+  const before = await request.observe();
+  const authenticate = vi.spyOn(request.contexts, "authenticate");
+  vi.spyOn(request.runtime, "admit").mockRejectedValue(
     new Error("private runtime selection failure"),
   );
-  const response = await f.action(true);
-  await f.unchanged(before);
+  const response = await request.action(true);
+  await request.unchanged(before);
   expect(response.statusCode, response.body).toBe(503);
   expect(response.json()).toEqual({
     code: "SERVICE_UNAVAILABLE",
     error: "Lifecycle runtime admission is closed.",
     message: "Lifecycle runtime admission is closed.",
   });
-  expect(f.parsing).not.toHaveBeenCalled();
-  expect(f.passedEarlyAdmission).not.toHaveBeenCalled();
+  expect(request.parsing).not.toHaveBeenCalled();
+  expect(request.passedEarlyAdmission).not.toHaveBeenCalled();
   expect(authenticate).not.toHaveBeenCalled();
 });
 

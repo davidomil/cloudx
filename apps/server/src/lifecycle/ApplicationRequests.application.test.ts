@@ -90,25 +90,25 @@ async function fixture() {
 }
 
 it("drains the original admitted action and receiving callback without admitting new work during disposal", async () => {
-  const f = await fixture(), source = f.original();
+  const receiving = await fixture(), source = receiving.original();
   const started = deferred(), releaseAction = deferred(), triggered = deferred(), releaseTrigger = deferred();
   let action: Promise<unknown> | undefined, closing: Promise<void> | undefined;
   try {
-    const tab = await f.enter(source, () => f.sessions.createTab({ pluginId: "recording", cwd: f.root }));
-    const session = f.created[0]!, receiver = f.sessions.applicationReceiver(session)!;
+    const tab = await receiving.enter(source, () => receiving.sessions.createTab({ pluginId: "recording", cwd: receiving.root }));
+    const session = receiving.created[0]!, receiver = receiving.sessions.applicationReceiver(session)!;
     const emit = vi.fn(async () => { triggered.resolve(); await releaseTrigger.promise; return { id: "finished" }; });
-    f.sessions.setTriggerRegistry({ emit } as never);
+    receiving.sessions.setTriggerRegistry({ emit } as never);
     vi.spyOn(session, "handleAction").mockImplementation(async () => {
       started.resolve();
       await releaseAction.promise;
-      f.sessions.assertApplicationReceiver(receiver);
-      await f.applications[0]!.emitTrigger("recording.finished", {});
+      receiving.sessions.assertApplicationReceiver(receiver);
+      await receiving.applications[0]!.emitTrigger("recording.finished", {});
       return { recorded: "finished" };
     });
-    action = f.enter(f.original(), () => f.sessions.executePluginAction(tab.id, "record", {}));
+    action = receiving.enter(receiving.original(), () => receiving.sessions.executePluginAction(tab.id, "record", {}));
     await started.promise;
-    closing = f.sessions.dispose();
-    await expect(f.applications[0]!.emitTrigger("recording.unscoped", {})).rejects.toThrow("Session store is disposed.");
+    closing = receiving.sessions.dispose();
+    await expect(receiving.applications[0]!.emitTrigger("recording.unscoped", {})).rejects.toThrow("Session store is disposed.");
     expect(emit).not.toHaveBeenCalled();
     releaseAction.resolve();
     await triggered.promise;
@@ -118,13 +118,13 @@ it("drains the original admitted action and receiving callback without admitting
     await closing;
     expect(session.stop).toHaveBeenCalledOnce();
     expect(emit).toHaveBeenCalledOnce();
-    expect(f.state.leases[receiver.leaseId].components).toEqual(source.components);
-    expect(() => f.sessions.assertApplicationReceiver(receiver)).toThrow("Session store is disposed.");
+    expect(receiving.state.leases[receiver.leaseId].components).toEqual(source.components);
+    expect(() => receiving.sessions.assertApplicationReceiver(receiver)).toThrow("Session store is disposed.");
   } finally {
     releaseAction.resolve();
     releaseTrigger.resolve();
     await Promise.allSettled([action, closing]);
-    await f.close();
+    await receiving.close();
   }
 });
 
