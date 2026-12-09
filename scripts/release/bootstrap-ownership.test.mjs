@@ -146,7 +146,7 @@ function fixture() {
     componentPath: (value) => `/source/artifacts/${value.slice(7)}`,
     verify: vi.fn(async () => {}),
   };
-  const owner = new InstallationOwner({ journal, store });
+  const owner = new InstallationOwner({ journal, store, bootstrapConfigurationFile: "/source/private-host.json" });
   owner.bindBootstrapCustody(custody);
   const selected = {
     generation: 1,
@@ -213,12 +213,64 @@ it("initial installer custody creates the sole-mutator anchor before preparation
     bootstrap: {
       command: f.store.componentPath(digest) + "/node.mjs",
       entry: f.store.componentPath(digest) + "/bootstrap.mjs",
+      configurationFile: "/source/private-host.json",
+      args: [f.store.componentPath(digest) + "/bootstrap.mjs", "/source/private-host.json"],
     },
   });
   expect(f.state.leases[`bootstrap:${ref.transferId}`].components).toEqual([
     digest,
   ]);
   expect(f.store.verify).toHaveBeenCalledOnce();
+});
+
+it("derives first selection and execution from the actual installer and ready approved operation", async () => {
+  const context = fixture();
+  await context.owner.initializeBootstrapInstaller(context.grant);
+  const reference = await context.owner.reserveFirstBootstrap({ operationId: context.input.operationId, expectedGeneration: 0 });
+  const row = context.state.handoffs["original-bootstrap"];
+  expect(reference).toEqual({ operationId: context.input.operationId, attempt: context.input.attempt, transferId: expect.any(String) });
+  expect(row.selected).toEqual(context.input.selected);
+  expect(row.bootstrap.execution.owner).toEqual(context.input.bootstrap.execution.owner);
+  expect(row.bootstrap.execution.bootId).toBe(context.identity.processIdentity.split(":")[0]);
+  expect(row.bootstrap.execution.pidNamespace).toBe(context.identity.pidNamespace);
+  expect(row.bootstrap.execution.executionId).not.toBe(context.input.bootstrap.execution.executionId);
+  expect(row.bootstrap.configurationFile).toBe("/source/private-host.json");
+  expect(context.state.active).toBeNull();
+  expect(context.state.leases[`bootstrap:${reference.transferId}`].components).toEqual([digest]);
+});
+
+it.each([
+  { operationId: "source-update", expectedGeneration: 1 },
+  { operationId: "source-update", expectedGeneration: 0, selected: {} },
+  { operationId: "source-update", expectedGeneration: 0, installerGrant: {} },
+  { operationId: "source-update", expectedGeneration: 0, bootstrap: { command: "/caller/node" } },
+])("refuses caller-supplied first-startup authority %j", async (request) => {
+  const context = fixture();
+  await context.owner.initializeBootstrapInstaller(context.grant);
+  const before = structuredClone(context.state);
+  await expect(context.owner.reserveFirstBootstrap(request)).rejects.toThrow(/only its original operation ID/);
+  expect(context.state).toEqual(before);
+  expect(context.store.verify).not.toHaveBeenCalled();
+});
+
+it("consumes original first-startup reservation only once under competing initialization requests", async () => {
+  const context = fixture();
+  await context.owner.initializeBootstrapInstaller(context.grant);
+  const request = { operationId: context.input.operationId, expectedGeneration: 0 };
+  const results = await Promise.allSettled([
+    context.owner.reserveFirstBootstrap(request), context.owner.reserveFirstBootstrap(request),
+  ]);
+  expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+  expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+  expect(Object.keys(context.state.leases).filter((id) => id.startsWith("bootstrap:"))).toHaveLength(1);
+  expect(context.state.active).toBeNull();
+});
+
+it("does not infer first-startup authority from an empty selection without the initialized original grant", async () => {
+  const context = fixture();
+  await expect(context.owner.reserveFirstBootstrap({ operationId: context.input.operationId, expectedGeneration: 0 })).rejects.toThrow(/live original installer/);
+  expect(context.state.handoffs).toEqual({});
+  expect(context.state.leases).toEqual({});
 });
 it("an empty selection and a serialized fresh flag do not replace original installer custody", async () => {
   const f = fixture();

@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { renameSync, writeFileSync } from "node:fs";
 import { lockActor } from "./fixtures/installation-lock-source.mjs";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 
 const retainedInstallations = [];
 afterEach(() => vi.restoreAllMocks());
@@ -735,8 +736,23 @@ it("runs the fixed helper only through its own imported process and FULL handoff
   await helper.journal.withTransaction((state) => {
     state.bindings.helper = { accepted: true };
   });
+  const { takeReceivedInstallationJournal, assertReceivedInstallationJournal } =
+    await f.source("installation-lock.mjs");
+  expect(takeReceivedInstallationJournal(helper.custody)).toBe(helper.journal);
+  expect(() => takeReceivedInstallationJournal(helper.custody)).toThrow(/once/);
+  expect(() => assertReceivedInstallationJournal(helper.custody, helper.journal)).not.toThrow();
+  expect(() => assertReceivedInstallationJournal(helper.custody, new f.ReleaseJournal(f.root))).toThrow(/original.*journal/i);
   expect(f.actor.listenerCount("message")).toBe(0);
   expect(f.actor.listenerCount("disconnect")).toBe(0);
+});
+
+it("refuses received-host journal construction before the actual parent delegation", async () => {
+  const f = await fixture();
+  const { takeReceivedInstallationJournal } = await f.source("installation-lock.mjs");
+  const { custody } = await f.receive();
+  expect(() => takeReceivedInstallationJournal(custody)).toThrow(/delegation/i);
+  expect(() => takeReceivedInstallationJournal({ ...custody })).toThrow(/delegation/i);
+  expect(f.handle.listening).toBe(true);
 });
 
 it("rejects helper channel injection before consuming real process delivery", async () => {
@@ -746,4 +762,40 @@ it("rejects helper channel injection before consuming real process delivery", as
     /argument|process|caller/,
   );
   expect(f.messages).toEqual([]);
+});
+
+it("checkpoints an executable startup dependency failure under the actual received journal writer", async () => {
+  const context = await fixture();
+  await context.journal.withTransaction((state) => {
+    state.operations[context.transfer.operationId] = {
+      id: context.transfer.operationId, diagnostic: null, stage: "ready",
+      manifestDigest: `sha256:${"a".repeat(64)}`, manifest: { components: [] },
+    };
+  });
+  context.actor.argv = ["/fixture/node", fileURLToPath(new URL("./bootstrap-entry.mjs", import.meta.url)), "/fixture/private-host.json"];
+  const mutator = { epoch: 1, transferId: context.transfer.transferId, identity: context.target };
+  let delegation;
+  context.actor.send = (message, done) => {
+    done?.();
+    if (message.type === "cloudx-bootstrap-lock-ack")
+      delegation = context.journal.delegateOriginalMutator(mutator, (state) => {
+        state.handoffs["original-bootstrap"].stage = "helper-custody";
+        state.handoffs["original-bootstrap"].mutator = mutator;
+      }).then(() => context.actor.emit("message", {
+        type: "cloudx-bootstrap-mutator-commit", transfer: context.transfer, mutator,
+      }));
+  };
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  const executable = context.source("bootstrap-entry.mjs");
+  await vi.waitFor(() => expect(context.actor.listenerCount("message")).toBeGreaterThan(0));
+  context.actor.emit("message", context.offer, context.handle);
+  await executable;
+  await delegation;
+  const state = await context.journal.read();
+  expect(state.handoffs["original-bootstrap"].stage).toBe("helper-custody");
+  expect(state.handoffs["original-bootstrap"].diagnostic).toMatch(/Unreviewed source import: .*host-entry\.mjs/);
+  expect(state.operations[context.transfer.operationId].diagnostic).toBe(state.handoffs["original-bootstrap"].diagnostic);
+  expect(context.actor.exitCode).toBe(1);
+  expect(context.handle.listening).toBe(true);
+  expect(logged).toHaveBeenCalledOnce();
 });

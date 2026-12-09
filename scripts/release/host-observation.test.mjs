@@ -266,6 +266,7 @@ function retainedWork() {
     launches,
     ingress: { observe: vi.fn(async () => ({ selected: "original" })) },
   });
+  host.installationHost = { observe: vi.fn(async () => structuredClone(roles.host)) };
   return { host, active, roles, observation, launches };
 }
 it("the real host joins nonempty original broker, durable client, session and browser attachment producers", async () => {
@@ -273,7 +274,9 @@ it("the real host joins nonempty original broker, durable client, session and br
   const observed = await f.host.observeRuntimeSelection(f.active);
   expect(observed.attachmentsReady).toBe(true);
   expect(observed.attachments.sessions.sessions).toHaveLength(1);
-  expect(f.launches.observe).toHaveBeenCalledTimes(8);
+  expect(f.launches.observe).toHaveBeenCalledTimes(6);
+  expect(f.host.installationHost.observe).toHaveBeenCalledTimes(2);
+  expect(f.launches.observe.mock.calls.every(([reference]) => reference.role !== "host")).toBe(true);
   expect(fake.readRoleJson).toHaveBeenCalledTimes(2);
 });
 it.each([

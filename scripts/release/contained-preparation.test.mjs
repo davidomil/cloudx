@@ -501,7 +501,7 @@ it.each([
     "spent installer grant",
     /An unused original installer allocation is required/,
   ],
-  ["unreceived custody", /Original received installation custody is required/],
+  ["unreceived custody", /Original received-host journal requires completed parent delegation/],
 ])(
   "refuses restart with %s and leaves uncertain dispatch recovery with the live original custodian",
   async (failure, diagnostic) => {
@@ -514,17 +514,20 @@ it.each([
     expect(before.leases["prepared:update"]).toBeDefined();
     await f.host.close();
     await f.host.custody.assertCurrent();
-    const restarted = createReleaseHost({
-      ...f.options,
-      ...(failure === "spent installer grant"
-        ? { originalAllocation: f.host.originalAllocation }
-        : failure === "unreceived custody"
-          ? { originalAllocation: { custody: f.host.custody } }
-          : {}),
-    });
-    hosts.push(restarted);
-    await expect(restarted.listen()).rejects.toThrow(diagnostic);
-    expect(restarted.server).toBeUndefined();
+    let restarted;
+    await expect(async () => {
+      restarted = createReleaseHost({
+        ...f.options,
+        ...(failure === "spent installer grant"
+          ? { originalAllocation: f.host.originalAllocation }
+          : failure === "unreceived custody"
+            ? { originalAllocation: { custody: f.host.custody } }
+            : {}),
+      });
+      hosts.push(restarted);
+      await restarted.listen();
+    }).rejects.toThrow(diagnostic);
+    expect(restarted?.server).toBeUndefined();
     await expect(fs.lstat(f.host.socketPath)).rejects.toMatchObject({
       code: "ENOENT",
     });

@@ -17,8 +17,7 @@ async function retainedLifecycle() {
   const old = actors.actor(process.pid, process.ppid);
   const helper = actors.actor(888, process.pid);
   const role = actors.actor(999, process.pid);
-  const selectedHost = actors.actor(777, process.pid);
-  for (const actor of [old, helper, role, selectedHost])
+  for (const actor of [old, helper, role])
     for (const name of ["systemd-original-placement.mjs", "systemd-manager-io.mjs", "original-placement-io.mjs"])
       actor.entryFiles.add(new URL(`./${name}`, import.meta.url).href);
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "retained-role-"));
@@ -86,15 +85,8 @@ async function retainedLifecycle() {
   const observed = await launches.launch("original", "lifecycle");
   const runtime = await starting;
 
-  // Real manager provenance checks run against an inert OS boundary. The selected host
-  // is an explicit precondition actor, not a ReleaseHost produced by this fixture.
-  const selectedChild = actors.child(selectedHost);
-  old.dispatches.push(selectedChild);
-  const { spawnOriginalChild } = await old.source("original-child.mjs");
-  spawnOriginalChild("/inert/selected-host", [], {});
   const groups = new Map([
     [process.pid, "/system.slice/old.service"],
-    [777, "/system.slice/selected.service"],
     [888, "/system.slice/old.service"],
   ]);
   const transferId = randomUUID();
@@ -124,13 +116,13 @@ async function retainedLifecycle() {
     },
   };
   const placement = new SystemdOriginalPlacement({ io });
-  const scopes = [await placement.captureOriginalScope(), await placement.captureOriginalScope(selectedChild)];
+  const scopes = [await placement.captureOriginalScope()];
   const helperChild = actors.child(helper);
   old.dispatches.push(helperChild);
   const cancellation = new AbortController();
   const invocation = await placement.launchBootstrap({ signal: cancellation.signal, stopScopes: scopes,
-    allocation: { command: "/inert/fixed-node", args: ["/inert/bootstrap-entry.mjs"], entry: "/inert/bootstrap-entry.mjs", root,
-      transferId, stopOwners: { old: scopes[0].execution, next: scopes[1].execution } },
+    allocation: { command: "/inert/fixed-node", args: ["/inert/bootstrap-entry.mjs", "/inert/private-host.json"], entry: "/inert/bootstrap-entry.mjs", configurationFile: "/inert/private-host.json", root,
+      transferId, topology: "original-host-child", stopOwners: { old: scopes[0].execution } },
   });
   const target = { hostInstanceId: transferId, pid: 888, processIdentity: actors.identity(888), pidNamespace: "pid:[304]" };
   const selection = await journal.read();

@@ -42,6 +42,13 @@ export function assertOriginalLockReceipt(
 export function assertReceivedInstallationLock(
   custody: OriginalInstallationLock,
 ): void;
+export function takeReceivedInstallationJournal(
+  custody: OriginalInstallationLock,
+): import("./journal.mjs").ReleaseJournal;
+export function assertReceivedInstallationJournal(
+  custody: OriginalInstallationLock,
+  journal: import("./journal.mjs").ReleaseJournal,
+): void;
 export class OriginalInstallationLock {
   private constructor();
   static acquire(input: {

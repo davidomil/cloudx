@@ -7,6 +7,7 @@ export interface RoleLaunchReference {
   role: string;
   allocationId: string;
 }
+export function observeOriginalEndpoint(endpoint: string, pid: number): Promise<NonNullable<RoleObservation["endpointIdentity"]>>;
 export interface RoleAllocation {
   schema: 1;
   installationRoot: string;

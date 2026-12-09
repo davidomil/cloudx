@@ -1,5 +1,6 @@
 import { assert, canonicalJson } from "./manifest.mjs";
 import process from "node:process";
+import path from "node:path";
 import { spawnOriginalChild, assertOriginalChild } from "./original-child.mjs";
 import { fields } from "./systemd-manager-io.mjs";
 import { originalPlacementIO } from "./original-placement-io.mjs";
@@ -378,41 +379,39 @@ export class SystemdOriginalPlacement {
     if (original.failure) throw original.failure;
   }
   async launchBootstrap({ allocation, stopScopes, signal }) {
+    allocation = structuredClone(allocation);
+    stopScopes = Array.isArray(stopScopes) ? [...stopScopes] : stopScopes;
     assert(
       process.platform === "linux",
       "Original bootstrap placement requires Linux and its own systemd manager.",
     );
     assert(
-      signal && Array.isArray(stopScopes) && stopScopes.length === 2,
-      "Both original old and new termination-scope observations are required.",
-    );
-    assert(
-      stopScopes[0] !== stopScopes[1] &&
-        (stopScopes[0].unit !== stopScopes[1].unit ||
-          stopScopes[0].invocationId !== stopScopes[1].invocationId) &&
-        stopScopes[0].execution.pid !== stopScopes[1].execution.pid &&
-        !within(stopScopes[0].controlGroup, stopScopes[1].controlGroup) &&
-        !within(stopScopes[1].controlGroup, stopScopes[0].controlGroup),
-      "Original old and selected new stop scopes must be distinct independent invocations.",
+      signal && Array.isArray(stopScopes) && stopScopes.length === 1 &&
+        allocation.topology === "original-host-child" &&
+        Object.keys(allocation.stopOwners ?? {}).join() === "old",
+      "One original old host termination scope is required for its replacement child.",
     );
     for (const scope of stopScopes) await this.assertOriginalScope(scope);
     for (const [scope, expected] of [
       [stopScopes[0], allocation.stopOwners?.old],
-      [stopScopes[1], allocation.stopOwners?.next],
     ])
       assert(
         expected &&
           scope.execution.pid === expected.pid &&
           scope.execution.processIdentity === expected.processIdentity &&
           scope.execution.pidNamespace === expected.pidNamespace,
-        "Original termination scopes must match the reserved old and selected host executions.",
+        "The original termination scope must match the reserved old host execution.",
       );
     await this.#requireManager();
     signal.throwIfAborted();
     assert(
       allocation?.command?.startsWith("/") &&
-        allocation.args?.length === 1 &&
+        allocation.args?.length === 2 &&
         allocation.args[0] === allocation.entry &&
+        typeof allocation.configurationFile === "string" &&
+        path.isAbsolute(allocation.configurationFile) &&
+        path.normalize(allocation.configurationFile) === allocation.configurationFile &&
+        allocation.args[1] === allocation.configurationFile &&
         allocation.entry?.startsWith("/") &&
         /^[a-f0-9-]{36}$/.test(allocation.transferId),
       "Bootstrap dispatch requires the fixed approved interpreter and helper entrypoint.",
@@ -432,19 +431,22 @@ export class SystemdOriginalPlacement {
       binding: null,
       failure: null,
     };
-    this.#bootstrapInvocations.set(invocation, { allocation, stopScopes });
-    child.once("error", (error) => {
-      invocation.failure ??= error;
-    });
+    const original = { allocation, stopScopes, child, unit: invocation.unit, execution: null, binding: null, failure: null };
+    this.#bootstrapInvocations.set(invocation, original);
+    const failed = (reason) => {
+      original.failure ??= { reason };
+      invocation.failure ??= original.failure.reason;
+    };
+    child.once("error", failed);
     child.once("disconnect", () => {
-      invocation.failure ??= new Error(
+      failed(new Error(
         "Original bootstrap manager IPC disconnected.",
-      );
+      ));
     });
     child.once("exit", () => {
-      invocation.failure ??= new Error(
+      failed(new Error(
         "Original bootstrap process exited before joined settlement.",
-      );
+      ));
     });
     try {
       await new Promise((resolve, reject) => {
@@ -472,6 +474,7 @@ export class SystemdOriginalPlacement {
         invocationId: unit.InvocationID,
         controlGroup: unit.ControlGroup,
       };
+      original.binding = structuredClone(invocation.binding);
       const placed = await this.#actor(child);
       assert(
         placed.pid === invocation.execution.pid &&
@@ -481,12 +484,13 @@ export class SystemdOriginalPlacement {
         "The original passive helper was not placed in its exact manager scope.",
       );
       invocation.execution = placed;
+      original.execution = structuredClone(placed);
       await this.assertBootstrapInvocation(invocation);
       signal.throwIfAborted();
       return invocation;
     } catch (failure) {
       // Dispatch and manager errors can be unknown. Do not kill, retry, remove the unit, or release roots.
-      invocation.failure ??= failure;
+      failed(failure);
       throw Object.assign(failure, { bootstrapInvocation: invocation });
     }
   }
@@ -496,16 +500,18 @@ export class SystemdOriginalPlacement {
       original,
       "An original manager-launched bootstrap invocation is required.",
     );
-    if (invocation.failure) throw invocation.failure;
+    if (original.failure) throw original.failure.reason;
     assert(
-      invocation.binding &&
-        same(await this.#actor(invocation.child), invocation.execution),
+      invocation.child === original.child && invocation.unit === original.unit &&
+        original.binding && same(invocation.binding, original.binding) &&
+        original.execution && same(invocation.execution, original.execution) &&
+        same(await this.#actor(original.child), original.execution),
       "Original bootstrap process identity or placement changed.",
     );
-    const unit = await this.#scopeUnit(invocation.unit);
+    const unit = await this.#scopeUnit(original.unit);
     assert(
-      unit.InvocationID === invocation.binding.invocationId &&
-        unit.ControlGroup === invocation.binding.controlGroup,
+      unit.InvocationID === original.binding.invocationId &&
+        unit.ControlGroup === original.binding.controlGroup,
       "The original bootstrap manager invocation changed.",
     );
     for (const scope of original.stopScopes) {
@@ -513,7 +519,7 @@ export class SystemdOriginalPlacement {
       assert(
         !within(unit.ControlGroup, scope.controlGroup) &&
           !within(scope.controlGroup, unit.ControlGroup),
-        "The original helper is inside an old or new termination scope.",
+        "The original replacement host child is inside the old termination scope.",
       );
     }
     const members = (
@@ -523,9 +529,14 @@ export class SystemdOriginalPlacement {
       .split(/\s+/)
       .map(Number);
     assert(
-      members.includes(invocation.child.pid),
+      members.includes(original.child.pid),
       "Original helper cgroup membership is unavailable.",
     );
-    if (invocation.failure) throw invocation.failure;
+    assert(
+      invocation.child === original.child && invocation.unit === original.unit &&
+        same(invocation.execution, original.execution) && same(invocation.binding, original.binding),
+      "Original bootstrap invocation changed during observation.",
+    );
+    if (original.failure) throw original.failure.reason;
   }
 }

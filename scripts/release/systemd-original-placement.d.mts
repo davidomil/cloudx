@@ -43,16 +43,17 @@ export class SystemdOriginalPlacement {
   launchBootstrap(input: {
     allocation: {
       root: string;
+      topology: "original-host-child";
       transferId: string;
       command: string;
       args: [string] | string[];
       entry: string;
+      configurationFile: string;
       stopOwners: {
         old: { pid: number; processIdentity: string; pidNamespace: string };
-        next: { pid: number; processIdentity: string; pidNamespace: string };
       };
     };
-    stopScopes: [OriginalManagerScope, OriginalManagerScope];
+    stopScopes: [OriginalManagerScope];
     signal: AbortSignal;
   }): Promise<OriginalBootstrapInvocation>;
   assertBootstrapInvocation(

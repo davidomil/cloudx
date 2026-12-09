@@ -3,13 +3,14 @@ import { requestReleaseHost } from "./host.mjs";
 
 const actions = new Set([
   "prepare",
+  "initialize",
   "promote",
   "observe",
   "reconcile",
   "collect",
 ]);
 const usage =
-  "Usage: cloudx-release <absolute-control-socket> status | <prepare|promote|observe|reconcile|collect> <JSON request>";
+  "Usage: cloudx-release <absolute-control-socket> status | <prepare|initialize|promote|observe|reconcile|collect> <JSON request>";
 
 /** CLI and future Settings clients use the same operation owner and immutable operation ID. */
 export async function runReleaseClient(args, write) {

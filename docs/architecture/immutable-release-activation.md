@@ -252,19 +252,22 @@ production lifecycle adoption/cutover/deployment remain open.
 The [host entry adapter](../../scripts/release/host-entry.mjs) forwards an original
 allocation through the in-process `startReleaseHost` argument. Closed JSON cannot
 carry custody. `ReleaseHost.listen` still validates the actual installer or
-received lock before binding the journal writer. The experimental executable now
-requires `fresh <private host configuration> <domain>...`; the old configuration-only
-invocation is not supported. Fresh startup uses the exclusive allocator and refuses
-existing roots without trying another startup path. This is not a complete managed
-boot, adoption, first-activation or shutdown protocol.
+received lock before binding the journal writer. The experimental executable accepts
+`fresh <private host configuration> <domain>...` or
+`received <private host configuration>`. Received startup consumes the actual native
+parent IPC delivery and claims the already-bound journal exactly once. It does not
+create another writer from serialized custody. The old configuration-only invocation
+is not supported. Fresh startup uses the exclusive allocator and refuses existing
+roots without trying another startup path. Managed boot, adoption and complete
+shutdown remain unfinished.
 
 Candidate validation and original process placement now have separate concrete
 owners. `SystemdCandidateManager` retains candidate isolation and settlement.
 `SystemdOriginalPlacement` retains exact original child, IPC, scope and invocation
 checks for bootstrap placement. Host composition supplies separate IO ports.
-Neither owner forwards the other's operations. This extraction preserves the
-existing privileged system-manager requirements; it does not implement a user
-backend, privileged companion or complete startup transition.
+Neither owner forwards the other's operations. Original placement qualifies the
+system manager or the exact current user's manager before dispatch. These source
+checks do not establish complete startup or supported-host acceptance.
 
 The existing `createReleaseHost` composes a host-owned public ingress and original
 role launcher with `InstallationOwner`; it uses the existing journal. A web launch
@@ -276,8 +279,35 @@ original launch reference. The original bootstrap restricts later Node imports
 and requires within-load file identity stability in those canonical read-only
 component directories. It does not prove continued manifest contents, Worker
 inheritance, native shared-library isolation or OS containment.
-Initial lifecycle/broker/host ownership and host-self
-transfer still require genuine bootstrap/handoff producers and refuse here.
+The replacement host is the original bootstrap child, not another host role child.
+Its reservation requires one original old-host stop scope. Its fixed command names
+the approved interpreter, bootstrap entry and explicit private configuration file.
+The executable consumes received custody instead of discarding it. It constructs
+the actual host and calls the first-startup continuation. The continuation commits
+selection, constructs broker/lifecycle/web roles, commits original ownership, opens
+writer admission, selects ingress and requests actual runtime observation in that
+order. Unit ordering checks are not complete first-activation acceptance.
+
+`OriginalInstallationHost` observes the received journal, selected immutable loaded
+module, original interpreter/entry invocation, placed manager scope and kernel-owned
+control socket. Its private observation identity replaces the impossible host child
+`launchRef`. Completing first startup converts the pending bootstrap lease into a
+live installation-host lease. It does not settle the still-running host. Existing
+installation transfer, managed restart, old-parent retirement and the sealed-idle
+maintenance boundary remain separate unfinished gates. No compatibility branch or
+deployment is introduced by these source changes.
+
+The explicit private `initialize` action accepts only `operationId` and
+`expectedGeneration: 0`. The CLI uses the same `/v1/initialize` endpoint.
+`InstallationOwner` derives the transfer, approved selection, interpreter closure
+and execution from its actual original installer and ready operation. The client
+cannot supply those authorities. Admission returns after the durable reservation;
+the original host job continues independently of the client. Endpoint drain does
+not join that same activation job from inside itself. Placement and startup
+failures keep their diagnostic and held roots. The old lock copy retires only
+after both durable mutator readiness and completed new-host startup are observed.
+This explicit first-installation path does not implement legacy adoption or
+existing-installation maintenance.
 
 The retained-role channel producer is a partial C0 continuation. The original
 launcher reserves the complete role allocation, lease, selection, source,

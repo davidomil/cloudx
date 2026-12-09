@@ -29,7 +29,7 @@ export class BootstrapTransfer {
   start(
     reference: BootstrapReference,
     input: {
-      stopScopes: [OriginalManagerScope, OriginalManagerScope];
+      stopScopes: [OriginalManagerScope];
       signal: AbortSignal;
     },
   ): Promise<Readonly<OriginalLockIdentity>>;

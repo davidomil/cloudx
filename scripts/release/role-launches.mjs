@@ -1703,6 +1703,16 @@ async function originalSocketInode(endpoint, pid) {
   );
   return inode;
 }
+export async function observeOriginalEndpoint(endpoint, pid) {
+  const before = await privateSocketIdentity(endpoint);
+  const socketInode = await originalSocketInode(endpoint, pid);
+  assert(
+    same(before, await privateSocketIdentity(endpoint)) &&
+      socketInode === await originalSocketInode(endpoint, pid),
+    "Original endpoint changed during its kernel ownership observation.",
+  );
+  return { ...before, socketInode };
+}
 export function readRoleJson(endpoint, pathname, host = "localhost") {
   return new Promise((resolve, reject) => {
     const request = http.request(

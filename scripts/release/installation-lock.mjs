@@ -317,6 +317,7 @@ export class OriginalInstallationLock {
       );
       if (record.signal?.aborted) failCustody(record, record.signal.reason);
       this.assertHeld();
+      record.delegatedJournal = journal;
     } catch (error) {
       failCustody(record, error);
       throw error;
@@ -531,6 +532,27 @@ export function assertReceivedInstallationLock(custody) {
   assert(
     record?.transferred,
     "Original received installation custody is required; acquiring a new lock does not adopt an installation.",
+  );
+  custody.assertHeld();
+}
+
+export function takeReceivedInstallationJournal(custody) {
+  const record = originals.get(custody);
+  assert(
+    record?.transferred && record.delegatedJournal && !record.requireParent,
+    "Original received-host journal requires completed parent delegation.",
+  );
+  custody.assertHeld();
+  assert(!record.journalClaimed, "Claim the original received-host journal exactly once.");
+  record.journalClaimed = true;
+  return record.delegatedJournal;
+}
+
+export function assertReceivedInstallationJournal(custody, journal) {
+  const record = originals.get(custody);
+  assert(
+    record?.journalClaimed && record.delegatedJournal === journal,
+    "The original claimed received-host journal is required.",
   );
   custody.assertHeld();
 }

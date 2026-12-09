@@ -6,7 +6,7 @@ import { createReleaseHost, createFreshReleaseHost } from "./host.mjs";
 import { assert } from "./manifest.mjs";
 
 const STARTUP_USAGE =
-  "Usage: host-entry.mjs fresh <private host configuration> <domain>...";
+  "Usage: host-entry.mjs fresh <private host configuration> <domain>... | received <private host configuration>";
 
 /** Explicit installation startup. It neither discovers nor adopts an existing role process. */
 async function readHostConfiguration(configurationFile) {
@@ -71,26 +71,35 @@ export async function startReleaseHost(configurationFile, originalAllocation) {
   return createReleaseHost({
     ...(await readHostConfiguration(configurationFile)),
     originalAllocation,
+    bootstrapConfigurationFile: configurationFile,
   }).listen();
 }
 
 /** A caller must supply explicit new domain identities; existing roots refuse allocation. */
 export async function startFreshReleaseHost(configurationFile, { domains }) {
   const host = await createFreshReleaseHost(
-    await readHostConfiguration(configurationFile),
+    { ...(await readHostConfiguration(configurationFile)), bootstrapConfigurationFile: configurationFile },
     { domains },
   );
   return host.listen();
 }
 
+export async function startReceivedReleaseHost(configurationFile) {
+  const configuration = await readHostConfiguration(configurationFile);
+  const { runBootstrapHelper } = await import("./bootstrap-entry.mjs");
+  const originalAllocation = await runBootstrapHelper();
+  return createReleaseHost({ ...configuration, originalAllocation, bootstrapConfigurationFile: configurationFile }).listen();
+}
+
 export async function startReleaseHostCommand(args) {
   assert(
     Array.isArray(args) &&
-      args.length >= 3 &&
       args.every((argument) => typeof argument === "string") &&
-      args[0] === "fresh",
+      ((args[0] === "fresh" && args.length >= 3) ||
+        (args[0] === "received" && args.length === 2)),
     STARTUP_USAGE,
   );
+  if (args[0] === "received") return startReceivedReleaseHost(args[1]);
   const [, configurationFile, ...domains] = args;
   return startFreshReleaseHost(configurationFile, { domains });
 }

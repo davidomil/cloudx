@@ -15,3 +15,6 @@ export function startFreshReleaseHost(
 export function startReleaseHostCommand(
   args: readonly string[],
 ): Promise<import("./host.mjs").ReleaseHost>;
+export function startReceivedReleaseHost(
+  configurationFile: string,
+): Promise<import("./host.mjs").ReleaseHost>;

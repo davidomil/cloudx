@@ -79,6 +79,8 @@ function actor(pid) {
     pid,
     connected: true,
     exitCode: null,
+    channel: { unref: vi.fn() },
+    unref: vi.fn(),
   });
 }
 beforeEach(() => {
@@ -116,7 +118,7 @@ async function fixture({ uid = 0 } = {}) {
         schema: 1,
         ...ref,
         stage: "reserved",
-        bootstrap: { components: [hash("a"), hash("b")] },
+        bootstrap: { topology: "original-host-child", configurationFile: "/source/private-host.json", components: [hash("a"), hash("b")] },
         mutator: { epoch: 0, identity: custody.identity, transferId },
         deadlineMs: 1000,
       },
@@ -127,48 +129,19 @@ async function fixture({ uid = 0 } = {}) {
     read: async () => structuredClone(state),
     withTransaction: async (change) => change(state),
   };
-  const child = actor(999),
-    successor = actor(888);
-  const hostReference = {
-    operationId: "update",
-    role: "host",
-    allocationId: "original-selected-host",
-  };
+  const child = actor(999);
   state.handoffs["original-bootstrap"].selected = {
     runtimes: {
       host: {
         generation: 2,
         manifestDigest: hash("d"),
         componentDigest: hash("c"),
-        launchRef: hostReference,
       },
     },
   };
-  state.operations.update.roleLaunches = {
-    host: {
-      role: "host",
-      allocationId: hostReference.allocationId,
-      generation: 2,
-      manifestDigest: hash("d"),
-      componentDigest: hash("c"),
-      stage: "dispatched",
-      execution: {
-        pid: 888,
-        identity: "11111111-1111-1111-1111-111111111111:888",
-        pidNamespace: "pid:[owned]",
-      },
-    },
-  };
-  fake.spawn.mockReturnValueOnce(successor);
-  expect(
-    spawnOriginalChild("/source-fake/selected-host", [], {
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-    }),
-  ).toBe(successor);
   fake.spawn.mockReset();
   const groups = new Map([
     [process.pid, "/system.slice/old.service"],
-    [888, "/system.slice/new.service"],
     [999, "/system.slice/old.service"],
   ]);
   const faults = {
@@ -221,7 +194,6 @@ async function fixture({ uid = 0 } = {}) {
   const placement = new SystemdOriginalPlacement({ io });
   const stopScopes = [
     await placement.captureOriginalScope(process),
-    await placement.captureOriginalScope(successor),
   ];
   fake.spawn.mockImplementation(() => {
     expect(state.handoffs["original-bootstrap"].helper.stage).toBe(
@@ -252,13 +224,16 @@ async function fixture({ uid = 0 } = {}) {
       );
     }
     if (message.type === "cloudx-bootstrap-mutator-commit")
-      queueMicrotask(() =>
+      queueMicrotask(() => {
         child.emit("message", {
           type: "cloudx-bootstrap-mutator-ready",
           transfer: message.transfer,
           mutator: message.mutator,
-        }),
-      );
+        });
+        child.emit("message", {
+          type: "cloudx-bootstrap-host-ready", transfer: message.transfer, mutator: message.mutator,
+        });
+      });
   });
   let receipt;
   const owner = {
@@ -584,7 +559,7 @@ it.each([
   expect(f.state.leases).toEqual(roots);
 });
 
-it("reserves full roots before spawning the fixed passive helper and moves its original PID outside both stop scopes", async () => {
+it("reserves full roots before spawning the actual replacement host outside the old stop scope", async () => {
   const f = await fixture();
   const identity = await f.transfer.start(ref, {
     stopScopes: f.stopScopes,
@@ -593,6 +568,7 @@ it("reserves full roots before spawning the fixed passive helper and moves its o
   expect(identity).toMatchObject({ pid: 999, hostInstanceId: transferId });
   expect(fake.spawn.mock.calls[0][1]).toEqual([
     `/installation/artifacts/${hash("a")}/bootstrap-entry.mjs`,
+    "/source/private-host.json",
   ]);
   expect(fake.spawn.mock.calls[0][2]).toMatchObject({
     detached: false,
@@ -644,27 +620,40 @@ it.each([
   },
 );
 
-it("rejects duplicated old stop scopes instead of treating two labels as old and new ownership", async () => {
+it("keeps an original bootstrap transport failure private when its public diagnostic is cleared", async () => {
+  const subject = await fixture();
+  const launching = vi.spyOn(subject.placement, "launchBootstrap");
+  await subject.transfer.start(ref, { stopScopes: subject.stopScopes, signal: subject.controller.signal });
+  const invocation = await launching.mock.results[0].value;
+  const failure = new Error("Original bootstrap transport failed.");
+  subject.child.emit("error", failure);
+  invocation.failure = null;
+  await expect(subject.placement.assertBootstrapInvocation(invocation)).rejects.toBe(failure);
+  expect(subject.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+});
+
+it("refuses the old two-stop-scope protocol instead of guessing a successor", async () => {
   const f = await fixture();
   await expect(
     f.transfer.start(ref, {
       stopScopes: [f.stopScopes[0], f.stopScopes[0]],
       signal: f.controller.signal,
     }),
-  ).rejects.toThrow("new stop scope");
+  ).rejects.toThrow("One exact original old host stop scope");
   expect(fake.spawn).not.toHaveBeenCalled();
 });
 
-it("requires the new scope to match the original selected host allocation", async () => {
+it("places the actual replacement host without requiring a prelaunched selected sibling", async () => {
   const f = await fixture();
   delete f.state.operations.update.roleLaunches;
-  await expect(
-    f.transfer.start(ref, {
-      stopScopes: f.stopScopes,
-      signal: f.controller.signal,
-    }),
-  ).rejects.toThrow("original selected passive host launch");
-  expect(fake.spawn).not.toHaveBeenCalled();
+  delete f.state.handoffs["original-bootstrap"].selected.runtimes.host.launchRef;
+  const target = await f.transfer.start(ref, {
+    stopScopes: [f.stopScopes[0]], signal: f.controller.signal,
+  });
+  expect(target.pid).toBe(f.child.pid);
+  expect(target.hostInstanceId).toBe(ref.transferId);
+  expect(fake.spawn).toHaveBeenCalledOnce();
+  expect(f.state.handoffs["original-bootstrap"].helper.identity).toEqual(target);
   expect(f.state.leases[`bootstrap:${transferId}`]).toBeDefined();
 });
 
@@ -811,7 +800,7 @@ it("retains sender failure and primitive cleanup errors and removes every other 
   expectJoinedMutatorExchange(f);
 });
 
-it("requires actual lock custody ACK and durable helper ACK without closing or rebinding the original Server", async () => {
+it("requires custody and fully started host ACKs before the caller can retire its original Server copy", async () => {
   const f = await fixture();
   await f.transfer.start(ref, {
     stopScopes: f.stopScopes,
@@ -841,17 +830,95 @@ it.each([null, undefined])(
     });
     mutatorCommitSend(f, (message, done) => {
       done(success);
-      queueMicrotask(() =>
+      queueMicrotask(() => {
         f.child.emit("message", {
           type: "cloudx-bootstrap-mutator-ready",
           transfer: message.transfer,
           mutator: message.mutator,
-        }),
-      );
+        });
+        f.child.emit("message", {
+          type: "cloudx-bootstrap-host-ready", transfer: message.transfer, mutator: message.mutator,
+        });
+      });
       return false;
     });
     await f.transfer.delegate(ref);
     expectJoinedMutatorExchange(f);
+  },
+);
+
+it("keeps the original sender and roots until the actual host reports completed startup", async () => {
+  const fixture = await fixtureForReadiness();
+  let commit;
+  mutatorCommitSend(fixture, (message, done) => {
+    commit = message;
+    done(null);
+    fixture.child.emit("message", {
+      type: "cloudx-bootstrap-mutator-ready", transfer: message.transfer, mutator: message.mutator,
+    });
+  });
+  let completed = false;
+  const running = fixture.transfer.delegate(ref).then(() => { completed = true; });
+  await vi.waitFor(() => expect(commit).toBeDefined());
+  expect(completed).toBe(false);
+  expect(fixture.child.unref).not.toHaveBeenCalled();
+  expect(fixture.child.channel.unref).not.toHaveBeenCalled();
+  expect(fake.servers[0].listening).toBe(true);
+  expect(fixture.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+  fixture.child.emit("message", {
+    type: "cloudx-bootstrap-host-ready", transfer: commit.transfer, mutator: commit.mutator,
+  });
+  await running;
+  expect(completed).toBe(true);
+  expect(fixture.child.unref).toHaveBeenCalledOnce();
+  expect(fixture.child.channel.unref).toHaveBeenCalledOnce();
+  expectJoinedMutatorExchange(fixture);
+});
+
+async function fixtureForReadiness() {
+  const context = await fixture();
+  await context.transfer.start(ref, { stopScopes: context.stopScopes, signal: context.controller.signal });
+  return context;
+}
+
+it.each(["missing transfer", "missing mutator", "extra field", "unexpected handle"])(
+  "joins malformed readiness with %s instead of throwing from the original IPC callback", async (problem) => {
+    const context = await fixtureForReadiness();
+    let commit;
+    mutatorCommitSend(context, (message, done) => { commit = message; done(null); });
+    const running = context.transfer.delegate(ref).then(() => ({ accepted: true }), (reason) => ({ reason }));
+    await vi.waitFor(() => expect(commit).toBeDefined());
+    const message = { type: "cloudx-bootstrap-mutator-ready", transfer: commit.transfer, mutator: commit.mutator };
+    if (problem === "missing transfer") delete message.transfer;
+    if (problem === "missing mutator") delete message.mutator;
+    if (problem === "extra field") message.extra = "not part of the protocol";
+    expect(() => context.child.emit("message", message, problem === "unexpected handle" ? {} : undefined)).not.toThrow();
+    const result = await running;
+    expect(result.accepted).toBeUndefined();
+    expect(result.reason).toBeInstanceOf(Error);
+    expect(result.reason.message).toMatch(/Malformed/);
+    expect(fake.servers[0].listening).toBe(true);
+    expect(context.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+    expectJoinedMutatorExchange(context);
+  },
+);
+
+it.each(["host before mutator", "duplicate mutator", "foreign host epoch"])(
+  "refuses %s without retiring original sender custody or roots", async (problem) => {
+    const context = await fixtureForReadiness();
+    mutatorCommitSend(context, (message, done) => {
+      done(null);
+      const ready = { type: "cloudx-bootstrap-mutator-ready", transfer: message.transfer, mutator: message.mutator };
+      if (problem !== "host before mutator") context.child.emit("message", ready);
+      context.child.emit("message", problem === "duplicate mutator" ? ready : {
+        ...ready, type: "cloudx-bootstrap-host-ready",
+        mutator: problem === "foreign host epoch" ? { ...message.mutator, epoch: message.mutator.epoch + 1 } : message.mutator,
+      });
+    });
+    await expect(context.transfer.delegate(ref)).rejects.toThrow(/readiness|Foreign/);
+    expect(fake.servers[0].listening).toBe(true);
+    expect(context.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+    expectJoinedMutatorExchange(context);
   },
 );
 

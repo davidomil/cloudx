@@ -75,6 +75,13 @@ it("reports a host conflict without claiming successful activation", async () =>
     error: "Actual runtime observation failed.",
   });
 });
+
+it("sends first initialization as an explicit action without serialized custody or selection", async () => {
+  const context = await fixture();
+  const request = { operationId: "first", expectedGeneration: 0 };
+  expect(await runReleaseClient([context.socket, "initialize", JSON.stringify(request)], () => {})).toBe(0);
+  expect(context.requests).toEqual([{ method: "POST", path: "/v1/initialize", body: request }]);
+});
 it.each([
   ["relative.sock", "status"],
   ["/tmp/host.sock", "exec", "{}"],

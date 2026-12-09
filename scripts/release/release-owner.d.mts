@@ -74,7 +74,7 @@ export interface RuntimeObservation {
   runtimeReady: boolean;
   attachmentsReady: boolean;
   writerGeneration: number;
-  runtimes: Record<string, import("./role-launches.mjs").RoleObservation>;
+  runtimes: Record<string, import("./role-launches.mjs").RoleObservation | import("./installation-host.mjs").InstallationHostObservation>;
   [key: string]: unknown;
 }
 export interface AccountPurposePermission {
@@ -105,7 +105,10 @@ export interface BootstrapReservation extends BootstrapReference {
   deadlineMs: number;
 }
 export class InstallationOwner {
+  reserveFirstBootstrap(input: { operationId: string; expectedGeneration: 0 }): Promise<BootstrapReference>;
+  bindInstallationHost(host: import("./installation-host.mjs").OriginalInstallationHost): void;
   constructor(options: {
+    bootstrapConfigurationFile?: string;
     preparationAuthority?: import("./candidate-supervisor.mjs").PreparationAuthority;
     settlementAuthority?: SettlementAuthority;
     /** The existing lifecycle owner; does not create another admission authority. */
@@ -232,7 +235,6 @@ export class InstallationOwner {
     reference: BootstrapReference,
     input: {
       newHostIdentity: import("./journal.mjs").OriginalLockIdentity;
-      helperSettlement: string;
     },
   ): Promise<unknown>;
   prepare(request: {

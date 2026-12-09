@@ -4,6 +4,7 @@ import type { ReleaseJournal } from "./journal.mjs";
 type InstallationOptions = ConstructorParameters<typeof InstallationOwner>[0];
 export function createReleaseHost(options: {
   root: string;
+  bootstrapConfigurationFile?: string;
   socketPath: string;
   approvalDirectory: string;
   trustedKeys: Record<string, string>;
@@ -75,18 +76,24 @@ export class ReleaseHost {
   });
   listen(): Promise<this>;
   close(): Promise<void>;
+  drainEndpoints(): Promise<void>;
+  initialize(input: { operationId: string; expectedGeneration: 0 }): Promise<unknown>;
+  dispatchBootstrap(
+    reference: import("./installation-lock.mjs").BootstrapReference,
+    options: { stopScopes: [import("./systemd-original-placement.mjs").OriginalManagerScope]; signal: AbortSignal },
+  ): Promise<unknown>;
   beginBootstrapTransfer(
     input: import("./release-owner.mjs").BootstrapReservation,
     options: {
       signal: AbortSignal;
       stopScopes: [
         import("./systemd-original-placement.mjs").OriginalManagerScope,
-        import("./systemd-original-placement.mjs").OriginalManagerScope,
       ];
     },
   ): Promise<unknown>;
   status(): Promise<object>;
   activate(operationId: string): Promise<void>;
+  continueBootstrap(reference: import("./installation-lock.mjs").BootstrapReference): Promise<unknown>;
   observeRuntimeSelection(
     active: import("./journal.mjs").ActiveGeneration,
   ): Promise<import("./release-owner.mjs").RuntimeObservation>;

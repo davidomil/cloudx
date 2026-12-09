@@ -23,6 +23,7 @@ import { OriginalRoleLaunches, readRoleJson } from "./role-launches.mjs";
 import { StableIngress } from "./stable-ingress.mjs";
 import { assert } from "./manifest.mjs";
 import { BootstrapTransfer } from "./bootstrap-transfer.mjs";
+import { OriginalInstallationHost } from "./installation-host.mjs";
 import { assertOriginalAttachmentJoins } from "./attachment-custody.mjs";
 import {
   OriginalInstaller,
@@ -31,6 +32,8 @@ import {
 import {
   OriginalInstallationLock,
   assertReceivedInstallationLock,
+  takeReceivedInstallationJournal,
+  assertReceivedInstallationJournal,
 } from "./installation-lock.mjs";
 
 const MAX_CONTROL_BYTES = 4 * 1024 * 1024;
@@ -85,10 +88,14 @@ export function createReleaseHost({
   roleConfigurations,
   ingress: ingressOptions,
   originalAllocation,
+  bootstrapConfigurationFile,
 }) {
   const hostInstanceId =
     originalAllocation?.custody.identity.hostInstanceId ?? randomUUID();
-  const journal = new ReleaseJournal(root);
+  const journal = originalAllocation && !originalAllocation.grant
+    ? takeReceivedInstallationJournal(originalAllocation.custody)
+    : new ReleaseJournal(root);
+  assert(journal.root === root, "Original host configuration and journal must name the same installation.");
   const store = new ArtifactStore({
     root: path.join(root, "artifacts"),
     allowLocalSources,
@@ -112,6 +119,7 @@ export function createReleaseHost({
   const owner = new InstallationOwner({
     journal,
     store,
+    bootstrapConfigurationFile,
     serviceRuntime,
     accountAuthorityCheckpointSource,
     approvedTargetSource,
@@ -234,7 +242,9 @@ export class ReleaseHost {
       else assertReceivedInstallationLock(this.custody);
       const state = await this.journal.read();
       const epoch = state.handoffs["original-bootstrap"]?.mutator?.epoch ?? 0;
-      this.journal.bindOriginalMutator(this.custody, { epoch });
+      if (this.originalAllocation.grant)
+        this.journal.bindOriginalMutator(this.custody, { epoch });
+      else assertReceivedInstallationJournal(this.custody, this.journal);
       this.owner.bindBootstrapCustody(this.custody);
       if (this.originalAllocation.grant)
         await this.owner.initializeBootstrapInstaller(
@@ -274,6 +284,16 @@ export class ReleaseHost {
         uid: info.uid,
       });
       if (this.ingress) await this.ingress.listen();
+      if (!this.originalAllocation.grant) {
+        this.installationHost = new OriginalInstallationHost({
+          custody: this.custody,
+          journal: this.journal,
+          store: this.store,
+          placement: this.placement,
+          endpoint: this.socketPath,
+        });
+        this.owner.bindInstallationHost(this.installationHost);
+      }
       return this;
     } catch (error) {
       try {
@@ -374,6 +394,9 @@ export class ReleaseHost {
           );
           body = await pending;
           code = 202;
+        } else if (request.url === "/v1/initialize") {
+          body = await this.initialize(input(value, ["operationId", "expectedGeneration"]));
+          code = 202;
         } else if (request.url === "/v1/promote") {
           body = await this.owner.promote(
             input(value, ["operationId", "expectedGeneration"]),
@@ -462,14 +485,86 @@ export class ReleaseHost {
     };
   }
 
+  async initialize(value) {
+    value = structuredClone(value);
+    assert(value.expectedGeneration === 0 && this.originalAllocation?.grant && this.bootstrap,
+      "First startup requires an original installer and expected generation zero.");
+    if (this.job) {
+      assert(this.job.kind === "initialize" && this.job.id === value.operationId,
+        "Another installation operation is already running.");
+      return this.job.admission;
+    }
+    let admitted, failed;
+    const admission = new Promise((resolve, reject) => { admitted = resolve; failed = reject; });
+    const job = { kind: "initialize", id: value.operationId, admission };
+    this.job = job;
+    job.finished = (async () => {
+      const reference = await this.owner.reserveFirstBootstrap(value);
+      admitted({ operationId: value.operationId, stage: "ready", bootstrapStage: "reserved", transferId: reference.transferId });
+      const scope = await this.placement.captureOriginalScope();
+      return this.dispatchBootstrap(reference, { stopScopes: [scope], signal: new AbortController().signal });
+    })().catch(async (error) => {
+      failed(error);
+      const diagnostic = String(error?.message ?? error).slice(0, 4096);
+      this.bootstrapFailure = { operationId: value.operationId, diagnostic };
+      try {
+        await this.journal.withTransaction((state) => {
+          const operation = state.operations[value.operationId];
+          if (operation) operation.diagnostic = diagnostic;
+        });
+      } catch (checkpoint) {
+        console.error("Original first-startup failure could not be checkpointed.", new AggregateError([error, checkpoint]));
+      }
+    }).finally(() => {
+      if (this.job === job) this.job = undefined;
+    });
+    return admission;
+  }
+
   async beginBootstrapTransfer(input, options) {
+    assert(input.previous === null,
+      "Existing installation ownership requires sealed maintenance before host replacement.");
     assert(
       this.bootstrap,
       "The original installation host must hold current bootstrap custody.",
     );
     const reference = await this.bootstrap.reserve(input);
+    return this.dispatchBootstrap(reference, options);
+  }
+
+  async dispatchBootstrap(reference, options) {
     await this.bootstrap.start(reference, options);
-    return this.bootstrap.delegate(reference);
+    await this.drainEndpoints();
+    const result = await this.bootstrap.delegate(reference);
+    await this.custody.closeDelegatedCopy();
+    return result;
+  }
+
+  async continueBootstrap(reference) {
+    reference = structuredClone(reference);
+    assert(this.installationHost instanceof OriginalInstallationHost,
+      "First startup requires the actual received installation host.");
+    this.installationHost.assertOwner(this.custody, this.journal);
+    await this.custody.assertCurrent();
+    const state = await this.journal.read();
+    const transfer = state.handoffs["original-bootstrap"];
+    assert(
+      transfer?.stage === "helper-custody" && transfer.previous === null &&
+        ["operationId", "attempt", "transferId"].every((key) => transfer[key] === reference[key]) &&
+        canonicalJson(transfer.mutator.identity) === canonicalJson(this.custody.identity),
+      "First startup requires original received installer custody; existing ownership needs sealed maintenance.",
+    );
+    const helperIdentity = this.custody.identity;
+    await this.owner.commitBootstrapSelection(reference, { helperIdentity });
+    for (const role of ["broker", "lifecycle", "web"])
+      await this.launches.launch(reference.operationId, role);
+    await this.owner.commitBootstrapOwnership(reference, { helperIdentity });
+    const selected = (await this.journal.read()).active;
+    for (const role of ["broker", "lifecycle"])
+      await this.launches.admit(selected.runtimes[role].launchRef);
+    await this.activate(reference.operationId);
+    await this.owner.observe({ operationId: reference.operationId });
+    return this.owner.completeBootstrapTransfer(reference, { newHostIdentity: helperIdentity });
   }
 
   async status() {
@@ -491,7 +586,8 @@ export class ReleaseHost {
         stage: operation.stage,
         release: operation.manifest.release,
         manifestDigest: operation.manifestDigest,
-        diagnostic: operation.diagnostic ?? null,
+        diagnostic: this.bootstrapFailure?.operationId === operation.id
+          ? this.bootstrapFailure.diagnostic : operation.diagnostic ?? null,
       })),
     };
   }
@@ -508,6 +604,11 @@ export class ReleaseHost {
     );
     for (const [role, runtime] of Object.entries(active.runtimes))
       if (role !== "web") {
+        if (role === "host") {
+          assert(this.installationHost, "The actual received installation host is required.");
+          await this.installationHost.observe(active);
+          continue;
+        }
         assert(
           runtime.launchRef,
           "Original writer/bootstrap ownership transfer is required before web launch.",
@@ -533,6 +634,11 @@ export class ReleaseHost {
     const selected = canonicalJson(active);
     const runtimes = {};
     for (const role of ["web", "lifecycle", "broker", "host"]) {
+      if (role === "host") {
+        assert(this.installationHost, "The actual received installation host is required.");
+        runtimes.host = await this.installationHost.observe(active);
+        continue;
+      }
       assert(
         active.runtimes?.[role]?.launchRef,
         `The original ${role} launch reference is required.`,
@@ -561,13 +667,16 @@ export class ReleaseHost {
       canonicalJson(after) === canonicalJson(attachments),
       "Original broker/session/client attachments changed during observation.",
     );
-    for (const [role, runtime] of Object.entries(runtimes))
+    for (const [role, runtime] of Object.entries(runtimes)) {
+      const current = role === "host"
+        ? await this.installationHost.observe(active)
+        : await this.launches.observe(active.runtimes[role].launchRef);
       assert(
-        canonicalJson(
-          await this.launches.observe(active.runtimes[role].launchRef),
-        ) === canonicalJson(runtime),
+        canonicalJson(current) === canonicalJson(runtime),
         "Original role invocation or endpoint changed during attachment observation.",
       );
+      runtimes[role] = current;
+    }
     assert(
       canonicalJson(await this.ingress.observe(active)) ===
         canonicalJson(ingress) &&
@@ -587,12 +696,16 @@ export class ReleaseHost {
     };
   }
 
-  async close() {
+  async drainEndpoints() {
     if (this.ingress?.server.listening) await this.ingress.close();
     if (this.server?.listening)
       await new Promise((resolve, reject) =>
         this.server.close((error) => (error ? reject(error) : resolve())),
       );
+  }
+
+  async close() {
+    await this.drainEndpoints();
     await this.job?.finished;
     // Original lock custody remains held until durable delegation. Closing HTTP is not writer settlement.
   }

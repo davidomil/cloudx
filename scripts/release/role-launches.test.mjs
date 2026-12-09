@@ -770,7 +770,6 @@ async function retainedCustodyFixture(role = "web") {
   const child = fake.spawn.mock.results[0].value;
   const stopScopes = [
     await placement.captureOriginalScope(),
-    await placement.captureOriginalScope(child),
   ];
   fake.spawn.mockImplementationOnce(() => {
     queueMicrotask(() => helper.emit("spawn"));
@@ -778,9 +777,9 @@ async function retainedCustodyFixture(role = "web") {
   });
   const invocation = await placement.launchBootstrap({
     allocation: {
-      root: f.journal.root, transferId,
-      command: "/inert/node", args: ["/inert/bootstrap-entry.mjs"], entry: "/inert/bootstrap-entry.mjs",
-      stopOwners: { old: stopScopes[0].execution, next: stopScopes[1].execution },
+      root: f.journal.root, transferId, topology: "original-host-child",
+      command: "/inert/node", args: ["/inert/bootstrap-entry.mjs", "/inert/private-host.json"], entry: "/inert/bootstrap-entry.mjs", configurationFile: "/inert/private-host.json",
+      stopOwners: { old: stopScopes[0].execution },
     },
     stopScopes,
     signal: new AbortController().signal,

@@ -195,9 +195,43 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
+  let original;
   try {
-    await runBootstrapHelper();
+    assert(process.argv.length === 3, "Original bootstrap host requires its fixed private configuration path.");
+    original = await runBootstrapHelper();
+    const { startReleaseHost } = await import("./host-entry.mjs");
+    const host = await startReleaseHost(process.argv[2], original);
+    const mutator = original.journal.readExisting((state) => state.handoffs["original-bootstrap"].mutator);
+    let closing;
+    const close = () => {
+      closing ??= host.close().catch((error) => {
+        console.error("Original bootstrap host shutdown failed.", error);
+        process.exitCode = 1;
+      });
+    };
+    process.once("SIGINT", close);
+    process.once("SIGTERM", close);
+    await host.continueBootstrap(original.reference);
+    await new Promise((resolve, reject) => process.send({
+      type: "cloudx-bootstrap-host-ready", transfer: original.reference, mutator,
+    }, (error) => error == null ? resolve() : reject(error)));
   } catch (error) {
+    if (original) {
+      try {
+        await original.journal.withTransaction((state) => {
+          const transfer = state.handoffs["original-bootstrap"];
+          assert(transfer && ["operationId", "attempt", "transferId"].every((key) =>
+            transfer[key] === original.reference[key]),
+          "Original bootstrap failure belongs to another transfer.");
+          const diagnostic = String(error?.message ?? error).slice(0, 4096);
+          transfer.diagnostic = diagnostic;
+          const operation = state.operations[original.reference.operationId];
+          if (operation) operation.diagnostic = diagnostic;
+        });
+      } catch (checkpoint) {
+        error = new AggregateError([error, checkpoint], "Original bootstrap startup failed and its diagnostic could not be checkpointed.");
+      }
+    }
     console.error(
       "Original bootstrap transfer stopped; retain its attempt and all possibly-live roots.",
       error,

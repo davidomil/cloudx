@@ -49,6 +49,8 @@ export class BootstrapTransfer {
     return this.owner.reserveBootstrapTransfer(input);
   }
   async start(ref, { stopScopes, signal }) {
+    ref = structuredClone(ref);
+    stopScopes = Array.isArray(stopScopes) ? [...stopScopes] : stopScopes;
     assert(
       !this.#live.has(ref.transferId),
       "An original helper attempt cannot be replayed.",
@@ -97,9 +99,11 @@ export class BootstrapTransfer {
       const allocation = {
         root: this.journal.root,
         ...ref,
+        topology: row.bootstrap.topology,
+        configurationFile: row.bootstrap.configurationFile,
         command: file(node),
         entry: file(entry),
-        args: [file(entry)],
+        args: [file(entry), row.bootstrap.configurationFile],
         componentDirectories: components.map((digest) =>
           this.store.componentPath(digest),
         ),
@@ -211,8 +215,9 @@ export class BootstrapTransfer {
   }
   #stopOwners(state, row, stopScopes) {
     assert(
-      Array.isArray(stopScopes) && stopScopes.length === 2,
-      "Both exact original old and selected successor stop scopes are required.",
+      row.bootstrap.topology === "original-host-child" &&
+        Array.isArray(stopScopes) && stopScopes.length === 1,
+      "One exact original old host stop scope is required for the replacement host child.",
     );
     const original = this.custody.identity;
     const old = stopScopes[0].execution;
@@ -222,32 +227,10 @@ export class BootstrapTransfer {
         old.pidNamespace === original.pidNamespace,
       "The original old stop scope must belong to this exact held installation custody.",
     );
-    const selected = row.selected?.runtimes?.host,
-      ref = selected?.launchRef;
-    const successor =
-      ref && state.operations[ref.operationId]?.roleLaunches?.host;
     assert(
-      ref?.role === "host" &&
-        successor?.allocationId === ref.allocationId &&
-        successor.role === "host" &&
-        ["dispatched", "live"].includes(successor.stage) &&
-        successor.generation === selected.generation &&
-        successor.manifestDigest === selected.manifestDigest &&
-        successor.componentDigest === selected.componentDigest &&
-        successor.execution,
-      "The original selected passive host launch is required before its stop scope can authorize bootstrap placement.",
-    );
-    const next = {
-      pid: successor.execution.pid,
-      processIdentity: successor.execution.identity,
-      pidNamespace: successor.execution.pidNamespace,
-    };
-    assert(
-      next.pid !== original.pid &&
-        stopScopes[1].execution?.pid === next.pid &&
-        stopScopes[1].execution.processIdentity === next.processIdentity &&
-        stopScopes[1].execution.pidNamespace === next.pidNamespace,
-      "The new stop scope must belong to the exact original selected host execution.",
+      !row.selected?.runtimes?.host?.launchRef &&
+        !state.operations[row.operationId]?.roleLaunches?.host,
+      "A replacement host must be this original child, not a prelaunched sibling.",
     );
     return {
       old: {
@@ -255,7 +238,6 @@ export class BootstrapTransfer {
         processIdentity: original.processIdentity,
         pidNamespace: original.pidNamespace,
       },
-      next,
     };
   }
   async delegate(ref) {
@@ -295,7 +277,7 @@ export class BootstrapTransfer {
         nextMutator,
         lockReceipt,
       });
-      const exchange = waitForMutatorReady(
+      const exchange = waitForBootstrapReadiness(
         original.invocation.child,
         ref,
         nextMutator,
@@ -336,6 +318,8 @@ export class BootstrapTransfer {
         ),
         "Original helper sole-mutator custody changed after its durable ACK.",
       );
+      original.invocation.child.channel.unref();
+      original.invocation.child.unref();
       return result;
     } catch (failure) {
       original.failure = { reason: failure };
@@ -358,11 +342,12 @@ export class BootstrapTransfer {
   }
 }
 
-function waitForMutatorReady(child, transfer, mutator, signal, timeoutMs) {
+function waitForBootstrapReadiness(child, transfer, mutator, signal, timeoutMs) {
   let cancel;
   const ready = new Promise((resolve, reject) => {
     let timer,
-      settled = false;
+      settled = false,
+      mutatorReady = false;
     const finish = (errors = []) => {
       if (settled) return;
       settled = true;
@@ -398,13 +383,23 @@ function waitForMutatorReady(child, transfer, mutator, signal, timeoutMs) {
         new Error("Original helper lost before durable mutator custody ACK."),
       );
     const cancelled = () => failed(signal.reason);
-    const receive = (message) => {
-      if (message?.type !== "cloudx-bootstrap-mutator-ready") return;
-      if (!same(message.transfer, transfer) || !same(message.mutator, mutator))
-        return failed(
-          new Error("Foreign original helper durable custody ACK."),
-        );
-      finish();
+    const receive = (message, handle) => {
+      if (!["cloudx-bootstrap-mutator-ready", "cloudx-bootstrap-host-ready"].includes(message?.type)) return;
+      try {
+        assert(handle == null && Object.keys(message).sort().join() === "mutator,transfer,type",
+          "Malformed original bootstrap readiness message.");
+        assert(same(message.transfer, transfer) && same(message.mutator, mutator),
+          "Foreign original helper durable custody ACK.");
+        if (message.type === "cloudx-bootstrap-mutator-ready") {
+          assert(!mutatorReady, "Duplicate original bootstrap mutator readiness.");
+          mutatorReady = true;
+          return;
+        }
+        assert(mutatorReady, "Original host readiness must follow durable mutator readiness.");
+        finish();
+      } catch (error) {
+        failed(error);
+      }
     };
     try {
       child.on("message", receive);

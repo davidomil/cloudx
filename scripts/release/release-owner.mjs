@@ -9,6 +9,7 @@ import {
   assertOriginalInstallerCustody,
 } from "./original-installer.mjs";
 import { OriginalRoleLaunches } from "./role-launches.mjs";
+import { OriginalInstallationHost } from "./installation-host.mjs";
 import {
   assert,
   canonicalJson,
@@ -225,7 +226,7 @@ function bootstrapSelection(state, operation) {
       (item) => item.id === entry.componentId,
     );
     const previous = state.active?.runtimes?.[role];
-    if (sameRoleRuntime(state, operation.manifest, role, previous)) {
+    if (role !== "host" && sameRoleRuntime(state, operation.manifest, role, previous)) {
       runtimes[role] = structuredClone(previous);
       const origin = findOperationByDigest(state, previous.manifestDigest);
       for (const digest of resolveComponentClosure(origin.manifest, [
@@ -252,12 +253,15 @@ export class InstallationOwner {
   #bootstrapCustody;
   #installerGrant;
   #roleLaunches;
+  #installationHost;
   #accountAuthorities = new Map();
+  #bootstrapConfigurationFile;
   #accountMutations = new WeakSet();
   #mutatedAuthorities = new WeakSet();
   constructor({
     journal,
     store,
+    bootstrapConfigurationFile,
     validateCandidate = runCandidateChecks,
     observeCandidate,
     settlementAuthority,
@@ -272,6 +276,7 @@ export class InstallationOwner {
   }) {
     this.journal = journal;
     this.store = store;
+    this.#bootstrapConfigurationFile = bootstrapConfigurationFile;
     this.validateCandidate = validateCandidate;
     this.observeCandidate = observeCandidate;
     this.settlementAuthority = settlementAuthority;
@@ -303,6 +308,12 @@ export class InstallationOwner {
       "Use the original installation role launcher exactly once.",
     );
     this.#roleLaunches = launches;
+  }
+  bindInstallationHost(host) {
+    assert(!this.#installationHost && host instanceof OriginalInstallationHost,
+      "Bind the actual received installation host exactly once.");
+    host.assertOwner(this.#bootstrapCustody, this.journal);
+    this.#installationHost = host;
   }
   async initializeBootstrapInstaller(grant) {
     assert(
@@ -339,7 +350,55 @@ export class InstallationOwner {
     });
     this.#installerGrant = grant;
   }
+  async reserveFirstBootstrap(input) {
+    input = structuredClone(input);
+    assert(input && Object.keys(input).sort().join() === "expectedGeneration,operationId" &&
+      validId(input.operationId) && input.expectedGeneration === 0,
+    "First startup accepts only its original operation ID and expected generation zero.");
+    const original = originalMutatorBinding(this.#bootstrapCustody);
+    await this.#bootstrapCustody.assertCurrent();
+    const state = await this.journal.read();
+    const operation = operationFor(state, input.operationId);
+    assert(this.#installerGrant && !state.active && operation.stage === "ready" &&
+      operation.expectedGeneration === 0 && state.handoffs["original-bootstrap"]?.stage === "installer-custody",
+    "First startup requires the live original installer and its ready approved operation.");
+    const entries = operation.manifest.entrypoints;
+    assert(entries?.bootstrap && entries.node,
+      "The first installation requires its approved bootstrap and interpreter.");
+    const selected = bootstrapSelection(state, operation);
+    return this.reserveBootstrapTransfer({
+      operationId: operation.id,
+      attempt: operation.attempt,
+      transferId: randomUUID(),
+      previous: null,
+      selected,
+      bootstrap: {
+        generation: selected.generation,
+        manifestDigest: selected.manifestDigest,
+        components: resolveComponentClosure(operation.manifest, [entries.bootstrap.componentId, entries.node.componentId]),
+        execution: {
+          executionId: randomUUID(),
+          bootId: original.identity.processIdentity.split(":")[0],
+          pidNamespace: original.identity.pidNamespace,
+          owner: {
+            kind: "installation",
+            hostInstanceId: original.identity.hostInstanceId,
+            operationId: operation.id,
+            attemptId: operation.attempt,
+          },
+        },
+      },
+      installerGrant: this.#installerGrant,
+      deadlineMs: 60000,
+    });
+  }
   async reserveBootstrapTransfer(input) {
+    const configurationFile = this.#bootstrapConfigurationFile;
+    assert(
+      typeof configurationFile === "string" && path.isAbsolute(configurationFile) &&
+        path.normalize(configurationFile) === configurationFile,
+      "Original bootstrap requires the explicit private host configuration file.",
+    );
     const { installerGrant, ...serialized } = input;
     const {
       operationId,
@@ -403,9 +462,11 @@ export class InstallationOwner {
       return path.join(this.store.componentPath(component.digest), entry.path);
     };
     const fixed = {
+      topology: "original-host-child",
       command: file(entries.node),
       entry: file(entries.bootstrap),
-      args: [file(entries.bootstrap)],
+      configurationFile,
+      args: [file(entries.bootstrap), configurationFile],
       componentDirectories: closure.map((digest) =>
         this.store.componentPath(digest),
       ),
@@ -530,15 +591,14 @@ export class InstallationOwner {
     return this.journal.delegateOriginalMutator(nextMutator, (state) => {
       const transfer = bootstrapFor(state, reference);
       assert(
-        ["reserved", "ownership-committed"].includes(transfer.stage) &&
+        transfer.stage === "reserved" &&
           same(transfer.mutator, expectedMutator) &&
           nextMutator.epoch === expectedMutator.epoch + 1 &&
           nextMutator.transferId === transfer.transferId,
         "Original sole-mutator delegation is stale or replayed.",
       );
       transfer.mutator = structuredClone(nextMutator);
-      transfer.stage =
-        transfer.stage === "reserved" ? "helper-custody" : "successor-custody";
+      transfer.stage = "helper-custody";
       return structuredClone(transfer);
     });
   }
@@ -610,6 +670,11 @@ export class InstallationOwner {
     );
     const roles = {};
     for (const role of runtimeRoles) {
+      if (role === "host") {
+        assert(this.#installationHost, "The actual received installation host is required before ownership commit.");
+        roles.host = await this.#installationHost.observe(before.active);
+        continue;
+      }
       const selected = before.active?.runtimes[role];
       assert(
         selected?.launchRef,
@@ -628,6 +693,12 @@ export class InstallationOwner {
       roles[role] = observed;
     }
     for (const role of runtimeRoles) {
+      if (role === "host") {
+        const current = await this.#installationHost.observe(before.active);
+        assert(same(current, roles.host), "Original installation host changed before ownership commit.");
+        roles.host = current;
+        continue;
+      }
       const current = await this.#roleLaunches.observeForOwnership(
         before.active.runtimes[role].launchRef,
       );
@@ -644,7 +715,9 @@ export class InstallationOwner {
         same(transfer, reserved) && same(state.active, before.active),
         "Original selection or transfer changed while observing writer custody.",
       );
+      this.#installationHost.assertObservation(state, roles.host);
       for (const role of runtimeRoles)
+        if (role !== "host")
         this.#roleLaunches.commitCustody(
           state,
           before.active.runtimes[role].launchRef,
@@ -664,47 +737,57 @@ export class InstallationOwner {
   }
   async completeBootstrapTransfer(
     reference,
-    { newHostIdentity, helperSettlement },
+    { newHostIdentity },
   ) {
+    reference = structuredClone(reference);
+    newHostIdentity = structuredClone(newHostIdentity);
     await this.#bootstrapCustody.assertCurrent();
     const before = await this.journal.read(),
       transfer = bootstrapFor(before, reference);
     assert(
-      transfer.stage === "successor-custody" &&
+      transfer.stage === "ownership-committed" && transfer.previous === null &&
+        transfer.bootstrap.topology === "original-host-child" &&
         same(transfer.mutator.identity, newHostIdentity) &&
         same(
           originalMutatorBinding(this.#bootstrapCustody).identity,
           newHostIdentity,
         ) &&
         transfer.ownership,
-      "The original successor lock and durable sole-mutator delegation are required.",
+      "The original one-hop installer host and durable sole-mutator delegation are required.",
     );
     assert(
       before.operations[reference.operationId]?.stage === "active" &&
         transfer.ownership.ownerHostInstanceId ===
           newHostIdentity.hostInstanceId,
-      "Observe the original successor, ingress and attachments before retiring bootstrap dependencies.",
+      "Observe the original host, ingress and attachments before completing first startup.",
     );
-    const scope = {
-      purpose: "writer-handoff",
-      resourceId: `bootstrap:${reference.transferId}`,
-      revision: transfer.selected.generation,
-      execution: transfer.bootstrap.execution,
-    };
-    const proof = await verifySettlement(
-      this.settlementAuthority,
-      scope,
-      helperSettlement,
-    );
+    assert(this.#installationHost, "The live original installation host is required.");
+    const observed = await this.#installationHost.observe(before.active);
+    await this.#bootstrapCustody.assertCurrent();
     return this.journal.withTransaction((state) => {
       const current = bootstrapFor(state, reference);
       assert(
         same(current, transfer) && same(state.active, before.active),
-        "Original successor or helper settlement changed before transfer completion.",
+        "Original installation host changed before first startup completion.",
       );
-      consumeSettlement(state, proof, scope);
+      this.#installationHost.assertObservation(state, observed);
+      const leaseId = `installation-host:${newHostIdentity.hostInstanceId}`;
+      const pending = state.leases[`bootstrap:${reference.transferId}`];
+      assert(pending?.kind === "pending" &&
+        pending.consumer?.transferId === reference.transferId && !state.leases[leaseId],
+      "Original first-startup roots must remain held until the live host lease is committed.");
+      const components = [...new Set([...transfer.bootstrap.components, ...observed.components])];
+      assert(components.every((component) => pending.components.includes(component)),
+        "The actual live host closure must already be reserved by first startup.");
+      state.leases[leaseId] = {
+        id: leaseId,
+        kind: "installation-host",
+        components,
+        consumer: { type: "installation-host", ...reference, identity: newHostIdentity },
+        execution: observed.owner.execution,
+      };
       current.stage = "complete";
-      current.helperSettlementReceiptId = proof.receiptId;
+      current.hostLeaseId = leaseId;
       delete state.leases[`bootstrap:${reference.transferId}`];
       return structuredClone(current);
     });
@@ -1029,6 +1112,11 @@ export class InstallationOwner {
         state.active.runtimes ?? {},
       )) {
         const actual = observation.runtimes?.[role];
+        if (role === "host") {
+          assert(this.#installationHost, "The original installation host observation authority is required.");
+          this.#installationHost.assertObservation(state, actual);
+          continue;
+        }
         const origin = findOperationByDigest(state, selected.manifestDigest);
         const entry = origin?.manifest.entrypoints?.[role];
         assert(
