@@ -160,7 +160,7 @@ function fixture({
   };
   source.grants.add(grant);
   const manifest = {
-    schema: 2,
+    schema: 3,
     release: "source",
     platform: `${process.platform}-${process.arch}`,
     components: [structuredClone(component)],

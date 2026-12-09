@@ -145,7 +145,7 @@ async function fixture() {
         "Controlled source-only update model; no Native or installed role qualification",
     });
     const manifest = {
-      schema: 2,
+      schema: 3,
       release: `modeled-${version}`,
       platform: `${process.platform}-${process.arch}`,
       components: [component],

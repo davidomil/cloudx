@@ -4,7 +4,9 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { Transform, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
 import { list, extract } from "tar";
+import { hashFile, sameFileIdentity } from "./artifact-file.mjs";
 import {
   assert,
   canonicalJson,
@@ -13,6 +15,7 @@ import {
   relativePath,
   resolveComponentClosure,
   runtimeCompatibilityPath,
+  validateComponentSource,
   validateManifest,
 } from "./manifest.mjs";
 import { validateRuntimeCompatibility } from "./runtime-compatibility.mjs";
@@ -22,90 +25,10 @@ import {
   writeDurableJson,
 } from "./journal.mjs";
 
-function sameFileIdentity(before, after) {
-  return ["dev", "ino", "mode", "nlink", "size", "mtimeNs", "ctimeNs"].every(
-    (key) => before[key] === after[key],
-  );
-}
-async function hashFile(
-  file,
-  expected,
-  { capture = false, maxBytes = expected?.size, immutable = false } = {},
-) {
-  const named = await fs.lstat(file, { bigint: true });
-  assert(
-    (await fs.realpath(file)) === path.resolve(file),
-    "Artifact path must not contain links.",
-  );
-  const handle = await fs.open(
-    file,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
-  try {
-    const stat = await handle.stat({ bigint: true });
-    assert(
-      stat.isFile() && stat.nlink === 1n,
-      "Artifact must be a regular singly-linked file.",
-    );
-    assert(
-      sameFileIdentity(named, stat),
-      "Artifact file identity changed before reading.",
-    );
-    const limit = Number(stat.size);
-    assert(
-      Number.isSafeInteger(limit) &&
-        limit < Number.MAX_SAFE_INTEGER &&
-        Number.isSafeInteger(maxBytes) &&
-        limit <= maxBytes &&
-        (!expected || limit === expected.size),
-      "Artifact file exceeds its size bound or declared size.",
-    );
-    if (immutable)
-      assert(
-        Number(stat.mode & 0o7777n) === expected.mode,
-        "Installed artifact mode does not match its immutable declaration.",
-      );
-    const hash = createHash("sha256");
-    const buffer = Buffer.alloc(Math.min(64 * 1024, limit + 1)),
-      chunks = [];
-    let size = 0;
-    while (true) {
-      const { bytesRead } = await handle.read(
-        buffer,
-        0,
-        Math.min(buffer.length, limit + 1 - size),
-        size,
-      );
-      if (bytesRead === 0) break;
-      size += bytesRead;
-      assert(size <= limit, "Artifact file grew beyond its declared size.");
-      const bytes = buffer.subarray(0, bytesRead);
-      hash.update(bytes);
-      if (capture) chunks.push(Buffer.from(bytes));
-    }
-    const digest = `sha256:${hash.digest("hex")}`;
-    assert(
-      size === limit && (!expected || digest === expected.digest),
-      "Artifact file digest or size does not match.",
-    );
-    assert(
-      sameFileIdentity(stat, await handle.stat({ bigint: true })) &&
-        sameFileIdentity(stat, await fs.lstat(file, { bigint: true })) &&
-        (await fs.realpath(file)) === path.resolve(file),
-      "Artifact file identity changed while reading.",
-    );
-    return {
-      digest,
-      size,
-      ...(capture ? { bytes: Buffer.concat(chunks, size) } : {}),
-    };
-  } finally {
-    await handle.close();
-  }
-}
 function contentReceipt(component) {
   return {
     schema: 1,
+    format: component.source.format,
     digest: component.digest,
     size: component.size,
     files: component.files
@@ -168,6 +91,7 @@ export class ArtifactStore {
     };
   }
   async admit(components, budgets) {
+    for (const component of components) validateComponentSource(component);
     await this.initialize();
     const missing = [];
     for (const component of components)
@@ -196,7 +120,10 @@ export class ArtifactStore {
       (total, component) => total + component.inodes,
       0,
     );
-    const archiveBytes = missing.reduce(
+    const archives = missing.filter(
+      (component) => component.source.format === "tar",
+    );
+    const archiveBytes = archives.reduce(
       (total, component) => total + component.size,
       0,
     );
@@ -208,7 +135,7 @@ export class ArtifactStore {
     add(
       staging,
       archiveBytes + installedBytes + budgets.fixtureBytes,
-      missing.length + installedInodes + budgets.fixtureInodes,
+      archives.length + installedInodes + budgets.fixtureInodes,
     );
     for (const requirement of requirements.values())
       assert(
@@ -219,17 +146,18 @@ export class ArtifactStore {
     return { missing, filesystems: [...requirements.values()] };
   }
   async has(component) {
+    validateComponentSource(component);
     await this.initialize();
     const directory = this.componentPath(component.digest);
     try {
-      await this.verify(directory, component);
-      return true;
+      return (await this.verify(directory, component)) === true;
     } catch (error) {
       if (error.code === "ENOENT") return false;
       throw error;
     }
   }
   async verify(directory, component) {
+    validateComponentSource(component);
     const stat = await fs.lstat(directory);
     assert(
       stat.isDirectory() && !stat.isSymbolicLink(),
@@ -296,7 +224,10 @@ export class ArtifactStore {
       const dependency = approved.components.find(
         (component) => component.digest === digest,
       );
-      await this.verify(this.componentPath(digest), dependency);
+      assert(
+        (await this.verify(this.componentPath(digest), dependency)) === true,
+        "Runtime artifact verification did not confirm its content.",
+      );
     }
     const { bytes } = await hashFile(
       path.join(this.componentPath(component.digest), metadataPath),
@@ -313,22 +244,34 @@ export class ArtifactStore {
     });
   }
   async download(component, destination) {
+    validateComponentSource(component);
     const source = new URL(component.source.url),
       controller = new AbortController();
     const timeout = setTimeout(
       () => controller.abort(new Error("Artifact download deadline exceeded.")),
       this.downloadTimeoutMs,
     );
-    let input, handle;
+    let input, handle, original, localFile;
     try {
       if (source.protocol === "file:" && this.allowLocalSources) {
+        localFile = fileURLToPath(source);
+        const named = await fs.lstat(localFile, { bigint: true });
+        assert(
+          (await fs.realpath(localFile)) === path.resolve(localFile),
+          "Fixture artifact paths must not contain links.",
+        );
         handle = await fs.open(
           source,
-          constants.O_RDONLY | constants.O_NOFOLLOW,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
         );
+        original = await handle.stat({ bigint: true });
         assert(
-          (await handle.stat()).isFile(),
-          "Fixture artifact source must be a regular file.",
+          original.isFile() &&
+            original.nlink === 1n &&
+            original.uid === BigInt(process.getuid()) &&
+            sameFileIdentity(named, original) &&
+            original.size === BigInt(component.size),
+          "Fixture artifact source must be an owned singly-linked regular file of the declared size.",
         );
         input = handle.createReadStream({ autoClose: false });
       } else {
@@ -376,12 +319,23 @@ export class ArtifactStore {
           `sha256:${hash.digest("hex")}` === component.digest,
         "Artifact download digest or size does not match.",
       );
+      if (handle)
+        assert(
+          sameFileIdentity(original, await handle.stat({ bigint: true })) &&
+            sameFileIdentity(
+              original,
+              await fs.lstat(localFile, { bigint: true }),
+            ) &&
+            (await fs.realpath(localFile)) === path.resolve(localFile),
+          "Fixture artifact source changed during download.",
+        );
     } finally {
       clearTimeout(timeout);
       if (handle) await handle.close();
     }
   }
   async install(component, { attempt } = {}) {
+    validateComponentSource(component);
     await this.initialize();
     assert(
       typeof attempt === "string" && /^[a-f0-9-]{36}$/.test(attempt),
@@ -393,50 +347,62 @@ export class ArtifactStore {
     const archive = path.join(temporary, "archive.tar"),
       unpacked = path.join(temporary, "unpacked");
     await fs.mkdir(unpacked, { mode: 0o700 });
+    let installed = false;
     try {
-      await this.download(component, archive);
       const expected = new Map(
           component.files.map((file) => [file.path, file]),
         ),
         allowedDirectories = directoriesFor(component),
         seen = new Set();
-      let invalid;
-      await list({
-        file: archive,
-        strict: true,
-        onReadEntry(entry) {
-          const name = entry.path.replace(/\/$/, "");
-          const file = expected.get(name);
-          const validDirectory =
-            entry.type === "Directory" && allowedDirectories.has(name);
-          const validFile =
-            entry.type === "File" &&
-            file &&
-            entry.size === file.size &&
-            (entry.mode & 0o555) === file.mode &&
-            !(entry.mode & 0o7022);
-          if (
-            !relativePath(name) ||
-            seen.has(name) ||
-            (!validDirectory && !validFile)
-          )
-            invalid ??= new Error(`Unapproved archive entry: ${entry.path}.`);
-          seen.add(name);
-        },
-      });
-      assert(!invalid, invalid?.message);
-      assert(
-        [...expected.keys()].every((name) => seen.has(name)),
-        "Artifact archive is missing a declared file.",
-      );
-      await extract({
-        file: archive,
-        cwd: unpacked,
-        strict: true,
-        noChown: true,
-        noMtime: true,
-        preserveOwner: false,
-      });
+      if (component.source.format === "single-file") {
+        for (const directory of [...allowedDirectories].sort(
+          (left, right) => left.length - right.length,
+        ))
+          await fs.mkdir(path.join(unpacked, directory), { mode: 0o700 });
+        await this.download(
+          component,
+          path.join(unpacked, component.files[0].path),
+        );
+      } else {
+        await this.download(component, archive);
+        let invalid;
+        await list({
+          file: archive,
+          strict: true,
+          onReadEntry(entry) {
+            const name = entry.path.replace(/\/$/, "");
+            const file = expected.get(name);
+            const validDirectory =
+              entry.type === "Directory" && allowedDirectories.has(name);
+            const validFile =
+              entry.type === "File" &&
+              file &&
+              entry.size === file.size &&
+              (entry.mode & 0o555) === file.mode &&
+              !(entry.mode & 0o7022);
+            if (
+              !relativePath(name) ||
+              seen.has(name) ||
+              (!validDirectory && !validFile)
+            )
+              invalid ??= new Error(`Unapproved archive entry: ${entry.path}.`);
+            seen.add(name);
+          },
+        });
+        assert(!invalid, invalid?.message);
+        assert(
+          [...expected.keys()].every((name) => seen.has(name)),
+          "Artifact archive is missing a declared file.",
+        );
+        await extract({
+          file: archive,
+          cwd: unpacked,
+          strict: true,
+          noChown: true,
+          noMtime: true,
+          preserveOwner: false,
+        });
+      }
       for (const file of component.files) {
         await hashFile(path.join(unpacked, file.path), file);
         await fs.chmod(path.join(unpacked, file.path), file.mode);
@@ -462,13 +428,17 @@ export class ArtifactStore {
         await fs.chmod(path.join(unpacked, directory), 0o555);
       }
       await syncDirectory(unpacked);
-      await this.verify(unpacked, component);
+      assert(
+        (await this.verify(unpacked, component)) === true,
+        "Artifact staging verification did not confirm its content.",
+      );
       await fs.rename(unpacked, this.componentPath(component.digest));
       await fs.chmod(this.componentPath(component.digest), 0o555);
       await syncDirectory(this.root);
+      installed = true;
       return this.componentPath(component.digest);
     } finally {
-      await removeTree(temporary);
+      if (installed) await removeTree(temporary);
     }
   }
   async collect(protectedDigests, { operations = {} } = {}) {

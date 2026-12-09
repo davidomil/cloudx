@@ -183,6 +183,7 @@ function validateAssembly(assembly, source, artifactDirectory) {
   for (const component of assembly.components) {
     assert(
       component.version === `unqualified-${source.commit}` &&
+        component.source.format === "tar" &&
         component.source.provenance === canonicalJson(source) &&
         component.source.url ===
           pathToFileURL(

@@ -87,7 +87,7 @@ async function manifest(root) {
     provenance: "Isolated boundary fixture build",
   });
   return {
-    schema: 2,
+    schema: 3,
     release: "review-fixture",
     platform: `linux-${process.arch}`,
     components: [component],

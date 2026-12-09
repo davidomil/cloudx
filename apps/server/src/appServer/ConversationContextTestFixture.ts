@@ -144,6 +144,7 @@ export async function createConversationContextFixture(
     installedBytes: 1,
     inodes: 2,
     source: {
+      format: "tar" as const,
       url: "https://invalid.example/controlled-never-downloaded",
       provenance: "controlled-source-test",
     },
@@ -151,7 +152,7 @@ export async function createConversationContextFixture(
     files: [],
   };
   const manifest: ReleaseManifest = {
-    schema: 2,
+    schema: 3,
     release: "controlled",
     platform: `${process.platform}-${process.arch}`,
     components: [component],

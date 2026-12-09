@@ -33,7 +33,7 @@ async function fixture() {
     provenance: "Catalog fixture build",
   });
   const manifest = {
-    schema: 2,
+    schema: 3,
     release: "fixture-1",
     platform: `linux-${process.arch}`,
     components: [component],

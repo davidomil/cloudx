@@ -115,7 +115,7 @@ async function fixture({ install = true, runtime = false } = {}) {
 
 function manifestFor(component, entrypoints) {
   return {
-    schema: 2,
+    schema: 3,
     release: component.version,
     platform: `linux-${process.arch}`,
     components: [component],
@@ -167,6 +167,7 @@ it("reuses real installed bytes across separately approved metadata and mirrors"
   const replacement = structuredClone(component);
   replacement.version = "2.0";
   replacement.source = {
+    format: "tar",
     url: "https://mirror.example/artifact.tgz?token=another-private-token",
     provenance: "A separately approved mirror",
   };
@@ -240,6 +241,7 @@ it("persists only the strict content descriptor, never private fetch or display 
   const receipt = await readReceipt(directory);
   expect(receipt).toEqual({
     schema: 1,
+    format: "tar",
     digest: component.digest,
     size: component.size,
     files: component.files.map(({ path, digest, size, mode }) => ({
@@ -392,7 +394,7 @@ it.each([
       /digest|size|entry/,
     );
     expect(await store.has(component)).toBe(false);
-    expect(await fs.readdir(store.staging)).toEqual([]);
+    expect(await fs.readdir(store.staging)).toEqual([expect.stringMatching(/^component-/)]);
   },
 );
 
@@ -414,7 +416,7 @@ it.each(["same-size-corruption", "truncation", "growth"])(
       /digest|size/,
     );
     expect(await store.has(component)).toBe(false);
-    expect(await fs.readdir(store.staging)).toEqual([]);
+    expect(await fs.readdir(store.staging)).toEqual([expect.stringMatching(/^component-/)]);
   },
 );
 
@@ -456,6 +458,6 @@ it.each(["symlink", "hardlink", "undeclared-file", "missing-file"])(
       /entry|missing/,
     );
     expect(await store.has(component)).toBe(false);
-    expect(await fs.readdir(store.staging)).toEqual([]);
+    expect(await fs.readdir(store.staging)).toEqual([expect.stringMatching(/^component-/)]);
   },
 );

@@ -103,6 +103,7 @@ async function fixture({ arm = true } = {}) {
       installedBytes: Buffer.byteLength(bytes),
       inodes: 2,
       source: {
+        format: "tar",
         url: pathToFileURL(archive).href,
         provenance: "fixture:explicit-approval",
       },
@@ -120,7 +121,7 @@ async function fixture({ arm = true } = {}) {
     await store.install(component, { attempt: randomUUID() });
   }
   const manifest = {
-    schema: 2,
+    schema: 3,
     release: "fixture",
     platform: `${process.platform}-${process.arch}`,
     components,

@@ -193,7 +193,11 @@ export async function packComponent({
       ...identity,
       installedBytes: files.reduce((total, file) => total + file.size, 0),
       inodes: files.length + directories.size + 2,
-      source: { url: new URL(filename, source).href, provenance },
+      source: {
+        format: "tar",
+        url: new URL(filename, source).href,
+        provenance,
+      },
       dependencies,
       files,
     };

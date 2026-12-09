@@ -102,7 +102,7 @@ async function fixture() {
   };
   const prepare = async (id, components, expectedGeneration) => {
     const manifest = {
-      schema: 2,
+      schema: 3,
       release: id,
       platform: `${process.platform}-${process.arch}`,
       components,

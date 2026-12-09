@@ -40,9 +40,89 @@ const identifier = (value) =>
   typeof value === "string" &&
   /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value) &&
   !["__proto__", "constructor", "prototype"].includes(value);
+const closed = (value, fields) =>
+  value &&
+  Object.getPrototypeOf(value) === Object.prototype &&
+  Object.keys(value).sort().join() === [...fields].sort().join();
+export const runtimeInventoryLimits = Object.freeze({
+  python: 64 * 1024,
+  hostAbi: 4 * 1024 * 1024,
+});
+
+function runtimeReferences(manifest) {
+  if (manifest.runtime === undefined) return [];
+  assert(
+    closed(manifest.runtime, ["python", "hostAbi"]),
+    "Shared runtime requires exactly Python and host ABI references.",
+  );
+  return Object.entries(runtimeInventoryLimits).map(([name, limit]) => {
+    const reference = manifest.runtime[name];
+    assert(
+      closed(reference, ["componentId", "path"]) &&
+        identifier(reference.componentId) &&
+        relativePath(reference.path) &&
+        reference.path.endsWith(".json"),
+      "Runtime references must name exact managed JSON files.",
+    );
+    const component = manifest.components.find(
+      (component) => component.id === reference.componentId,
+    );
+    const file = component?.files.find((file) => file.path === reference.path);
+    assert(
+      file &&
+        file.mode === 0o444 &&
+        integer(file.size) &&
+        file.size > 0 &&
+        file.size <= limit,
+      "Runtime inventory must be a bounded immutable managed JSON file.",
+    );
+    return reference.componentId;
+  });
+}
 export function runtimeCompatibilityPath(role) {
-  assert(["web", "lifecycle"].includes(role), "Runtime compatibility metadata requires a web or lifecycle role.");
+  assert(
+    ["web", "lifecycle"].includes(role),
+    "Runtime compatibility metadata requires a web or lifecycle role.",
+  );
   return `runtime-compatibility/${role}.json`;
+}
+export function validateComponentSource(component) {
+  assert(
+    ["tar", "single-file"].includes(component.source?.format),
+    "Component source format must be explicitly tar or single-file.",
+  );
+  if (component.source.format === "single-file") {
+    assert(
+      Array.isArray(component.files) && component.files.length === 1,
+      "A single-file component requires exactly one declared file.",
+    );
+    const file = component.files[0];
+    assert(
+      relativePath(file.path) &&
+        file.path !== ".receipt.json" &&
+        digestPattern.test(component.digest) &&
+        file.digest === component.digest &&
+        integer(component.size) &&
+        component.size > 0 &&
+        file.size === component.size &&
+        component.installedBytes === component.size &&
+        [0o444, 0o555].includes(file.mode),
+      "Single-file path, digest, size or immutable mode does not match its transport.",
+    );
+    const directories = file.path.split("/").length - 1;
+    assert(
+      component.inodes === directories + 3,
+      "Single-file inode budget must cover exactly its file, directories, root and receipt.",
+    );
+  }
+}
+export function artifactFilename(component) {
+  validateComponentSource(component);
+  assert(digestPattern.test(component.digest), "Invalid artifact digest.");
+  return (
+    component.digest.slice(7) +
+    { tar: ".tgz", "single-file": ".bin" }[component.source.format]
+  );
 }
 export function validateManifest(
   manifest,
@@ -62,7 +142,7 @@ export function validateManifest(
     "Manifest exceeds its metadata budget.",
   );
   assert(
-    manifest.schema === 2 && text(manifest.release),
+    manifest.schema === 3 && text(manifest.release),
     "Unsupported release manifest.",
   );
   assert(
@@ -78,6 +158,7 @@ export function validateManifest(
   const ids = new Set(),
     digests = new Set();
   for (const component of manifest.components) {
+    validateComponentSource(component);
     assert(
       identifier(component.id) && !ids.has(component.id),
       "Component IDs must be unique.",
@@ -184,13 +265,30 @@ export function validateManifest(
       `Release ${key} budget is invalid.`,
     );
   for (const [name, entry] of Object.entries(manifest.entrypoints ?? {})) {
+    const credential = name.startsWith("credential-");
+    const supervisor = name === "credential-supervisor";
+    if (credential)
+      assert(
+        [
+          "credential-claude",
+          "credential-codex",
+          "credential-supervisor",
+        ].includes(name) &&
+          closed(entry, ["componentId", "path", "contract"]) &&
+          entry.contract ===
+            (supervisor ? "execution-json-v3" : "credential-provider-cli-v1") &&
+          manifest.runtime !== undefined &&
+          (supervisor || manifest.entrypoints["credential-supervisor"]),
+        "Credential entries require their fixed contracts, shared runtime and existing Python supervisor.",
+      );
     const component = manifest.components.find(
       (item) => item.id === entry.componentId,
     );
     assert(
       identifier(name) &&
         component?.files.some(
-          (file) => file.path === entry.path && file.mode === 0o555,
+          (file) =>
+            file.path === entry.path && (supervisor || file.mode === 0o555),
         ) &&
         (entry.args === undefined ||
           (Array.isArray(entry.args) &&
@@ -198,12 +296,19 @@ export function validateManifest(
       "Release entrypoint must name an executable approved file.",
     );
     if (["web", "lifecycle"].includes(name))
-      assert(entry.runtimeMetadata === runtimeCompatibilityPath(name) &&
-        component.files.some((file) => file.path === entry.runtimeMetadata && file.mode === 0o444),
-      "Runtime entrypoints require their exact approved compatibility metadata file.");
+      assert(
+        entry.runtimeMetadata === runtimeCompatibilityPath(name) &&
+          component.files.some(
+            (file) =>
+              file.path === entry.runtimeMetadata && file.mode === 0o444,
+          ),
+        "Runtime entrypoints require their exact approved compatibility metadata file.",
+      );
   }
-  assert(!manifest.entrypoints?.web || manifest.entrypoints.lifecycle,
-    "A web runtime requires an explicit lifecycle runtime.");
+  assert(
+    !manifest.entrypoints?.web || manifest.entrypoints.lifecycle,
+    "A web runtime requires an explicit lifecycle runtime.",
+  );
   assert(
     Array.isArray(manifest.checks) && manifest.checks.length <= 64,
     "Release checks are invalid.",
@@ -253,6 +358,7 @@ export function resolveComponentClosure(manifest, componentIds) {
     visited.add(id);
     closure.add(component.digest);
   }
-  for (const id of componentIds) visit(id);
+  for (const id of new Set([...componentIds, ...runtimeReferences(manifest)]))
+    visit(id);
   return [...closure].sort();
 }

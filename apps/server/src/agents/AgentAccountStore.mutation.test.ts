@@ -83,6 +83,7 @@ async function fixture({ bind = true } = {}) {
     installedBytes: 1,
     inodes: 2,
     source: {
+      format: "tar" as const,
       url: "https://invalid.example/never-fetched",
       provenance: "fixture",
     },
@@ -90,7 +91,7 @@ async function fixture({ bind = true } = {}) {
     files: [],
   };
   const manifest = {
-    schema: 2 as const,
+    schema: 3 as const,
     release: "fixture",
     platform: `${process.platform}-${process.arch}`,
     components: [component],

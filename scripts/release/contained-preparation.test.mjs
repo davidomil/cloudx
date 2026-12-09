@@ -312,7 +312,7 @@ async function fixture() {
       }),
     );
   const manifest = {
-    schema: 2,
+    schema: 3,
     release: "1",
     platform: `${process.platform}-${process.arch}`,
     components,

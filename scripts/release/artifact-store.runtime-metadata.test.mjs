@@ -108,7 +108,7 @@ async function readerOnlyRelease({
     };
   }
   const manifest = {
-    schema: 2,
+    schema: 3,
     release: "reader-only",
     platform: `linux-${process.arch}`,
     components,

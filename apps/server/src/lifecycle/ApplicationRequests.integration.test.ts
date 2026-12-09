@@ -88,11 +88,11 @@ it.each([false, true])("joins actual private-handler domain work from the origin
     state.active = active;
     state.operations.update = { id: "update", attempt: "source-fixture", manifestDigest: active.manifestDigest,
       expectedGeneration: 1, previous: null, stage: "committed", diagnostic: null, receipt: null,
-      manifest: { schema: 2, release: "fixture", platform: `linux-${process.arch}`, contracts,
+      manifest: { schema: 3, release: "fixture", platform: `linux-${process.arch}`, contracts,
         capabilities: { models: [], settings: [] }, checks: [],
         budgets: { fixtureBytes: 0, fixtureInodes: 0, headroomBytes: 0, headroomInodes: 0 },
         components: active.components.map((digest, index) => ({ id: `fixture-${index}`, digest, version: "1",
-          size: 0, installedBytes: 0, inodes: 0, source: { url: "https://example.invalid/fixture", provenance: "inert source fixture" }, dependencies: [], files: [] })) } };
+          size: 0, installedBytes: 0, inodes: 0, source: { format: "tar" as const, url: "https://example.invalid/fixture", provenance: "inert source fixture" }, dependencies: [], files: [] })) } };
   });
   const web = { generation: "2", manifestDigest: "b".repeat(64) };
   const lifecycle = { generation: "1", manifestDigest: "a".repeat(64) };

@@ -107,7 +107,7 @@ async function fixture({
     };
   }
   const manifest = {
-    schema: 2,
+    schema: 3,
     release: "notNative-approval",
     platform: `linux-${process.arch}`,
     components,

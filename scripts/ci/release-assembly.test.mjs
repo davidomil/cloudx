@@ -298,6 +298,18 @@ it.each([
     },
   ],
   [
+    "missing explicit tar format",
+    (assembly) => {
+      delete assembly.components[1].source.format;
+    },
+  ],
+  [
+    "non-tar format",
+    (assembly) => {
+      assembly.components[1].source.format = "single-file";
+    },
+  ],
+  [
     "missing dependency edge",
     (assembly) => {
       assembly.components[1].dependencies = [];

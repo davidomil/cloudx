@@ -214,7 +214,7 @@ async function fixture() {
       components.push(await packComponent({ id, version, directory: source, outputDirectory: root, sourceBaseUrl: pathToFileURL(root + "/").href, provenance: "controlled source model, not native runtime qualification" }));
     }
     return {
-      schema: 2,
+      schema: 3,
       release: version,
       platform: `${process.platform}-${process.arch}`,
       components,

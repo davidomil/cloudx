@@ -163,7 +163,7 @@ it("signs its captured exact manifest despite caller changes during verification
     provenance: "CI test build",
   });
   const manifest = {
-    schema: 2,
+    schema: 3,
     release: "test",
     platform: `linux-${process.arch}`,
     components: [component],

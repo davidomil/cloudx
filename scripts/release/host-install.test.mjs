@@ -24,7 +24,7 @@ beforeAll(async () => {
   const keys = generateKeyPairSync("ed25519");
   const approval = await approveRelease({
     manifest: {
-      schema: 2, release: "inert-first-install", platform: `${process.platform}-${process.arch}`,
+      schema: 3, release: "inert-first-install", platform: `${process.platform}-${process.arch}`,
       components: [component], contracts: { lifecycle: 1, broker: 1, state: "inert" },
       capabilities: { models: [], settings: [] },
       budgets: { fixtureBytes: 0, fixtureInodes: 0, headroomBytes: 0, headroomInodes: 0 },

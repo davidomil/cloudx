@@ -52,7 +52,7 @@ export function retainedRoleActors({
     "application-dependency-channel.mjs",
     "release-owner.mjs", "installation-host.mjs", "candidate-supervisor.mjs",
     "validation.mjs", "completion-proof.mjs", "provider-state.mjs",
-    "systemd-candidate-manager.mjs", "artifact-store.mjs", "runtime-compatibility.mjs",
+    "systemd-candidate-manager.mjs", "artifact-store.mjs", "artifact-file.mjs", "runtime-compatibility.mjs",
   ]);
   const builtins = new Set([
     "node:crypto", "node:fs", "node:path", "node:sqlite", "node:url",

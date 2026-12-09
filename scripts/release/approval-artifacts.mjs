@@ -4,7 +4,12 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { ArtifactStore } from "./artifact-store.mjs";
-import { assert, manifestDigest, validateManifest } from "./manifest.mjs";
+import {
+  artifactFilename,
+  assert,
+  manifestDigest,
+  validateManifest,
+} from "./manifest.mjs";
 import { RuntimeCompatibilityProducer } from "./runtime-compatibility-producer.mjs";
 
 async function archiveIdentity(file, component) {
@@ -61,10 +66,7 @@ export async function verifyReleaseArtifacts({ manifest, artifactDirectory }) {
     const components = [],
       archives = [];
     for (const component of approved.components) {
-      const file = path.join(
-        artifactDirectory,
-        component.digest.slice(7) + ".tgz",
-      );
+      const file = path.join(artifactDirectory, artifactFilename(component));
       archives.push({
         file,
         component,
@@ -80,7 +82,13 @@ export async function verifyReleaseArtifacts({ manifest, artifactDirectory }) {
     for (const component of components)
       await store.install(component, { attempt });
     for (const component of approved.components)
-      await store.verify(store.componentPath(component.digest), component);
+      assert(
+        (await store.verify(
+          store.componentPath(component.digest),
+          component,
+        )) === true,
+        "Approval artifact verification did not confirm its content.",
+      );
     for (const role of ["web", "lifecycle"]) {
       const entry = approved.entrypoints?.[role];
       if (!entry) continue;

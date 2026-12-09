@@ -11,7 +11,7 @@ export interface ReleaseComponent {
   size: number;
   installedBytes: number;
   inodes: number;
-  source: { url: string; provenance: string };
+  source: { format: "tar" | "single-file"; url: string; provenance: string };
   dependencies: string[];
   files: ComponentFile[];
 }
@@ -20,6 +20,11 @@ export interface Entrypoint {
   path: string;
   args?: string[];
   runtimeMetadata?: string;
+  contract?: "credential-provider-cli-v1" | "execution-json-v3";
+}
+export interface RuntimeFileReference {
+  componentId: string;
+  path: string;
 }
 export interface CandidateCheck {
   entrypoint: string;
@@ -29,11 +34,12 @@ export interface CandidateCheck {
   maxOutputBytes: number;
 }
 export interface ReleaseManifest {
-  schema: 2;
+  schema: 3;
   release: string;
   platform: string;
   components: ReleaseComponent[];
   entrypoints?: Record<string, Entrypoint>;
+  runtime?: { python: RuntimeFileReference; hostAbi: RuntimeFileReference };
   contracts: { lifecycle: number; broker: number; state: string };
   capabilities: { models: string[]; settings: string[] };
   budgets: {
@@ -49,6 +55,12 @@ export function canonicalJson(value: unknown): string;
 export function manifestDigest(manifest: unknown): string;
 export function assert(value: unknown, message: string): asserts value;
 export function relativePath(value: unknown): boolean;
+export function validateComponentSource(component: ReleaseComponent): void;
+export function artifactFilename(component: ReleaseComponent): string;
+export const runtimeInventoryLimits: Readonly<{
+  python: number;
+  hostAbi: number;
+}>;
 export function runtimeCompatibilityPath(role: "web" | "lifecycle"): string;
 export function validateManifest(
   manifest: ReleaseManifest,
