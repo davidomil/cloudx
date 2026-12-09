@@ -16,6 +16,7 @@ import type {
   WorkspaceTab,
 } from "@cloudx/shared";
 import { spawn, type ChildProcess } from "node:child_process";
+import { TerminalOutputFixture } from "./fixtures/terminal-output.js";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -3079,14 +3080,11 @@ async function showRecoveryWorkspace(page: Page, pluginId: string) {
   const terminalSockets: WebSocketRoute[] = [];
   await page.routeWebSocket("**/ws/terminal/*", (socket) => {
     terminalSockets.push(socket);
-    socket.send(
-      JSON.stringify({
-        type: "screen",
-        data: "RECOVERED-PANEL",
-        cols: 80,
-        rows: 24,
-      }),
-    );
+    TerminalOutputFixture.attach(socket).screen({
+      data: "RECOVERED-PANEL",
+      cols: 80,
+      rows: 24,
+    });
   });
   return {
     ...state,

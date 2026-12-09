@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import { createServer as createHttpServer, type Server } from "node:http";
 import path from "node:path";
 import { createServer, type ViteDevServer } from "vite";
+import { TerminalOutputFixture } from "./fixtures/terminal-output.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 let server: ViteDevServer;
@@ -53,7 +54,7 @@ for (const initiallyFailed of [false, true]) {
         const event = JSON.parse(String(message));
         if (event.type === "input") input.push(event.data);
       });
-      socket.send(JSON.stringify({ type: "data", data: `${error}\r\n` }));
+      TerminalOutputFixture.attach(socket).data(`${error}\r\n`);
     });
     await page.goto(initiallyFailed ? `${baseUrl}?failed` : baseUrl);
     await expect(page.locator(".xterm-rows")).toContainText(error);

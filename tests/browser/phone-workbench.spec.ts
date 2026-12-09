@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createServer, type ViteDevServer } from "vite";
+import { TerminalOutputFixture } from "./fixtures/terminal-output.js";
 import type { Terminal } from "@xterm/xterm";
 import type {
   PluginDescriptor,
@@ -260,16 +261,12 @@ async function openWorkbench(
   await page.routeWebSocket("**/ws/workspace*", (socket) => {
     workspaceSocket = socket;
   });
-  const terminalSockets = new Map<string, WebSocketRoute>();
+  const terminalSockets = new Map<string, TerminalOutputFixture>();
   await page.routeWebSocket("**/ws/terminal/*", (socket) => {
     const tabId = new URL(socket.url()).pathname.split("/").at(-1)!;
-    terminalSockets.set(tabId, socket);
-    socket.send(
-      JSON.stringify({
-        type: "data",
-        data: terminalOutput.join("\r\n"),
-      }),
-    );
+    const output = TerminalOutputFixture.attach(socket);
+    terminalSockets.set(tabId, output);
+    output.data(terminalOutput.join("\r\n"));
     socket.onMessage((message) => {
       const event = JSON.parse(String(message));
       if (event.type === "input") inputs.push({ tabId, data: event.data });
@@ -288,7 +285,7 @@ async function openWorkbench(
         JSON.stringify({ type: "workspace", ...workspace }),
       ),
     output: (tabId: string, data: string) =>
-      terminalSockets.get(tabId)!.send(JSON.stringify({ type: "data", data })),
+      terminalSockets.get(tabId)!.data(data),
   };
 }
 

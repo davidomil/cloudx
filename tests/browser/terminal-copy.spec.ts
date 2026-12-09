@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { build } from "vite";
 import { NativeCodexCopySession } from "./fixtures/native-codex-copy.js";
 import { NativeClaudeTerminalSession } from "./fixtures/native-claude-terminal.js";
+import { TerminalOutputFixture } from "./fixtures/terminal-output.js";
 import { buildServer, buildServices } from "../../apps/server/src/server.js";
 import { loadConfig } from "../../apps/server/src/config.js";
 import type { WorkspaceTab } from "@cloudx/shared";
@@ -209,9 +210,9 @@ for (const fullscreen of [false, true]) {
     );
     const writes: string[] = [];
     try {
-      let socket: WebSocketRoute;
+      let output: TerminalOutputFixture;
       await page.routeWebSocket("**/ws/terminal/*", (connection) => {
-        socket = connection;
+        output = TerminalOutputFixture.attach(connection);
         connection.onMessage((message) => {
           const event = JSON.parse(String(message));
           if (event.type === "input") writes.push(event.data);
@@ -248,9 +249,7 @@ for (const fullscreen of [false, true]) {
         cols: window.testTerminal.cols,
         rows: window.testTerminal.rows,
       }));
-      await native.start(dimensions, (chunk) =>
-        socket.send(JSON.stringify({ type: "data", data: chunk })),
-      );
+      await native.start(dimensions, (chunk) => output.data(chunk));
       await expect(page.locator(".xterm-rows")).toContainText(
         "Do you want to use this API key?",
         { timeout: 15_000 },
@@ -463,10 +462,15 @@ async function terminalStream(
   split = false,
 ) {
   let socket: WebSocketRoute;
+  let output: TerminalOutputFixture;
   const input: string[] = [];
   let connections = 0;
   await page.routeWebSocket("**/ws/terminal/*", (connection) => {
-    if (!split || !connections) socket = connection;
+    const attached = TerminalOutputFixture.attach(connection);
+    if (!split || !connections || socket.url() === connection.url()) {
+      socket = connection;
+      output = attached;
+    }
     connections++;
     connection.onMessage((message) => {
       const event = JSON.parse(String(message));
@@ -494,9 +498,8 @@ async function terminalStream(
   return {
     input,
     connections: () => connections,
-    data: (data: string) => socket.send(JSON.stringify({ type: "data", data })),
-    screen: (data: string) =>
-      socket.send(JSON.stringify({ type: "screen", data, cols: 80, rows: 24 })),
+    data: (data: string) => output.data(data),
+    screen: (data: string) => output.screen({ data, cols: 80, rows: 24 }),
     close: () => socket.close({ code: 1000 }),
   };
 }
@@ -2179,9 +2182,9 @@ test("copies a real Codex fullscreen selection through OSC 52 to browser paste",
   const native = await NativeCodexCopySession.create(codex!);
   const answer = native.answer;
   try {
-    let socket: WebSocketRoute | undefined;
+    let output: TerminalOutputFixture;
     await page.routeWebSocket("**/ws/terminal/*", (connection) => {
-      socket = connection;
+      output = TerminalOutputFixture.attach(connection);
       connection.onMessage((message) =>
         native.input(JSON.parse(String(message))),
       );
@@ -2193,9 +2196,7 @@ test("copies a real Codex fullscreen selection through OSC 52 to browser paste",
       cols: window.testTerminal.cols,
       rows: window.testTerminal.rows,
     }));
-    await native.start(dimensions, (chunk) =>
-      socket!.send(JSON.stringify({ type: "data", data: chunk })),
-    );
+    await native.start(dimensions, (chunk) => output.data(chunk));
     await expect
       .poll(
         () => page.evaluate(() => window.testTerminal.modes.mouseTrackingMode),
@@ -2616,9 +2617,9 @@ for (const fullscreen of [true, false])
     );
     const writes: string[] = [];
     try {
-      let socket: WebSocketRoute;
+      let output: TerminalOutputFixture;
       await page.routeWebSocket("**/ws/terminal/*", (connection) => {
-        socket = connection;
+        output = TerminalOutputFixture.attach(connection);
         connection.onMessage((message) => {
           const input = JSON.parse(String(message));
           if (input.type === "input") writes.push(input.data);
@@ -2663,9 +2664,7 @@ for (const fullscreen of [true, false])
         cols: window.testTerminal.cols,
         rows: window.testTerminal.rows,
       }));
-      await native.start(dimensions, (chunk) =>
-        socket.send(JSON.stringify({ type: "data", data: chunk })),
-      );
+      await native.start(dimensions, (chunk) => output.data(chunk));
       await expect(page.locator(".xterm-rows")).toContainText(
         "Ask Codex to do anything",
         { timeout: 15_000 },

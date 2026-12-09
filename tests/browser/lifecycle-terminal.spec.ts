@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { WebSocketServer } from "ws";
 import { LifecycleBrowserProfile } from "../../scripts/ci/lifecycle-browser.mjs";
+import { TerminalOutputFixture } from "./fixtures/terminal-output.js";
 
 let server: Server;
 let terminals: WebSocketServer;
@@ -19,27 +20,19 @@ test.beforeAll(async () => {
   terminals.on("connection", (socket, request) => {
     const tabId = request.url?.split("/").at(-1);
     attached.push(tabId!);
+    if (tabId === "closed") return socket.close(1011, "Attachment failed");
+    const output = new TerminalOutputFixture(socket, tabId!);
     socket.on("message", (raw) => {
       const message = JSON.parse(String(raw));
       inputs.push(message.data);
-      socket.send(
-        JSON.stringify({ type: "data", data: "LIFECYCLE_AFTER:saved-state:" }),
-      );
-      socket.send(JSON.stringify({ type: "data", data: "123\r\n" }));
+      output.data("LIFECYCLE_AFTER:saved-state:");
+      output.data("123\r\n");
     });
-    if (tabId === "closed") return socket.close(1011, "Attachment failed");
     if (tabId === "silent") return;
-    socket.send(
-      JSON.stringify({
-        type: tabId === "data" ? "data" : "screen",
-        data:
-          tabId === "shell"
-            ? "LIFECYCLE_AFTER:wrong-state:456\r\n"
-            : savedResponse,
-        cols: 80,
-        rows: 24,
-      }),
-    );
+    const data =
+      tabId === "shell" ? "LIFECYCLE_AFTER:wrong-state:456\r\n" : savedResponse;
+    if (tabId === "data") output.data(data);
+    else output.screen({ data, cols: 80, rows: 24 });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
