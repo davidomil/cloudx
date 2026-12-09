@@ -13,6 +13,7 @@ import { CLAUDE_ACCOUNT_CREDENTIAL_KEYS, CLAUDE_ACCOUNT_ENV_KEYS, resolveClaudeA
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
+const CLOSE_JOIN_TIMEOUT_MS = 1000;
 
 export interface AgentCliResult {
   code: number | null;
@@ -33,7 +34,6 @@ export interface AgentCliOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   maxOutputBytes?: number;
-  // Join this original child before returning cancellation or failure. This is not descendant or credential proof.
   joinClose?: true;
 }
 
@@ -163,6 +163,7 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
     let terminationRequested = false;
     let failure: { error: unknown } | undefined;
     let cleanupFailure: { error: unknown } | undefined;
+    let closeDeadline: NodeJS.Timeout | undefined;
     const kill = () => {
       if (options.joinClose) {
         if (terminationRequested || leaderExited || closed || child.exitCode != null || child.signalCode != null) return;
@@ -175,19 +176,27 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
       }
       try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
     };
-    const finish = (error: unknown, code: number | null = null) => {
+    const settle = (error: unknown, code: number | null = null) => {
       if (settled) return;
-      if (options.joinClose && !closed) {
-        if (error !== undefined) failure ??= { error };
-        return;
-      }
       settled = true;
       clearTimeout(timer);
+      clearTimeout(closeDeadline);
       options.signal?.removeEventListener("abort", onAbort);
       if (failure && cleanupFailure) reject(new PluginSessionLaunchCleanupError(failure.error, cleanupFailure.error, "Original provider command and child cleanup failed."));
       else if (failure) reject(failure.error);
       else if (error) reject(error);
       else resolve({ code, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
+    };
+    const finish = (error: unknown, code: number | null = null) => {
+      if (settled) return;
+      if (!options.joinClose || closed) { settle(error, code); return; }
+      if (error !== undefined) failure ??= { error };
+      if (failure && closeDeadline === undefined) closeDeadline = setTimeout(() => {
+        const unjoined = new PluginSessionOwnershipError("Original provider child close was not observed within the cleanup deadline. Resources remain held.");
+        if (cleanupFailure) failure = { error: new PluginSessionLaunchCleanupError(failure!.error, cleanupFailure.error, "Original provider command and child cleanup failed.") };
+        cleanupFailure = { error: unjoined };
+        settle(undefined);
+      }, CLOSE_JOIN_TIMEOUT_MS);
     };
     const onAbort = () => { kill(); finish(options.joinClose ? options.signal!.reason : new AgentCliError("cancelled", "The provider command was cancelled.")); };
     const timer = setTimeout(() => { kill(); finish(new AgentCliError("timeout", `${command} did not finish within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} seconds.`)); },

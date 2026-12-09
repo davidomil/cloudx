@@ -9,6 +9,7 @@ vi.mock("node:child_process", async (importOriginal) => ({
 }));
 
 import { AgentCliError, runAgentCli } from "./agentCli.js";
+import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
 
 const children: EventEmitter[] = [];
 function childFixture() {
@@ -34,6 +35,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const child of children.splice(0)) child.emit("close", 0);
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 it("keeps reply-correlated stdin open while joining the original child", async () => {
@@ -157,5 +159,25 @@ it.each([undefined, false, 0, new Error("inspection failed")])(
     const outcome = await result;
     expect(outcome.succeeded).toBe(false);
     expect(outcome.error).toBe(reason);
+  },
+);
+
+it.each([undefined, false, 0, new Error("inspection failed")])(
+  "preserves reply inspection failure %s when original child close remains unknown",
+  async (reason) => {
+    vi.useFakeTimers();
+    const child = childFixture();
+    const outcome = runAgentCli("fixture", [], {
+      joinClose: true,
+      closeStdinWhen: () => { throw reason; },
+    }).then(value => ({ value, error: undefined }), error => ({ value: undefined, error }));
+    child.stdout.emit("data", Buffer.from("reply\n"));
+    await vi.advanceTimersByTimeAsync(1000);
+    const { error } = await outcome;
+    expect(error).toBeInstanceOf(PluginSessionLaunchCleanupError);
+    expect(error.launchError).toBe(reason);
+    expect(error.cleanupError).toBeInstanceOf(PluginSessionOwnershipError);
+    expect(process.kill).toHaveBeenCalledExactlyOnceWith(-child.pid, "SIGKILL");
+    expect(vi.getTimerCount()).toBe(0);
   },
 );

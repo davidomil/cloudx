@@ -191,6 +191,14 @@ non-dispatch or writer-release proof. Failed revocation plus a crash cannot reus
 an older allow through an open activation. No cross-file atomicity is assumed,
 and account/journal locks do not span native or remote work.
 
+The direct CLI runner joins its original child close after a command failure.
+If close remains unobserved for one additional second, the request reports an
+ownership cleanup failure and preserves the original command and cleanup errors.
+Leader exit does not establish closed pipes or descendant completion. The deadline
+does not signal a process group after leader exit, destroy pipes, release credential
+holds or declare settlement. A close observed before the deadline retains the
+original command failure without adding an ownership error.
+
 Production policy inspection uses the unchanged source owner without launching a
 CLI. It explicitly refuses missing genuine managed credential/OAuth rotation and
 native project/admin/routing authority. Login status, source labels, settings

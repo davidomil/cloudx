@@ -1,4 +1,4 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, getEventListeners } from "node:events";
 import { spawn } from "node:child_process";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
@@ -122,4 +122,81 @@ it.each(["exit-code", "signal-code", "exit-event"].flatMap(terminal => ["cancel"
   const failure = await f.outcome;
   if (cause === "cancel") expect(failure).toBe(reason);
   else expect(failure.message).toMatch(cause === "timeout" ? /did not finish/ : /more than/);
+});
+
+it.each(["exit-code", "signal-code", "exit-event"].flatMap(terminal => ["cancel", "timeout", "output"].map(cause => [terminal, cause])))
+("reports unresolved close within the cleanup bound after %s during %s", async (terminal, cause) => {
+  vi.useFakeTimers();
+  const command = fixture(), cancellation = new Error("Original caller cancellation");
+  if (terminal === "exit-code") Object.assign(command.child, { exitCode: 0 });
+  else if (terminal === "signal-code") Object.assign(command.child, { signalCode: "SIGTERM" });
+  else command.child.emit("exit", 0, null);
+  if (cause === "cancel") command.controller.abort(cancellation);
+  else if (cause === "timeout") await vi.advanceTimersByTimeAsync(10000);
+  else command.child.stdout.emit("data", Buffer.alloc(65537));
+  await vi.advanceTimersByTimeAsync(999);
+  expect(command.settled()).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(command.settled()).toBe(true);
+  const failure = await command.outcome;
+  expect(failure).toBeInstanceOf(PluginSessionLaunchCleanupError);
+  expect(failure.cleanupError).toBeInstanceOf(PluginSessionOwnershipError);
+  expect(failure.cleanupError.message).toMatch(/close.*not.*observed|not.*close/i);
+  if (cause === "cancel") expect(failure.launchError).toBe(cancellation);
+  else expect(failure.launchError.reason).toBe(cause === "timeout" ? "timeout" : "output-limit");
+  expect(command.kill).not.toHaveBeenCalled();
+  expect(command.child.kill).not.toHaveBeenCalled();
+  expect(getEventListeners(command.controller.signal, "abort")).toHaveLength(0);
+  expect(vi.getTimerCount()).toBe(0);
+  command.child.emit("close", 0);
+  expect(await command.outcome).toBe(failure);
+});
+
+it("retains failed termination and absent close as separate unresolved cleanup failures", async () => {
+  vi.useFakeTimers();
+  const command = fixture(), cancellation = new Error("Original cancellation"), termination = new Error("Original termination failed");
+  command.kill.mockImplementation(() => { throw termination; });
+  command.controller.abort(cancellation);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(command.settled()).toBe(true);
+  const failure = await command.outcome;
+  expect(failure).toBeInstanceOf(PluginSessionLaunchCleanupError);
+  expect(failure.launchError).toBe(cancellation);
+  expect(failure.cleanupError).toBe(termination);
+  expect(failure.cleanupErrors).toEqual([termination, expect.any(PluginSessionOwnershipError)]);
+  expect(command.kill).toHaveBeenCalledOnce();
+  expect(command.child.kill).not.toHaveBeenCalled();
+  command.child.emit("close", null);
+  expect(await command.outcome).toBe(failure);
+});
+
+it("joins a close just before the deadline without leaving an ownership error or timer", async () => {
+  vi.useFakeTimers();
+  const command = fixture(), cancellation = new Error("Original caller cancellation");
+  command.controller.abort(cancellation);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(command.settled()).toBe(false);
+  command.child.emit("close", null);
+  expect(await command.outcome).toBe(cancellation);
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await command.outcome).toBe(cancellation);
+  expect(command.kill).toHaveBeenCalledOnce();
+});
+
+it("does not extend the close deadline when more child failures arrive", async () => {
+  vi.useFakeTimers();
+  const command = fixture(), cancellation = new Error("Original caller cancellation"), childFailure = new Error("Original child failed during cleanup");
+  command.controller.abort(cancellation);
+  await vi.advanceTimersByTimeAsync(999);
+  command.child.emit("error", childFailure);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(command.settled()).toBe(true);
+  const failure = await command.outcome;
+  expect(failure.launchError).toBe(cancellation);
+  expect(failure.cleanupError).toBe(childFailure);
+  expect(failure.cleanupErrors).toEqual([childFailure, expect.any(PluginSessionOwnershipError)]);
+  expect(command.kill).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+  command.child.emit("close", null);
 });
