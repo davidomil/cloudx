@@ -535,13 +535,13 @@ export class ReleaseHost {
     })().catch(async error => {
       failed(error);
       const diagnostic = String(error?.message ?? error).slice(-4096);
-      this.updateFailure = { operationId: value.operationId, diagnostic };
       try {
         await this.journal.withTransaction(state => {
           const operation = state.operations[value.operationId];
           if (operation) operation.diagnostic = diagnostic;
         });
       } catch (checkpoint) {
+        this.updateFailure = { operationId: value.operationId, diagnostic };
         console.error("Background update failure could not be checkpointed.", new AggregateError([error, checkpoint]));
       }
     }).finally(() => { if (this.job === job) this.job = undefined; });

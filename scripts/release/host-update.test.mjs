@@ -400,6 +400,57 @@ it("keeps failed post-commit observation unresolved without collecting protected
   expect(await context.store.has(context.next.component)).toBe(true);
 });
 
+it("shows the current durable diagnostic after an explicit original-owner observation resolves the update", async () => {
+  const context = await fixture();
+  context.observeCandidate.mockRejectedValueOnce(
+    new Error("Controlled observation was unavailable."),
+  );
+  await context.host.update(context.request);
+  const completion = context.host.job.finished;
+  context.preparationGate.resolve();
+  await completion;
+  expect((await context.host.updateStatus()).operations).toContainEqual(
+    expect.objectContaining({
+      id: "next",
+      diagnostic: expect.stringContaining("observation was unavailable"),
+    }),
+  );
+  await context.owner.observe({ operationId: "next" });
+  expect((await context.host.updateStatus()).operations).toContainEqual(
+    expect.objectContaining({ id: "next", stage: "active", diagnostic: null }),
+  );
+});
+
+it("keeps an uncheckpointed background failure visible without changing its durable activation", async () => {
+  const context = await fixture();
+  const checkpointError = new Error("Controlled diagnostic checkpoint failed.");
+  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(context.owner, "collect").mockImplementationOnce(async () => {
+    vi.spyOn(context.journal, "withTransaction").mockRejectedValueOnce(
+      checkpointError,
+    );
+    throw new Error("Controlled obsolete-code collection failed.");
+  });
+  await context.host.update(context.request);
+  const completion = context.host.job.finished;
+  context.preparationGate.resolve();
+  await completion;
+  expect(context.snapshot().operations.next).toMatchObject({
+    stage: "active",
+    diagnostic: null,
+  });
+  expect((await context.host.updateStatus()).operations).toContainEqual(
+    expect.objectContaining({
+      id: "next",
+      stage: "active",
+      diagnostic: expect.stringContaining("collection failed"),
+    }),
+  );
+  expect(reported).toHaveBeenCalledOnce();
+  expect(reported.mock.calls[0][1]).toBeInstanceOf(AggregateError);
+  expect(reported.mock.calls[0][1].errors).toContain(checkpointError);
+});
+
 it("rejects a competing operation and changed duplicate without resolving or dispatching them", async () => {
   const context = await fixture();
   const resolve = vi.spyOn(context.catalog, "resolve");
