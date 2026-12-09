@@ -323,7 +323,7 @@ export class OriginalInstallationLock {
     }
   }
   async offer({
-    manager,
+    placement,
     invocation,
     transfer,
     target,
@@ -346,16 +346,16 @@ export class OriginalInstallationLock {
     );
     const child = invocation?.child;
     record.offerUsed = true;
-    const { SystemdCandidateManager } =
-      await import("./systemd-candidate-manager.mjs");
+    const { SystemdOriginalPlacement } =
+      await import("./systemd-original-placement.mjs");
     assert(
-      manager instanceof SystemdCandidateManager,
+      placement instanceof SystemdOriginalPlacement,
       "The original manager placement producer is required.",
     );
     const assertInvocation = async () => {
       assert(invocation.child === child, "Original bootstrap child changed.");
       assert(
-        (await manager.assertBootstrapInvocation(invocation)) === undefined,
+        (await placement.assertBootstrapInvocation(invocation)) === undefined,
         "Original manager invocation currentness must not return an authorization flag.",
       );
       assert(invocation.child === child, "Original bootstrap child changed.");

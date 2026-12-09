@@ -17,6 +17,9 @@ async function retainedLifecycle() {
   const helper = actors.actor(888, process.pid);
   const role = actors.actor(999, process.pid);
   const selectedHost = actors.actor(777, process.pid);
+  for (const actor of [old, helper, role, selectedHost])
+    for (const name of ["systemd-original-placement.mjs", "systemd-manager-io.mjs"])
+      actor.entryFiles.add(new URL(`./${name}`, import.meta.url).href);
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "retained-role-"));
   const root = path.join(parent, "installation");
   const { OriginalInstaller, assertOriginalInstallerGrant } = await old.source("original-installer.mjs");
@@ -113,13 +116,13 @@ async function retainedLifecycle() {
       return `LoadState=loaded\nActiveState=active\nInvocationID=${"a".repeat(32)}\nControlGroup=/system.slice/${unit}\n`;
     },
   };
-  const { SystemdCandidateManager } = await old.source("systemd-candidate-manager.mjs");
-  const manager = new SystemdCandidateManager({ io });
-  const scopes = [await manager.captureOriginalScope(), await manager.captureOriginalScope(selectedChild)];
+  const { SystemdOriginalPlacement } = await old.source("systemd-original-placement.mjs");
+  const placement = new SystemdOriginalPlacement({ io });
+  const scopes = [await placement.captureOriginalScope(), await placement.captureOriginalScope(selectedChild)];
   const helperChild = actors.child(helper);
   old.dispatches.push(helperChild);
   const cancellation = new AbortController();
-  const invocation = await manager.launchBootstrap({ signal: cancellation.signal, stopScopes: scopes,
+  const invocation = await placement.launchBootstrap({ signal: cancellation.signal, stopScopes: scopes,
     allocation: { command: "/inert/fixed-node", args: ["/inert/bootstrap-entry.mjs"], entry: "/inert/bootstrap-entry.mjs", root,
       transferId, stopOwners: { old: scopes[0].execution, next: scopes[1].execution } },
   });
@@ -138,10 +141,10 @@ async function retainedLifecycle() {
     };
     state.leases[`bootstrap:${transferId}`] = { id: `bootstrap:${transferId}`, kind: "bootstrap", components: selected.components };
   });
-  const offer = await launches.reserveCustody(observed.launchRef, { transferId, manager, invocation, signal: cancellation.signal });
+  const offer = await launches.reserveCustody(observed.launchRef, { transferId, placement, invocation, signal: cancellation.signal });
   const { OriginalInstallationLock } = await helper.source("installation-lock.mjs");
   const receiving = OriginalInstallationLock.receive();
-  const offering = allocated.custody.offer({ manager, invocation, transfer: reference,
+  const offering = allocated.custody.offer({ placement, invocation, transfer: reference,
     target, signal: cancellation.signal, timeoutMs: 1000 });
   const { custody } = await receiving;
   await custody.acknowledge();

@@ -68,6 +68,7 @@ import {
 import { BootstrapTransfer } from "./bootstrap-transfer.mjs";
 import { OriginalRoleLaunches } from "./role-launches.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
+import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 import { spawnOriginalChild } from "./original-child.mjs";
 
 const hash = (letter) => `sha256:${letter.repeat(64)}`;
@@ -214,10 +215,10 @@ async function fixture() {
       return `LoadState=loaded\nActiveState=active\nInvocationID=${faults.invocationChanged && unit.startsWith("cloudx-bootstrap") ? "b" : "a".repeat(1)}${"a".repeat(31)}\nControlGroup=${group}\n`;
     }),
   };
-  const manager = new SystemdCandidateManager({ io });
+  const placement = new SystemdOriginalPlacement({ io });
   const stopScopes = [
-    await manager.captureOriginalScope(process),
-    await manager.captureOriginalScope(successor),
+    await placement.captureOriginalScope(process),
+    await placement.captureOriginalScope(successor),
   ];
   fake.spawn.mockImplementation(() => {
     expect(state.handoffs["original-bootstrap"].helper.stage).toBe(
@@ -283,7 +284,7 @@ async function fixture() {
     journal,
     owner,
     store,
-    manager,
+    placement,
     custody,
     launches,
   });
@@ -295,7 +296,7 @@ async function fixture() {
     state,
     journal,
     store,
-    manager,
+    placement,
     child,
     stopScopes,
     controller,
@@ -325,6 +326,52 @@ function expectJoinedMutatorExchange(fixture, { aborted = false } = {}) {
   expect(fixture.state.leases[`bootstrap:${transferId}`]).toBeDefined();
 }
 
+it.each([
+  ["candidate manager", () => new SystemdCandidateManager()],
+  ["placement lookalike", () => ({ assertOriginalScope() {}, launchBootstrap() {} })],
+])("rejects a %s as bootstrap placement authority", async (_name, authority) => {
+  const f = await fixture();
+  const before = structuredClone(f.state);
+  expect(() => new BootstrapTransfer({
+    journal: f.journal, owner: f.owner, store: f.store,
+    custody: f.custody, launches: f.launches, placement: authority(),
+  })).toThrow(/original installation custody/i);
+  expect(fake.spawn).not.toHaveBeenCalled();
+  expect(f.state).toEqual(before);
+});
+
+it("binds scope and bootstrap observations to their exact concrete placement instance", async () => {
+  const f = await fixture();
+  const foreign = new SystemdOriginalPlacement({ io: f.io });
+  await expect(foreign.assertOriginalScope(f.stopScopes[0])).rejects.toThrow(/reconstructed/i);
+  const launch = vi.spyOn(f.placement, "launchBootstrap");
+  await f.transfer.start(ref, { stopScopes: f.stopScopes, signal: f.controller.signal });
+  const invocation = await launch.mock.results[0].value;
+  expect(invocation.child).toBe(f.child);
+  await expect(f.placement.assertBootstrapInvocation(invocation)).resolves.toBeUndefined();
+  await expect(foreign.assertBootstrapInvocation(invocation)).rejects.toThrow(/original manager-launched/i);
+  await expect(f.placement.assertBootstrapInvocation({ ...invocation })).rejects.toThrow(/original manager-launched/i);
+  expect(f.child.send).not.toHaveBeenCalled();
+  expect(f.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+});
+
+it.each([
+  ["candidate manager", () => new SystemdCandidateManager()],
+  ["placement lookalike", () => ({ assertBootstrapInvocation() {} })],
+])("rejects a %s before original lock custody delivery", async (_name, authority) => {
+  const f = await fixture();
+  const launch = vi.spyOn(f.placement, "launchBootstrap");
+  const target = await f.transfer.start(ref, { stopScopes: f.stopScopes, signal: f.controller.signal });
+  const invocation = await launch.mock.results[0].value;
+  const roots = structuredClone(f.state.leases);
+  await expect(f.custody.offer({
+    placement: authority(), invocation, transfer: ref, target, signal: f.controller.signal,
+  })).rejects.toThrow(/original manager placement producer/i);
+  expect(f.child.send).not.toHaveBeenCalled();
+  expect(fake.servers[0].listening).toBe(true);
+  expect(f.state.leases).toEqual(roots);
+});
+
 it("reserves full roots before spawning the fixed passive helper and moves its original PID outside both stop scopes", async () => {
   const f = await fixture();
   const identity = await f.transfer.start(ref, {
@@ -349,11 +396,37 @@ it("reserves full roots before spawning the fixed passive helper and moves its o
 it("rejects a reconstructed ChildProcess instance even when its PID fields copy an actual direct child", async () => {
   const f = await fixture();
   const forged = actor(888);
-  await expect(f.manager.captureOriginalScope(forged)).rejects.toThrow(
+  await expect(f.placement.captureOriginalScope(forged)).rejects.toThrow(
     "exact original spawn-returned",
   );
   expect(fake.spawn).not.toHaveBeenCalled();
 });
+
+it.each(["unprivileged host", "old system manager", "different mount namespace"])(
+  "preserves original system placement requirements for %s before dispatch",
+  async (fault) => {
+    const f = await fixture();
+    const roots = structuredClone(f.state.leases);
+    if (fault === "unprivileged host") f.io.uid = () => 1000;
+    if (fault === "old system manager") {
+      const exec = f.io.exec.getMockImplementation();
+      f.io.exec.mockImplementation((file, args) =>
+        args.includes("--property=Version") ? "Version=256\n" : exec(file, args),
+      );
+    }
+    if (fault === "different mount namespace") {
+      const readlink = f.io.readlink;
+      f.io.readlink = (file) => file === "/proc/1/ns/mnt" ? "mnt:[foreign]" : readlink(file);
+    }
+    await expect(f.transfer.start(ref, {
+      stopScopes: f.stopScopes, signal: f.controller.signal,
+    })).rejects.toThrow(/privileged system-manager|systemd 257\+/i);
+    expect(fake.spawn).not.toHaveBeenCalled();
+    expect(f.child.send).not.toHaveBeenCalled();
+    expect(f.state.handoffs["original-bootstrap"].stage).toBe("unknown");
+    expect(f.state.leases).toEqual(roots);
+  },
+);
 
 it("rejects duplicated old stop scopes instead of treating two labels as old and new ownership", async () => {
   const f = await fixture();
@@ -435,10 +508,10 @@ it("does not delegate when lock ACK arrives before an independently failing send
 
 it("captures sender scalars before manager awaits and sends only its private original Server", async () => {
   const f = await fixture();
-  const check = f.manager.assertBootstrapInvocation.bind(f.manager);
+  const check = f.placement.assertBootstrapInvocation.bind(f.placement);
   let invocation;
   const inspect = vi
-    .spyOn(f.manager, "assertBootstrapInvocation")
+    .spyOn(f.placement, "assertBootstrapInvocation")
     .mockImplementation(async (value) => {
       invocation = value;
       await check(value);
@@ -456,7 +529,7 @@ it("captures sender scalars before manager awaits and sends only its private ori
   });
   const secondServer = new net.Server();
   const receipt = await f.custody.offer({
-    manager: f.manager,
+    placement: f.placement,
     invocation,
     transfer,
     target,
@@ -470,7 +543,7 @@ it("captures sender scalars before manager awaits and sends only its private ori
   expect(Object.isFrozen(receipt.identity)).toBe(true);
   await expect(
     f.custody.offer({
-      manager: f.manager,
+      placement: f.placement,
       invocation,
       transfer: ref,
       target: originalTarget,
@@ -485,9 +558,9 @@ it("refuses a receipt if the held Server fails during the final manager await", 
     stopScopes: f.stopScopes,
     signal: f.controller.signal,
   });
-  const check = f.manager.assertBootstrapInvocation.bind(f.manager);
+  const check = f.placement.assertBootstrapInvocation.bind(f.placement);
   let calls = 0;
-  vi.spyOn(f.manager, "assertBootstrapInvocation").mockImplementation(
+  vi.spyOn(f.placement, "assertBootstrapInvocation").mockImplementation(
     async (invocation) => {
       await check(invocation);
       if (++calls === 3) fake.servers[0].emit("error", 0);
@@ -764,6 +837,8 @@ it("retains a manager commit-unknown error and never retries the original fixed 
       signal: f.controller.signal,
     }),
   ).rejects.toBe(failure);
+  expect(failure.bootstrapInvocation.child).toBe(f.child);
+  await expect(f.placement.assertBootstrapInvocation(failure.bootstrapInvocation)).rejects.toBe(failure);
   await expect(
     f.transfer.start(ref, {
       stopScopes: f.stopScopes,
@@ -846,7 +921,7 @@ it("reserves retained-role channels against the original placed helper before de
   row.selected.runtimes.web = structuredClone(binding);
   const reserve = vi.spyOn(f.launches, "reserveCustody").mockImplementation(async (reference, context) => {
     expect(reference).toEqual(binding.launchRef);
-    expect(context.manager).toBe(f.manager);
+    expect(context.placement).toBe(f.placement);
     expect(context.invocation.child).toBe(f.child);
     expect(context.transferId).toBe(ref.transferId);
     expect(row.stage).toBe("reserved");

@@ -14,7 +14,7 @@ import { findOperationByDigest } from "./journal.mjs";
 import { processIdentity } from "./process-identity.mjs";
 import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
 import { OriginalConnectedChannel } from "./original-channel.mjs";
-import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
+import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 
 const roles = ["web", "lifecycle", "broker", "host"];
 const processEnvironment = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -668,11 +668,11 @@ export class OriginalRoleLaunches {
   async reserveCustody(ref, options) {
     assert(
       arguments.length === 2 && options &&
-        Object.keys(options).sort().join() === "invocation,manager,signal,transferId" &&
-        options.manager instanceof SystemdCandidateManager,
+        Object.keys(options).sort().join() === "invocation,placement,signal,transferId" &&
+        options.placement instanceof SystemdOriginalPlacement,
       "Original manager custody reservation requires its closed invocation, signal and transfer input.",
     );
-    const { transferId, manager, invocation, signal } = options;
+    const { transferId, placement, invocation, signal } = options;
     assert(
       signal && typeof signal.throwIfAborted === "function" &&
         typeof signal.addEventListener === "function" &&
@@ -683,7 +683,7 @@ export class OriginalRoleLaunches {
     const key = custodyKey(ref, transferId);
     assert(!this.#custodyReservations.has(key), "Original role custody is already reserved; never replay its attempt.");
     const reservation = {
-      ref, transferId, manager, invocation, signal, child: invocation?.child,
+      ref, transferId, placement, invocation, signal, child: invocation?.child,
       failed: false, attempted: false, possibleDelivery: false,
     };
     this.#custodyReservations.set(key, reservation);
@@ -812,7 +812,7 @@ export class OriginalRoleLaunches {
 
   async #custodyActorsCurrent(reservation) {
     this.#assertCustodyActors(reservation);
-    const checked = await reservation.manager.assertBootstrapInvocation(reservation.invocation);
+    const checked = await reservation.placement.assertBootstrapInvocation(reservation.invocation);
     this.#assertCustodyActors(reservation);
     assert(checked === undefined, "Original manager currentness cannot return an authorization flag.");
     const sourceIdentity = await processIdentity(process.pid);

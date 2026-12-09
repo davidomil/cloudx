@@ -219,6 +219,14 @@ invocation is not supported. Fresh startup uses the exclusive allocator and refu
 existing roots without trying another startup path. This is not a complete managed
 boot, adoption, first-activation or shutdown protocol.
 
+Candidate validation and original process placement now have separate concrete
+owners. `SystemdCandidateManager` retains candidate isolation and settlement.
+`SystemdOriginalPlacement` retains exact original child, IPC, scope and invocation
+checks for bootstrap placement. Host composition supplies separate IO ports.
+Neither owner forwards the other's operations. This extraction preserves the
+existing privileged system-manager requirements; it does not implement a user
+backend, privileged companion or complete startup transition.
+
 The existing `createReleaseHost` composes a host-owned public ingress and original
 role launcher with `InstallationOwner`; it uses the existing journal. A web launch
 reserves its full manifest closure before artifact checks and the exact approved

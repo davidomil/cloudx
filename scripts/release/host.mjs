@@ -17,6 +17,7 @@ import { ApprovedReleaseCatalog } from "./catalog.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
 import { CandidateSupervisor } from "./candidate-supervisor.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
+import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 import { ContainedCandidateValidator } from "./validation.mjs";
 import { OriginalRoleLaunches, readRoleJson } from "./role-launches.mjs";
 import { StableIngress } from "./stable-ingress.mjs";
@@ -75,6 +76,7 @@ export function createReleaseHost({
   trustedKeys,
   executionProfile,
   managerIO,
+  placementIO,
   allowLocalSources = false,
   accountStore,
   serviceRuntime,
@@ -96,6 +98,7 @@ export function createReleaseHost({
     trustedKeys,
   });
   const manager = new SystemdCandidateManager({ io: managerIO });
+  const placement = new SystemdOriginalPlacement({ io: placementIO });
   const supervisor = new CandidateSupervisor({
     root: path.join(root, "preparations"),
     hostInstanceId,
@@ -153,7 +156,7 @@ export function createReleaseHost({
     launches,
     ingress,
     originalAllocation,
-    manager,
+    placement,
     store,
   });
   return host;
@@ -181,7 +184,7 @@ export class ReleaseHost {
     launches,
     ingress,
     originalAllocation,
-    manager,
+    placement,
     store,
   }) {
     if (
@@ -201,7 +204,7 @@ export class ReleaseHost {
     this.launches = launches;
     this.ingress = ingress;
     this.originalAllocation = originalAllocation;
-    this.manager = manager;
+    this.placement = placement;
     this.store = store;
   }
 
@@ -248,7 +251,7 @@ export class ReleaseHost {
         journal: this.journal,
         owner: this.owner,
         store: this.store,
-        manager: this.manager,
+        placement: this.placement,
         custody: this.custody,
         launches: this.launches,
       });

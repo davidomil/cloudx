@@ -3,9 +3,9 @@ import type { ReleaseJournal, OriginalLockIdentity } from "./journal.mjs";
 import type { ArtifactStore } from "./artifact-store.mjs";
 import type { OriginalRoleLaunches } from "./role-launches.mjs";
 import type {
-  SystemdCandidateManager,
+  SystemdOriginalPlacement,
   OriginalManagerScope,
-} from "./systemd-candidate-manager.mjs";
+} from "./systemd-original-placement.mjs";
 import type {
   BootstrapReference,
   OriginalInstallationLock,
@@ -19,7 +19,7 @@ export class BootstrapTransfer {
     journal: ReleaseJournal;
     owner: InstallationOwner;
     store: ArtifactStore;
-    manager: SystemdCandidateManager;
+    placement: SystemdOriginalPlacement;
     custody: OriginalInstallationLock;
     launches: OriginalRoleLaunches;
   });

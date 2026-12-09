@@ -62,8 +62,8 @@ export class OriginalInstallationLock {
     mutator: import("./journal.mjs").OriginalJournalMutator,
   ): Promise<void>;
   offer(input: {
-    manager: import("./systemd-candidate-manager.mjs").SystemdCandidateManager;
-    invocation: import("./systemd-candidate-manager.mjs").OriginalBootstrapInvocation;
+    placement: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
+    invocation: import("./systemd-original-placement.mjs").OriginalBootstrapInvocation;
     transfer: BootstrapReference;
     target: OriginalLockIdentity;
     signal: AbortSignal;

@@ -62,6 +62,7 @@ const options = {
     pollIntervalMs: 10,
   },
   managerIO,
+  placementIO: managerIO,
 };
 
 function report(message) {

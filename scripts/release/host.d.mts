@@ -9,6 +9,7 @@ export function createReleaseHost(options: {
   trustedKeys: Record<string, string>;
   executionProfile: import("./validation.mjs").CandidateExecutionProfile;
   managerIO?: import("./systemd-candidate-manager.mjs").CandidateManagerIO;
+  placementIO?: import("./systemd-original-placement.mjs").OriginalPlacementIO;
   allowLocalSources?: boolean;
   accountStore?: {
     bindInstallationOwner(owner: InstallationOwner): void;
@@ -55,6 +56,7 @@ export function createFreshReleaseHost(
 ): Promise<ReleaseHost>;
 export class ReleaseHost {
   owner: InstallationOwner;
+  placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
   constructor(options: {
     root: string;
     socketPath: string;
@@ -64,7 +66,7 @@ export class ReleaseHost {
     hostInstanceId?: string;
     launches?: import("./role-launches.mjs").OriginalRoleLaunches;
     ingress?: import("./stable-ingress.mjs").StableIngress;
-    manager?: import("./systemd-candidate-manager.mjs").SystemdCandidateManager;
+    placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
     store?: import("./artifact-store.mjs").ArtifactStore;
     originalAllocation?: {
       grant?: import("./original-installer.mjs").OriginalInstallerGrant;
@@ -78,8 +80,8 @@ export class ReleaseHost {
     options: {
       signal: AbortSignal;
       stopScopes: [
-        import("./systemd-candidate-manager.mjs").OriginalManagerScope,
-        import("./systemd-candidate-manager.mjs").OriginalManagerScope,
+        import("./systemd-original-placement.mjs").OriginalManagerScope,
+        import("./systemd-original-placement.mjs").OriginalManagerScope,
       ];
     },
   ): Promise<unknown>;

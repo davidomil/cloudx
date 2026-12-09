@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
 import { assert, canonicalJson, resolveComponentClosure } from "./manifest.mjs";
-import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
+import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 import { OriginalInstallationLock } from "./installation-lock.mjs";
 import { OriginalRoleLaunches } from "./role-launches.mjs";
 export {
@@ -30,10 +30,10 @@ function originalTransfer(state, ref) {
 /** One fixed transient helper, protected in the existing journal before any dispatch. */
 export class BootstrapTransfer {
   #live = new Map();
-  constructor({ journal, owner, store, manager, custody, launches }) {
+  constructor({ journal, owner, store, placement, custody, launches }) {
     assert(
       custody instanceof OriginalInstallationLock &&
-        manager instanceof SystemdCandidateManager &&
+        placement instanceof SystemdOriginalPlacement &&
         launches instanceof OriginalRoleLaunches &&
         launches.journal === journal,
       "Bootstrap transfer requires original installation custody, role launches and the existing manager backend.",
@@ -41,7 +41,7 @@ export class BootstrapTransfer {
     this.journal = journal;
     this.owner = owner;
     this.store = store;
-    this.manager = manager;
+    this.placement = placement;
     this.custody = custody;
     this.launches = launches;
   }
@@ -71,7 +71,7 @@ export class BootstrapTransfer {
       );
       const stopOwners = this.#stopOwners(before, row, stopScopes);
       for (const scope of stopScopes)
-        await this.manager.assertOriginalScope(scope);
+        await this.placement.assertOriginalScope(scope);
       const manifest = before.operations[ref.operationId]?.manifest;
       const entry = manifest?.entrypoints?.bootstrap,
         node = manifest?.entrypoints?.node;
@@ -136,12 +136,12 @@ export class BootstrapTransfer {
         );
         current.helper = { stage: "dispatching", stopOwners };
       });
-      retained.invocation = await this.manager.launchBootstrap({
+      retained.invocation = await this.placement.launchBootstrap({
         allocation,
         stopScopes,
         signal,
       });
-      await this.manager.assertBootstrapInvocation(retained.invocation);
+      await this.placement.assertBootstrapInvocation(retained.invocation);
       signal.throwIfAborted();
       const observed = retained.invocation.execution;
       const identity = {
@@ -179,13 +179,13 @@ export class BootstrapTransfer {
         ) continue;
         await this.launches.reserveCustody(selected.launchRef, {
           transferId: ref.transferId,
-          manager: this.manager,
+          placement: this.placement,
           invocation: retained.invocation,
           signal,
         });
         signal.throwIfAborted();
         await this.custody.assertCurrent();
-        await this.manager.assertBootstrapInvocation(retained.invocation);
+        await this.placement.assertBootstrapInvocation(retained.invocation);
       }
       return Object.freeze(structuredClone(identity));
     } catch (failure) {
@@ -283,7 +283,7 @@ export class BootstrapTransfer {
         transferId: ref.transferId,
       };
       const lockReceipt = await this.custody.offer({
-        manager: this.manager,
+        placement: this.placement,
         invocation: original.invocation,
         transfer: ref,
         target: original.identity,
@@ -328,7 +328,7 @@ export class BootstrapTransfer {
         throw failure;
       }
       await exchange.ready;
-      await this.manager.assertBootstrapInvocation(original.invocation);
+      await this.placement.assertBootstrapInvocation(original.invocation);
       assert(
         same(
           originalTransfer(await this.journal.read(), ref).mutator,

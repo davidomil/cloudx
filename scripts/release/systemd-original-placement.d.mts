@@ -1,0 +1,50 @@
+import type { SystemdManagerIO } from "./systemd-manager-io.mjs";
+export type OriginalPlacementIO = Pick<
+  SystemdManagerIO,
+  "exec" | "readFile" | "readlink" | "uid"
+>;
+export interface OriginalManagerScope {
+  readonly unit: string;
+  readonly invocationId: string;
+  readonly controlGroup: string;
+  readonly execution: {
+    pid: number;
+    processIdentity: string;
+    pidNamespace: string;
+    controlGroup: string;
+  };
+}
+export interface OriginalBootstrapInvocation {
+  child: import("node:child_process").ChildProcess;
+  transferId: string;
+  unit: string;
+  execution: OriginalManagerScope["execution"];
+  binding: { invocationId: string; controlGroup: string };
+  failure: Error | null;
+}
+export class SystemdOriginalPlacement {
+  #private;
+  constructor(options?: { io?: OriginalPlacementIO });
+  captureOriginalScope(
+    actor?: NodeJS.Process | import("node:child_process").ChildProcess,
+  ): Promise<OriginalManagerScope>;
+  assertOriginalScope(scope: OriginalManagerScope): Promise<void>;
+  launchBootstrap(input: {
+    allocation: {
+      root: string;
+      transferId: string;
+      command: string;
+      args: [string] | string[];
+      entry: string;
+      stopOwners: {
+        old: { pid: number; processIdentity: string; pidNamespace: string };
+        next: { pid: number; processIdentity: string; pidNamespace: string };
+      };
+    };
+    stopScopes: [OriginalManagerScope, OriginalManagerScope];
+    signal: AbortSignal;
+  }): Promise<OriginalBootstrapInvocation>;
+  assertBootstrapInvocation(
+    invocation: OriginalBootstrapInvocation,
+  ): Promise<void>;
+}

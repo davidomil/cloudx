@@ -87,8 +87,8 @@ export class OriginalRoleLaunches {
     reference: RoleLaunchReference,
     options: {
       transferId: string;
-      manager: import("./systemd-candidate-manager.mjs").SystemdCandidateManager;
-      invocation: import("./systemd-candidate-manager.mjs").OriginalBootstrapInvocation;
+      placement: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
+      invocation: import("./systemd-original-placement.mjs").OriginalBootstrapInvocation;
       signal: AbortSignal;
     },
   ): Promise<{

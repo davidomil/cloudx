@@ -13,18 +13,11 @@ const fake = vi.hoisted(() => ({
 vi.mock("./original-channel.mjs", () => ({
   OriginalConnectedChannel: { allocate: fake.allocateChannel },
 }));
-vi.mock("./systemd-candidate-manager.mjs", () => ({
-  SystemdCandidateManager: class {
-    assertBootstrapInvocation(invocation) {
-      return fake.assertBootstrapInvocation(invocation);
-    }
-  },
-}));
 vi.mock("node:net", async () => {
   const { createInertNet } = await import("./fixtures/connected-channel-source.mjs");
   return createInertNet(fake.net);
 });
-vi.mock("node:child_process", () => ({ spawn: fake.spawn }));
+vi.mock("node:child_process", () => ({ spawn: fake.spawn, execFile: vi.fn() }));
 vi.mock("./process-identity.mjs", () => ({
   processIdentity: fake.pidIdentity,
 }));
@@ -95,6 +88,7 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import { RoleCustodyChannel } from "./role-custody.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
+import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 
 const hash = (letter) => `sha256:${letter.repeat(64)}`;
 function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
@@ -608,23 +602,59 @@ async function retainedCustodyFixture(role = "web") {
     parent.emit("message", message, handle);
     done();
   });
-  const invocation = {
-    child: helper,
-    transferId,
-    unit: transfer.helper.manager.unit,
-    execution: {
-      pid: identity.pid,
-      processIdentity: identity.processIdentity,
-      pidNamespace: identity.pidNamespace,
-      controlGroup: transfer.helper.manager.controlGroup,
+  const groups = new Map([
+    [process.pid, "/system.slice/old.service"],
+    [999, "/system.slice/selected.service"],
+    [identity.pid, "/system.slice/old.service"],
+  ]);
+  const placement = new SystemdOriginalPlacement({ io: {
+    uid: () => 0,
+    readlink: async (file) => file.endsWith("/mnt") ? "mnt:[system]" : "pid:[304]",
+    readFile: async (file) => {
+      if (file.endsWith("/boot_id")) return identity.processIdentity.split(":")[0];
+      if (file.endsWith("/cgroup.procs")) return `${identity.pid}\n`;
+      const pid = Number(file.split("/")[2]);
+      if (file.endsWith("/cgroup")) return `0::${groups.get(pid)}\n`;
+      if (file.endsWith("/stat")) {
+        const fields = Array(20).fill("0");
+        fields[0] = "S";
+        fields[1] = String(process.pid);
+        fields[19] = pid === identity.pid ? "20" : "10";
+        return `${pid} (inert original actor) ${fields.join(" ")}`;
+      }
+      throw Error(`Unexpected placement read: ${file}`);
     },
-    binding: {
-      invocationId: transfer.helper.manager.invocationId,
-      controlGroup: transfer.helper.manager.controlGroup,
+    exec: async (file, args) => {
+      if (file === "/usr/bin/busctl") {
+        groups.set(identity.pid, transfer.helper.manager.controlGroup);
+        return 'o "/fixture/job/1"';
+      }
+      if (args.includes("--property=Version")) return "Version=257\n";
+      const unit = args[2];
+      return `LoadState=loaded\nActiveState=active\nInvocationID=${"a".repeat(32)}\nControlGroup=/system.slice/${unit}\n`;
     },
-  };
-  const manager = new SystemdCandidateManager();
-  fake.assertBootstrapInvocation.mockImplementation(async (value) => {
+  } });
+  const child = fake.spawn.mock.results[0].value;
+  const stopScopes = [
+    await placement.captureOriginalScope(),
+    await placement.captureOriginalScope(child),
+  ];
+  fake.spawn.mockImplementationOnce(() => {
+    queueMicrotask(() => helper.emit("spawn"));
+    return helper;
+  });
+  const invocation = await placement.launchBootstrap({
+    allocation: {
+      root: f.journal.root, transferId,
+      command: "/inert/node", args: ["/inert/bootstrap-entry.mjs"], entry: "/inert/bootstrap-entry.mjs",
+      stopOwners: { old: stopScopes[0].execution, next: stopScopes[1].execution },
+    },
+    stopScopes,
+    signal: new AbortController().signal,
+  });
+  const assertInvocation = placement.assertBootstrapInvocation.bind(placement);
+  fake.assertBootstrapInvocation = vi.spyOn(placement, "assertBootstrapInvocation").mockImplementation(async (value) => {
+    await assertInvocation(value);
     expect(value).toBe(invocation);
   });
   fake.pidIdentity.mockImplementation(async (pid) =>
@@ -647,7 +677,6 @@ async function retainedCustodyFixture(role = "web") {
     pair = await OriginalConnectedChannel.allocate(options);
     return pair;
   });
-  const child = fake.spawn.mock.results[0].value;
   const roleAcknowledgement = (message) => ({
     type: "cloudx-role-custody-offered",
     transferId,
@@ -685,7 +714,7 @@ async function retainedCustodyFixture(role = "web") {
   });
   const cancellation = new AbortController();
   const reserve = () => f.launches.reserveCustody(ready.launchRef, {
-    transferId, manager, invocation, signal: cancellation.signal,
+    transferId, placement, invocation, signal: cancellation.signal,
   });
   const delegate = () => {
     const current = f.state.handoffs["original-bootstrap"];
@@ -701,7 +730,7 @@ async function retainedCustodyFixture(role = "web") {
   return { ...f, ready, allocation,
     get transfer() { return f.state.handoffs["original-bootstrap"]; },
     transferId, identity, parent,
-    recipient, helper, invocation, manager, child,
+    recipient, helper, invocation, placement, child,
     get pair() { return pair; },
     cancellation, reserve, useOriginalChannel,
     delegate, select, roleAcknowledgement };
@@ -982,7 +1011,7 @@ it.each([
 it("refuses reconstructed managers and invocation labels before durable role offers", async () => {
   const f = await retainedCustodyFixture();
   await expect(f.launches.reserveCustody(f.ready.launchRef, {
-    transferId: f.transferId, manager: { assertBootstrapInvocation() {} },
+    transferId: f.transferId, placement: { assertBootstrapInvocation() {} },
     invocation: f.invocation, signal: f.cancellation.signal,
   })).rejects.toThrow(/original manager/i);
   expect(f.transfer.roleCustody).toEqual({});
@@ -990,6 +1019,23 @@ it("refuses reconstructed managers and invocation labels before durable role off
   await expect(f.reserve()).rejects.toThrow(/currentness|authorization/i);
   expect(f.transfer.roleCustody).toEqual({});
   expect(fake.allocateChannel).not.toHaveBeenCalled();
+});
+
+it("rejects candidate authority and a reconstructed invocation before retained-role custody", async () => {
+  const f = await retainedCustodyFixture();
+  await expect(f.launches.reserveCustody(f.ready.launchRef, {
+    transferId: f.transferId, placement: new SystemdCandidateManager(),
+    invocation: f.invocation, signal: f.cancellation.signal,
+  })).rejects.toThrow(/original manager/i);
+  expect(fake.assertBootstrapInvocation).not.toHaveBeenCalled();
+  await expect(f.launches.reserveCustody(f.ready.launchRef, {
+    transferId: f.transferId, placement: f.placement,
+    invocation: { ...f.invocation }, signal: f.cancellation.signal,
+  })).rejects.toThrow(/original manager-launched/i);
+  expect(f.transfer.roleCustody).toEqual({});
+  expect(fake.allocateChannel).not.toHaveBeenCalled();
+  expect(f.helper.send).not.toHaveBeenCalled();
+  expect(f.child.send).not.toHaveBeenCalled();
 });
 
 it("detects reservation drift across the original manager wait before persisting an offer", async () => {
