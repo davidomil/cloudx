@@ -100,7 +100,22 @@ The execution identity is a breaking source contract: `kind: "forge"` requires a
 
 The execution profile pins a self-contained, dependency-free root-filesystem digest and this exact trusted Python supervisor. It names finite wall, memory, process, CPU, fixture byte/inode, output and I/O budgets. The complete entrypoint/runtime closure is verified before manager dispatch. Every mount destination must already exist in the approved root, so preparation does not ask the manager to create directories in an immutable artifact. Zero scratch quotas are rejected: Linux documents that zero tmpfs byte/inode limits mean unlimited. [Kernel tmpfs documentation](https://docs.kernel.org/filesystems/tmpfs.html)
 
-The source backend requires an explicitly privileged installation host, systemd 257+, seccomp and cgroup-v2 CPU/memory/pids/I/O controllers. Artifact paths must use the system manager’s mount namespace and a directly accounted ext4/XFS device named in the trusted I/O profile; other filesystem layouts fail before dispatch. It does not escalate privileges itself. Private PID/network/IPC/device namespaces, a unique dynamic UID, read-only approved code, masked host paths and bounded writable scratch isolate the candidate. The trusted init attests applied isolation; the host verifies its observed process/namespaces, manager properties and cgroup limits before writing the execution permit. The candidate receives pipes for output and no authority descriptors. The init disables dumpability before running it. These are source checks, not demonstrated kernel denials. [systemd 257 execution contract](https://www.freedesktop.org/software/systemd/man/257/systemd.exec.html)
+The candidate-validation backend requires an explicitly privileged preparation owner, systemd 257+, seccomp and cgroup-v2 CPU/memory/pids/I/O controllers. Artifact paths must use the system manager’s mount namespace and a directly accounted ext4/XFS device named in the trusted I/O profile; other filesystem layouts fail before dispatch. It does not escalate privileges itself. Private PID/network/IPC/device namespaces, a unique dynamic UID, read-only approved code, masked host paths and bounded writable scratch isolate the candidate. The trusted init attests applied isolation; the host verifies its observed process/namespaces, manager properties and cgroup limits before writing the execution permit. The candidate receives pipes for output and no authority descriptors. The init disables dumpability before running it. These are source checks, not demonstrated kernel denials. [systemd 257 execution contract](https://www.freedesktop.org/software/systemd/man/257/systemd.exec.html)
+
+Original bootstrap placement is a separate authority. It selects the system manager
+for effective UID0 or that same user's manager for a non-root UID. It pins this
+identity at the first manager observation and rejects a changed UID. User-manager
+commands use only the canonical private `/run/user/<uid>` directory and its owned
+bus socket, not inherited bus addresses. Namespace observation resolves that
+manager's unique D-Bus owner, UID and PID, then rechecks its process start and bus
+owner. It does not require user access to root's PID1 namespace. Root placement
+still requires the system-manager namespace. The passive original IPC child moves to
+an independent `app.slice` scope for user placement or `system.slice` for root
+placement. Invocation, process, namespace, membership and stop-scope checks remain
+required. Manager failure has no alternate-manager retry. Inert I/O tests establish
+these source decisions, not actual user-manager placement or systemd257 acceptance.
+The privileged candidate companion and complete executable bootstrap continuation
+remain unimplemented; user placement does not grant candidate validation authority.
 
 The init reaps all candidate descendants before publishing final check results. It then waits while the host durably checkpoints resource counters and verifies that only the trusted init remains in the original cgroup. An exact finish acknowledgement permits init exit. Settlement additionally requires the original invocation's `ExitType=cgroup` transition to `active (exited)`, its original start identity, successful manager exit and retained accounting. This ordering handles systemd's pruning of empty cgroups; neither a missing cgroup nor parent exit proves completion. [systemd 257 service state](https://github.com/systemd/systemd/blob/v257/src/core/service.c#L1203), [cgroup accounting and pruning](https://github.com/systemd/systemd/blob/v257/src/core/cgroup.c#L3258)
 
@@ -141,7 +156,10 @@ connection nonce. A browser can accept a new SessionStore allocation on its curr
 socket only when this original broker-process binding matches and both connection
 and attachment IDs are fresh. Later frames still require the complete new binding
 and sequence. No original broker identity means no cross-allocation restoration.
-Approved component compatibility must require this producer before independently
+Runtime identity now advertises terminal output protocol2. The standalone gateway
+requires this exact lifecycle protocol before readiness, API forwarding or
+WebSocket forwarding. Missing or different protocols return503 without forwarding.
+Approved component compatibility must still require this producer before independently
 updating the web consumer; there is no old-frame compatibility parser. Parser,
 browser and inert broker transport cases are not native crash/restoration proof.
 
