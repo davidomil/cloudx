@@ -234,9 +234,11 @@ export function runAgentCli(command: string, args: string[], options: AgentCliOp
       if (options.joinClose) { kill(); finish(error); }
     });
     if (options.joinClose && options.signal?.aborted) onAbort();
-    if (options.joinClose && (terminationRequested || failure)) child.stdin.end("");
-    else if (options.closeStdinWhen) child.stdin.write(options.stdin ?? "");
-    else child.stdin.end(options.stdin ?? "");
+    if (options.joinClose && (terminationRequested || failure)) child.stdin.end();
+    else if (options.closeStdinWhen) {
+      if (options.stdin) child.stdin.write(options.stdin);
+    } else if (options.stdin) child.stdin.end(options.stdin);
+    else child.stdin.end();
   });
 }
 

@@ -1,4 +1,5 @@
 import { EventEmitter, getEventListeners } from "node:events";
+import { Writable } from "node:stream";
 import { spawn } from "node:child_process";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError } from "@cloudx/plugin-api";
@@ -78,13 +79,59 @@ it("C1d original key runner collects successful close as an observation only", a
   expect(f.kill).not.toHaveBeenCalled();
 });
 
+it.each([undefined, ""])("closes stdin without writing when a joined status command has no input %j", async stdin => {
+  const write = vi.fn((_chunk: Buffer, _encoding: BufferEncoding, done: (error?: Error) => void) =>
+    done(Object.assign(new Error("Status command does not consume stdin"), { code: "EPIPE" })));
+  const child = Object.assign(new EventEmitter(), { pid: 12345, stdout: new EventEmitter(), stderr: new EventEmitter(),
+    stdin: new Writable({ write }), kill: vi.fn() });
+  vi.mocked(spawn).mockReturnValueOnce(child as never);
+  const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+  const outcome = runAgentCli("/synthetic/status", [], { stdin, joinClose: true }).then(value => value, error => error);
+  await new Promise(resolve => setImmediate(resolve));
+  child.emit("close", 0);
+  expect(await outcome).toEqual({ code: 0, stdout: "", stderr: "" });
+  expect(write).not.toHaveBeenCalled();
+  expect(kill).not.toHaveBeenCalled();
+});
+
+it("keeps an actual input pipe failure unresolved until the original child closes", async () => {
+  const failure = Object.assign(new Error("Original input delivery failed"), { code: "EPIPE" });
+  const child = Object.assign(new EventEmitter(), { pid: 12345, stdout: new EventEmitter(), stderr: new EventEmitter(),
+    stdin: new Writable({ write(_chunk, _encoding, done) { done(failure); } }), kill: vi.fn() });
+  vi.mocked(spawn).mockReturnValueOnce(child as never);
+  const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+  let settled = false;
+  const outcome = runAgentCli("/synthetic/key-writer", [], { stdin: "synthetic-input", joinClose: true })
+    .then(value => value, error => error).finally(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(settled).toBe(false);
+  expect(kill).toHaveBeenCalledExactlyOnceWith(-12345, "SIGKILL");
+  child.emit("close", 1);
+  expect(await outcome).toBe(failure);
+});
+
+it("waits for the original output checkpoint without writing empty input", async () => {
+  const write = vi.fn((_chunk: Buffer, _encoding: BufferEncoding, done: (error?: Error) => void) => done());
+  const child = Object.assign(new EventEmitter(), { pid: 12345, stdout: new EventEmitter(), stderr: new EventEmitter(),
+    stdin: new Writable({ write }), kill: vi.fn() });
+  vi.mocked(spawn).mockReturnValueOnce(child as never);
+  const outcome = runAgentCli("/synthetic/status", [], { joinClose: true, closeStdinWhen: output => output === "ready" });
+  expect(child.stdin.writableEnded).toBe(false);
+  expect(write).not.toHaveBeenCalled();
+  child.stdout.emit("data", Buffer.from("ready"));
+  expect(child.stdin.writableEnded).toBe(true);
+  child.emit("close", 0);
+  expect(await outcome).toEqual({ code: 0, stdout: "ready", stderr: "" });
+  expect(write).not.toHaveBeenCalled();
+});
+
 it("C1d original key runner catches cancellation during original child binding without sending the key", async () => {
   const controller = new AbortController(), reason = new Error("Cancelled while allocating original child");
   const child = Object.assign(new EventEmitter(), { pid: 12345, stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: Object.assign(new EventEmitter(), { end: vi.fn() }) });
   vi.mocked(spawn).mockImplementationOnce(() => { controller.abort(reason); return child as never; });
   const kill = vi.spyOn(process, "kill").mockReturnValue(true);
   const outcome = runAgentCli("/synthetic/key-writer", [], { signal: controller.signal, stdin: "synthetic-key", joinClose: true }).catch(error => error);
-  expect(kill).toHaveBeenCalledOnce(); expect(child.stdin.end).toHaveBeenCalledExactlyOnceWith("");
+  expect(kill).toHaveBeenCalledOnce(); expect(child.stdin.end).toHaveBeenCalledExactlyOnceWith();
   child.emit("close", null); expect(await outcome).toBe(reason);
 });
 
