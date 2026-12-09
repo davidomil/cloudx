@@ -278,14 +278,18 @@ describe("buildServer", () => {
       await catalog.saveSystemSkill(finalSkill);
       await refreshStarted.promise;
       closing = app.close().then(() => { closed = true; });
-      await vi.waitFor(() => expect(disposeSessions).toHaveResolved());
-      expect(services.sessions.listTabs()).toEqual([]);
-      await vi.waitFor(() => expect(disposeAutomation).toHaveResolved());
+      await vi.waitFor(() => expect(disposeSessions).toHaveBeenCalledOnce());
+      expect(disposeSessions).not.toHaveResolved();
+      expect(services.sessions.listTabs()).toHaveLength(1);
+      expect(disposeAutomation).not.toHaveBeenCalled();
       await new Promise((resolve) => setImmediate(resolve));
       expect(closed).toBe(false);
 
       releaseRefresh.resolve(undefined);
       await closing;
+      expect(disposeSessions).toHaveResolved();
+      expect(services.sessions.listTabs()).toEqual([]);
+      expect(disposeAutomation).toHaveResolved();
       if (fails) {
         expect(logger.error).toHaveBeenCalledWith({ err: refreshFailure }, "Failed to refresh rules/skills indicators.");
       } else {
@@ -2383,6 +2387,10 @@ describe("buildServer", () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-server-voice-close-"));
     const config = testConfig(root);
     const services = buildServices(config);
+    const resolvePlannerSelection = vi.spyOn(services.agentAccounts!, "resolvePlannerSelection").mockResolvedValue({
+      selection: voicePlannerSelection, model: config.voiceModel,
+      account: { id: voicePlannerSelection.plannerAccountId, providerId: "codex", label: "Controlled route account", kind: "subscription", isDefault: false, createdAt: "2026-12-09T00:00:00.000Z" },
+    });
     let plannerSignal: AbortSignal | undefined;
     const planner: VoicePlanner = {
       async plan(input) {
@@ -2395,8 +2403,16 @@ describe("buildServer", () => {
     vi.spyOn(services.asr, "transcribe").mockResolvedValue({ text: "run", language: "en", language_probability: 1 });
     const executeVoiceAction = vi.spyOn(services.sessions, "executeVoiceAction");
     const app = await buildServer(config, services);
-    const response = app.inject(request);
+    onTestFinished(async () => {
+      await app.close();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const response = app.inject(request.url === "/api/voice/transcript"
+      ? { method: "POST", url: request.url, payload: { transcript: "run", ...voicePlannerSelection } }
+      : { ...request, url: `${request.url}?${voicePlannerQuery}` });
     await vi.waitFor(() => expect(plannerSignal).toBeDefined());
+    expect(resolvePlannerSelection).toHaveBeenCalledOnce();
+    expect(resolvePlannerSelection).toHaveBeenCalledWith(voicePlannerSelection, config.voiceModel, expect.any(AbortSignal));
 
     await app.close();
     await fs.rm(root, { recursive: true, force: true });
