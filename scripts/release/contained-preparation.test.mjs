@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { generateKeyPairSync } from "node:crypto";
@@ -6,16 +7,37 @@ import { pathToFileURL } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import { packComponent, approveRelease } from "./pack.mjs";
 import { manifestDigest } from "./manifest.mjs";
-import { createReleaseHost, requestReleaseHost } from "./host.mjs";
+import {
+  createFreshReleaseHost,
+  createReleaseHost,
+  requestReleaseHost,
+} from "./host.mjs";
 import { validateExecutionProfile } from "./validation.mjs";
 import { CandidateSupervisor } from "./candidate-supervisor.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
+import { installationLockAddress } from "./installation-lock.mjs";
 
 const roots = [];
 const hosts = [];
+const originalLocks = [];
+const originalAllocations = [];
 afterEach(async () => {
   vi.restoreAllMocks();
-  for (const host of hosts.splice(0).reverse()) await host.close();
+  const closingHosts = hosts.splice(0).reverse();
+  for (const host of closingHosts) {
+    await host.close();
+    if (host.originalAllocation)
+      await host.originalAllocation.custody.assertCurrent();
+  }
+  for (const server of originalLocks.splice(0).reverse())
+    await new Promise((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  for (const host of closingHosts)
+    if (host.originalAllocation)
+      expect(() => host.originalAllocation.custody.assertHeld()).toThrow(
+        "Original installation lock closed.",
+      );
   async function writable(directory) {
     await fs.chmod(directory, 0o700);
     for (const entry of await fs.readdir(directory, { withFileTypes: true }))
@@ -321,9 +343,30 @@ async function fixture() {
     },
     executionProfile: { ...profile, rootfsDigest: components[0].digest },
     managerIO: manager.io,
+    placementIO: manager.io,
     allowLocalSources: true,
   };
-  const host = createReleaseHost(options);
+  const createServer = net.createServer.bind(net);
+  const capture = vi
+    .spyOn(net, "createServer")
+    .mockImplementation((...args) => {
+      const server = createServer(...args);
+      originalLocks.push(server);
+      return server;
+    });
+  let host;
+  try {
+    host = await createFreshReleaseHost(options, {
+      domains: ["session", "broker"],
+    });
+  } finally {
+    capture.mockRestore();
+  }
+  expect(originalLocks).toHaveLength(1);
+  expect(originalLocks[0].address()).toBe(
+    installationLockAddress(options.root),
+  );
+  originalAllocations.push(host.originalAllocation);
   hosts.push(host);
   const request = {
     operationId: "update",
@@ -356,6 +399,24 @@ async function fixture() {
 
 it("prepares through the real factory and consumes exact whole-tree evidence once", async () => {
   const f = await fixture();
+  expect(f.host.custody).toBe(f.host.originalAllocation.custody);
+  expect(f.host.originalAllocation.grant).toMatchObject({
+    root: f.options.root,
+    domains: ["session", "broker"],
+  });
+  expect((await fs.lstat(f.options.root)).mode & 0o777).toBe(0o700);
+  for (const domain of ["session", "broker"])
+    expect(
+      await fs.readdir(path.join(f.options.root, "domains", domain)),
+    ).toEqual([]);
+  expect((await f.state()).handoffs["original-bootstrap"]).toMatchObject({
+    stage: "installer-custody",
+    installer: {
+      allocationId: f.host.originalAllocation.grant.allocationId,
+      domains: ["session", "broker"],
+    },
+    mutator: { epoch: 0, identity: f.host.custody.identity },
+  });
   expect((await f.prepare()).statusCode).toBe(202);
   let state = await f.state();
   const operation = state.operations.update;
@@ -431,27 +492,52 @@ it.each([
   }
 });
 
-it("recovers an uncertain dispatch on restart without dispatching another candidate", async () => {
-  const f = await fixture();
-  f.manager.partial = true;
-  await f.prepare();
-  const original = (await f.state()).operations.update.preparationExecution;
-  expect((await f.state()).operations.update.stage).toBe("verifying");
-  await f.host.close();
-  const restarted = createReleaseHost(f.options);
-  hosts.push(restarted);
-  await restarted.listen();
-  const response = await requestReleaseHost(
-    restarted.socketPath,
-    "POST",
-    "/v1/reconcile",
-    { operationId: "update" },
-  );
-  expect(response.statusCode).toBe(200);
-  expect(response.body.stage).toBe("ready");
-  expect(response.body.preparationExecution).toEqual(original);
-  expect(f.manager.starts).toBe(1);
-});
+it.each([
+  [
+    "missing allocation",
+    /Original installer or received bootstrap custody is required/,
+  ],
+  [
+    "spent installer grant",
+    /An unused original installer allocation is required/,
+  ],
+  ["unreceived custody", /Original received installation custody is required/],
+])(
+  "refuses restart with %s and leaves uncertain dispatch recovery with the live original custodian",
+  async (failure, diagnostic) => {
+    const f = await fixture();
+    f.manager.partial = true;
+    await f.prepare();
+    const before = await f.state();
+    const original = before.operations.update.preparationExecution;
+    expect(before.operations.update.stage).toBe("verifying");
+    expect(before.leases["prepared:update"]).toBeDefined();
+    await f.host.close();
+    await f.host.custody.assertCurrent();
+    const restarted = createReleaseHost({
+      ...f.options,
+      ...(failure === "spent installer grant"
+        ? { originalAllocation: f.host.originalAllocation }
+        : failure === "unreceived custody"
+          ? { originalAllocation: { custody: f.host.custody } }
+          : {}),
+    });
+    hosts.push(restarted);
+    await expect(restarted.listen()).rejects.toThrow(diagnostic);
+    expect(restarted.server).toBeUndefined();
+    await expect(fs.lstat(f.host.socketPath)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await f.state()).toEqual(before);
+    expect(f.manager.permits).toBe(0);
+    await f.host.custody.assertCurrent();
+    const reconciled = await f.host.owner.reconcile({ operationId: "update" });
+    expect(reconciled.stage).toBe("ready");
+    expect(reconciled.preparationExecution).toEqual(original);
+    expect(f.manager.starts).toBe(1);
+    expect(f.manager.permits).toBe(1);
+  },
+);
 
 it.each(["live-descendant", "missing-supervisor", "reused-unit"])(
   "holds roots after %s without treating parent exit as completion",
@@ -489,7 +575,7 @@ it.each(["cpu", "memory", "processes", "io"])(
   },
 );
 
-it("recovers the original binding after a crash before its permit was delivered", async () => {
+it("recovers the original binding after interrupted permit delivery within the same custody lifetime", async () => {
   const f = await fixture();
   const write = f.manager.io.writeFile;
   let rejectPermit = true;
