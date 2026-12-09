@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
 import { ReleaseAssembler } from "./assemble.mjs";
@@ -282,6 +282,39 @@ it("uses the real build command without marking its outputs approved", async () 
       .path,
   ).toBe("web/index.html");
   expect(result).not.toHaveProperty("signature");
+});
+
+it("emits every declared artifact through the actual standalone assembly command", async () => {
+  const fixtureState = await fixture();
+  const options = fixtureState.options;
+  const { stdout } = await execute(process.execPath, [
+    fileURLToPath(new URL("../assemble-release.mjs", import.meta.url)),
+    fixtureState.repository, options.workDirectory, options.outputDirectory, options.nodeExecutable,
+    options.version, options.provenance, options.sourceBaseUrl,
+  ], { cwd: fixtureState.root, timeout: 15000, maxBuffer: 1024 * 1024 });
+  const assembled = JSON.parse(stdout);
+  expect(assembled).toMatchObject({ schema: 2, kind: "unqualified-assembly", platform: "linux-x64" });
+  expect(assembled.components.map(({ id }) => id)).toEqual([
+    "node", "cloudx-core", "cloudx-broker", "cloudx-lifecycle", "cloudx-web", "cloudx-web-assets",
+  ]);
+  expect(Object.keys(assembled.entrypoints).sort()).toEqual([
+    "bootstrap", "broker", "cli", "host", "lifecycle", "node", "role-bootstrap", "web",
+  ]);
+  expect(assembled.assets).toEqual({ componentId: "cloudx-web-assets", path: "web" });
+  expect((await fs.readdir(options.outputDirectory)).sort()).toEqual(
+    assembled.components.map(component => `${component.digest.slice(7)}.tgz`).sort(),
+  );
+  const store = new ArtifactStore({ root: path.join(fixtureState.root, "standalone-installed"), allowLocalSources: true });
+  for (const component of assembled.components) {
+    const directory = await store.install(component, { attempt: randomUUID() });
+    expect(await store.verify(directory, component)).toBe(true);
+    for (const entry of Object.values(assembled.entrypoints).filter(entry => entry.componentId === component.id)) {
+      expect((await fs.stat(path.join(directory, entry.path))).mode & 0o777).toBe(0o555);
+      if (entry.runtimeMetadata) expect(await fs.readFile(path.join(directory, entry.runtimeMetadata), "utf8")).toContain('"terminalOutputProtocol":2');
+    }
+  }
+  expect(await fs.readdir(options.workDirectory)).toEqual([]);
+  expect(assembled).not.toHaveProperty("signature");
 });
 
 it("relocates the locked transitive npm closure without ambient package lookup", async () => {
