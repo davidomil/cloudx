@@ -161,6 +161,107 @@ it("preserves nested conflicting versions, scoped lookup, hoisting, and cycles",
   ]);
 });
 
+it.each([
+  ["child", "dependencies", "1.0.0"],
+  ["child", "dependencies", "2.0.0"],
+  ["@scope/child", "dependencies", "2.0.0"],
+  ["child", "peerDependencies", "2.0.0"],
+])(
+  "rejects missing locked nested %s in %s instead of hoisted %s",
+  async (name, field, hoistedVersion) => {
+    const setup = await fixture();
+    const parent = await setup.add("node_modules/parent", {
+      [field]: { [name]: "1.0.0" },
+    });
+    const nested = await setup.add(`${parent.output}/node_modules/${name}`);
+    await setup.add(`node_modules/${name}`, { version: hoistedVersion });
+    await fs.rm(nested.directory, { recursive: true });
+
+    await expect(setup.materialize([parent])).rejects.toThrow(
+      `Missing required dependency ${name} at locked location: ${nested.output}`,
+    );
+    expect(await fs.readdir(setup.directory)).toEqual([]);
+  },
+);
+
+it("rejects an unlocked nearer installation even when its version matches the locked hoisted package", async () => {
+  const setup = await fixture();
+  const parent = await setup.add("node_modules/parent", {
+    dependencies: { child: "1.0.0" },
+  });
+  const hoisted = await setup.add("node_modules/child");
+  const nested = await setup.add(`${parent.output}/node_modules/child`);
+  delete setup.lock.packages[nested.output];
+  await setup.saveLock();
+
+  await expect(setup.materialize([parent])).rejects.toThrow(
+    `Installed dependency location differs from lock for child: expected ${hoisted.output}, found ${nested.output}`,
+  );
+  expect(await fs.readdir(setup.directory)).toEqual([]);
+});
+
+it.each(["dependency", "peer"])(
+  "rejects a hoisted substitute for a missing locked optional %s",
+  async (kind) => {
+    const setup = await fixture();
+    const parent = await setup.add("node_modules/parent", {
+      ...(kind === "dependency"
+        ? { optionalDependencies: { child: "1.0.0" } }
+        : {
+            peerDependencies: { child: "1.0.0" },
+            peerDependenciesMeta: { child: { optional: true } },
+          }),
+    });
+    const nested = await setup.add(`${parent.output}/node_modules/child`);
+    const hoisted = await setup.add("node_modules/child", { version: "2.0.0" });
+    await fs.rm(nested.directory, { recursive: true });
+
+    await expect(setup.materialize([parent])).rejects.toThrow(
+      `Installed dependency location differs from lock for child: expected ${nested.output}, found ${hoisted.output}`,
+    );
+    expect(await fs.readdir(setup.directory)).toEqual([]);
+  },
+);
+
+it.each(["dependency", "peer", "platform dependency"])(
+  "records an absent locked optional %s without requiring its directory",
+  async (kind) => {
+    const setup = await fixture();
+    const parent = await setup.add("node_modules/parent", {
+      ...(kind === "peer"
+        ? {
+            peerDependencies: { child: "1.0.0" },
+            peerDependenciesMeta: { child: { optional: true } },
+          }
+        : { optionalDependencies: { child: "1.0.0" } }),
+    });
+    const nested = await setup.add(`${parent.output}/node_modules/child`);
+    if (kind === "platform dependency") {
+      Object.assign(setup.lock.packages[nested.output], {
+        optional: true,
+        os: [`!${process.platform}`],
+        cpu: [`!${process.arch}`],
+      });
+      await setup.saveLock();
+    }
+    await fs.rm(nested.directory, { recursive: true });
+
+    const result = await setup.materialize([parent]);
+    expect(result.packages.map((entry) => entry.output)).toEqual([
+      parent.output,
+    ]);
+    expect(result.absentOptional).toEqual([
+      {
+        parent: parent.output,
+        name: "child",
+        specifier: "1.0.0",
+        status: "absent",
+        kind: kind === "peer" ? "peer" : "dependency",
+      },
+    ]);
+  },
+);
+
 it("includes installed optional dependencies and records absent optionals without validation claims", async () => {
   const setup = await fixture();
   const parent = await setup.add("node_modules/parent", {

@@ -397,7 +397,8 @@ class PackageMaterialization {
     this.pending.push(entry);
   }
 
-  async resolve(directory, name) {
+  async resolve(directory, { name, optional }) {
+    const candidates = [];
     for (
       let current = directory;
       within(this.repository, current);
@@ -405,7 +406,26 @@ class PackageMaterialization {
     ) {
       if (path.basename(current) === "node_modules") continue;
       const candidate = path.join(current, "node_modules", name);
-      if (await this.snapshots.directory(candidate, true)) return candidate;
+      candidates.push({
+        directory: candidate,
+        output: path.relative(this.repository, candidate).split(path.sep).join("/"),
+      });
+    }
+    const expected = candidates.find(({ output }) =>
+      Object.hasOwn(this.lock.packages, output),
+    );
+    for (const candidate of candidates) {
+      const installed = await this.snapshots.directory(candidate.directory, true);
+      assert(
+        installed || candidate !== expected || optional,
+        `Missing required dependency ${name} at locked location: ${candidate.output}`,
+      );
+      if (!installed) continue;
+      assert(
+        !expected || candidate === expected,
+        `Installed dependency location differs from lock for ${name}: expected ${expected?.output}, found ${candidate.output}`,
+      );
+      return candidate.directory;
     }
     return undefined;
   }
@@ -509,7 +529,7 @@ class PackageMaterialization {
     });
     await this.walk(entry);
     for (const dependency of dependencies) {
-      const directory = await this.resolve(entry.directory, dependency.name);
+      const directory = await this.resolve(entry.directory, dependency);
       if (directory)
         this.enqueue({ directory, output: this.outputFor(directory).output });
       else {
