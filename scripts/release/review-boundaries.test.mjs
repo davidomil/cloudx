@@ -6,6 +6,7 @@ import http from "node:http";
 import { generateKeyPairSync } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { ReleaseHost, requestReleaseHost } from "./host.mjs";
+import { withStartupChild } from "./fixtures/host-startup-process.mjs";
 import { approveRelease } from "./pack.mjs";
 import { manifestDigest } from "./manifest.mjs";
 
@@ -63,83 +64,35 @@ function manifest() {
 }
 
 it("resolves one immutable channel target for concurrent requests with the same operation ID", async () => {
-  const root = await directory();
-  let releaseResolution, releasePreparation;
-  const resolution = new Promise((resolve) => {
-    releaseResolution = resolve;
-  });
-  const preparation = new Promise((resolve) => {
-    releasePreparation = resolve;
-  });
-  const state = { operations: {}, active: null };
-  const journal = { read: async () => structuredClone(state) };
-  let resolutions = 0;
-  const catalog = {
-    resolve: vi.fn(async () => {
-      const digest = `sha256:${(++resolutions === 1 ? "a" : "b").repeat(64)}`;
-      await resolution;
-      return { approvedDigest: digest, manifest: { release: digest } };
-    }),
-  };
-  const owner = {
-    prepare: vi.fn(async (input) => {
-      state.operations[input.operationId] = {
-        stage: "preparing",
-        expectedGeneration: input.expectedGeneration,
-        requestSelection: input.requestSelection,
-        manifestDigest: input.approvedDigest,
-        manifest: input.manifest,
-      };
-      input.onAdmitted();
-      await preparation;
-      state.operations[input.operationId].stage = "ready";
-    }),
-  };
-  const host = new ReleaseHost({
-    root: path.join(root, "store"),
-    socketPath: path.join(root, "host.sock"),
-    journal,
-    owner,
-    catalog,
-  });
-  await host.listen();
-  cleanups.push(() => host.close());
-  const request = {
-    operationId: "one-request",
-    selection: { channel: "stable" },
-    expectedGeneration: 0,
-  };
-  const first = requestReleaseHost(
-    host.socketPath,
-    "POST",
-    "/v1/prepare",
-    request,
-  );
-  await vi.waitFor(() => expect(catalog.resolve).toHaveBeenCalledTimes(1));
-  const duplicateEntered = new Promise((resolve) =>
-    host.server.once("request", resolve),
-  );
-  const second = requestReleaseHost(
-    host.socketPath,
-    "POST",
-    "/v1/prepare",
-    request,
-  );
-  let responses;
-  try {
-    await duplicateEntered;
-    await Promise.resolve();
-  } finally {
-    releaseResolution();
+  await withStartupChild("protocol", async ({ request, command }) => {
+    await command("hold-channel");
+    const preparation = {
+      operationId: "one-request",
+      selection: { channel: "stable" },
+      expectedGeneration: 0,
+    };
+    const first = request("POST", "/v1/prepare", preparation);
+    const second = request("POST", "/v1/prepare", preparation);
+    const responses = Promise.all([first, second]);
     try {
-      responses = await Promise.all([first, second]);
+      await command("wait-concurrent");
     } finally {
-      releasePreparation();
+      await command("release-channel");
     }
-  }
-  expect(catalog.resolve).toHaveBeenCalledTimes(1);
-  expect(responses.map((response) => response.statusCode)).toEqual([202, 202]);
-  expect(owner.prepare).toHaveBeenCalledTimes(1);
+    expect(await responses).toEqual([
+      {
+        statusCode: 202,
+        body: { operationId: "one-request", stage: "preparing" },
+      },
+      {
+        statusCode: 202,
+        body: { operationId: "one-request", stage: "preparing" },
+      },
+    ]);
+    const { traces } = await command("finish");
+    expect(traces.resolve).toEqual([{ channel: "stable" }]);
+    expect(traces.prepare).toHaveLength(1);
+  });
 });
 
 it("rejects a traversable control socket parent before binding a listening endpoint", async () => {

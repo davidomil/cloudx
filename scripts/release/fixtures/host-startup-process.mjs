@@ -75,9 +75,15 @@ export async function withStartupChild(scenario, inspect) {
     });
   }
   async function childCommand(command) {
-    expect(["finish", "trace", "move-channel", "second-host"]).toContain(
-      command,
-    );
+    expect([
+      "finish",
+      "trace",
+      "move-channel",
+      "second-host",
+      "hold-channel",
+      "wait-concurrent",
+      "release-channel",
+    ]).toContain(command);
     const [message] = await Promise.all([childReport(), childSend(command)]);
     expect(message.type).toBe(command);
     return message;

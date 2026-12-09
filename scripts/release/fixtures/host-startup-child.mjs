@@ -94,6 +94,17 @@ class ProtocolTestDoubles {
       collect: [],
       resolve: [],
     };
+    this.concurrentRequests = new Promise((resolve) => {
+      let preparations = 0;
+      host.server.on("request", (request) => {
+        if (
+          request.method === "POST" &&
+          request.url === "/v1/prepare" &&
+          ++preparations === 2
+        )
+          resolve();
+      });
+    });
     host.owner.prepare = this.preparationRun.bind(this);
     host.owner.promote = this.promotionRun.bind(this);
     host.owner.observe = this.observationRun.bind(this);
@@ -172,6 +183,7 @@ class ProtocolTestDoubles {
 
   async catalogResolve(selection) {
     this.traces.resolve.push(selection);
+    await this.channelGate;
     if (this.channelMoved) throw new Error("Channel moved");
     return {
       manifest: { release: selection.digest ?? "stable", components: [] },
@@ -310,6 +322,19 @@ async function run() {
       }
       assert.ok(protocol, "Genuine startup scenarios accept only stop.");
       switch (command) {
+        case "hold-channel":
+          assert.equal(protocol.channelGate, undefined);
+          protocol.channelGate = new Promise((resolve) => {
+            protocol.releaseChannel = resolve;
+          });
+          break;
+        case "wait-concurrent":
+          await protocol.concurrentRequests;
+          break;
+        case "release-channel":
+          assert.ok(protocol.releaseChannel);
+          protocol.releaseChannel();
+          break;
         case "finish":
           assert.ok(
             protocol.pendingFinish,
