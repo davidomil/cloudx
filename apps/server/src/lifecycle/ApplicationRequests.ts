@@ -433,15 +433,19 @@ export class ApplicationRequests {
   }
 
   runSessionCallback<T>(owner: SessionStore, session: PluginSession, operation: () => T | Promise<T>): Promise<T> {
-    if (this.sessions?.owner !== owner) throw new Error("The original session callback owner is required.");
-    this.assertBoundOwner(this.sessions);
-    owner.assertCurrentApplicationSession(session);
-    const receiver = owner.applicationReceiver(session);
-    if (receiver) this.journal.readExisting(state => this.assertSessionLease(receiver, receiver.components, state));
-    const deliver = () => receiver
-      ? ApplicationRequests.callbacks.run({ owner: this, store: owner, receiver }, operation)
-      : operation();
-    return Promise.resolve(ApplicationRequests.context.getStore()?.active ? deliver() : ApplicationRequests.context.exit(deliver));
+    const receive = () => {
+      if (this.sessions?.owner !== owner) throw new Error("The original session callback owner is required.");
+      this.assertBoundOwner(this.sessions);
+      owner.assertCurrentApplicationSession(session);
+      const receiver = owner.applicationReceiver(session);
+      if (receiver) this.journal.readExisting(state => this.assertSessionLease(receiver, receiver.components, state));
+      const deliver = () => receiver
+        ? ApplicationRequests.callbacks.run({ owner: this, store: owner, receiver }, operation)
+        : operation();
+      return Promise.resolve(ApplicationRequests.context.getStore()?.active ? deliver() : ApplicationRequests.context.exit(deliver));
+    };
+    const preparation = this.sessionPreparations.get(session);
+    return preparation ? preparation.then(receive) : receive();
   }
 
   bindSocket(socket: ApplicationWebSocket, request: IncomingMessage): void {
