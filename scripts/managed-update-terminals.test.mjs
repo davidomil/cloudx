@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { PluginSessionMissingError } from "@cloudx/plugin-api";
 import { afterEach, expect, it, vi } from "vitest";
+import { withoutSqliteExperimentalWarning } from "./helpers/child-probe-stderr.mjs";
 import { DurableTerminalProcessFactory, terminalSocketPath } from "../apps/server/src/terminal/DurableTerminalProcess.ts";
 import { NodePtyTerminalProcessFactory } from "../apps/server/src/terminal/NodePtyTerminalProcess.ts";
 import { TerminalBroker } from "../apps/server/src/terminal/TerminalBroker.ts";
@@ -226,7 +227,7 @@ it.skipIf(process.platform !== "linux")("excludes an exited shell when every bro
     isMissingSession: error => error instanceof PluginSessionMissingError,
   });
   expect(captured).toEqual({ sessionIds: ["preserved-shell"] });
-  expect(proxy.messages.some(messages => messages.slice(-2).join(",") === "exit,ready")).toBe(true);
+  expect(proxy.messages.some(messages => messages.slice(-3).join(",") === "exit,ready,attached")).toBe(true);
   f.assertUntouched();
 }, 15_000);
 
@@ -237,16 +238,20 @@ it.skipIf(process.platform !== "linux" || !fs.existsSync(path.join(releaseRoot, 
     const list = path.join(f.root, "captured.json");
     const resultPath = path.join(f.root, "verified.json");
     const captured = await run("capture", releaseRoot, f.root, list);
-    expect(captured).toEqual({ stdout: "true\n", stderr: "" });
+    expect(captured.stdout).toBe("true\n");
+    expect(withoutSqliteExperimentalWarning(captured.stderr)).toBe("");
     expect(JSON.parse(fs.readFileSync(list, "utf8"))).toEqual({ sessionIds: ["preserved-shell"] });
     expect(fs.statSync(list).mode & 0o777).toBe(0o600);
-    expect(await run("verify", releaseRoot, f.root, resultPath, list)).toEqual(captured);
+    const verified = await run("verify", releaseRoot, f.root, resultPath, list);
+    expect(verified.stdout).toBe(captured.stdout);
+    expect(withoutSqliteExperimentalWarning(verified.stderr)).toBe("");
     expect(fs.readFileSync(resultPath)).toEqual(fs.readFileSync(list));
     f.assertUntouched();
     const attached = await f.factory.attach("preserved-shell");
     await attached.terminate();
-    await expect(run("verify", releaseRoot, f.root, path.join(f.root, "missing.json"), list)).rejects.toMatchObject({ code: 1, stdout: "",
-      stderr: "Terminal attachment could not be verified for saved session preserved-shell.\n" });
+    const failure = await run("verify", releaseRoot, f.root, path.join(f.root, "missing.json"), list).catch(error => error);
+    expect(failure).toMatchObject({ code: 1, stdout: "" });
+    expect(withoutSqliteExperimentalWarning(failure.stderr)).toBe("Terminal attachment could not be verified for saved session preserved-shell.\n");
   }, 20_000);
 
 function directory() {

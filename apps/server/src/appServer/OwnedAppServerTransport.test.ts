@@ -11,6 +11,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, it, vi } from "vitest";
 import { PluginSessionOwnershipError, type TerminalExecutionBinding } from "@cloudx/plugin-api";
+import { withoutSqliteExperimentalWarning } from "../../../../scripts/helpers/child-probe-stderr.mjs";
 
 import { TabContextService } from "../context/TabContextService.js";
 import { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
@@ -89,7 +90,7 @@ it("does not spawn a helper when its durable execution owner cannot be persisted
       });
     await localSessions.dispose();
   `], { timeout: 5_000 });
-  expect(stderr).toBe("");
+  expect(withoutSqliteExperimentalWarning(stderr)).toBe("");
   expect(JSON.parse(stdout)).toEqual({ spawns: 0 });
 });
 
@@ -129,7 +130,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       });
     await localSessions.dispose();
   `], { timeout: 5_000 });
-  expect(stderr).toBe("");
+  expect(withoutSqliteExperimentalWarning(stderr)).toBe("");
   const evidence = JSON.parse(await fs.readFile(path.join(directory, "command-pids.json"), "utf8"));
   expect(evidence.owner).toEqual(execution);
   const completionPath = path.join(execution.directory, "complete.json");
@@ -273,7 +274,7 @@ it.each(["uncertain throw", "missing error event"])("does not record no dispatch
       });
     await localSessions.dispose();
   `], { timeout: 5_000 });
-  expect(stderr).toBe("");
+  expect(withoutSqliteExperimentalWarning(stderr)).toBe("");
   expect(JSON.parse(stdout)).toEqual({ proofs: 0 });
 });
 
@@ -413,7 +414,7 @@ process.stdin.on('end', () => process.exit(0));
       });
     await localSessions.dispose();
   `], { timeout: 12_000 });
-  expect(stderr).toBe("");
+  expect(withoutSqliteExperimentalWarning(stderr)).toBe("");
   const evidence = JSON.parse(stdout);
   // Removing a test tree is safe only after the real owner exhausted its children.
   expect(evidence.living).toEqual([]);
