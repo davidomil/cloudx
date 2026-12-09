@@ -33,6 +33,7 @@ import {
   validateExecutionIdentity,
 } from "./completion-proof.mjs";
 import { preparationScope } from "./candidate-supervisor.mjs";
+import { assertSelectedRuntimeCompatibility } from "./runtime-compatibility.mjs";
 import { isProcessIdentity, processIdentity } from "./process-identity.mjs";
 import {
   admitServiceQuery,
@@ -366,6 +367,7 @@ export class InstallationOwner {
     assert(entries?.bootstrap && entries.node,
       "The first installation requires its approved bootstrap and interpreter.");
     const selected = bootstrapSelection(state, operation);
+    await assertSelectedRuntimeCompatibility({ state, runtimes: selected.runtimes, store: this.store });
     return this.reserveBootstrapTransfer({
       operationId: operation.id,
       attempt: operation.attempt,
@@ -472,7 +474,7 @@ export class InstallationOwner {
       ),
     };
     await custody.assertCurrent();
-    return this.journal.withTransaction((state) => {
+    return this.journal.withTransaction(async (state) => {
       const operation = operationFor(state, operationId);
       const old = state.handoffs["original-bootstrap"];
       assert(
@@ -505,6 +507,7 @@ export class InstallationOwner {
         same(selected, expected),
         "Bootstrap must reserve the complete original selected generation.",
       );
+      await assertSelectedRuntimeCompatibility({ state, runtimes: expected.runtimes, store: this.store });
       const entries = operation.manifest.entrypoints;
       assert(
         entries?.bootstrap && entries.node,
@@ -606,7 +609,7 @@ export class InstallationOwner {
     reference = structuredClone(reference);
     helperIdentity = structuredClone(helperIdentity);
     await this.#bootstrapCustody.assertCurrent();
-    return this.journal.withTransaction((state) => {
+    return this.journal.withTransaction(async (state) => {
       const transfer = bootstrapFor(state, reference);
       const operation = operationFor(state, reference.operationId);
       assert(
@@ -621,6 +624,7 @@ export class InstallationOwner {
           same(bootstrapSelection(state, operation), transfer.selected),
         "Original helper custody or reserved selection changed before selection commit.",
       );
+      await assertSelectedRuntimeCompatibility({ state, runtimes: transfer.selected.runtimes, store: this.store });
       for (const role of fencedRoles) {
         const previous = transfer.previous?.runtimes?.[role];
         if (!previous || same(previous, transfer.selected.runtimes[role]))
@@ -1018,6 +1022,7 @@ export class InstallationOwner {
           "Prepared component is missing before commit.",
         );
       const runtimes = {},
+        requiredHandoffs = [],
         components = new Set(
           operation.manifest.components.map((component) => component.digest),
         );
@@ -1041,24 +1046,26 @@ export class InstallationOwner {
           ]))
             components.add(digest);
         } else {
-          if (previous && fencedRoles.includes(role)) {
-            const receipt = state.handoffs[handoffs[role]];
-            assert(
-              receipt?.role === role &&
-                receipt.operationId === operationId &&
-                receipt.toComponentDigest === component.digest &&
-                canonicalJson(receipt.from) === canonicalJson(previous) &&
-                receipt.consumedBy === null,
-              `${role} replacement requires a confirmed exited-owner handoff.`,
-            );
-            receipt.consumedBy = operationId;
-          }
+          if (previous && fencedRoles.includes(role)) requiredHandoffs.push({ role, previous, component });
           runtimes[role] = {
             generation: expectedGeneration + 1,
             manifestDigest: operation.manifestDigest,
             componentDigest: component.digest,
           };
         }
+      }
+      await assertSelectedRuntimeCompatibility({ state, runtimes, store: this.store });
+      for (const { role, previous, component } of requiredHandoffs) {
+        const receipt = state.handoffs[handoffs[role]];
+        assert(
+          receipt?.role === role &&
+            receipt.operationId === operationId &&
+            receipt.toComponentDigest === component.digest &&
+            canonicalJson(receipt.from) === canonicalJson(previous) &&
+            receipt.consumedBy === null,
+          `${role} replacement requires a confirmed exited-owner handoff.`,
+        );
+        receipt.consumedBy = operationId;
       }
       const active = {
         generation: expectedGeneration + 1,

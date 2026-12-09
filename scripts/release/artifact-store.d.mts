@@ -1,4 +1,8 @@
 import type { ReleaseComponent, ReleaseManifest } from "./manifest.mjs";
+import type {
+  RuntimeCompatibility,
+  RuntimeCompatibilityRole,
+} from "./runtime-compatibility.mjs";
 export interface FilesystemCapacity {
   device: string;
   availableBytes: number;
@@ -27,6 +31,10 @@ export class ArtifactStore {
   }>;
   has(component: ReleaseComponent): Promise<boolean>;
   verify(directory: string, component: ReleaseComponent): Promise<true>;
+  readRuntimeMetadata(
+    manifest: ReleaseManifest,
+    role: RuntimeCompatibilityRole,
+  ): Promise<RuntimeCompatibility>;
   download(component: ReleaseComponent, destination: string): Promise<void>;
   install(
     component: ReleaseComponent,

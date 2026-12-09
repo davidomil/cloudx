@@ -15,6 +15,8 @@ import { ReleaseJournal } from "./journal.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
 import { processIdentity } from "./process-identity.mjs";
+import { packComponent } from "./pack.mjs";
+import { writeRuntimeRoleFixture } from "./fixtures/runtime-compatibility-source.mjs";
 
 const roots = [];
 const leaseProcesses = [];
@@ -208,36 +210,11 @@ async function fixture() {
       await fs.mkdir(source);
       const body = `#!/bin/sh\nprintf '${id} ${version}\\n'\n`;
       await fs.writeFile(path.join(source, "runtime"), body, { mode: 0o755 });
-      const archive = path.join(root, `${id}-${version}.tar`);
-      await create(
-        { file: archive, cwd: source, portable: true, noMtime: true },
-        ["runtime"],
-      );
-      const bytes = await fs.readFile(archive);
-      components.push({
-        id,
-        version,
-        digest: hash(bytes),
-        size: bytes.length,
-        installedBytes: Buffer.byteLength(body),
-        inodes: 3,
-        source: {
-          url: pathToFileURL(archive).href,
-          provenance: "fixture:reviewed-build",
-        },
-        dependencies: [],
-        files: [
-          {
-            path: "runtime",
-            digest: hash(body),
-            size: Buffer.byteLength(body),
-            mode: 0o555,
-          },
-        ],
-      });
+      if (["cloudx", "codex"].includes(id)) for (const role of ["web", "lifecycle"]) await writeRuntimeRoleFixture({ directory: source, role, marker: `${id}-${version}` });
+      components.push(await packComponent({ id, version, directory: source, outputDirectory: root, sourceBaseUrl: pathToFileURL(root + "/").href, provenance: "controlled source model, not native runtime qualification" }));
     }
     return {
-      schema: 1,
+      schema: 2,
       release: version,
       platform: `${process.platform}-${process.arch}`,
       components,
@@ -803,8 +780,8 @@ it("retains lifecycle selection and its exact helpers when only the web role cha
     first = await f.release("1");
   first.components[1].dependencies = ["claude"];
   first.entrypoints = {
-    web: { componentId: "cloudx", path: "runtime" },
-    lifecycle: { componentId: "codex", path: "runtime" },
+    web: { componentId: "cloudx", path: "web.mjs", runtimeMetadata: "runtime-compatibility/web.json" },
+    lifecycle: { componentId: "codex", path: "lifecycle.mjs", runtimeMetadata: "runtime-compatibility/lifecycle.json" },
   };
   await f.prepare("first", first);
   await f.owner.promote({ operationId: "first", expectedGeneration: 0 });
@@ -835,7 +812,7 @@ it("retains lifecycle selection and its exact helpers when only the web role cha
 it("requires the actual observed lifecycle owner to exit before consuming a handoff receipt", async () => {
   const f = await fixture(),
     first = await f.release("1", ["cloudx"]);
-  first.entrypoints = { lifecycle: { componentId: "cloudx", path: "runtime" } };
+  first.entrypoints = { lifecycle: { componentId: "cloudx", path: "lifecycle.mjs", runtimeMetadata: "runtime-compatibility/lifecycle.json" } };
   const child = spawn(
     process.execPath,
     ["-e", "process.stdout.write('ready');setInterval(()=>{},1000)"],
@@ -1006,7 +983,7 @@ it("requires a handoff when an unchanged lifecycle executable gets different arg
   const f = await fixture();
   const first = await f.release("1");
   first.components[1].dependencies = ["claude"];
-  first.entrypoints = { lifecycle: { componentId: "codex", path: "runtime" } };
+  first.entrypoints = { lifecycle: { componentId: "codex", path: "lifecycle.mjs", runtimeMetadata: "runtime-compatibility/lifecycle.json" } };
   await f.prepare("original", first);
   await f.owner.promote({ operationId: "original", expectedGeneration: 0 });
   await f.observe({ operationId: "original" });

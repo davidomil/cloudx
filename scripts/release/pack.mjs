@@ -11,6 +11,7 @@ import {
   validateManifest,
 } from "./manifest.mjs";
 import { syncDirectory } from "./journal.mjs";
+import { verifyReleaseArtifacts } from "./approval-artifacts.mjs";
 
 async function fileIdentity(file) {
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -204,13 +205,15 @@ export async function packComponent({
 /** CI approval signs the immutable digest; signing material is never part of the release. */
 export async function approveRelease({
   manifest,
+  artifactDirectory,
   keyId,
   privateKey,
   outputDirectory,
 }) {
-  await canonicalDirectory(outputDirectory);
   const digest = manifestDigest(manifest);
-  validateManifest(manifest, { approvedDigest: digest });
+  manifest = validateManifest(manifest, { approvedDigest: digest });
+  await canonicalDirectory(outputDirectory);
+  await verifyReleaseArtifacts({ manifest, artifactDirectory });
   const key =
     privateKey?.type === "private" ? privateKey : createPrivateKey(privateKey);
   assert(

@@ -8,6 +8,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { ApprovedReleaseCatalog } from "./catalog.mjs";
 import { approveRelease, packComponent } from "./pack.mjs";
+import { canonicalJson, runtimeCompatibilityPath } from "./manifest.mjs";
+import { RuntimeCompatibilityProducer } from "./runtime-compatibility-producer.mjs";
 
 const roots = [];
 const attempt = "11111111-1111-4111-8111-111111111111";
@@ -28,7 +30,60 @@ afterEach(async () => {
   }
 });
 
-async function fixture({ install = true } = {}) {
+async function runtimeFixture(directory) {
+  const sources = {
+    "package.json": '{"type":"module"}',
+    "node_modules/@cloudx/shared/package.json": JSON.stringify({
+      name: "@cloudx/shared",
+      version: "1.0.0",
+      type: "module",
+      main: "dist/index.js",
+    }),
+    "node_modules/@cloudx/shared/dist/index.js":
+      'export {terminalOutputProtocol} from "./terminalOutput.js";',
+    "node_modules/@cloudx/shared/dist/terminalOutput.js":
+      "export const terminalOutputProtocol = 2;",
+    "apps/server/dist/lifecycle/RuntimeIdentity.js":
+      'import {terminalOutputProtocol} from "@cloudx/shared"; export function runtimeIdentity(component,binding) { return Object.freeze({terminalOutputProtocol,component,generation:binding.generation}); }',
+    "apps/server/dist/lifecycle/WebGeneration.js":
+      'import {terminalOutputProtocol} from "@cloudx/shared"; import {runtimeIdentity} from "./RuntimeIdentity.js"; function readLifecycleIdentity(value) { if (value.terminalOutputProtocol !== terminalOutputProtocol) throw new Error("incompatible"); return value; } export async function buildWebGeneration(options) { const identity=runtimeIdentity("web",options); readLifecycleIdentity(options); return identity; }',
+    "apps/server/dist/lifecycle/LifecycleRuntime.js":
+      'import {runtimeIdentity} from "./RuntimeIdentity.js"; export class LifecycleRuntime { constructor(options) { this.processIdentity=runtimeIdentity("lifecycle",options); } identity() { return {...this.processIdentity,admission:"passive"}; } }',
+    "apps/server/dist/web-generation.js":
+      'import {buildWebGeneration} from "./lifecycle/WebGeneration.js"; export async function startReleaseRole(allocation) { return await buildWebGeneration(allocation); }',
+    "apps/server/dist/lifecycle-generation.js":
+      'import {LifecycleRuntime} from "./lifecycle/LifecycleRuntime.js"; export async function startReleaseRole(allocation) { const runtime=new LifecycleRuntime(allocation); return {identity:()=>runtime.identity()}; }',
+  };
+  for (const [file, source] of Object.entries(sources)) {
+    await fs.mkdir(path.dirname(path.join(directory, file)), {
+      recursive: true,
+    });
+    await fs.writeFile(path.join(directory, file), source);
+  }
+  const producer = new RuntimeCompatibilityProducer({ directory });
+  const entrypoints = {};
+  for (const role of ["web", "lifecycle"]) {
+    const entrypoint = `apps/server/dist/${role}-generation.js`;
+    await fs.chmod(path.join(directory, entrypoint), 0o755);
+    const metadata = await producer.generate({ role, entrypoint });
+    const runtimeMetadata = runtimeCompatibilityPath(role);
+    await fs.mkdir(path.dirname(path.join(directory, runtimeMetadata)), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      path.join(directory, runtimeMetadata),
+      canonicalJson(metadata) + "\n",
+    );
+    entrypoints[role] = {
+      componentId: "helper",
+      path: entrypoint,
+      runtimeMetadata,
+    };
+  }
+  return entrypoints;
+}
+
+async function fixture({ install = true, runtime = false } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cx-artifact-store-"));
   roots.push(root);
   const source = path.join(root, "source");
@@ -39,6 +94,7 @@ async function fixture({ install = true } = {}) {
     mode: 0o755,
   });
   await fs.writeFile(path.join(source, "data.json"), "{}");
+  const entrypoints = runtime ? await runtimeFixture(source) : {};
   const component = await packComponent({
     id: "helper",
     version: "1.0",
@@ -54,16 +110,16 @@ async function fixture({ install = true } = {}) {
   });
   const directory = store.componentPath(component.digest);
   if (install) await store.install(component, { attempt });
-  return { root, source, output, component, store, directory };
+  return { root, source, output, component, store, directory, entrypoints };
 }
 
-function manifestFor(component) {
+function manifestFor(component, entrypoints) {
   return {
-    schema: 1,
+    schema: 2,
     release: component.version,
     platform: `linux-${process.arch}`,
     components: [component],
-    entrypoints: { web: { componentId: component.id, path: "bin/hello" } },
+    entrypoints,
     contracts: { lifecycle: 1, broker: 1, state: "v1" },
     capabilities: { models: [], settings: [] },
     budgets: {
@@ -90,8 +146,9 @@ async function replaceReceipt(directory, receipt) {
 }
 
 it("reuses real installed bytes across separately approved metadata and mirrors", async () => {
-  const { store, component, output, directory } = await fixture({
+  const { store, component, output, directory, entrypoints } = await fixture({
     install: false,
+    runtime: true,
   });
   const keys = generateKeyPairSync("ed25519");
   const catalog = new ApprovedReleaseCatalog({
@@ -99,7 +156,8 @@ it("reuses real installed bytes across separately approved metadata and mirrors"
     trustedKeys: { ci: keys.publicKey.export({ type: "spki", format: "pem" }) },
   });
   const first = await approveRelease({
-    manifest: manifestFor(component),
+    manifest: manifestFor(component, entrypoints),
+    artifactDirectory: output,
     keyId: "ci",
     privateKey: keys.privateKey,
     outputDirectory: output,
@@ -113,7 +171,8 @@ it("reuses real installed bytes across separately approved metadata and mirrors"
     provenance: "A separately approved mirror",
   };
   const second = await approveRelease({
-    manifest: manifestFor(replacement),
+    manifest: manifestFor(replacement, entrypoints),
+    artifactDirectory: output,
     keyId: "ci",
     privateKey: keys.privateKey,
     outputDirectory: output,
@@ -150,10 +209,13 @@ it("canonicalizes declared file order without changing the caller's manifest", a
 });
 
 it("does not let cached bytes authorize unsigned release metadata", async () => {
-  const { store, component, output } = await fixture();
+  const { store, component, output, entrypoints } = await fixture({
+    runtime: true,
+  });
   const keys = generateKeyPairSync("ed25519");
   const approval = await approveRelease({
-    manifest: manifestFor(component),
+    manifest: manifestFor(component, entrypoints),
+    artifactDirectory: output,
     keyId: "ci",
     privateKey: keys.privateKey,
     outputDirectory: output,

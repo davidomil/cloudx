@@ -7,8 +7,13 @@ import { generateKeyPairSync } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { ReleaseHost, requestReleaseHost } from "./host.mjs";
 import { withStartupChild } from "./fixtures/host-startup-process.mjs";
-import { approveRelease } from "./pack.mjs";
-import { manifestDigest } from "./manifest.mjs";
+import { approveRelease, packComponent } from "./pack.mjs";
+import {
+  canonicalJson,
+  manifestDigest,
+  runtimeCompatibilityPath,
+} from "./manifest.mjs";
+import { RuntimeCompatibilityProducer } from "./runtime-compatibility-producer.mjs";
 
 const cleanups = [];
 afterEach(async () => {
@@ -22,35 +27,71 @@ async function directory() {
   return root;
 }
 
-function manifest() {
+async function manifest(root) {
+  const directory = path.join(root, "source");
+  const sources = {
+    "package.json": '{"type":"module"}',
+    "node_modules/@cloudx/shared/package.json": JSON.stringify({
+      name: "@cloudx/shared",
+      version: "1.0.0",
+      type: "module",
+      main: "dist/index.js",
+    }),
+    "node_modules/@cloudx/shared/dist/index.js":
+      'export {terminalOutputProtocol} from "./terminalOutput.js";',
+    "node_modules/@cloudx/shared/dist/terminalOutput.js":
+      "export const terminalOutputProtocol = 2;",
+    "apps/server/dist/lifecycle/RuntimeIdentity.js":
+      'import {terminalOutputProtocol} from "@cloudx/shared"; export function runtimeIdentity(component,binding) { return Object.freeze({terminalOutputProtocol,component,generation:binding.generation}); }',
+    "apps/server/dist/lifecycle/WebGeneration.js":
+      'import {terminalOutputProtocol} from "@cloudx/shared"; import {runtimeIdentity} from "./RuntimeIdentity.js"; function readLifecycleIdentity(value) { if (value.terminalOutputProtocol !== terminalOutputProtocol) throw new Error("incompatible"); return value; } export async function buildWebGeneration(options) { const identity=runtimeIdentity("web",options); readLifecycleIdentity(options); return identity; }',
+    "apps/server/dist/lifecycle/LifecycleRuntime.js":
+      'import {runtimeIdentity} from "./RuntimeIdentity.js"; export class LifecycleRuntime { constructor(options) { this.processIdentity=runtimeIdentity("lifecycle",options); } identity() { return {...this.processIdentity,admission:"passive"}; } }',
+    "apps/server/dist/web-generation.js":
+      'import {buildWebGeneration} from "./lifecycle/WebGeneration.js"; export async function startReleaseRole(allocation) { return await buildWebGeneration(allocation); }',
+    "apps/server/dist/lifecycle-generation.js":
+      'import {LifecycleRuntime} from "./lifecycle/LifecycleRuntime.js"; export async function startReleaseRole(allocation) { const runtime=new LifecycleRuntime(allocation); return {identity:()=>runtime.identity()}; }',
+  };
+  for (const [file, source] of Object.entries(sources)) {
+    await fs.mkdir(path.dirname(path.join(directory, file)), {
+      recursive: true,
+    });
+    await fs.writeFile(path.join(directory, file), source);
+  }
+  const producer = new RuntimeCompatibilityProducer({ directory });
+  const entrypoints = {};
+  for (const role of ["web", "lifecycle"]) {
+    const entrypoint = `apps/server/dist/${role}-generation.js`;
+    await fs.chmod(path.join(directory, entrypoint), 0o755);
+    const metadata = await producer.generate({ role, entrypoint });
+    const runtimeMetadata = runtimeCompatibilityPath(role);
+    await fs.mkdir(path.dirname(path.join(directory, runtimeMetadata)), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      path.join(directory, runtimeMetadata),
+      canonicalJson(metadata) + "\n",
+    );
+    entrypoints[role] = {
+      componentId: "web",
+      path: entrypoint,
+      runtimeMetadata,
+    };
+  }
+  const component = await packComponent({
+    id: "web",
+    version: "1.0.0",
+    directory,
+    outputDirectory: root,
+    sourceBaseUrl: "https://release.example/",
+    provenance: "Isolated boundary fixture build",
+  });
   return {
-    schema: 1,
+    schema: 2,
     release: "review-fixture",
     platform: `linux-${process.arch}`,
-    components: [
-      {
-        id: "web",
-        version: "1.0.0",
-        digest: `sha256:${"a".repeat(64)}`,
-        size: 1024,
-        installedBytes: 3,
-        inodes: 3,
-        source: {
-          url: "https://release.example/web.tgz",
-          provenance: "Isolated boundary fixture",
-        },
-        dependencies: [],
-        files: [
-          {
-            path: "runtime",
-            digest: `sha256:${"b".repeat(64)}`,
-            size: 3,
-            mode: 0o555,
-          },
-        ],
-      },
-    ],
-    entrypoints: { web: { componentId: "web", path: "runtime" } },
+    components: [component],
+    entrypoints,
     contracts: { lifecycle: 1, broker: 1, state: "fixture" },
     capabilities: { models: [], settings: [] },
     budgets: {
@@ -139,7 +180,7 @@ it("rejects a permissive control endpoint before sending any installation reques
 
 it("does not publish a partial approval under its immutable digest filename", async () => {
   const root = await directory();
-  const release = manifest(),
+  const release = await manifest(root),
     keys = generateKeyPairSync("ed25519");
   const final = path.join(root, `${manifestDigest(release).slice(7)}.json`);
   const open = fs.open.bind(fs);
@@ -150,6 +191,7 @@ it("does not publish a partial approval under its immutable digest filename", as
       const handle = await open(file, flags, ...args);
       if (
         path.dirname(String(file)) === root &&
+        /^\.approval-.*\.tmp$/.test(path.basename(String(file))) &&
         typeof flags === "number" &&
         flags & constants.O_WRONLY &&
         !injected
@@ -168,6 +210,7 @@ it("does not publish a partial approval under its immutable digest filename", as
   await expect(
     approveRelease({
       manifest: release,
+      artifactDirectory: root,
       keyId: "fixture",
       privateKey: keys.privateKey,
       outputDirectory: root,
@@ -178,6 +221,7 @@ it("does not publish a partial approval under its immutable digest filename", as
   await expect(
     approveRelease({
       manifest: release,
+      artifactDirectory: root,
       keyId: "fixture",
       privateKey: keys.privateKey,
       outputDirectory: root,

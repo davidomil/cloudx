@@ -1,5 +1,9 @@
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 const source = vi.hoisted(() => ({
   grants: new WeakSet(),
   locks: new WeakSet(),
@@ -44,8 +48,98 @@ vi.mock("./process-identity.mjs", async (original) => ({
 }));
 import { InstallationOwner } from "./release-owner.mjs";
 import { manifestDigest } from "./manifest.mjs";
-const digest = `sha256:${"a".repeat(64)}`;
-function fixture() {
+import { ArtifactStore } from "./artifact-store.mjs";
+import { packComponent } from "./pack.mjs";
+import { writeRuntimeRoleFixture } from "./fixtures/runtime-compatibility-source.mjs";
+
+const roles = ["web", "lifecycle", "broker", "host", "bootstrap", "node"];
+let fixtureRoot,
+  artifactStore,
+  runtimeComponent,
+  previousComponent,
+  incompatibleRuntime,
+  entrypoints,
+  digest;
+
+async function installRuntimeFixture(
+  marker,
+  { webProtocol = 2, lifecycleProtocol = 2 } = {},
+) {
+  const directory = path.join(fixtureRoot, marker);
+  await fs.mkdir(directory, { mode: 0o700 });
+  const entries = {};
+  for (const role of roles) {
+    if (["web", "lifecycle"].includes(role)) {
+      entries[role] = {
+        componentId: "runtime",
+        ...(await writeRuntimeRoleFixture({
+          directory,
+          role,
+          marker,
+          protocol: role === "web" ? webProtocol : lifecycleProtocol,
+        })),
+      };
+    } else {
+      await fs.writeFile(
+        path.join(directory, `${role}.mjs`),
+        `throw new Error("Controlled source-only ${role} fixture must not execute");\n`,
+        { mode: 0o755 },
+      );
+      entries[role] = { componentId: "runtime", path: `${role}.mjs` };
+    }
+  }
+  const outputDirectory = path.join(fixtureRoot, "archives");
+  const component = await packComponent({
+    id: "runtime",
+    version: marker,
+    directory,
+    outputDirectory,
+    sourceBaseUrl: pathToFileURL(outputDirectory + "/").href,
+    provenance:
+      "Controlled source-only ownership model; not Native qualification",
+  });
+  await artifactStore.install(component, { attempt: randomUUID() });
+  return { component, entrypoints: entries };
+}
+
+async function makeWritable(directory) {
+  await fs.chmod(directory, 0o700);
+  for (const entry of await fs.readdir(directory, { withFileTypes: true }))
+    if (entry.isDirectory())
+      await makeWritable(path.join(directory, entry.name));
+}
+
+beforeAll(async () => {
+  fixtureRoot = await fs.mkdtemp(
+    path.join(os.tmpdir(), "cloudx-bootstrap-ownership-"),
+  );
+  await fs.mkdir(path.join(fixtureRoot, "archives"), { mode: 0o700 });
+  artifactStore = new ArtifactStore({
+    root: path.join(fixtureRoot, "installed"),
+    allowLocalSources: true,
+  });
+  ({ component: runtimeComponent, entrypoints } =
+    await installRuntimeFixture("source"));
+  ({ component: previousComponent } = await installRuntimeFixture("previous"));
+  incompatibleRuntime = await installRuntimeFixture("incompatible", {
+    webProtocol: 2,
+    lifecycleProtocol: 1,
+  });
+  digest = runtimeComponent.digest;
+  expect(previousComponent.digest).not.toBe(digest);
+});
+
+afterAll(async () => {
+  if (!fixtureRoot) return;
+  await makeWritable(fixtureRoot);
+  await fs.rm(fixtureRoot, { recursive: true, force: true });
+});
+
+function fixture({
+  component = runtimeComponent,
+  roleEntries = entrypoints,
+} = {}) {
+  const selectedDigest = component.digest;
   const identity = {
     hostInstanceId: randomUUID(),
     pid: 1234,
@@ -65,38 +159,12 @@ function fixture() {
     domains: ["native-original"],
   };
   source.grants.add(grant);
-  const roles = ["web", "lifecycle", "broker", "host", "bootstrap", "node"];
   const manifest = {
-    schema: 1,
+    schema: 2,
     release: "source",
     platform: `${process.platform}-${process.arch}`,
-    components: [
-      {
-        id: "runtime",
-        version: "1",
-        digest,
-        size: 64,
-        installedBytes: roles.length,
-        inodes: 10,
-        source: {
-          url: "https://example.invalid/runtime",
-          provenance: "source fixture",
-        },
-        dependencies: [],
-        files: roles.map((role) => ({
-          path: `${role}.mjs`,
-          digest,
-          size: 1,
-          mode: 0o555,
-        })),
-      },
-    ],
-    entrypoints: Object.fromEntries(
-      roles.map((role) => [
-        role,
-        { componentId: "runtime", path: `${role}.mjs` },
-      ]),
-    ),
+    components: [structuredClone(component)],
+    entrypoints: structuredClone(roleEntries),
     contracts: { lifecycle: 1, broker: 1, state: "source-v1" },
     capabilities: { models: [], settings: [] },
     budgets: {
@@ -143,22 +211,27 @@ function fixture() {
     },
   };
   const store = {
-    componentPath: (value) => `/source/artifacts/${value.slice(7)}`,
-    verify: vi.fn(async () => {}),
+    componentPath: artifactStore.componentPath.bind(artifactStore),
+    verify: vi.fn(artifactStore.verify.bind(artifactStore)),
+    readRuntimeMetadata: artifactStore.readRuntimeMetadata.bind(artifactStore),
   };
-  const owner = new InstallationOwner({ journal, store, bootstrapConfigurationFile: "/source/private-host.json" });
+  const owner = new InstallationOwner({
+    journal,
+    store,
+    bootstrapConfigurationFile: "/source/private-host.json",
+  });
   owner.bindBootstrapCustody(custody);
   const selected = {
     generation: 1,
     manifestDigest: operation.manifestDigest,
-    components: [digest],
+    components: [selectedDigest],
     runtimes: Object.fromEntries(
       roles.slice(0, 4).map((role) => [
         role,
         {
           generation: 1,
           manifestDigest: operation.manifestDigest,
-          componentDigest: digest,
+          componentDigest: selectedDigest,
         },
       ]),
     ),
@@ -174,7 +247,7 @@ function fixture() {
     bootstrap: {
       generation: 1,
       manifestDigest: operation.manifestDigest,
-      components: [digest],
+      components: [selectedDigest],
       execution: {
         executionId: randomUUID(),
         bootId: identity.processIdentity.split(":")[0],
@@ -197,6 +270,57 @@ beforeEach(() => {
   source.wait = null;
   source.identity = null;
 });
+
+it.each(["reserveFirstBootstrap", "reserveBootstrapTransfer"])(
+  "refuses incompatible archived role bytes in %s without reserving roots or changing custody",
+  async (action) => {
+    const context = fixture({
+      component: incompatibleRuntime.component,
+      roleEntries: incompatibleRuntime.entrypoints,
+    });
+    await context.owner.initializeBootstrapInstaller(context.grant);
+    const before = structuredClone(context.state);
+    const request =
+      action === "reserveFirstBootstrap"
+        ? { operationId: context.input.operationId, expectedGeneration: 0 }
+        : context.input;
+    await expect(context.owner[action](request)).rejects.toThrow(
+      /terminal.output.*incompatible/i,
+    );
+    expect(context.state).toEqual(before);
+    expect(context.state.active).toBeNull();
+    expect(context.state.leases).toEqual({});
+  },
+);
+
+it("rechecks the archived runtime pair before a helper commits bootstrap selection", async () => {
+  const context = fixture();
+  await context.owner.initializeBootstrapInstaller(context.grant);
+  const reference = await context.owner.reserveBootstrapTransfer(context.input);
+  const incompatible = fixture({
+    component: incompatibleRuntime.component,
+    roleEntries: incompatibleRuntime.entrypoints,
+  });
+  const operation = context.state.operations[reference.operationId];
+  const replacement = incompatible.state.operations[reference.operationId];
+  operation.manifest = replacement.manifest;
+  operation.manifestDigest = replacement.manifestDigest;
+  const transfer = context.state.handoffs["original-bootstrap"];
+  transfer.selected = incompatible.input.selected;
+  transfer.stage = "helper-custody";
+  const before = structuredClone(context.state);
+  await expect(
+    context.owner.commitBootstrapSelection(reference, {
+      helperIdentity: context.identity,
+    }),
+  ).rejects.toThrow(/terminal.output.*incompatible/i);
+  expect(context.state).toEqual(before);
+  expect(context.state.active).toBeNull();
+  expect(
+    context.state.leases[`bootstrap:${reference.transferId}`],
+  ).toBeDefined();
+});
+
 it("initial installer custody creates the sole-mutator anchor before preparation or transfer effects", async () => {
   const f = fixture();
   await f.owner.initializeBootstrapInstaller(f.grant);
@@ -214,7 +338,10 @@ it("initial installer custody creates the sole-mutator anchor before preparation
       command: f.store.componentPath(digest) + "/node.mjs",
       entry: f.store.componentPath(digest) + "/bootstrap.mjs",
       configurationFile: "/source/private-host.json",
-      args: [f.store.componentPath(digest) + "/bootstrap.mjs", "/source/private-host.json"],
+      args: [
+        f.store.componentPath(digest) + "/bootstrap.mjs",
+        "/source/private-host.json",
+      ],
     },
   });
   expect(f.state.leases[`bootstrap:${ref.transferId}`].components).toEqual([
@@ -226,29 +353,52 @@ it("initial installer custody creates the sole-mutator anchor before preparation
 it("derives first selection and execution from the actual installer and ready approved operation", async () => {
   const context = fixture();
   await context.owner.initializeBootstrapInstaller(context.grant);
-  const reference = await context.owner.reserveFirstBootstrap({ operationId: context.input.operationId, expectedGeneration: 0 });
+  const reference = await context.owner.reserveFirstBootstrap({
+    operationId: context.input.operationId,
+    expectedGeneration: 0,
+  });
   const row = context.state.handoffs["original-bootstrap"];
-  expect(reference).toEqual({ operationId: context.input.operationId, attempt: context.input.attempt, transferId: expect.any(String) });
+  expect(reference).toEqual({
+    operationId: context.input.operationId,
+    attempt: context.input.attempt,
+    transferId: expect.any(String),
+  });
   expect(row.selected).toEqual(context.input.selected);
-  expect(row.bootstrap.execution.owner).toEqual(context.input.bootstrap.execution.owner);
-  expect(row.bootstrap.execution.bootId).toBe(context.identity.processIdentity.split(":")[0]);
-  expect(row.bootstrap.execution.pidNamespace).toBe(context.identity.pidNamespace);
-  expect(row.bootstrap.execution.executionId).not.toBe(context.input.bootstrap.execution.executionId);
+  expect(row.bootstrap.execution.owner).toEqual(
+    context.input.bootstrap.execution.owner,
+  );
+  expect(row.bootstrap.execution.bootId).toBe(
+    context.identity.processIdentity.split(":")[0],
+  );
+  expect(row.bootstrap.execution.pidNamespace).toBe(
+    context.identity.pidNamespace,
+  );
+  expect(row.bootstrap.execution.executionId).not.toBe(
+    context.input.bootstrap.execution.executionId,
+  );
   expect(row.bootstrap.configurationFile).toBe("/source/private-host.json");
   expect(context.state.active).toBeNull();
-  expect(context.state.leases[`bootstrap:${reference.transferId}`].components).toEqual([digest]);
+  expect(
+    context.state.leases[`bootstrap:${reference.transferId}`].components,
+  ).toEqual([digest]);
 });
 
 it.each([
   { operationId: "source-update", expectedGeneration: 1 },
   { operationId: "source-update", expectedGeneration: 0, selected: {} },
   { operationId: "source-update", expectedGeneration: 0, installerGrant: {} },
-  { operationId: "source-update", expectedGeneration: 0, bootstrap: { command: "/caller/node" } },
+  {
+    operationId: "source-update",
+    expectedGeneration: 0,
+    bootstrap: { command: "/caller/node" },
+  },
 ])("refuses caller-supplied first-startup authority %j", async (request) => {
   const context = fixture();
   await context.owner.initializeBootstrapInstaller(context.grant);
   const before = structuredClone(context.state);
-  await expect(context.owner.reserveFirstBootstrap(request)).rejects.toThrow(/only its original operation ID/);
+  await expect(context.owner.reserveFirstBootstrap(request)).rejects.toThrow(
+    /only its original operation ID/,
+  );
   expect(context.state).toEqual(before);
   expect(context.store.verify).not.toHaveBeenCalled();
 });
@@ -256,19 +406,36 @@ it.each([
 it("consumes original first-startup reservation only once under competing initialization requests", async () => {
   const context = fixture();
   await context.owner.initializeBootstrapInstaller(context.grant);
-  const request = { operationId: context.input.operationId, expectedGeneration: 0 };
+  const request = {
+    operationId: context.input.operationId,
+    expectedGeneration: 0,
+  };
   const results = await Promise.allSettled([
-    context.owner.reserveFirstBootstrap(request), context.owner.reserveFirstBootstrap(request),
+    context.owner.reserveFirstBootstrap(request),
+    context.owner.reserveFirstBootstrap(request),
   ]);
-  expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
-  expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
-  expect(Object.keys(context.state.leases).filter((id) => id.startsWith("bootstrap:"))).toHaveLength(1);
+  expect(
+    results.filter((result) => result.status === "fulfilled"),
+  ).toHaveLength(1);
+  expect(results.filter((result) => result.status === "rejected")).toHaveLength(
+    1,
+  );
+  expect(
+    Object.keys(context.state.leases).filter((id) =>
+      id.startsWith("bootstrap:"),
+    ),
+  ).toHaveLength(1);
   expect(context.state.active).toBeNull();
 });
 
 it("does not infer first-startup authority from an empty selection without the initialized original grant", async () => {
   const context = fixture();
-  await expect(context.owner.reserveFirstBootstrap({ operationId: context.input.operationId, expectedGeneration: 0 })).rejects.toThrow(/live original installer/);
+  await expect(
+    context.owner.reserveFirstBootstrap({
+      operationId: context.input.operationId,
+      expectedGeneration: 0,
+    }),
+  ).rejects.toThrow(/live original installer/);
   expect(context.state.handoffs).toEqual({});
   expect(context.state.leases).toEqual({});
 });
@@ -321,7 +488,8 @@ it.each(["attempt", "selected", "closure"])(
 it("rechecks the original operation after immutable artifact verification awaits", async () => {
   const f = fixture();
   await f.owner.initializeBootstrapInstaller(f.grant);
-  f.store.verify.mockImplementationOnce(async () => {
+  f.store.verify.mockImplementationOnce(async (directory, component) => {
+    await artifactStore.verify(directory, component);
     f.state.operations[f.input.operationId].attempt = randomUUID();
   });
   await expect(f.owner.reserveBootstrapTransfer(f.input)).rejects.toThrow(
@@ -387,7 +555,7 @@ it("binds writer settlement to the original installation execution outside the j
     f.state.operations[f.input.operationId].manifest,
   );
   oldManifest.release = "previous";
-  oldManifest.components[0].digest = `sha256:${"b".repeat(64)}`;
+  oldManifest.components[0] = structuredClone(previousComponent);
   const oldDigest = manifestDigest(oldManifest);
   const previous = {
     generation: 1,
@@ -403,6 +571,7 @@ it("binds writer settlement to the original installation execution outside the j
     ...structuredClone(f.input.selected),
     generation: 1,
     operationId: "previous",
+    components: [previous.componentDigest],
     runtimes: { lifecycle: previous },
   };
   f.state.operations.previous = {
@@ -460,7 +629,7 @@ it("rejects original writer observation drift across the external settlement wai
     f.state.operations[f.input.operationId].manifest,
   );
   oldManifest.release = "previous";
-  oldManifest.components[0].digest = `sha256:${"b".repeat(64)}`;
+  oldManifest.components[0] = structuredClone(previousComponent);
   const oldDigest = manifestDigest(oldManifest);
   const previous = {
     generation: 1,
@@ -476,6 +645,7 @@ it("rejects original writer observation drift across the external settlement wai
     ...structuredClone(f.input.selected),
     generation: 1,
     operationId: "previous",
+    components: [previous.componentDigest],
     runtimes: { lifecycle: previous },
   };
   f.state.operations.previous = {
@@ -561,7 +731,7 @@ it("captures the original writer identity before the process exit check awaits",
     f.state.operations[f.input.operationId].manifest,
   );
   oldManifest.release = "previous";
-  oldManifest.components[0].digest = `sha256:${"b".repeat(64)}`;
+  oldManifest.components[0] = structuredClone(previousComponent);
   const oldDigest = manifestDigest(oldManifest);
   const previous = {
     generation: 1,
@@ -577,6 +747,7 @@ it("captures the original writer identity before the process exit check awaits",
     ...structuredClone(f.input.selected),
     generation: 1,
     operationId: "previous",
+    components: [previous.componentDigest],
     runtimes: { lifecycle: previous },
   };
   f.state.operations.previous = {

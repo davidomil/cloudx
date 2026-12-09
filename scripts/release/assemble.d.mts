@@ -1,11 +1,11 @@
-import type { ReleaseComponent } from "./manifest.mjs";
+import type { ReleaseComponent, Entrypoint } from "./manifest.mjs";
 
 export interface AssembledRelease {
-  schema: 1;
+  schema: 2;
   kind: "unqualified-assembly";
   platform: "linux-x64";
   components: ReleaseComponent[];
-  entrypoints: Record<string, { componentId: string; path: string }>;
+  entrypoints: Record<string, Entrypoint>;
   assets: { componentId: string; path: string };
   dependencies: Record<string, unknown>;
 }

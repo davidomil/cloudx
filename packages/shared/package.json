@@ -5,6 +5,17 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./terminal-output": {
+      "types": "./dist/terminalOutput.d.ts",
+      "default": "./dist/terminalOutput.js"
+    },
+    "./claude-launch-policy.mjs": "./claude-launch-policy.mjs"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json"
   },

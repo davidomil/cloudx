@@ -88,7 +88,7 @@ it.each([false, true])("joins actual private-handler domain work from the origin
     state.active = active;
     state.operations.update = { id: "update", attempt: "source-fixture", manifestDigest: active.manifestDigest,
       expectedGeneration: 1, previous: null, stage: "committed", diagnostic: null, receipt: null,
-      manifest: { schema: 1, release: "fixture", platform: `linux-${process.arch}`, contracts,
+      manifest: { schema: 2, release: "fixture", platform: `linux-${process.arch}`, contracts,
         capabilities: { models: [], settings: [] }, checks: [],
         budgets: { fixtureBytes: 0, fixtureInodes: 0, headroomBytes: 0, headroomInodes: 0 },
         components: active.components.map((digest, index) => ({ id: `fixture-${index}`, digest, version: "1",

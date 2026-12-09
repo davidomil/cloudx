@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { terminalOutputProtocol } from "@cloudx/shared";
+import { terminalOutputProtocol } from "@cloudx/shared/terminal-output";
 
 export interface RuntimeBinding {
   generation: string;

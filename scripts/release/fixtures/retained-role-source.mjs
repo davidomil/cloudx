@@ -50,7 +50,7 @@ export function retainedRoleActors({
     "role-launches.mjs", "role-custody.mjs", "role-bootstrap.mjs",
     "application-dependencies.mjs", "application-request.mjs",
     "application-dependency-channel.mjs",
-    "systemd-candidate-manager.mjs", "artifact-store.mjs",
+    "systemd-candidate-manager.mjs", "artifact-store.mjs", "runtime-compatibility.mjs",
   ]);
   const builtins = new Set([
     "node:crypto", "node:fs", "node:path", "node:sqlite", "node:url",

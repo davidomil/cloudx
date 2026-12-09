@@ -40,6 +40,10 @@ const identifier = (value) =>
   typeof value === "string" &&
   /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value) &&
   !["__proto__", "constructor", "prototype"].includes(value);
+export function runtimeCompatibilityPath(role) {
+  assert(["web", "lifecycle"].includes(role), "Runtime compatibility metadata requires a web or lifecycle role.");
+  return `runtime-compatibility/${role}.json`;
+}
 export function validateManifest(
   manifest,
   { approvedDigest, platform = `${process.platform}-${process.arch}` },
@@ -58,7 +62,7 @@ export function validateManifest(
     "Manifest exceeds its metadata budget.",
   );
   assert(
-    manifest.schema === 1 && text(manifest.release),
+    manifest.schema === 2 && text(manifest.release),
     "Unsupported release manifest.",
   );
   assert(
@@ -193,7 +197,13 @@ export function validateManifest(
             entry.args.every((arg) => typeof arg === "string"))),
       "Release entrypoint must name an executable approved file.",
     );
+    if (["web", "lifecycle"].includes(name))
+      assert(entry.runtimeMetadata === runtimeCompatibilityPath(name) &&
+        component.files.some((file) => file.path === entry.runtimeMetadata && file.mode === 0o444),
+      "Runtime entrypoints require their exact approved compatibility metadata file.");
   }
+  assert(!manifest.entrypoints?.web || manifest.entrypoints.lifecycle,
+    "A web runtime requires an explicit lifecycle runtime.");
   assert(
     Array.isArray(manifest.checks) && manifest.checks.length <= 64,
     "Release checks are invalid.",

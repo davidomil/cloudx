@@ -82,6 +82,41 @@ it("follows production imports without executing them or copying adjacent state"
   expect(Object.isFrozen(result.files[0])).toBe(true);
 });
 
+it("selects the pinned Node module-sync package branch instead of its default implementation", async () => {
+  const fixtureState = await fixture();
+  await fixtureState.write(
+    "apps/server/dist/main.js",
+    'import {value} from "dependency"; export {value};',
+  );
+  await fixtureState.write(
+    "node_modules/dependency/package.json",
+    JSON.stringify({
+      name: "dependency",
+      type: "module",
+      version: "1.0.0",
+      exports: { "module-sync": "./synchronous.js", default: "./default.js" },
+    }),
+  );
+  await fixtureState.write(
+    "node_modules/dependency/synchronous.js",
+    "export const value=7;",
+  );
+  await fixtureState.write(
+    "node_modules/dependency/default.js",
+    "export const value=2;",
+  );
+  const result = await fixtureState.inspect("apps/server/dist/main.js");
+  expect(result.edges).toContainEqual(
+    expect.objectContaining({
+      specifier: "dependency",
+      target: path.join(
+        fixtureState.root,
+        "node_modules/dependency/synchronous.js",
+      ),
+    }),
+  );
+});
+
 it("stops at the unique shared core boundary instead of duplicating its modules", async () => {
   const fixtureState = await fixture();
   const target = await fixtureState.write(

@@ -9,6 +9,7 @@ import { afterEach, expect, it } from "vitest";
 import { ReleaseAssembler } from "./assemble.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { runReleaseAssembly } from "../assemble-release.mjs";
+import { RuntimeCompatibilityProducer } from "./runtime-compatibility-producer.mjs";
 
 const roots = [];
 const execute = promisify(execFile);
@@ -59,6 +60,7 @@ async function fixture() {
         version: "1.0.0",
         type: "module",
         main: "dist/index.js",
+        ...(name === "shared" ? { exports: { ".": "./dist/index.js", "./terminal-output": "./dist/terminalOutput.js" } } : {}),
       }),
     );
   await write(
@@ -86,6 +88,19 @@ async function fixture() {
     );
   }
   await write("apps/web/dist/index.html", "<html>first</html>\n");
+  await fs.mkdir(path.join(repository, "node_modules/@cloudx"));
+  await fs.symlink("../../packages/shared", path.join(repository, "node_modules/@cloudx/shared"));
+  await write("packages/shared/dist/terminalOutput.js", "export const terminalOutputProtocol=2;");
+  await write("apps/server/dist/lifecycle/RuntimeIdentity.js", 'import {terminalOutputProtocol} from "@cloudx/shared/terminal-output"; export function runtimeIdentity(component,binding) {return Object.freeze({terminalOutputProtocol,component,generation:binding.generation});}');
+  await write("apps/server/dist/lifecycle/WebGeneration.js", 'import {terminalOutputProtocol} from "@cloudx/shared/terminal-output"; import {runtimeIdentity} from "./RuntimeIdentity.js"; function readLifecycleIdentity(value){if(value.terminalOutputProtocol!==terminalOutputProtocol)throw new Error("incompatible");return value;} export function buildWebGeneration(options){const identity=runtimeIdentity("web",options);readLifecycleIdentity(options);return identity;}');
+  await write("apps/server/dist/lifecycle/LifecycleRuntime.js", 'import {runtimeIdentity} from "./RuntimeIdentity.js"; export class LifecycleRuntime {constructor(options){this.processIdentity=runtimeIdentity("lifecycle",options);}identity(){return {...this.processIdentity,admission:"passive"};}}');
+  for (const [role, source] of Object.entries({
+    web: 'import {buildWebGeneration} from "./lifecycle/WebGeneration.js"; export async function startReleaseRole(allocation){return await buildWebGeneration(allocation);}',
+    lifecycle: 'import {LifecycleRuntime} from "./lifecycle/LifecycleRuntime.js"; export async function startReleaseRole(allocation){const runtime=new LifecycleRuntime(allocation);return {identity:()=>runtime.identity()};}',
+  })) {
+    const entry = `apps/server/dist/${role}-generation.js`;
+    await write(entry, await fs.readFile(path.join(repository, entry), "utf8") + source);
+  }
   await write(".cloudx/credential.json", "must not copy");
   await write("apps/server/dist/unused.test.js", "must not copy");
   const header = Buffer.alloc(64);
@@ -201,14 +216,9 @@ it("materializes workspace package roots while preserving relative helper import
     "packages/shared/value.mjs",
     "export const value = 42;\n",
   );
-  await fs.mkdir(path.join(fixtureState.repository, "node_modules/@cloudx"));
-  await fs.symlink(
-    "../../packages/shared",
-    path.join(fixtureState.repository, "node_modules/@cloudx/shared"),
-  );
   await fixtureState.write(
     "apps/server/dist/web-generation.js",
-    'export {value} from "@cloudx/shared";\n',
+    await fs.readFile(path.join(fixtureState.repository, "apps/server/dist/web-generation.js"), "utf8") + '\nexport {value} from "@cloudx/shared";\n',
   );
   const result = await fixtureState.assemble();
   const component = result.components.find(({ id }) => id === "cloudx-web");
@@ -262,7 +272,7 @@ it("uses the real build command without marking its outputs approved", async () 
     options.sourceBaseUrl,
   ]);
   expect(result).toMatchObject({
-    schema: 1,
+    schema: 2,
     kind: "unqualified-assembly",
     platform: "linux-x64",
     assets: { componentId: "cloudx-web-assets", path: "web" },
@@ -278,7 +288,7 @@ it("relocates the locked transitive npm closure without ambient package lookup",
   const fixtureState = await fixture();
   await fixtureState.write(
     "apps/server/dist/web-generation.js",
-    'export {value} from "dependency";',
+    await fs.readFile(path.join(fixtureState.repository, "apps/server/dist/web-generation.js"), "utf8") + '\nexport {value} from "dependency";',
   );
   await fixtureState.write(
     "node_modules/dependency/package.json",
@@ -383,4 +393,20 @@ it.each([
   ["", ...Array(6).fill("value")],
 ])("refuses incomplete build command inputs", async (...args) => {
   await expect(runReleaseAssembly(args)).rejects.toThrow(/Usage/);
+});
+
+it("binds role metadata to the actual final relocated implementations", async () => {
+  const fixtureState = await fixture();
+  const assembled = await fixtureState.assemble();
+  const store = new ArtifactStore({root:path.join(fixtureState.root,"installed"),allowLocalSources:true});
+  for (const component of assembled.components) await store.install(component,{attempt:randomUUID()});
+  for (const role of ["web","lifecycle"]) {
+    const entry=assembled.entrypoints[role];
+    const component=assembled.components.find(({id})=>id===entry.componentId);
+    expect(entry.runtimeMetadata).toBe(`runtime-compatibility/${role}.json`);
+    expect(component.files.find(({path:relative})=>relative===entry.runtimeMetadata).mode).toBe(0o444);
+    const metadata=await new RuntimeCompatibilityProducer({directory:store.componentPath(component.digest)}).verify({role,entrypoint:entry.path});
+    expect(metadata).toMatchObject({role,terminalOutputProtocol:2});
+    expect(metadata.implementation.find(({path:relative})=>relative===entry.path).digest).toBe(component.files.find(({path:relative})=>relative===entry.path).digest);
+  }
 });

@@ -5,6 +5,8 @@ import { RuntimeClosure } from "./runtime-closure.mjs";
 import { ArtifactModule } from "./artifact-module.mjs";
 import { DependencyMaterializer } from "./dependency-materializer.mjs";
 import { packComponent } from "./pack.mjs";
+import { RuntimeCompatibilityProducer } from "./runtime-compatibility-producer.mjs";
+import { canonicalJson, runtimeCompatibilityPath } from "./manifest.mjs";
 
 const coreEntrypoints = {
   host: "scripts/release/host-entry.mjs",
@@ -377,6 +379,10 @@ export class ReleaseAssembler {
           packages: closure.packages,
           directory,
         });
+        if (["web", "lifecycle"].includes(role)) {
+          const metadata = await new RuntimeCompatibilityProducer({ directory }).generate({ role, entrypoint: roleEntrypoints[role] });
+          await writeFile(directory, runtimeCompatibilityPath(role), canonicalJson(metadata) + "\n", 0o444);
+        }
         const component = await pack(
           `cloudx-${role}`,
           directory,
@@ -445,12 +451,12 @@ export class ReleaseAssembler {
         ...Object.fromEntries(
           Object.entries(roleEntrypoints).map(([name, entry]) => [
             name,
-            { componentId: `cloudx-${name}`, path: entry },
+            { componentId: `cloudx-${name}`, path: entry, ...(["web", "lifecycle"].includes(name) ? { runtimeMetadata: runtimeCompatibilityPath(name) } : {}) },
           ]),
         ),
       };
       return {
-        schema: 1,
+        schema: 2,
         kind: "unqualified-assembly",
         platform: "linux-x64",
         components,

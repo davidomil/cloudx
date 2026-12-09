@@ -302,6 +302,39 @@ checkout/updater directory resources and local validation-only linked dependenci
 The assembler does not silently include those trees or bypass the refusal.
 Installed-consumer conversion and removal of the legacy updater remain required.
 
+### Artifact-bound runtime compatibility
+
+Manifest schema 2 requires a `runtimeMetadata` file for each web and lifecycle
+entrypoint. The file belongs to that entrypoint's component and is covered by its
+archive and file digests. The unshipped schema 1 manifests are rejected. Approval,
+channel and journal envelope versions do not change. No migration is provided.
+
+The build-only `RuntimeCompatibilityProducer` derives the terminal-output protocol
+from the final emitted role entrypoint, runtime identity and lifecycle guard
+bindings. It accepts no caller-supplied protocol version. Its bounded metadata
+records the exact implementation files and their hashes. The focused
+`@cloudx/shared/terminal-output` export supplies the shared protocol constant
+without traversing unrelated barrel exports. The shared root and Claude launch
+policy remain explicit public package entries.
+
+Before signing, `approveRelease` requires the local artifact directory. It
+installs every declared archive into its own disposable store, verifies every
+declared file, and recomputes each role's metadata from those installed bytes.
+It signs only after those checks pass. A detached metadata label is not accepted.
+Temporary verification files are removed after success or refusal.
+
+Runtime selection loads metadata through `ArtifactStore`, without importing
+TypeScript or esbuild into the host. Each proposed role uses its own archived
+manifest and original component identity. A new web generation cannot select an
+incompatible retained lifecycle, even when their general compatibility labels
+match. The check runs before bootstrap reservation, bootstrap commit, promotion
+or writer-handoff consumption. Refusal preserves the active selection and leases.
+
+These checks establish consistency between the supported emitted source shape,
+signed archive and selected runtime pair. They do not prove arbitrary JavaScript
+semantics, native provider compatibility or supported-host qualification. Live
+identity guards and the remaining installed-startup acceptance gates still apply.
+
 ## Original placement and first activation
 
 Candidate validation and original process placement now have separate concrete

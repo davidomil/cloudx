@@ -295,7 +295,7 @@ export class RuntimeClosure {
       platform: "node",
       target: "node22",
       mainFields: ["main"],
-      conditions: ["node", "node-addons"],
+      conditions: ["node", "node-addons", "module-sync"],
       resolveExtensions: [".js", ".json", ".node"],
       tsconfigRaw: {},
       treeShaking: false,

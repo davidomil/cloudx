@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { ArtifactStore } from "../artifact-store.mjs";
 import { ApprovedReleaseCatalog } from "../catalog.mjs";
 import { approveRelease, packComponent } from "../pack.mjs";
+import { writeRuntimeRoleFixture } from "./runtime-compatibility-source.mjs";
 
 export async function packReceivedHostFixture({
   directory,
@@ -51,6 +52,8 @@ export async function packReceivedHostFixture({
     "fixtures/host-received-startup-child.mjs",
   ])
     await fs.chmod(path.join(build, file), 0o755);
+  const runtimeEntries = {};
+  for (const role of ["web", "lifecycle"]) runtimeEntries[role] = await writeRuntimeRoleFixture({ directory: build, role });
   const component = await packComponent({
     id: "native-received-host-source-fixture",
     version: "1",
@@ -101,7 +104,7 @@ export async function packReceivedHostFixture({
   );
   const entry = { componentId: component.id, path: "role-bootstrap.mjs" };
   const manifest = {
-    schema: 1,
+    schema: 2,
     release: "packaged-native-host-observation-source-fixture",
     platform: `${process.platform}-${process.arch}`,
     components: [component, alternate],
@@ -120,15 +123,16 @@ export async function packReceivedHostFixture({
         path: "fixtures/host-received-startup-child.mjs",
       },
       node: { componentId: component.id, path: launcher },
-      lifecycle: entry,
+      lifecycle: { componentId: component.id, ...runtimeEntries.lifecycle },
       broker: entry,
-      web: entry,
+      web: { componentId: component.id, ...runtimeEntries.web },
     },
     checks: [],
   };
   const keys = generateKeyPairSync("ed25519");
   const approval = await approveRelease({
     manifest,
+    artifactDirectory: output,
     keyId: "source-fixture",
     privateKey: keys.privateKey,
     outputDirectory: approved,

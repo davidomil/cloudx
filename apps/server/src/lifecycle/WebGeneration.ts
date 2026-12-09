@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Duplex } from "node:stream";
 import Fastify, { type FastifyInstance } from "fastify";
 import staticPlugin from "@fastify/static";
-import { terminalOutputProtocol } from "@cloudx/shared";
+import { terminalOutputProtocol } from "@cloudx/shared/terminal-output";
 import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
 import { assertApplicationRequest } from "../../../../scripts/release/application-request.mjs";
 import {
@@ -197,7 +197,7 @@ async function readLifecycleIdentity(
   requests: Set<http.ClientRequest>,
 ): Promise<RuntimeIdentity> {
   await validateLifecycleSocket(options.lifecycleSocketPath);
-  return new Promise((resolve, reject) => {
+  const value = await new Promise<RuntimeIdentity & { admission: string }>((resolve, reject) => {
     const request = http.request(
       {
         socketPath: options.lifecycleSocketPath,
@@ -220,28 +220,11 @@ async function readLifecycleIdentity(
         response.on("error", reject);
         response.on("end", () => {
           try {
-            const value = JSON.parse(
-              Buffer.concat(chunks).toString("utf8"),
-            ) as RuntimeIdentity & { admission: string };
-            assertRuntimeBinding(value);
-            if (
-              response.statusCode !== 200 ||
-              value.protocolVersion !== 1 ||
-              value.terminalOutputProtocol !== terminalOutputProtocol ||
-              value.component !== "lifecycle" ||
-              value.admission !== "active" ||
-              !Number.isSafeInteger(value.pid) ||
-              value.pid <= 0 ||
-              typeof value.instanceId !== "string" ||
-              !value.instanceId ||
-              !(
-                value.processStarted === null ||
-                typeof value.processStarted === "string"
-              ) ||
-              !(value.bootId === null || typeof value.bootId === "string")
-            )
+            if (response.statusCode !== 200)
               throw new Error("Unsupported or inactive lifecycle runtime.");
-            resolve(value);
+            resolve(JSON.parse(
+              Buffer.concat(chunks).toString("utf8"),
+            ));
           } catch (error) {
             reject(error);
           }
@@ -258,6 +241,21 @@ async function readLifecycleIdentity(
     request.on("error", reject);
     request.end();
   });
+  assertRuntimeBinding(value);
+  if (
+    value.protocolVersion !== 1 ||
+    value.terminalOutputProtocol !== terminalOutputProtocol ||
+    value.component !== "lifecycle" ||
+    value.admission !== "active" ||
+    !Number.isSafeInteger(value.pid) ||
+    value.pid <= 0 ||
+    typeof value.instanceId !== "string" ||
+    !value.instanceId ||
+    !(value.processStarted === null || typeof value.processStarted === "string") ||
+    !(value.bootId === null || typeof value.bootId === "string")
+  )
+    throw new Error("Unsupported or inactive lifecycle runtime.");
+  return value;
 }
 
 function proxyHttp(

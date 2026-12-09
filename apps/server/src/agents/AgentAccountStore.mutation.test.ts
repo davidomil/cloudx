@@ -90,7 +90,7 @@ async function fixture({ bind = true } = {}) {
     files: [],
   };
   const manifest = {
-    schema: 1 as const,
+    schema: 2 as const,
     release: "fixture",
     platform: `${process.platform}-${process.arch}`,
     components: [component],

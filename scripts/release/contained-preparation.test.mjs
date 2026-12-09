@@ -303,7 +303,7 @@ async function fixture() {
       }),
     );
   const manifest = {
-    schema: 1,
+    schema: 2,
     release: "1",
     platform: `${process.platform}-${process.arch}`,
     components,
@@ -329,6 +329,7 @@ async function fixture() {
   const keys = generateKeyPairSync("ed25519");
   await approveRelease({
     manifest,
+    artifactDirectory: approvals,
     keyId: "fixture",
     privateKey: keys.privateKey,
     outputDirectory: approvals,
@@ -744,6 +745,7 @@ it.each(["fixtureBytes", "fixtureInodes"])(
     f.manifest.budgets[key] = 0;
     await approveRelease({
       manifest: f.manifest,
+      artifactDirectory: f.options.approvalDirectory,
       keyId: "fixture",
       privateKey: f.keys.privateKey,
       outputDirectory: f.options.approvalDirectory,
@@ -870,6 +872,7 @@ it("rejects expanded shared arguments before dispatch and preserves readable no-
   }));
   await approveRelease({
     manifest: f.manifest,
+    artifactDirectory: f.options.approvalDirectory,
     keyId: "fixture",
     privateKey: f.keys.privateKey,
     outputDirectory: f.options.approvalDirectory,

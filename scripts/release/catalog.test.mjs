@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { ApprovedReleaseCatalog } from "./catalog.mjs";
-import { manifestDigest } from "./manifest.mjs";
+import { approveRelease, packComponent } from "./pack.mjs";
 
 const roots = [];
 afterEach(async () => {
@@ -21,33 +21,22 @@ async function fixture() {
   );
   roots.push(root);
   const keys = generateKeyPairSync("ed25519");
+  const source = path.join(root, "source");
+  await fs.mkdir(source);
+  await fs.writeFile(path.join(source, "index.html"), "hello");
+  const component = await packComponent({
+    id: "web",
+    version: "1.0.0",
+    directory: source,
+    outputDirectory: root,
+    sourceBaseUrl: "https://releases.example/",
+    provenance: "Catalog fixture build",
+  });
   const manifest = {
-    schema: 1,
+    schema: 2,
     release: "fixture-1",
     platform: `linux-${process.arch}`,
-    components: [
-      {
-        id: "web",
-        version: "1.0.0",
-        digest: "sha256:" + "a".repeat(64),
-        size: 1024,
-        installedBytes: 5,
-        inodes: 3,
-        source: {
-          url: "https://releases.example/web.tar",
-          provenance: "CI fixture",
-        },
-        dependencies: [],
-        files: [
-          {
-            path: "index.html",
-            digest: "sha256:" + "b".repeat(64),
-            size: 5,
-            mode: 0o444,
-          },
-        ],
-      },
-    ],
+    components: [component],
     entrypoints: {},
     contracts: { lifecycle: 1, broker: 1, state: "state-v1" },
     capabilities: { models: [], settings: [] },
@@ -59,22 +48,14 @@ async function fixture() {
     },
     checks: [],
   };
-  const digest = manifestDigest(manifest);
-  const envelope = {
-    schema: 1,
-    digest,
+  const envelope = await approveRelease({
     manifest,
+    artifactDirectory: root,
     keyId: "ci",
-    signature: sign(
-      null,
-      Buffer.from(`cloudx-release:1:${digest}`),
-      keys.privateKey,
-    ).toString("base64"),
-  };
-  await fs.writeFile(
-    path.join(root, digest.slice(7) + ".json"),
-    JSON.stringify(envelope),
-  );
+    privateKey: keys.privateKey,
+    outputDirectory: root,
+  });
+  const { digest } = envelope;
   await fs.writeFile(
     path.join(root, "channels.json"),
     JSON.stringify({ schema: 1, channels: { stable: digest } }),
@@ -116,6 +97,7 @@ it.each(["manifest", "signature", "keyId", "digest"])(
       changed.signature = Buffer.alloc(64).toString("base64");
     else if (field === "keyId") changed.keyId = "unknown";
     else changed.digest = "sha256:" + "c".repeat(64);
+    await fs.chmod(path.join(f.root, f.digest.slice(7) + ".json"), 0o600);
     await fs.writeFile(
       path.join(f.root, f.digest.slice(7) + ".json"),
       JSON.stringify(changed),

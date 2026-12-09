@@ -9,23 +9,96 @@ import {
   assert,
   canonicalJson,
   digestPattern,
+  manifestDigest,
   relativePath,
+  resolveComponentClosure,
+  runtimeCompatibilityPath,
+  validateManifest,
 } from "./manifest.mjs";
+import { validateRuntimeCompatibility } from "./runtime-compatibility.mjs";
 import {
   syncDirectory,
   trustedDirectory,
   writeDurableJson,
 } from "./journal.mjs";
 
-async function hashFile(file) {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+function sameFileIdentity(before, after) {
+  return ["dev", "ino", "mode", "nlink", "size", "mtimeNs", "ctimeNs"].every(
+    (key) => before[key] === after[key],
+  );
+}
+async function hashFile(
+  file,
+  expected,
+  { capture = false, maxBytes = expected?.size, immutable = false } = {},
+) {
+  const named = await fs.lstat(file, { bigint: true });
+  assert(
+    (await fs.realpath(file)) === path.resolve(file),
+    "Artifact path must not contain links.",
+  );
+  const handle = await fs.open(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
   try {
-    const stat = await handle.stat();
-    assert(stat.isFile(), "Artifact must be a regular file.");
+    const stat = await handle.stat({ bigint: true });
+    assert(
+      stat.isFile() && stat.nlink === 1n,
+      "Artifact must be a regular singly-linked file.",
+    );
+    assert(
+      sameFileIdentity(named, stat),
+      "Artifact file identity changed before reading.",
+    );
+    const limit = Number(stat.size);
+    assert(
+      Number.isSafeInteger(limit) &&
+        limit < Number.MAX_SAFE_INTEGER &&
+        Number.isSafeInteger(maxBytes) &&
+        limit <= maxBytes &&
+        (!expected || limit === expected.size),
+      "Artifact file exceeds its size bound or declared size.",
+    );
+    if (immutable)
+      assert(
+        Number(stat.mode & 0o7777n) === expected.mode,
+        "Installed artifact mode does not match its immutable declaration.",
+      );
     const hash = createHash("sha256");
-    for await (const bytes of handle.createReadStream({ autoClose: false }))
+    const buffer = Buffer.alloc(Math.min(64 * 1024, limit + 1)),
+      chunks = [];
+    let size = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        0,
+        Math.min(buffer.length, limit + 1 - size),
+        size,
+      );
+      if (bytesRead === 0) break;
+      size += bytesRead;
+      assert(size <= limit, "Artifact file grew beyond its declared size.");
+      const bytes = buffer.subarray(0, bytesRead);
       hash.update(bytes);
-    return { digest: `sha256:${hash.digest("hex")}`, size: stat.size };
+      if (capture) chunks.push(Buffer.from(bytes));
+    }
+    const digest = `sha256:${hash.digest("hex")}`;
+    assert(
+      size === limit && (!expected || digest === expected.digest),
+      "Artifact file digest or size does not match.",
+    );
+    assert(
+      sameFileIdentity(stat, await handle.stat({ bigint: true })) &&
+        sameFileIdentity(stat, await fs.lstat(file, { bigint: true })) &&
+        (await fs.realpath(file)) === path.resolve(file),
+      "Artifact file identity changed while reading.",
+    );
+    return {
+      digest,
+      size,
+      ...(capture ? { bytes: Buffer.concat(chunks, size) } : {}),
+    };
   } finally {
     await handle.close();
   }
@@ -162,24 +235,16 @@ export class ArtifactStore {
       stat.isDirectory() && !stat.isSymbolicLink(),
       "Artifact directory identity is invalid.",
     );
-    const receipt = await fs.open(
+    const receipt = await hashFile(
       path.join(directory, ".receipt.json"),
-      constants.O_RDONLY | constants.O_NOFOLLOW,
+      undefined,
+      { capture: true, maxBytes: 4 * 1024 * 1024 },
     );
-    try {
-      const stat = await receipt.stat();
-      assert(
-        stat.isFile() && stat.size <= 4 * 1024 * 1024 && stat.nlink === 1,
-        "Invalid artifact receipt.",
-      );
-      assert(
-        canonicalJson(JSON.parse(await receipt.readFile("utf8"))) ===
-          canonicalJson(contentReceipt(component)),
-        "Artifact receipt does not match the declared content descriptor.",
-      );
-    } finally {
-      await receipt.close();
-    }
+    assert(
+      canonicalJson(JSON.parse(receipt.bytes.toString("utf8"))) ===
+        canonicalJson(contentReceipt(component)),
+      "Artifact receipt does not match the declared content descriptor.",
+    );
     const files = new Map(component.files.map((file) => [file.path, file])),
       directories = directoriesFor(component),
       found = new Set();
@@ -198,15 +263,9 @@ export class ArtifactStore {
             expected && entry.isFile(),
             "Undeclared or linked artifact file.",
           );
-          const identity = await hashFile(path.join(directory, name));
-          const actual = await fs.lstat(path.join(directory, name));
-          assert(
-            identity.digest === expected.digest &&
-              identity.size === expected.size &&
-              (actual.mode & 0o777) === expected.mode &&
-              actual.nlink === 1,
-            "Installed artifact digest, size or mode does not match.",
-          );
+          await hashFile(path.join(directory, name), expected, {
+            immutable: true,
+          });
           found.add(name);
         }
       }
@@ -214,6 +273,44 @@ export class ArtifactStore {
     await visit();
     assert(found.size === files.size, "Installed artifact is incomplete.");
     return true;
+  }
+  async readRuntimeMetadata(manifest, role) {
+    const approved = validateManifest(manifest, {
+      approvedDigest: manifestDigest(manifest),
+    });
+    const metadataPath = runtimeCompatibilityPath(role);
+    const entry = approved.entrypoints?.[role];
+    assert(
+      entry,
+      "Runtime compatibility requires an approved role entrypoint.",
+    );
+    const component = approved.components.find(
+      (component) => component.id === entry.componentId,
+    );
+    const file = component.files.find((file) => file.path === metadataPath);
+    assert(
+      file.mode === 0o444 && file.size <= 64 * 1024,
+      "Runtime metadata exceeds its immutable 64 KiB file budget.",
+    );
+    for (const digest of resolveComponentClosure(approved, [component.id])) {
+      const dependency = approved.components.find(
+        (component) => component.digest === digest,
+      );
+      await this.verify(this.componentPath(digest), dependency);
+    }
+    const { bytes } = await hashFile(
+      path.join(this.componentPath(component.digest), metadataPath),
+      file,
+      { capture: true, maxBytes: 64 * 1024, immutable: true },
+    );
+    const value = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    );
+    return validateRuntimeCompatibility(value, {
+      role,
+      entrypoint: entry.path,
+      files: component.files,
+    });
   }
   async download(component, destination) {
     const source = new URL(component.source.url),
@@ -341,11 +438,7 @@ export class ArtifactStore {
         preserveOwner: false,
       });
       for (const file of component.files) {
-        const identity = await hashFile(path.join(unpacked, file.path));
-        assert(
-          identity.digest === file.digest && identity.size === file.size,
-          `Artifact file digest does not match: ${file.path}.`,
-        );
+        await hashFile(path.join(unpacked, file.path), file);
         await fs.chmod(path.join(unpacked, file.path), file.mode);
         const handle = await fs.open(
           path.join(unpacked, file.path),

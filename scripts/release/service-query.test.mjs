@@ -120,7 +120,7 @@ async function fixture({ arm = true } = {}) {
     await store.install(component, { attempt: randomUUID() });
   }
   const manifest = {
-    schema: 1,
+    schema: 2,
     release: "fixture",
     platform: `${process.platform}-${process.arch}`,
     components,

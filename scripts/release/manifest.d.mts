@@ -19,6 +19,7 @@ export interface Entrypoint {
   componentId: string;
   path: string;
   args?: string[];
+  runtimeMetadata?: string;
 }
 export interface CandidateCheck {
   entrypoint: string;
@@ -28,7 +29,7 @@ export interface CandidateCheck {
   maxOutputBytes: number;
 }
 export interface ReleaseManifest {
-  schema: 1;
+  schema: 2;
   release: string;
   platform: string;
   components: ReleaseComponent[];
@@ -48,6 +49,7 @@ export function canonicalJson(value: unknown): string;
 export function manifestDigest(manifest: unknown): string;
 export function assert(value: unknown, message: string): asserts value;
 export function relativePath(value: unknown): boolean;
+export function runtimeCompatibilityPath(role: "web" | "lifecycle"): string;
 export function validateManifest(
   manifest: ReleaseManifest,
   options: { approvedDigest: string; platform?: string },

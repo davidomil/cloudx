@@ -150,7 +150,7 @@ export async function createConversationContextFixture(
     files: [],
   };
   const manifest: ReleaseManifest = {
-    schema: 1,
+    schema: 2,
     release: "controlled",
     platform: `${process.platform}-${process.arch}`,
     components: [component],
