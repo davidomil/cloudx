@@ -163,6 +163,7 @@ import { AgentLaunchRecords } from "./agents/AgentLaunchRecords.js";
 import { registerLifecycleAdmission, registerLifecycleControl, registerLifecycleAttachments, type LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
 import { ApplicationWebSocket } from "./lifecycle/ApplicationWebSocket.js";
 import { ApplicationRequests } from "./lifecycle/ApplicationRequests.js";
+import type { RoutineApplicationRead } from "../../../scripts/release/application-request.mjs";
 import { TerminalMemoryService } from "./system/TerminalMemoryService.js";
 import { registerTerminalMemoryRoutes } from "./system/TerminalMemoryRoutes.js";
 
@@ -493,12 +494,15 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
     done(null, payload);
   });
 
-  app.get("/api/health", async () => ({
+  const routineRead = <T>(target: RoutineApplicationRead, handler: () => Promise<T>) => lifecycle?.applicationRequests
+    ? lifecycle.applicationRequests.routineRead(target, handler) : handler;
+
+  app.get("/api/health", routineRead("/api/health", async () => ({
     status: "ok",
     host: config.host,
     port: config.port,
     plugins: services.plugins.list().map((plugin) => plugin.id)
-  }));
+  })));
 
   app.get("/api/runtime", async (_request, reply) => {
     reply.header("cache-control", "no-store");
@@ -662,7 +666,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
 
   app.post<{ Params: { runId: string } }>("/api/automation/runs/:runId/cancel", async (request) => services.automation!.cancelRun(request.params.runId));
 
-  app.get("/api/config", async () => services.config!.getResponse());
+  app.get("/api/config", routineRead("/api/config", async () => services.config!.getResponse()));
 
   app.patch<{ Body: Partial<CloudxConfigValues> }>("/api/config", async (request) => services.config!.update(configPatchBody(request.body)));
 
@@ -676,7 +680,7 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
 
   app.get("/api/tabs", async () => ({ tabs: services.sessions.listTabs(), activeTabId: services.sessions.getActiveTabId() }));
 
-  app.get("/api/workspace", async () => workspaceState(services));
+  app.get("/api/workspace", routineRead("/api/workspace", async () => workspaceState(services)));
 
   app.post("/api/workspace/persist", async () => {
     if (lifecycle?.applicationRequests) await lifecycle.applicationRequests.persistWorkspace(services.workspace!);

@@ -10,9 +10,10 @@ import { ApplicationWebSocket } from "./ApplicationWebSocket.js";
 import type { LifecycleDomainAdmission } from "./LifecycleDomainAdmission.js";
 import { canonicalJson } from "../../../../scripts/release/manifest.mjs";
 import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
-import { assertApplicationRequest, assertApplicationConsumers, type ApplicationRequestBinding, type ApplicationCompletion, type ApplicationConsumerReference } from "../../../../scripts/release/application-request.mjs";
+import { assertApplicationRequest, assertApplicationConsumers, isRoutineApplicationRead, type ApplicationRequestBinding, type ApplicationCompletion, type ApplicationConsumerReference, type RoutineApplicationRead } from "../../../../scripts/release/application-request.mjs";
 
-interface Call { active: boolean; request: AcceptedRequest; workspace?: WorkspaceLayoutStore; producer?: SessionStore | WorkspaceCommandService }
+interface ReadProducer { target: RoutineApplicationRead; handler: () => Promise<unknown> }
+interface Call { active: boolean; request: AcceptedRequest; workspace?: WorkspaceLayoutStore; producer?: SessionStore | WorkspaceCommandService; read?: ReadProducer }
 type Receiver = { store: SessionStore; session: SessionApplicationReceiver } | { socket: ApplicationWebSocket; request: AcceptedRequest };
 interface BoundOwner<T> { owner: T; methods: Map<string, Function>; domains: Set<LifecycleDomainAdmission> }
 interface AcceptedRequest {
@@ -34,6 +35,8 @@ interface AcceptedRequest {
   unconverted?: boolean;
   workspace?: WorkspaceLayoutStore;
   produced?: boolean;
+  read?: ReadProducer;
+  readFinished?: boolean;
   prepared?: boolean;
   offer?: Readonly<ApplicationCompletion>;
 }
@@ -48,7 +51,8 @@ export class ApplicationRequests {
   private sessions?: BoundOwner<SessionStore>;
   private commands?: BoundOwner<WorkspaceCommandService>;
   private readonly sockets = new WeakMap<ApplicationWebSocket, AcceptedRequest>();
-  private workspace?: { owner: WorkspaceLayoutStore; path: string; domain: LifecycleDomainAdmission; persist: WorkspaceLayoutStore["persistDurably"] };
+  private readonly reads = new Map<RoutineApplicationRead, ReadProducer>();
+  private workspace?: { owner: WorkspaceLayoutStore; path: string; domain: LifecycleDomainAdmission; persist: WorkspaceLayoutStore["persistDurably"]; readState: WorkspaceLayoutStore["state"]; readStatus: WorkspaceLayoutStore["persistenceStatus"] };
 
   constructor(private readonly journal: Pick<ReleaseJournal, "readExisting"> & Partial<Pick<ReleaseJournal, "withTransaction">>) {}
 
@@ -81,6 +85,10 @@ export class ApplicationRequests {
   has(request: object): boolean { return this.original.has(request); }
 
   static track<T>(operation: () => Promise<T>): Promise<T> {
+    return this.trackOperation(operation, false);
+  }
+
+  private static trackOperation<T>(operation: () => Promise<T>, convertedRead: boolean): Promise<T> {
     const call = this.context.getStore();
     if (!call) return operation();
     const accepted = call.request;
@@ -92,8 +100,8 @@ export class ApplicationRequests {
       accepted.failure ??= { reason };
       return Promise.reject(reason);
     }
-    if (!call.workspace && !call.producer) accepted.unconverted = true;
-    const child = { active: true, request: accepted, workspace: call.workspace, producer: call.producer };
+    if (!call.workspace && !call.producer && !convertedRead) accepted.unconverted = true;
+    const child = { active: true, request: accepted, workspace: call.workspace, producer: call.producer, read: call.read };
     accepted.owner.pending++;
     const result = this.context.run(child, () => Promise.resolve().then(operation));
     accepted.pending.add(result);
@@ -111,6 +119,7 @@ export class ApplicationRequests {
     if (!call) return work;
     const accepted = call.request;
     if (accepted.observed.has(work)) return work;
+    if (call.read) accepted.unconverted = true;
     if (!call.active || accepted.owner.pending >= 1024) {
       const error = new Error("Original application effect context or producer budget is unavailable.");
       accepted.failure ??= { reason: error };
@@ -129,7 +138,50 @@ export class ApplicationRequests {
       const bound = call.producer === call.request.owner.sessions?.owner ? call.request.owner.sessions : call.request.owner.commands;
       if (!bound || domains.some(domain => !bound.domains.has(domain))) call.request.unconverted = true;
     }
-    return this.track(operation);
+    const readDomain = call?.read?.target === "/api/workspace" ? call.request.owner.workspace?.domain : undefined;
+    const convertedRead = Boolean(readDomain && domains.length === 1 && domains[0] === readDomain);
+    if (call?.read && !convertedRead) call.request.unconverted = true;
+    return this.trackOperation(operation, convertedRead);
+  }
+
+  routineRead<T>(target: RoutineApplicationRead, handler: () => Promise<T>): () => Promise<T> {
+    if (!isRoutineApplicationRead({ method: "GET", target, kind: "http" }) || this.reads.has(target) || ApplicationRequests.context.getStore())
+      throw new Error("An original routine read handler must be registered once.");
+    const producer = Object.freeze({ target, handler });
+    this.reads.set(target, producer);
+    return () => {
+      const call = ApplicationRequests.context.getStore();
+      if (!call?.active || call.request.owner !== this || call !== call.request.root || call.request.read) {
+        if (call?.request.owner === this) call.request.unconverted = true;
+        throw new Error("The original routine read handler invocation is required.");
+      }
+      const accepted = this.requireBinding(call.request.binding);
+      if (!isRoutineApplicationRead(accepted.binding) || accepted.binding.target !== target)
+        return ApplicationRequests.track(handler);
+      accepted.read = producer;
+      return ApplicationRequests.context.run({ ...call, read: producer }, () => ApplicationRequests.trackOperation(async () => {
+        this.assertReadOwner(accepted);
+        const result = await handler();
+        this.assertReadOwner(accepted);
+        accepted.readFinished = true;
+        return result;
+      }, true));
+    };
+  }
+
+  private assertReadOwner(accepted: AcceptedRequest): void {
+    const producer = accepted.read;
+    if (!producer || this.reads.get(producer.target) !== producer)
+      throw new Error("The original registered routine read producer changed.");
+    if (producer.target === "/api/workspace") {
+      this.assertWorkspaceOwner(accepted);
+      const workspace = this.workspace;
+      if (!workspace || workspace.readState !== WorkspaceLayoutStore.prototype.state || workspace.owner.state !== workspace.readState ||
+        workspace.readStatus !== WorkspaceLayoutStore.prototype.persistenceStatus || workspace.owner.persistenceStatus !== workspace.readStatus) {
+        accepted.workspaceOwnerFault ??= new Error("Original workspace read owner changed.");
+        throw accepted.workspaceOwnerFault;
+      }
+    }
   }
 
   static ownerScopeRequired(owner: object): boolean {
@@ -180,6 +232,7 @@ export class ApplicationRequests {
     const call = ApplicationRequests.context.getStore();
     if (!call?.active || call.request.owner !== this || bound?.owner !== owner || !bound.methods.has(method))
       return Promise.reject(new Error("The original registered application producer is required."));
+    if (call.read) call.request.unconverted = true;
     this.assertBoundOwner(bound);
     return ApplicationRequests.context.run({ ...call, producer: owner as SessionStore | WorkspaceCommandService }, () => ApplicationRequests.track(async () => {
       this.assertBoundOwner(bound);
@@ -403,7 +456,7 @@ export class ApplicationRequests {
     if (this.workspace || Object.getPrototypeOf(owner) !== WorkspaceLayoutStore.prototype ||
       owner.persistDurably !== WorkspaceLayoutStore.prototype.persistDurably || domain.snapshot().domainId !== "workspace")
       throw new Error("The original workspace persistence owner must be bound once.");
-    this.workspace = { owner, path: owner.workspacePath, domain, persist: owner.persistDurably };
+    this.workspace = { owner, path: owner.workspacePath, domain, persist: owner.persistDurably, readState: owner.state, readStatus: owner.persistenceStatus };
   }
 
   /** Calls the registered real file owner; callers cannot supply a completion callback. */
@@ -431,10 +484,13 @@ export class ApplicationRequests {
     this.requireBinding(binding);
     this.assertWorkspaceOwner(accepted);
     this.assertOwners(accepted);
+    if (accepted.read) this.assertReadOwner(accepted);
     if (accepted.failure || accepted.unconverted || accepted.retained.size)
       return null;
     if (accepted.workspace && accepted.workspace === this.workspace?.owner)
       accepted.offer = Object.freeze({ binding: accepted.binding, challenge, offerId: randomUUID(), producer: "workspace-persist" });
+    else if (accepted.readFinished)
+      accepted.offer = Object.freeze({ binding: accepted.binding, challenge, offerId: randomUUID(), producer: "routine-read", consumers: this.receivingConsumers(accepted) });
     else if (accepted.produced)
       accepted.offer = Object.freeze({ binding: accepted.binding, challenge, offerId: randomUUID(), producer: "ordinary-application", consumers: this.receivingConsumers(accepted) });
     else return null;
@@ -485,9 +541,10 @@ export class ApplicationRequests {
     const accepted = this.requireBinding(completion.binding);
     this.assertWorkspaceOwner(accepted);
     this.assertOwners(accepted);
+    if (accepted.read) this.assertReadOwner(accepted);
     if (accepted.failure || !accepted.offer || !isDeepStrictEqual(accepted.offer, completion))
       throw new Error("The original application completion offer is required.");
-    if (completion.producer === "ordinary-application" && !isDeepStrictEqual(this.receivingConsumers(accepted), completion.consumers))
+    if (completion.producer !== "workspace-persist" && !isDeepStrictEqual(this.receivingConsumers(accepted), completion.consumers))
       throw new Error("Original application receiving custody changed before acknowledgement.");
     this.journal.readExisting(state => {
       const checkpoint = state.leases[`ingress:${completion.binding.requestId}`]?.applicationCompletion;

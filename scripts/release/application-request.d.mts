@@ -1,12 +1,14 @@
 import type { ReleaseJournal, InstallationState } from "./journal.mjs";
 export const applicationRequestHeader: string;
+export type RoutineApplicationRead = "/api/health" | "/api/config" | "/api/workspace";
+export function isRoutineApplicationRead(binding: Pick<ApplicationRequestBinding, "method" | "target" | "kind">): boolean;
 interface ApplicationConsumerAllocation { leaseId: string; ownerInstanceId: string; allocationId: string }
 export interface ApplicationDomainReference { domainId: string; ownerInstanceId: string; generation: string }
 export type ApplicationConsumerReference = ApplicationConsumerAllocation & (
   { kind: "socket" } | { kind: "session"; tabId: string; domains: readonly Readonly<ApplicationDomainReference>[] }
 );
 export type ApplicationCompletion = { binding: Readonly<ApplicationRequestBinding>; challenge: string; offerId: string } & (
-  { producer: "workspace-persist" } | { producer: "ordinary-application"; consumers: readonly ApplicationConsumerReference[] }
+  { producer: "workspace-persist" } | { producer: "ordinary-application" | "routine-read"; consumers: readonly ApplicationConsumerReference[] }
 );
 export function assertApplicationConsumers(state: InstallationState, consumers: readonly ApplicationConsumerReference[], components: readonly string[]): void;
 export function readApplicationCompletion(value: unknown, action: "prepare" | "ack"): ApplicationCompletion;

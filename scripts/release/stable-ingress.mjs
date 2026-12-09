@@ -2,15 +2,16 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { assert, canonicalJson } from "./manifest.mjs";
-import { applicationRequestHeader, readApplicationCompletion, assertApplicationConsumers } from "./application-request.mjs";
+import { applicationRequestHeader, readApplicationCompletion, assertApplicationConsumers, isRoutineApplicationRead } from "./application-request.mjs";
 import { OriginalRoleLaunches } from "./role-launches.mjs";
 
 const observeOriginalRole = OriginalRoleLaunches.prototype.observe;
 const commitOriginalRole = OriginalRoleLaunches.prototype.commitCustody;
 
 const same = (left, right) => canonicalJson(left) === canonicalJson(right);
-function completableApplication({ method, target }) {
-  return method === "POST" && (target === "/api/workspace/persist" || target === "/api/tabs" ||
+function completableApplication(binding) {
+  const { method, target } = binding;
+  return isRoutineApplicationRead(binding) || method === "POST" && (target === "/api/workspace/persist" || target === "/api/tabs" ||
     /^\/api\/tabs\/[^/?]+\/(actions|recover|switch-agent)$/.test(target) || /^\/api\/layout-templates\/[^/?]+\/apply$/.test(target)) ||
     method === "PATCH" && /^\/api\/windows\/[^/?]+$/.test(target) ||
     method === "DELETE" && /^\/api\/(tabs|windows)\/[^/?]+$/.test(target);
@@ -315,7 +316,7 @@ export class StableIngress {
     if (!accepted.application.target.startsWith("/api/") && !accepted.application.target.startsWith("/ws/"))
       this.#accepted.delete(accepted.id);
     else if (completableApplication(accepted.application) && accepted.selection.lifecycle)
-      await this.#completeWorkspace(accepted);
+      await this.#completeApplication(accepted);
   }
 
   #assertApplication(accepted, state) {
@@ -334,7 +335,7 @@ export class StableIngress {
     return lease;
   }
 
-  async #completeWorkspace(accepted) {
+  async #completeApplication(accepted) {
     const selection = accepted.selection, lifecycle = selection.lifecycle;
     let observation;
     const check = () => this.journal.readExisting(state => { this.#assertApplication(accepted, state); });
@@ -367,7 +368,7 @@ export class StableIngress {
     await this.journal.withTransaction(state => {
       const lease = this.#assertApplication(accepted, state);
       commitOriginalRole.call(this.#launches, state, lifecycle.launchRef, observation);
-      if (completion.producer === "ordinary-application") assertApplicationConsumers(state, completion.consumers, lease.components);
+      if (completion.producer !== "workspace-persist") assertApplicationConsumers(state, completion.consumers, lease.components);
       assert(!lease.applicationCompletion, "Original completion was checkpointed twice.");
       lease.applicationCompletion = completion;
     });
@@ -376,7 +377,7 @@ export class StableIngress {
     await this.journal.withTransaction(state => {
       const lease = this.#assertApplication(accepted, state);
       commitOriginalRole.call(this.#launches, state, lifecycle.launchRef, observation);
-      if (completion.producer === "ordinary-application") assertApplicationConsumers(state, completion.consumers, lease.components);
+      if (completion.producer !== "workspace-persist") assertApplicationConsumers(state, completion.consumers, lease.components);
       assert(same(lease.applicationCompletion, completion), "Original application completion checkpoint changed.");
       const budget = ingressBudget(state);
       assert(budget.count > 0, "Original application allocation cannot retire twice.");

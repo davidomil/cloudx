@@ -2,17 +2,24 @@ import { assert, canonicalJson } from "./manifest.mjs";
 
 export const applicationRequestHeader = "x-cloudx-ingress-request";
 
+export function isRoutineApplicationRead({ method, target, kind }) {
+  return kind === "http" && method === "GET" &&
+    ["/api/health", "/api/config", "/api/workspace"].includes(target);
+}
+
 export function readApplicationCompletion(value, action) {
-  const ordinary = value?.producer === "ordinary-application";
+  const receiving = ["ordinary-application", "routine-read"].includes(value?.producer);
   assert(value && typeof value === "object" && !Array.isArray(value) &&
-    Object.keys(value).sort().join() === (action === "prepare" ? "binding,challenge" : ordinary ? "binding,challenge,consumers,offerId,producer" : "binding,challenge,offerId,producer") &&
+    Object.keys(value).sort().join() === (action === "prepare" ? "binding,challenge" : receiving ? "binding,challenge,consumers,offerId,producer" : "binding,challenge,offerId,producer") &&
     typeof value.challenge === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.challenge),
   "A bounded original application completion challenge is required.");
   readApplicationRequest([applicationRequestHeader, Buffer.from(canonicalJson(value.binding)).toString("base64url")]);
-  if (action === "ack") assert(["workspace-persist", "ordinary-application"].includes(value.producer) &&
+  if (action === "ack") assert(["workspace-persist", "ordinary-application", "routine-read"].includes(value.producer) &&
     typeof value.offerId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.offerId),
   "The original application completion offer is required.");
-  if (action === "ack" && ordinary) readConsumers(value.consumers);
+  if (action === "ack" && receiving) readConsumers(value.consumers);
+  if (action === "ack" && value.producer === "routine-read") assert(isRoutineApplicationRead(value.binding),
+    "The original routine read invocation is required.");
   return value;
 }
 
