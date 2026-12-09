@@ -39,6 +39,10 @@ export class CooperationPlugin implements WorkspacePlugin {
 class CooperationPanelSession implements PluginSession {
   constructor(readonly tab: WorkspaceTab, private readonly boardId?: string) {}
 
+  hasExited(): boolean {
+    return true;
+  }
+
   snapshot() {
     return { tabId: this.tab.id, pluginId: this.tab.pluginId, title: this.tab.title, cwd: this.tab.cwd,
       status: this.tab.status, state: this.restoreInput() };

@@ -79,6 +79,7 @@ function discoverySchemas(action: typeof HARDWARE_DISCOVERY_ACTIONS[number]): Pi
 
 class HardwarePanelSession implements PluginSession {
   constructor(readonly tab: WorkspaceTab) {}
+  hasExited(): boolean { return true; }
   snapshot() { return { tabId: this.tab.id, pluginId: this.tab.pluginId, title: this.tab.title, cwd: this.tab.cwd, status: this.tab.status, state: {} }; }
   restoreInput(): Record<string, unknown> { return {}; }
   voiceContext() { return { kind: "hardware", cwd: this.tab.cwd, status: this.tab.status, summary: "Shared Hardware inventory and reservations." }; }

@@ -179,6 +179,10 @@ export class AutomationPlugin implements WorkspacePlugin {
 class AutomationSession implements PluginSession {
   constructor(public readonly tab: WorkspaceTab) {}
 
+  hasExited(): boolean {
+    return true;
+  }
+
   snapshot(): PluginSessionSnapshot {
     return {
       tabId: this.tab.id,

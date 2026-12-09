@@ -465,6 +465,7 @@ export class ForgePlugin implements WorkspacePlugin {
   createSession(input: CreatePluginSessionInput) {
     return {
       tab: input.tab,
+      hasExited: () => true,
       snapshot: () => ({
         tabId: input.tab.id,
         pluginId: this.id,

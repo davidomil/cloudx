@@ -391,6 +391,10 @@ export class DocumentationPlugin implements WorkspacePlugin {
 class DocumentationSession implements PluginSession {
   constructor(public readonly tab: WorkspaceTab) {}
 
+  hasExited(): boolean {
+    return true;
+  }
+
   snapshot(): PluginSessionSnapshot {
     return {
       tabId: this.tab.id,
