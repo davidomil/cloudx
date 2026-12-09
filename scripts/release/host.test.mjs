@@ -1,130 +1,145 @@
+import { once } from "node:events";
 import fs from "node:fs/promises";
-import os from "node:os";
+import http from "node:http";
 import path from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
-import { ReleaseHost, requestReleaseHost } from "./host.mjs";
+import { expect, it } from "vitest";
+import { withStartupChild } from "./fixtures/host-startup-process.mjs";
 import { ReleaseJournal } from "./journal.mjs";
 
-const cleanups = [];
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
-async function fixture() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cx-host-"));
-  cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
-  const journal = new ReleaseJournal(path.join(root, "store"));
-  const catalog = {
-    resolve: vi.fn(async (selection) => ({
-      manifest: { release: selection.digest ?? "stable", components: [] },
-      approvedDigest: selection.digest ?? `sha256:${"a".repeat(64)}`,
-    })),
-  };
-  let finish;
-  const owner = {
-    prepare: vi.fn(
-      async ({
-        operationId,
-        onAdmitted,
-        requestSelection,
-        expectedGeneration,
-        manifest,
-        approvedDigest,
-      }) => {
-        const existing = (await journal.read()).operations[operationId];
-        if (existing) {
-          onAdmitted();
-          return existing;
-        }
-        await journal.withTransaction((state) => {
-          state.operations[operationId] = {
-            id: operationId,
-            stage: "preparing",
-            manifestDigest: approvedDigest,
-            manifest,
-            requestSelection,
-            expectedGeneration,
-          };
-        });
-        onAdmitted();
-        await new Promise((resolve) => {
-          finish = resolve;
-        });
-        await journal.withTransaction((state) => {
-          state.operations[operationId].stage = "ready";
+const unusedTraces = {
+  prepare: [],
+  promote: [],
+  observe: [],
+  reconcile: [],
+  collect: [],
+  resolve: [],
+};
+
+async function controlClientRequest(socketPath, method, url, headers, body) {
+  let client;
+  const response = new Promise((resolve, reject) => {
+    client = http.request(
+      { socketPath, method, path: url, headers, agent: false },
+      (reply) => {
+        const chunks = [];
+        reply.on("data", (chunk) => chunks.push(chunk));
+        reply.once("error", reject);
+        reply.once("end", () => {
+          try {
+            resolve({
+              statusCode: reply.statusCode,
+              body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            });
+          } catch (error) {
+            reject(error);
+          }
         });
       },
-    ),
-    promote: vi.fn(async (input) => input),
-    observe: vi.fn(async (input) => input),
-    reconcile: vi.fn(async (input) => input),
-    collect: vi.fn(async () => []),
-  };
-  const host = new ReleaseHost({
-    root: path.join(root, "store"),
-    socketPath: path.join(root, "host.sock"),
-    journal,
-    owner,
-    catalog,
+    );
+    client.once("error", reject);
   });
-  await host.listen();
-  cleanups.push(() => host.close());
-  return {
-    root,
-    host,
-    journal,
-    owner,
-    catalog,
-    finish: () => finish(),
-    request: (method, url, body) =>
-      requestReleaseHost(path.join(root, "host.sock"), method, url, body),
-  };
+  const closed = once(client, "close");
+  client.setTimeout(10_000, () =>
+    client.destroy(new Error("Control client timed out.")),
+  );
+  client.end(body === undefined ? undefined : JSON.stringify(body));
+  const [result] = await Promise.all([response, closed]);
+  return result;
 }
+
 it("admits a durable preparation independently of the requesting client and keeps one operation owner", async () => {
-  const f = await fixture();
-  const response = await f.request("POST", "/v1/prepare", {
-    operationId: "update-1",
-    selection: { digest: "sha256:" + "a".repeat(64) },
-    expectedGeneration: 0,
-  });
-  expect(response).toMatchObject({
-    statusCode: 202,
-    body: { operationId: "update-1", stage: "preparing" },
-  });
-  expect((await f.request("GET", "/v1/status")).body.operations).toMatchObject([
-    { id: "update-1", stage: "preparing" },
-  ]);
-  expect(
-    (
-      await f.request("POST", "/v1/prepare", {
-        operationId: "other",
-        selection: { channel: "stable" },
+  await withStartupChild(
+    "protocol",
+    async ({ root, socketPath, request, command }) => {
+      const preparation = {
+        operationId: "update-1",
+        selection: { digest: "sha256:" + "a".repeat(64) },
         expectedGeneration: 0,
-      })
-    ).statusCode,
-  ).toBe(409);
-  f.finish();
-  await vi.waitFor(async () =>
-    expect(
-      (await f.request("GET", "/v1/status")).body.operations[0].stage,
-    ).toBe("ready"),
+      };
+      expect(
+        await controlClientRequest(
+          socketPath,
+          "POST",
+          "/v1/prepare",
+          {},
+          preparation,
+        ),
+      ).toEqual({
+        statusCode: 202,
+        body: { operationId: "update-1", stage: "preparing" },
+      });
+      const journal = new ReleaseJournal(root);
+      expect(
+        journal.readExisting((state) => state.operations["update-1"].stage),
+      ).toBe("preparing");
+      expect(
+        (await request("GET", "/v1/status")).body.operations,
+      ).toMatchObject([{ id: "update-1", stage: "preparing" }]);
+      expect(await request("POST", "/v1/prepare", preparation)).toEqual({
+        statusCode: 202,
+        body: { operationId: "update-1", stage: "preparing" },
+      });
+      expect(
+        (
+          await request("POST", "/v1/prepare", {
+            ...preparation,
+            expectedGeneration: 1,
+          })
+        ).statusCode,
+      ).toBe(409);
+      expect(
+        (
+          await request("POST", "/v1/prepare", {
+            operationId: "other",
+            selection: { channel: "stable" },
+            expectedGeneration: 0,
+          })
+        ).statusCode,
+      ).toBe(409);
+      const finished = await command("finish");
+      expect(finished.traces.prepare).toHaveLength(1);
+      expect(
+        journal.readExisting((state) => state.operations["update-1"].stage),
+      ).toBe("ready");
+      expect(
+        (await request("GET", "/v1/status")).body.operations[0].stage,
+      ).toBe("ready");
+      expect(
+        await request("POST", "/v1/prepare", {
+          ...preparation,
+          operationId: "stop-finishes-mocked-work",
+        }),
+      ).toMatchObject({ statusCode: 202, body: { stage: "preparing" } });
+    },
   );
-  expect(f.owner.prepare).toHaveBeenCalledTimes(1);
 });
+
 it("uses a private control socket and rejects a second host without replacing the endpoint", async () => {
-  const f = await fixture();
-  expect((await fs.stat(path.join(f.root, "host.sock"))).mode & 0o777).toBe(
-    0o600,
+  await withStartupChild(
+    "protocol",
+    async ({ root, socketPath, request, command }) => {
+      const endpoint = await fs.lstat(socketPath);
+      expect(endpoint.isSocket()).toBe(true);
+      expect(endpoint.mode & 0o777).toBe(0o600);
+      const receipt = await fs.readFile(path.join(root, "host-endpoint.json"));
+      const journal = new ReleaseJournal(root);
+      const revision = journal.readExisting((state) => state.revision);
+      await command("second-host");
+      const after = await fs.lstat(socketPath);
+      expect({ device: after.dev, inode: after.ino }).toEqual({
+        device: endpoint.dev,
+        inode: endpoint.ino,
+      });
+      expect(await fs.readFile(path.join(root, "host-endpoint.json"))).toEqual(
+        receipt,
+      );
+      expect(journal.readExisting((state) => state.revision)).toBe(revision);
+      expect((await request("GET", "/v1/status")).statusCode).toBe(200);
+      expect((await command("trace")).traces).toEqual(unusedTraces);
+    },
   );
-  const second = new ReleaseHost({
-    root: path.join(f.root, "store"),
-    socketPath: path.join(f.root, "host.sock"),
-    journal: f.journal,
-    owner: f.owner,
-    catalog: f.catalog,
-  });
-  await expect(second.listen()).rejects.toThrow(/owner|authority|busy/i);
-  expect((await f.request("GET", "/v1/status")).statusCode).toBe(200);
 });
+
 it.each([
   [
     "/v1/prepare",
@@ -133,6 +148,7 @@ it.each([
       selection: { channel: "stable" },
       expectedGeneration: 0,
     },
+    "Invalid operation identity.",
   ],
   [
     "/v1/prepare",
@@ -141,55 +157,129 @@ it.each([
       selection: { channel: "stable" },
       expectedGeneration: -1,
     },
+    "Invalid expected generation.",
   ],
   [
     "/v1/promote",
     { operationId: "id", expectedGeneration: 0, command: "/bin/sh" },
+    "Invalid installation request.",
   ],
-  ["/v1/observe", { operationId: "id", extra: true }],
-  ["/v1/collect", { deleteHistory: true }],
+  [
+    "/v1/observe",
+    { operationId: "id", extra: true },
+    "Invalid installation request.",
+  ],
+  ["/v1/collect", { deleteHistory: true }, "Invalid installation request."],
 ])(
   "rejects invalid control input before invoking an owner: %s",
-  async (url, body) => {
-    const f = await fixture();
-    expect((await f.request("POST", url, body)).statusCode).toBe(400);
-    expect(f.owner.prepare).not.toHaveBeenCalled();
-    expect(f.owner.promote).not.toHaveBeenCalled();
-    expect(f.owner.collect).not.toHaveBeenCalled();
+  async (url, body, error) => {
+    await withStartupChild("protocol", async ({ request, command }) => {
+      expect(await request("POST", url, body)).toEqual({
+        statusCode: 400,
+        body: { error },
+      });
+      expect((await command("trace")).traces).toEqual(unusedTraces);
+    });
   },
 );
+
 it("rejects unknown routes and host commands", async () => {
-  const f = await fixture();
-  expect(
-    (await f.request("POST", "/v1/exec", { command: "/bin/sh" })).statusCode,
-  ).toBe(404);
-  expect((await f.request("GET", "/v1/collect")).statusCode).toBe(404);
+  await withStartupChild(
+    "protocol",
+    async ({ socketPath, request, command }) => {
+      for (const [method, url, body] of [
+        ["POST", "/v1/exec", { command: "/bin/sh" }],
+        ["GET", "/v1/collect"],
+      ])
+        expect(await request(method, url, body)).toEqual({
+          statusCode: 404,
+          body: { error: "Unknown installation operation." },
+        });
+      for (const headers of [
+        { origin: "https://untrusted.invalid" },
+        { authorization: "Bearer untrusted" },
+      ])
+        expect(
+          await controlClientRequest(
+            socketPath,
+            "POST",
+            "/v1/observe",
+            headers,
+            { operationId: "id" },
+          ),
+        ).toEqual({
+          statusCode: 403,
+          body: { error: "Use the private installation client." },
+        });
+      expect((await command("trace")).traces).toEqual(unusedTraces);
+      expect(
+        await request("POST", "/v1/observe", { operationId: "id" }),
+      ).toEqual({
+        statusCode: 200,
+        body: { operationId: "id" },
+      });
+      expect(
+        await request("POST", "/v1/reconcile", { operationId: "id" }),
+      ).toEqual({
+        statusCode: 200,
+        body: { operationId: "id" },
+      });
+      expect(await request("POST", "/v1/collect", {})).toEqual({
+        statusCode: 200,
+        body: [],
+      });
+      expect((await command("trace")).traces).toEqual({
+        ...unusedTraces,
+        observe: [{ operationId: "id" }],
+        reconcile: [{ operationId: "id" }],
+        collect: [{}],
+      });
+    },
+  );
 });
+
 it("resolves a channel once and retries the same operation after the channel changes", async () => {
-  const f = await fixture(),
-    request = {
+  await withStartupChild("protocol", async ({ root, request, command }) => {
+    const preparation = {
       operationId: "channel-once",
       selection: { channel: "stable" },
       expectedGeneration: 0,
     };
-  await f.request("POST", "/v1/prepare", request);
-  f.finish();
-  await vi.waitFor(async () =>
-    expect((await f.journal.read()).operations["channel-once"].stage).toBe(
-      "ready",
-    ),
-  );
-  f.catalog.resolve.mockRejectedValue(new Error("Channel moved"));
-  expect((await f.request("POST", "/v1/prepare", request)).statusCode).toBe(
-    202,
-  );
-  expect(f.catalog.resolve).toHaveBeenCalledTimes(1);
-  expect(
-    (
-      await f.request("POST", "/v1/prepare", {
-        ...request,
-        selection: { channel: "other" },
-      })
-    ).statusCode,
-  ).toBe(409);
+    expect((await request("POST", "/v1/prepare", preparation)).statusCode).toBe(
+      202,
+    );
+    await command("finish");
+    const journal = new ReleaseJournal(root);
+    expect(
+      journal.readExisting((state) => state.operations["channel-once"].stage),
+    ).toBe("ready");
+    await command("move-channel");
+    expect(await request("POST", "/v1/prepare", preparation)).toEqual({
+      statusCode: 202,
+      body: { operationId: "channel-once", stage: "ready" },
+    });
+    expect((await command("trace")).traces.resolve).toEqual([
+      { channel: "stable" },
+    ]);
+    expect(
+      (
+        await request("POST", "/v1/prepare", {
+          ...preparation,
+          selection: { channel: "other" },
+        })
+      ).statusCode,
+    ).toBe(409);
+    expect(
+      await request("POST", "/v1/prepare", {
+        ...preparation,
+        operationId: "after-channel-moved",
+      }),
+    ).toEqual({ statusCode: 400, body: { error: "Channel moved" } });
+    const { traces } = await command("trace");
+    expect(traces.resolve).toEqual([
+      { channel: "stable" },
+      { channel: "stable" },
+    ]);
+    expect(traces.prepare).toHaveLength(2);
+  });
 });

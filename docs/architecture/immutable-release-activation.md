@@ -202,6 +202,15 @@ production lifecycle adoption/cutover/deployment remain open.
 
 ## Original host and explicit ordinary planning (C0/C1/D1 source)
 
+The [host entry adapter](../../scripts/release/host-entry.mjs) forwards an original
+allocation through the in-process `startReleaseHost` argument. Closed JSON cannot
+carry custody. `ReleaseHost.listen` still validates the actual installer or
+received lock before binding the journal writer. The experimental executable now
+requires `fresh <private host configuration> <domain>...`; the old configuration-only
+invocation is not supported. Fresh startup uses the exclusive allocator and refuses
+existing roots without trying another startup path. This is not a complete managed
+boot, adoption, first-activation or shutdown protocol.
+
 The existing `createReleaseHost` composes a host-owned public ingress and original
 role launcher with `InstallationOwner`; it uses the existing journal. A web launch
 reserves its full manifest closure before artifact checks and the exact approved

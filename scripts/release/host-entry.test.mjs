@@ -12,6 +12,7 @@ vi.mock("./host.mjs", () => ({
   createFreshReleaseHost: fake.fresh,
 }));
 import { startReleaseHost, startFreshReleaseHost } from "./host-entry.mjs";
+import * as hostEntry from "./host-entry.mjs";
 const roots = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) await fs.rm(root, { recursive: true });
@@ -44,10 +45,17 @@ async function fixture() {
   await fs.writeFile(file, JSON.stringify(config), { mode: 0o600 });
   return { file, config };
 }
-it("loads the closed private host configuration without discovering or adopting a process", async () => {
-  const f = await fixture();
-  expect(await startReleaseHost(f.file)).toEqual({ originalHost: true });
-  expect(fake.create).toHaveBeenCalledWith(f.config);
+it("forwards the in-process original allocation without serializing it into configuration", async () => {
+  const startup = await fixture();
+  const allocation = Object.freeze({ custody: Object.freeze({}) });
+  expect(await startReleaseHost(startup.file, allocation)).toEqual({
+    originalHost: true,
+  });
+  expect(fake.create).toHaveBeenCalledWith({
+    ...startup.config,
+    originalAllocation: allocation,
+  });
+  expect(fake.create.mock.calls[0][0].originalAllocation).toBe(allocation);
   expect(fake.listen).toHaveBeenCalledOnce();
 });
 it("rejects invalid JSON without exposing a private configuration excerpt", async () => {
@@ -93,6 +101,63 @@ it("preserves an exclusive installer refusal without trying ordinary startup", a
   await expect(
     startFreshReleaseHost(f.file, { domains: ["session", "broker"] }),
   ).rejects.toThrow(/already exists/);
+  expect(fake.create).not.toHaveBeenCalled();
+  expect(fake.listen).not.toHaveBeenCalled();
+});
+
+it("starts the explicit fresh command through the exclusive installer", async () => {
+  const startup = await fixture();
+  expect(
+    await hostEntry.startReleaseHostCommand([
+      "fresh",
+      startup.file,
+      "session",
+      "broker",
+    ]),
+  ).toEqual({ originalHost: true });
+  expect(fake.fresh).toHaveBeenCalledExactlyOnceWith(startup.config, {
+    domains: ["session", "broker"],
+  });
+  expect(fake.create).not.toHaveBeenCalled();
+  expect(fake.listen).toHaveBeenCalledOnce();
+});
+
+it.each([
+  { args: [] },
+  { args: ["configuration.json"] },
+  { args: ["fresh", "configuration.json"] },
+  { args: ["serve", "configuration.json", "session"] },
+])(
+  "refuses incomplete or unsupported startup command $args before composition",
+  async ({ args }) => {
+    await expect(hostEntry.startReleaseHostCommand(args)).rejects.toThrow(
+      /^Usage:/,
+    );
+    expect(fake.create).not.toHaveBeenCalled();
+    expect(fake.fresh).not.toHaveBeenCalled();
+  },
+);
+
+it("refuses a serialized allocation even when an in-process allocation is supplied", async () => {
+  const startup = await fixture();
+  const allocation = { custody: {} };
+  await fs.writeFile(
+    startup.file,
+    JSON.stringify({ ...startup.config, originalAllocation: allocation }),
+  );
+  await expect(startReleaseHost(startup.file, allocation)).rejects.toThrow(
+    /closed installation configuration/,
+  );
+  expect(fake.create).not.toHaveBeenCalled();
+});
+
+it("keeps a fresh-command failure instead of trying to adopt an existing installation", async () => {
+  const startup = await fixture();
+  const refusal = new Error("Original installation already exists");
+  fake.fresh.mockRejectedValueOnce(refusal);
+  await expect(
+    hostEntry.startReleaseHostCommand(["fresh", startup.file, "session"]),
+  ).rejects.toBe(refusal);
   expect(fake.create).not.toHaveBeenCalled();
   expect(fake.listen).not.toHaveBeenCalled();
 });

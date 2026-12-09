@@ -5,6 +5,9 @@ import { pathToFileURL } from "node:url";
 import { createReleaseHost, createFreshReleaseHost } from "./host.mjs";
 import { assert } from "./manifest.mjs";
 
+const STARTUP_USAGE =
+  "Usage: host-entry.mjs fresh <private host configuration> <domain>...";
+
 /** Explicit installation startup. It neither discovers nor adopts an existing role process. */
 async function readHostConfiguration(configurationFile) {
   assert(
@@ -64,10 +67,11 @@ async function readHostConfiguration(configurationFile) {
   return config;
 }
 
-export async function startReleaseHost(configurationFile) {
-  return createReleaseHost(
-    await readHostConfiguration(configurationFile),
-  ).listen();
+export async function startReleaseHost(configurationFile, originalAllocation) {
+  return createReleaseHost({
+    ...(await readHostConfiguration(configurationFile)),
+    originalAllocation,
+  }).listen();
 }
 
 /** A caller must supply explicit new domain identities; existing roots refuse allocation. */
@@ -79,17 +83,24 @@ export async function startFreshReleaseHost(configurationFile, { domains }) {
   return host.listen();
 }
 
+export async function startReleaseHostCommand(args) {
+  assert(
+    Array.isArray(args) &&
+      args.length >= 3 &&
+      args.every((argument) => typeof argument === "string") &&
+      args[0] === "fresh",
+    STARTUP_USAGE,
+  );
+  const [, configurationFile, ...domains] = args;
+  return startFreshReleaseHost(configurationFile, { domains });
+}
+
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    const [configurationFile, ...extra] = process.argv.slice(2);
-    assert(
-      extra.length === 0,
-      "Usage: host-entry.mjs <private host configuration>",
-    );
-    const host = await startReleaseHost(configurationFile);
+    const host = await startReleaseHostCommand(process.argv.slice(2));
     let closing;
     const close = () => {
       closing ??= host.close().catch((error) => {
@@ -103,6 +114,7 @@ if (
     console.error(
       "Release host startup refused. Check the private installation configuration and original ownership.",
     );
+    console.error(STARTUP_USAGE);
     process.exitCode = 1;
   }
 }
