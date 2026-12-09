@@ -105,6 +105,12 @@ export interface BootstrapReservation extends BootstrapReference {
   deadlineMs: number;
 }
 export class InstallationOwner {
+  applyAccountCredentialMutation(
+    state: import("./journal.mjs").InstallationState,
+    allocation: import("./role-launches.mjs").RoleAllocation,
+    command: import("./application-dependencies.mjs").AccountDeletionCommand,
+    launches: import("./role-launches.mjs").OriginalRoleLaunches,
+  ): import("./application-dependencies.mjs").AccountDeletionResult;
   reserveFirstBootstrap(input: { operationId: string; expectedGeneration: 0 }): Promise<BootstrapReference>;
   bindInstallationHost(host: import("./installation-host.mjs").OriginalInstallationHost): void;
   constructor(options: {

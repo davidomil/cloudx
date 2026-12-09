@@ -53,7 +53,18 @@ export function readApplicationDependencyCommand(value) {
     "A bounded serializable original application dependency command is required.");
   const command = JSON.parse(encoded);
   assert(isDeepStrictEqual(command, value), "Only serializable original application dependency command data is accepted.");
-  if (command?.kind === "reserve-session") {
+  if (["begin-account-deletion", "settle-account-deletion"].includes(command?.kind)) {
+    assert(closed(command, ["kind", "mutation", "before", ...(command.kind === "settle-account-deletion" ? ["checkpoint"] : [])]) &&
+      closed(command.mutation, ["mutationId", "accountId", "storeId", "lifecycleInstanceId"]) &&
+      [command.mutation.mutationId, command.mutation.storeId, command.mutation.lifecycleInstanceId].every(value => typeof value === "string" && uuid.test(value)) &&
+      typeof command.mutation.accountId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(command.mutation.accountId) &&
+      typeof command.before === "string" && digestPattern.test(command.before),
+    "A closed original owned-account deletion scope is required.");
+    if (command.kind === "settle-account-deletion")
+      assert(closed(command.checkpoint, ["documentDigest", "effectDigest"]) &&
+        Object.values(command.checkpoint).every(value => typeof value === "string" && digestPattern.test(value)),
+      "The original deletion effect and account document checkpoints are required.");
+  } else if (command?.kind === "reserve-session") {
     assert(closed(command, ["kind", "request", "receiver"]), "A closed reserve-session command is required.");
     assertRequest(command.request);
     assertConsumer(command.receiver, "session");
@@ -128,6 +139,7 @@ export class ApplicationDependencies {
 
   async apply(value) {
     const command = readApplicationDependencyCommand(value);
+    assert(!command.kind.endsWith("account-deletion"), "Account deletion requires the original installation credential dispatcher.");
     assert(command.kind !== "cancel-unstarted-session",
       "Original unstarted-session cancellation requires actual local owner effect-exclusion; retain all receiving roots.");
     let reservation;

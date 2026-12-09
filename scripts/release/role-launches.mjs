@@ -16,6 +16,7 @@ import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
 import { OriginalConnectedChannel } from "./original-channel.mjs";
 import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 import { ApplicationDependencies, readApplicationDependencyCommand } from "./application-dependencies.mjs";
+import { InstallationOwner } from "./release-owner.mjs";
 
 const roles = ["web", "lifecycle", "broker", "host"];
 const processEnvironment = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -101,6 +102,7 @@ export class OriginalRoleLaunches {
   #custodyReservations = new Map();
   #recipientParentFailure;
   #placement;
+  #credentialMutationOwner;
   constructor({
     journal,
     store,
@@ -558,6 +560,27 @@ export class OriginalRoleLaunches {
     }
   }
 
+  bindCredentialMutationOwner(owner) {
+    assert(!this.#credentialMutationOwner && owner instanceof InstallationOwner && owner.journal === this.journal,
+      "Bind the original installation credential writer exactly once.");
+    this.#credentialMutationOwner = owner;
+  }
+
+  assertAccountCredentialWriter(state, allocation) {
+    const live = this.#live.get(allocation.allocationId);
+    const stored = this.#requireOriginal(state, reference(allocation));
+    assertRoleOwnership(state, stored, this.hostInstanceId);
+    const lease = state.leases[`role:${allocation.allocationId}`];
+    assert(live && live.allocation === allocation && allocation.role === "lifecycle" && !live.failure && !live.fault &&
+      live.child.connected && live.child.exitCode === null && live.child.signalCode === null &&
+      live.admission === "active" && stored.admission === "active" && stored.stage === "live" && !stored.custody &&
+      same(stored.execution, live.execution) && same(stored.placement, allocation.placement) &&
+      lease?.kind === "role-launch" && lease.hostInstanceId === this.hostInstanceId &&
+      same(lease.consumer, reference(allocation)) && same(lease.components, allocation.components),
+    "Account credential mutation requires the exact admitted original lifecycle child and roots.");
+    return live.receipt.instanceId;
+  }
+
   #serveApplicationDependencies(allocation, live) {
     const channel = { sequence: 0, pending: 0, tail: Promise.resolve() };
     live.applicationDependencies = channel;
@@ -636,7 +659,13 @@ export class OriginalRoleLaunches {
           if (invalid) throw invalid.reason;
           if (live.failure) throw live.failure.reason;
           await this.#current(allocation);
-          const result = await writer.apply(command);
+          const result = command.kind.endsWith("account-deletion")
+            ? await this.journal.withTransaction(state => {
+              assertWriter(state);
+              assert(this.#credentialMutationOwner, "The original installation credential owner is unavailable.");
+              return this.#credentialMutationOwner.applyAccountCredentialMutation(state, allocation, command, this);
+            })
+            : await writer.apply(command);
           await this.#current(allocation);
           this.journal.readExisting(assertWriter);
           await send({ ...response, ok: true, result: result ?? null });

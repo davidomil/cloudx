@@ -50,6 +50,8 @@ export function retainedRoleActors({
     "role-launches.mjs", "role-custody.mjs", "role-bootstrap.mjs",
     "application-dependencies.mjs", "application-request.mjs",
     "application-dependency-channel.mjs",
+    "release-owner.mjs", "installation-host.mjs", "candidate-supervisor.mjs",
+    "validation.mjs", "completion-proof.mjs", "provider-state.mjs",
     "systemd-candidate-manager.mjs", "artifact-store.mjs", "runtime-compatibility.mjs",
   ]);
   const builtins = new Set([

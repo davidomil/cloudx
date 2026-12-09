@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +33,9 @@ import type { ServiceExecutionInput, ServiceExecutionScope } from "../../../../s
 import type { TerminalProcess, TerminalExecutionBinding } from "../terminal/TerminalProcess.js";
 import { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
 import { AccountCredentialWriter } from "./AccountCredentialWriter.js";
+import { LifecycleAccountCredentialMutations } from "./LifecycleAccountCredentialMutations.js";
+import { OwnedAccountDeletion } from "./OwnedAccountDeletion.js";
+import type { AccountDeletionMutation } from "../../../../scripts/release/application-dependencies.mjs";
 
 import { InstallationOwner, type ConversationContextAccountBinding, type ConversationContextAuthorityReference } from "../../../../scripts/release/release-owner.mjs";
 import type { ServiceQuery, ServiceQueryInput, ServiceQueryScope } from "../../../../scripts/release/provider-state.mjs";
@@ -160,6 +163,14 @@ interface CredentialWriterRecord extends CredentialWriterOwner {
   executions: TerminalExecutionBinding[];
 }
 
+interface OwnedAccountDeletionRecord {
+  mutation: AccountDeletionMutation;
+  before: string;
+  gate: ConversationContextGate;
+  writer: CredentialWriterRecord;
+  checkpoint?: { documentDigest: string; effectDigest: string };
+}
+
 export interface AgentLoginCommand {
   command: string;
   args: string[];
@@ -216,6 +227,9 @@ export class AgentAccountStore {
   #credentialWriters = new WeakMap<AccountCredentialWriter, string>();
   #activeCredentialWriters = new Map<string, string>();
   #credentialWriterOwner?: CredentialWriterOwner;
+  #credentialMutations?: LifecycleAccountCredentialMutations;
+  #unlaunchedHomes = new Map<string, { effect: OwnedAccountDeletion; account: AgentAccount }>();
+  #ownedAccountDeletions = new WeakMap<object, OwnedAccountDeletionRecord>();
 
   constructor(
     readonly dataDir: string,
@@ -240,6 +254,120 @@ export class AgentAccountStore {
       throw new AgentAccountError("The original account store and installation owner must be composed together.", 409);
   }
 
+  bindCredentialMutations(owner: LifecycleAccountCredentialMutations): void {
+    if (!(owner instanceof LifecycleAccountCredentialMutations) || Object.getPrototypeOf(owner) !== LifecycleAccountCredentialMutations.prototype || this.#credentialMutations)
+      throw new PluginSessionOwnershipError("Bind the original account credential mutation owner exactly once.");
+    owner.assertStore(this);
+    this.#credentialMutations = owner;
+  }
+
+  assertCredentialMutationRuntime(runtime: LifecycleRuntime): void {
+    if (runtime !== this.options.credentialWriterRuntime || !(runtime instanceof LifecycleRuntime))
+      throw new PluginSessionOwnershipError("The store's exact original credential runtime is required.");
+  }
+
+  readOwnedAccountDeletion(token: object, owner: LifecycleAccountCredentialMutations): Pick<OwnedAccountDeletionRecord, "mutation" | "before" | "checkpoint"> {
+    const record = this.#ownedAccountDeletions.get(token);
+    if (owner !== this.#credentialMutations || !record || this.contextGates.get(record.mutation.accountId) !== record.gate ||
+      record.gate.failed || this.#activeCredentialWriters.get(record.writer.id) !== record.mutation.accountId)
+      throw new PluginSessionOwnershipError("The exact original private account deletion allocation is required.");
+    owner.assertCurrent();
+    return structuredClone({ mutation: record.mutation, before: record.before, ...(record.checkpoint ? { checkpoint: record.checkpoint } : {}) });
+  }
+
+  deleteOwnedUnlaunchedAccount(accountId: string, owner: LifecycleAccountCredentialMutations, signal?: AbortSignal): Promise<void> {
+    return this.withAccountPersistence(async () => {
+      signal?.throwIfAborted();
+      if (owner !== this.#credentialMutations) throw new PluginSessionOwnershipError("The original account deletion owner is required.");
+      owner.assertCurrent();
+      const original = this.#unlaunchedHomes.get(accountId);
+      if (!original || this.contextGates.has(accountId) || this.activeContextGrants.has(accountId) || this.#plannerWork.has(accountId))
+        throw new PluginSessionOwnershipError("Original never-launched account writer provenance is unavailable; inherited or untracked writers require adoption.");
+      const gate: ConversationContextGate = { invalidated: true, credentialMutation: "deletion" };
+      this.contextGates.set(accountId, gate);
+      this.#unlaunchedHomes.delete(accountId);
+      const token = Object.freeze({});
+      const identity = owner.identity();
+      const writer: CredentialWriterRecord = {
+        id: randomUUID(), accountId, storeId: this.#credentialWriterStoreId,
+        lifecycleInstanceId: identity.instanceId, lifecycleGeneration: identity.generation, status: "active", executions: [],
+      };
+      const mutation = { mutationId: writer.id, accountId, storeId: writer.storeId, lifecycleInstanceId: writer.lifecycleInstanceId };
+      const before = `sha256:${createHash("sha256").update(JSON.stringify({ account: original.account, home: original.effect.fingerprint() })).digest("hex")}`;
+      const record: OwnedAccountDeletionRecord = { mutation, before, gate, writer };
+      this.#ownedAccountDeletions.set(token, record);
+      let originalDocument!: StoredAccounts;
+      let documentIdentity!: BigIntStats;
+      try {
+        await this.serialized(async () => {
+          signal?.throwIfAborted();
+          owner.assertCurrent();
+          const stored = await this.readContextAccounts();
+          this.requireCredentialWritersJoined(stored, accountId);
+          if (!isDeepStrictEqual(stored.accounts.find(account => account.id === accountId), original.account))
+            throw new PluginSessionOwnershipError("The original never-launched account document changed.");
+          if (stored.credentialWriters!.length >= 1024) throw new PluginSessionOwnershipError("Account credential writer evidence capacity is exhausted.");
+          this.#credentialWriterOwner ??= { storeId: writer.storeId, lifecycleInstanceId: writer.lifecycleInstanceId, lifecycleGeneration: writer.lifecycleGeneration };
+          stored.credentialWriterOwner = this.#credentialWriterOwner;
+          stored.credentialWriters!.push(writer);
+          this.#activeCredentialWriters.set(writer.id, accountId);
+          await this.persistCredentialWriters(stored);
+          originalDocument = structuredClone(stored);
+          documentIdentity = await this.checkpointOwnedDeletionDocument(originalDocument);
+        });
+        await owner.begin(token);
+        await this.serialized(async () => {
+          signal?.throwIfAborted();
+          owner.assertCurrent();
+          const stored = await this.readContextAccounts();
+          await this.checkpointOwnedDeletionDocument(originalDocument, documentIdentity);
+          if (!isDeepStrictEqual(stored.credentialWriterOwner, this.#credentialWriterOwner) ||
+            !isDeepStrictEqual(stored.credentialWriters?.find(current => current.id === writer.id), writer) ||
+            !isDeepStrictEqual(stored.accounts.find(account => account.id === accountId), original.account))
+            throw new PluginSessionOwnershipError("The original account deletion writer or account document changed.");
+          const effectDigest = await original.effect.remove();
+          await this.checkpointOwnedDeletionDocument(originalDocument, documentIdentity);
+          signal?.throwIfAborted();
+          owner.assertCurrent();
+          stored.accounts = stored.accounts.filter(account => account.id !== accountId);
+          if (original.account.isDefault) {
+            const next = stored.accounts.find(account => account.providerId === original.account.providerId);
+            if (next) next.isDefault = true;
+          }
+          await this.persistCredentialWriters(stored);
+          documentIdentity = await this.checkpointOwnedDeletionDocument(stored);
+          record.checkpoint = { effectDigest, documentDigest: `sha256:${createHash("sha256").update(JSON.stringify(stored)).digest("hex")}` };
+          signal?.throwIfAborted();
+          await owner.settle(token);
+          await this.checkpointOwnedDeletionDocument(stored, documentIdentity);
+          stored.credentialWriters = stored.credentialWriters!.filter(current => current.id !== writer.id);
+          await this.persistCredentialWriters(stored);
+          owner.assertCurrent();
+          signal?.throwIfAborted();
+          this.#activeCredentialWriters.delete(writer.id);
+          this.#ownedAccountDeletions.delete(token);
+          if (this.contextGates.get(accountId) !== gate) throw new PluginSessionOwnershipError("The original account deletion gate changed.");
+          this.contextGates.delete(accountId);
+          this.contextViews.delete(accountId);
+        });
+      } catch (error) {
+        gate.failed = { error };
+        throw error;
+      }
+    });
+  }
+
+  private async checkpointOwnedDeletionDocument(expected: StoredAccounts, identity?: BigIntStats): Promise<BigIntStats> {
+    await this.file.readAndSync(MAX_ACCOUNT_DOCUMENT_BYTES, value => {
+      if (!isDeepStrictEqual(value, expected)) throw new PluginSessionOwnershipError("The original account deletion document changed.");
+      return parseStoredAccounts(value);
+    });
+    const current = await fs.lstat(this.file.filePath, { bigint: true });
+    if (identity && (current.dev !== identity.dev || current.ino !== identity.ino || current.ctimeNs !== identity.ctimeNs || current.mtimeNs !== identity.mtimeNs))
+      throw new PluginSessionOwnershipError("The original account deletion checkpoint file was replaced or changed.");
+    return current;
+  }
+
   assertCredentialWriter(writer: AccountCredentialWriter, accountId: string): void {
     if (this.#credentialWriters.get(writer) !== accountId)
       throw new PluginSessionOwnershipError("The exact original account credential writer is required.");
@@ -261,6 +389,7 @@ export class AgentAccountStore {
   }
 
   async withCredentialWriter<T>(accountId: string, signal: AbortSignal | undefined, operation: (account: Readonly<AgentAccount>, writer: AccountCredentialWriter) => Promise<T>): Promise<T> {
+    this.#unlaunchedHomes.delete(accountId);
     signal?.throwIfAborted();
     const runtime = this.options.credentialWriterRuntime;
     if (!(runtime instanceof LifecycleRuntime))
@@ -1223,6 +1352,13 @@ export class AgentAccountStore {
   // The directory that holds this account's credentials. Imported accounts use
   // the provider's own home so existing logins keep working.
   home(account: AgentAccount): string {
+    if (this.#credentialMutations && this.contextGates.get(account.id)?.credentialMutation === "deletion")
+      throw new PluginSessionOwnershipError("The original account deletion gate forbids exposing its home to another writer.");
+    this.#unlaunchedHomes.delete(account.id);
+    return this.accountHome(account);
+  }
+
+  private accountHome(account: AgentAccount): string {
     if (account.imported) return providerHome(account.providerId, this.env);
     return path.join(this.root, account.providerId, account.id);
   }
@@ -1276,7 +1412,11 @@ export class AgentAccountStore {
             created.isDefault = !stored.accounts.some(
               (entry) => entry.providerId === created.providerId,
             );
-            if (!apiKey) await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
+            if (!apiKey && this.#credentialMutations) {
+              await fs.mkdir(path.dirname(this.accountHome(created)), { recursive: true, mode: 0o700 });
+              const effect = await OwnedAccountDeletion.create(this.accountHome(created));
+              this.#unlaunchedHomes.set(created.id, { effect, account: structuredClone(created) });
+            } else if (!apiKey) await fs.mkdir(this.home(created), { recursive: true, mode: 0o700 });
             releaseCapacity();
             return { ...stored, accounts: [...stored.accounts, created] };
           });
@@ -1374,6 +1514,7 @@ export class AgentAccountStore {
   }
 
   async delete(accountId: string, signal?: AbortSignal): Promise<void> {
+    if (this.#credentialMutations) return this.#credentialMutations.delete(accountId, signal);
     return this.withCredentialMutation(accountId, "deletion", signal, async () => {
       const removed = await this.serialized(() => this.contextAccount(accountId));
       signal?.throwIfAborted();
@@ -1405,6 +1546,7 @@ export class AgentAccountStore {
   }
 
   async verify(accountId: string, signal?: AbortSignal): Promise<AgentAccount> {
+    this.#unlaunchedHomes.delete(accountId);
     return this.withAccountPersistence(async () => {
       const account = await this.get(accountId);
       const status = await this.readLoginStatus(account, signal);
@@ -1429,6 +1571,7 @@ export class AgentAccountStore {
     signal: AbortSignal | undefined,
     launch: (account: AgentAccount, command: AgentLoginCommand, lifetime: AgentLoginLifetime) => Promise<PluginSession>,
   ): Promise<PluginSession> {
+    this.#unlaunchedHomes.delete(accountId);
     let resolveReady!: (session: PluginSession) => void;
     let rejectReady!: (error: unknown) => void;
     const ready = new Promise<PluginSession>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
@@ -1559,6 +1702,7 @@ export class AgentAccountStore {
 
   // Environment additions a launch needs beyond the provider home itself.
   async launchEnv(account: AgentAccount): Promise<Record<string, string>> {
+    this.#unlaunchedHomes.delete(account.id);
     if (account.kind !== "api-key" || account.providerId !== "claude") return {};
     return { ANTHROPIC_API_KEY: await this.readApiKey(account) };
   }

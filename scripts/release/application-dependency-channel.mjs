@@ -43,6 +43,8 @@ export class OriginalApplicationDependencyClient {
   #sequence = 0;
   #pending = new Map();
   #listeners;
+  #credentialChannel;
+  #credentialReserved = false;
 
   constructor(token, allocation) {
     assert(token === original, "Only the original native application dependency channel can construct this client.");
@@ -105,8 +107,37 @@ export class OriginalApplicationDependencyClient {
   }
 
   async apply(value) {
-    if (this.#failure) throw this.#failure;
     const command = readApplicationDependencyCommand(value);
+    assert(!command.kind.endsWith("account-deletion"), "Use the original one-use account credential channel, not generic command data.");
+    return this.#apply(command);
+  }
+
+  reserveAccountCredentialMutations() {
+    assert(!this.#credentialReserved, "The original account credential owner is already bound.");
+    this.#credentialReserved = true;
+    return Object.freeze({ claim: () => this.#claimAccountCredentialMutations() });
+  }
+
+  #claimAccountCredentialMutations() {
+    this.assertCurrent();
+    assert(!this.#credentialChannel, "The original account credential channel is already claimed.");
+    this.#credentialChannel = Object.freeze({
+      begin: command => {
+        const originalCommand = readApplicationDependencyCommand(command);
+        assert(originalCommand.kind === "begin-account-deletion", "Begin only an original owned-account deletion.");
+        return this.#apply(originalCommand);
+      },
+      settle: command => {
+        const originalCommand = readApplicationDependencyCommand(command);
+        assert(originalCommand.kind === "settle-account-deletion", "Settle only an original owned-account deletion.");
+        return this.#apply(originalCommand);
+      },
+    });
+    return this.#credentialChannel;
+  }
+
+  async #apply(command) {
+    if (this.#failure) throw this.#failure;
     assert(command.kind !== "cancel-unstarted-session",
       "Remote unstarted-session cancellation has no local effect-exclusion primitive; retain all roots.");
     try { this.#assertCurrent(); }
@@ -157,6 +188,11 @@ export class OriginalApplicationDependencyClient {
         "Wrong, late or duplicate original application dependency reply.");
       if (message.ok) {
         if (pending.message.command.kind === "reserve-session") reservationResult(message.result, pending.message.command);
+        else if (pending.message.command.kind.endsWith("account-deletion")) {
+          assert(closed(message.result, ["mutationId", "stage"]) && message.result.mutationId === pending.message.command.mutation.mutationId &&
+            message.result.stage === (pending.message.command.kind === "begin-account-deletion" ? "begun" : "settled"),
+          "The exact committed account deletion reply is required.");
+        }
         else assert(message.result === null, "Original socket dependency result must encode undefined as null.");
       } else {
         assert(typeof message.error === "string" && message.error.length > 0 && Buffer.byteLength(message.error) <= 4096,
@@ -176,7 +212,7 @@ export class OriginalApplicationDependencyClient {
       if (!pending.response.ok) throw new Error(pending.response.error);
       clearTimeout(pending.deadline);
       this.#pending.delete(pending.message.sequence);
-      pending.resolve(pending.message.command.kind === "reserve-session" ? pending.response.result : undefined);
+      pending.resolve(pending.message.command.kind === "receive-socket" ? undefined : pending.response.result);
     } catch (error) { this.#fail(error); }
   }
 

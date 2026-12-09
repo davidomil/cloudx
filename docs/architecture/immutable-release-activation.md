@@ -602,3 +602,28 @@ An empty write could otherwise produce `EPIPE` after a short-lived command had
 already closed its input. Nonempty input failures still require original child
 cleanup and remain errors. Waiting for child close remains mandatory; this change
 does not settle the durable credential-writer allocation.
+
+### Original owned-account deletion
+
+Managed service construction now binds its one account store to the actual
+lifecycle runtime and its retained receiving-dependency client. Construction
+remains passive. The one-use mutation channel is claimed only after admission.
+The existing parent role dispatcher uses its original installation owner; no
+second account store or serialized installation owner is introduced.
+
+The first successful producer covers only subscription accounts created by that
+store whose original empty home has never been exposed or launched. It waits for
+the parent begin commit, removes the descriptor-anchored original directory,
+syncs its parent, checkpoints the account document, and consumes the matching
+parent settlement before retiring the local writer and gate. Changed homes,
+unknown effects and lost replies remain held. No retry or implicit adoption runs.
+
+This producer admits at most 1,024 retained deletion allocations. Exhaustion
+refuses before removal; no receipt retirement or storage-lifetime acceptance is
+claimed. API-key creation, login, inherited or imported homes and all other
+credential writers still need their genuine producers and settlement. This is
+not UI-wide account-deletion completion.
+
+Source tests use actual Node parent/child IPC and the actual receiving client,
+runtime and dispatcher. Placement and artifact availability remain modeled;
+these tests do not qualify an installed manager or native provider.

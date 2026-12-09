@@ -20,6 +20,8 @@ import type { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
 import type { SessionStore } from "../sessionStore.js";
 import type { DurableTerminalProcessFactory } from "../terminal/DurableTerminalProcess.js";
 import type { OriginalApplicationDependencyClient } from "../../../../scripts/release/application-dependency-channel.mjs";
+import type { AgentAccountStore } from "../agents/AgentAccountStore.js";
+import { LifecycleAccountCredentialMutations } from "../agents/LifecycleAccountCredentialMutations.js";
 
 export type LifecycleAdmission = "passive" | "active" | "draining" | "fenced";
 
@@ -29,6 +31,7 @@ export class LifecycleRuntime {
   private admission: LifecycleAdmission = "passive";
   private fencing?: Promise<void>;
   private readonly domains = new Map<string, LifecycleDomainAdmission>();
+  #accountCredentialMutations?: LifecycleAccountCredentialMutations;
 
   constructor(
     private readonly options: RuntimeBinding & {
@@ -46,6 +49,15 @@ export class LifecycleRuntime {
 
   identity(): RuntimeIdentity & { admission: LifecycleAdmission } {
     return { ...this.processIdentity, admission: this.admission };
+  }
+
+  ownAccountCredentialMutations(accounts: AgentAccountStore): void {
+    this.assertCanOpen();
+    if (this.#accountCredentialMutations)
+      throw new Error("The original lifecycle account credential owner is already composed.");
+    if (!this.options.applicationDependencies)
+      throw new Error("Account credential mutations require the original receiving dependency client.");
+    this.#accountCredentialMutations = new LifecycleAccountCredentialMutations(accounts, this, this.options.applicationDependencies);
   }
 
   domain(domainId: string): LifecycleDomainAdmission {

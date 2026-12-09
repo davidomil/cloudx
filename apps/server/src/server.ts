@@ -1710,6 +1710,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
     credentialWriterRuntime: lifecycle,
     conversationContextAuthority: { inspect: (account, signal) => codexSettings.inspectConversationContext(account, signal) },
   });
+  lifecycle?.ownAccountCredentialMutations(agentAccounts);
   if (composeAccountOwner) agentAccounts.assertInstallationOwner(composeAccountOwner(agentAccounts));
   const plugins = new PluginRegistry();
   const pathPolicy = new PathPolicy([...config.allowedRoots, path.join(config.dataDir, "forge-workers", "checkouts")]);
