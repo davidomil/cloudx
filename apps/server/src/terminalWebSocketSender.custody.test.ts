@@ -43,3 +43,30 @@ it.each([undefined, null])("returns the attached frame reservation and joins suc
   await f.owner.close();
   expect(f.failed).not.toHaveBeenCalled();
 });
+
+it.each([
+  { payloadBytes: 125, headerBytes: 2 },
+  { payloadBytes: 126, headerBytes: 4 },
+])("reserves the $payloadBytes-byte low-level payload and its $headerBytes-byte header before dispatch", async ({ payloadBytes, headerBytes }) => {
+  for (const excess of [0, 1]) {
+    const output = fixture();
+    const first = "a".repeat(payloadBytes - 25);
+    const second = "b".repeat(TERMINAL_WS_MAX_BUFFERED_BYTES - payloadBytes - headerBytes - 25 + excess);
+    expect(output.sender.sendLive(first)).toBe(true);
+    expect(output.sender.sendLive(second)).toBe(excess === 0);
+    if (excess) {
+      await expect(output.owner.close()).rejects.toThrow(/buffered output.*byte limit/);
+      expect(output.sends).toEqual([]);
+      expect(output.failed).toHaveBeenCalledOnce();
+    } else {
+      await vi.waitFor(() => expect(output.sends).toHaveLength(1));
+      expect(Buffer.byteLength(output.sends[0]!.data)).toBe(payloadBytes);
+      output.sends[0]!.done();
+      await vi.waitFor(() => expect(output.sends).toHaveLength(2));
+      expect(Buffer.byteLength(output.sends[1]!.data)).toBe(TERMINAL_WS_MAX_BUFFERED_BYTES - payloadBytes - headerBytes);
+      output.sends[1]!.done();
+      await output.owner.close();
+      expect(output.failed).not.toHaveBeenCalled();
+    }
+  }
+});

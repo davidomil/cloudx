@@ -6333,20 +6333,21 @@ describe("buildServer", () => {
 
   describe.each(["pending", "drained", "settled", "empty"] as const)("terminal live reservations with %s replay", (phase) => {
     it.each([
-      [125, 2], [126, 4], [65_535, 4], [65_536, 10],
-    ])("counts the real %i-byte payload header at the exact admission boundary", async (payloadBytes, headerBytes) => {
+      [256, 4], [257, 4], [65_535, 4], [65_536, 10],
+    ])("counts the real %i-byte bound payload header at the exact admission boundary", async (payloadBytes, headerBytes) => {
       for (const excess of [0, 1]) {
         const fixture = await terminalSocketFixture(phase);
         try {
           const connection = fixture.connection;
           const start = fixture.sends.length;
-          const pendingBefore = connection.server.bufferedAmount;
-          await fixture.emit("a".repeat(payloadBytes - 25));
-          expect(connection.server.bufferedAmount - pendingBefore).toBe(payloadBytes + headerBytes);
+          const sequence = phase === "empty" ? 1 : 2;
+          const first = terminalDataWithPayloadBytes(connection.binding!, payloadBytes, sequence, "a");
+          await fixture.emit(first);
+          expect(connection.server.readyState).toBe(WebSocket.OPEN);
           const nextPayload = TERMINAL_WS_MAX_BUFFERED_BYTES - payloadBytes - headerBytes + excess;
-          const next = "b".repeat(nextPayload - 25);
+          const next = terminalDataWithPayloadBytes(connection.binding!, nextPayload, sequence + 1, "b");
           await fixture.emit(next);
-          expect(fixture.sends.length - start).toBe(excess ? 1 : 2);
+          expect(fixture.sends.some(send => send.data === next)).toBe(false);
           if (excess) {
             expect(connection.server.readyState).toBe(WebSocket.CLOSING);
             fixture.uncork(connection.server);
@@ -6355,12 +6356,15 @@ describe("buildServer", () => {
             expect(fixture.disposers[0]).toHaveBeenCalledTimes(1);
           } else {
             expect(connection.server.readyState).toBe(WebSocket.OPEN);
-            expect(connection.server.bufferedAmount - pendingBefore).toBe(TERMINAL_WS_MAX_BUFFERED_BYTES + 10);
-            fixture.uncork(connection.server);
-            await vi.waitFor(() => expect(fixture.sends.every((send) => send.completed)).toBe(true));
-            fixture.sends.forEach((send) => send.callback());
+            await fixture.drain(connection.server);
+            expect(fixture.sends.length - start).toBe(2);
+            await vi.waitFor(() => expect(connection.frames.slice(-2)).toEqual([
+              terminalDataFrame(connection.binding!, first, sequence),
+              terminalDataFrame(connection.binding!, next, sequence + 1),
+            ]));
             const beforeFresh = fixture.sends.length;
             await fixture.emit("after-release");
+            await fixture.drain(connection.server);
             await vi.waitFor(() => expect(connection.frames.at(-1)?.message.data).toBe("after-release"));
             expect(fixture.sends).toHaveLength(beforeFresh + 1);
           }
@@ -6374,14 +6378,14 @@ describe("buildServer", () => {
     it("rejects accumulated individually permitted live output before the next send", async () => {
       const fixture = await terminalSocketFixture(phase);
       try {
-        const start = fixture.sends.length;
-        const pendingBefore = fixture.connection.server.bufferedAmount;
+        const sequence = phase === "empty" ? 1 : 2;
         await fixture.emit("tick");
-        await fixture.emit("a".repeat(400_000 - 25));
-        await fixture.emit("b".repeat(400_000 - 25));
-        expect(fixture.connection.server.bufferedAmount - pendingBefore).toBe(800_051);
+        await fixture.emit(terminalDataWithPayloadBytes(fixture.connection.binding!, 400_000, sequence + 1, "a"));
+        await fixture.emit(terminalDataWithPayloadBytes(fixture.connection.binding!, 400_000, sequence + 2, "b"));
+        expect(fixture.connection.server.readyState).toBe(WebSocket.OPEN);
         await fixture.emit("rejected:" + "c".repeat(400_000));
-        expect(fixture.sends.length - start).toBe(3);
+        expect(fixture.connection.server.readyState).toBe(WebSocket.CLOSING);
+        expect(fixture.sends.some(send => send.data.startsWith("rejected:"))).toBe(false);
         fixture.uncork(fixture.connection.server);
         await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
         expect(fixture.connection.frames.some((frame) => frame.message.data.startsWith("rejected:"))).toBe(false);
@@ -6417,7 +6421,8 @@ describe("buildServer", () => {
       expect(replay.completed).toBe(true);
       await fixture.emit("a".repeat(600_000 - 25));
       await fixture.emit("b".repeat(600_000 - 25));
-      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.sends).toHaveLength(1);
+      expect(fixture.connection.server.readyState).toBe(WebSocket.CLOSING);
       fixture.uncork(fixture.connection.server);
       await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
     } finally {
@@ -6437,17 +6442,19 @@ describe("buildServer", () => {
       await vi.waitFor(() => expect(fixture.sends[1]?.completed).toBe(true));
       fixture.cork(fixture.connection.server);
       await fixture.emit("c".repeat(100_000 - 25));
-      expect(fixture.connection.server.bufferedAmount).toBe(100_010);
+      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.connection.server.bufferedAmount).toBe(0);
       first.callback();
       first.callback(new Error("error after successful completion"));
       expect(fixture.connection.server.readyState).toBe(WebSocket.OPEN);
       expect(fixture.disposers[0]).not.toHaveBeenCalled();
       await fixture.emit("d".repeat(400_000 - 25));
-      expect(fixture.sends).toHaveLength(3);
+      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.connection.server.readyState).toBe(WebSocket.CLOSING);
       fixture.uncork(fixture.connection.server);
       await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
       first.callback(new Error("late error"));
-      fixture.sends[2]!.callback();
+      fixture.sends[1]!.callback();
       expect(fixture.disposers[0]).toHaveBeenCalledTimes(1);
       expect(fixture.stop).not.toHaveBeenCalled();
     } finally {
@@ -6463,11 +6470,13 @@ describe("buildServer", () => {
       await vi.waitFor(() => expect(fixture.sends.every((send) => send.completed)).toBe(true));
       fixture.sends[0]!.callback();
       fixture.sends[0]!.callback(new Error("duplicate replay error"));
+      await vi.waitFor(() => expect(fixture.sends[1]?.completed).toBe(true));
       fixture.cork(fixture.connection.server);
       await fixture.emit("tick");
       expect(fixture.connection.server.readyState).toBe(WebSocket.OPEN);
       await fixture.emit("b".repeat(500_000 - 25));
-      expect(fixture.sends).toHaveLength(3);
+      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.connection.server.readyState).toBe(WebSocket.CLOSING);
       fixture.uncork(fixture.connection.server);
       await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
       expect(fixture.disposers[0]).toHaveBeenCalledTimes(1);
@@ -6568,11 +6577,14 @@ describe("buildServer", () => {
       expect(replacement.server.readyState).toBe(WebSocket.OPEN);
       expect(fixture.disposers[1]).not.toHaveBeenCalled();
       expect(fixture.sends).toHaveLength(count);
-      fixture.uncork(replacement.server);
-      await vi.waitFor(() => expect(fixture.sends.every((send) => send.completed)).toBe(true));
-      fixture.sends.filter((send) => send.socket === replacement.server).forEach((send) => send.callback());
+      await fixture.drain(replacement.server);
       replacement.client.send(JSON.stringify({ type: "input", data: "reattached" }));
       replacement.client.send(JSON.stringify({ type: "resize", cols: 120, rows: 32 }));
+      await vi.waitFor(() => {
+        expect(fixture.session.write).toHaveBeenCalledWith("reattached");
+        expect(fixture.session.resize).toHaveBeenCalledWith(120, 32);
+      });
+      await fixture.drain(replacement.server);
       await vi.waitFor(() => {
         expect(replacement.frames.some((frame) => frame.message.data === "echo:reattached")).toBe(true);
         expect(replacement.frames.some((frame) => frame.message.data === "resize:120x32")).toBe(true);
@@ -8034,6 +8046,13 @@ async function readTerminalAttached(client: WebSocket): Promise<TestTerminalBind
 function terminalDataFrame(binding: TestTerminalBinding, data: string, sequence: number) {
   const message = { type: "data", data, ...binding, sequence };
   return { bytes: Buffer.byteLength(JSON.stringify(message), "utf8"), message };
+}
+
+function terminalDataWithPayloadBytes(binding: TestTerminalBinding, payloadBytes: number, sequence: number, fill: string): string {
+  const overhead = terminalDataFrame(binding, "", sequence).bytes;
+  expect(payloadBytes).toBeGreaterThanOrEqual(overhead);
+  expect(Buffer.byteLength(fill, "utf8")).toBe(1);
+  return fill.repeat(payloadBytes - overhead);
 }
 
 function isTerminalDataFrame(serialized: unknown, data: string): boolean {
