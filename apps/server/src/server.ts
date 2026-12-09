@@ -56,7 +56,7 @@ import { CodexLaunchCacheLifecycle } from "./plugins/CodexLaunchCacheLifecycle.j
 import { ForgeArchiveRetirement } from "./forge/ForgeArchiveRetirement.js";
 import { CodexSettingsPlugin } from "./plugins/CodexSettingsPlugin.js";
 import { AgentAccountsPlugin } from "./plugins/AgentAccountsPlugin.js";
-import { AgentAccountStore } from "./agents/AgentAccountStore.js";
+import { AgentAccountStore, type AccountOwnerComposition } from "./agents/AgentAccountStore.js";
 import { ClaudeSettingsService } from "./agents/claude/ClaudeSettingsService.js";
 import { ClaudeSettingsPlugin } from "./plugins/ClaudeSettingsPlugin.js";
 import { AgentUsagePlugin } from "./plugins/AgentUsagePlugin.js";
@@ -1697,14 +1697,19 @@ async function buildServerNow(config: AppConfig, services?: AppServices, lifecyc
   return app;
 }
 
-export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger, lifecycle?: LifecycleRuntime): AppServices {
+export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger, lifecycle?: LifecycleRuntime, composeAccountOwner?: AccountOwnerComposition): AppServices {
   if (lifecycle) for (const domain of ["workspace", "sessions", "forge", "hardware"]) lifecycle.domain(domain).assertOpen();
   const sessionAdmission = lifecycle?.domain("sessions");
+  const codexStateSources = new CodexStateSources(config.dataDir);
+  const codexSettings = new CodexSettingsService(codexStateSources);
+  const agentAccounts = new AgentAccountStore(config.dataDir, process.env, {
+    conversationContextAuthority: { inspect: (account, signal) => codexSettings.inspectConversationContext(account, signal) },
+  });
+  if (composeAccountOwner) agentAccounts.assertInstallationOwner(composeAccountOwner(agentAccounts));
   const plugins = new PluginRegistry();
   const pathPolicy = new PathPolicy([...config.allowedRoots, path.join(config.dataDir, "forge-workers", "checkouts")]);
   const workspace = new WorkspaceLayoutStore(config.dataDir, pathPolicy, logger);
   const terminalFactory = new DurableTerminalProcessFactory(terminalSocketPath(config.dataDir), new NodePtyTerminalProcessFactory(), config.terminalReplayBytes);
-  const codexStateSources = new CodexStateSources(config.dataDir);
   const codexUpdates = new CodexUpdateService(config.dataDir);
   const pluginData = new PluginDataStore(config.dataDir);
   const installedPlugins = new InstalledPluginService(config.dataDir, { logger });
@@ -1762,10 +1767,6 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger,
   });
   const cooperationNative = new NativeAgentFeedbackPort({ contexts: cooperationContexts });
   let documentationEnrichment: DocumentationEnrichmentService | undefined;
-  const codexSettings = new CodexSettingsService(codexStateSources);
-  const agentAccounts = new AgentAccountStore(config.dataDir, process.env, {
-    conversationContextAuthority: { inspect: (account, signal) => codexSettings.inspectConversationContext(account, signal) },
-  });
   const agentExec = createAgentExec(agentAccounts, (model, prompt, options) => runCodexExec(model, prompt, options, sessionAdmission), process.env, sessionAdmission);
   const claudeSettings = new ClaudeSettingsService(config.dataDir, () => agentAccounts.providerHome("claude"));
   const usageLedger = new AgentUsageLedger(config.dataDir);

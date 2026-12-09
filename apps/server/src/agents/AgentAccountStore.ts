@@ -94,6 +94,8 @@ export interface AgentAccountStoreOptions {
   plannerExecutionAuthority?: PlannerExecutionAuthority;
 }
 
+export type AccountOwnerComposition = (accounts: AgentAccountStore) => InstallationOwner;
+
 interface ConversationContextGrantRecord {
   child: AppServerContext;
   snapshot: ConversationContextAuthoritySnapshot;
@@ -209,6 +211,11 @@ export class AgentAccountStore {
         409,
       );
     this.#installationOwner = owner;
+  }
+
+  assertInstallationOwner(owner: InstallationOwner): void {
+    if (!(owner instanceof InstallationOwner) || owner !== this.#installationOwner)
+      throw new AgentAccountError("The original account store and installation owner must be composed together.", 409);
   }
 
   bindPlannerRequests(owner: { assertPlannerRequest(request: unknown, execution: ServiceExecutionInput["execution"]): void }): void {
