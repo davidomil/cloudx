@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { EventEmitter } from "node:events";
 import { expect, it } from "vitest";
 import { retainedRoleActors } from "./fixtures/retained-role-source.mjs";
+import { originalRolePlacementSource } from "./fixtures/original-role-placement-source.mjs";
 
 const hash = (bytes) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 const retainedAllocations = [];
@@ -18,7 +19,7 @@ async function retainedLifecycle() {
   const role = actors.actor(999, process.pid);
   const selectedHost = actors.actor(777, process.pid);
   for (const actor of [old, helper, role, selectedHost])
-    for (const name of ["systemd-original-placement.mjs", "systemd-manager-io.mjs"])
+    for (const name of ["systemd-original-placement.mjs", "systemd-manager-io.mjs", "original-placement-io.mjs"])
       actor.entryFiles.add(new URL(`./${name}`, import.meta.url).href);
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "retained-role-"));
   const root = path.join(parent, "installation");
@@ -72,8 +73,13 @@ async function retainedLifecycle() {
   old.dispatches.push(roleChild);
   const bootstrap = await role.source("role-bootstrap.mjs");
   const starting = bootstrap.runRoleBootstrap(role.parent);
+  const placementSource = originalRolePlacementSource();
+  placementSource.starts.set(process.pid, String(process.pid));
+  const { SystemdOriginalPlacement } = await old.source("systemd-original-placement.mjs");
+  const rolePlacement = new SystemdOriginalPlacement({ io: placementSource.io });
   const { OriginalRoleLaunches } = await old.source("role-launches.mjs");
-  const launches = new OriginalRoleLaunches({ journal, store, hostInstanceId: "old-host", configurations: {
+  const launches = new OriginalRoleLaunches({ journal, store, parent: old.parent,
+    placement: rolePlacement, hostInstanceId: "old-host", configurations: {
     lifecycle: { endpoint: "/inert/lifecycle.sock", env: {} },
   } });
   const observed = await launches.launch("original", "lifecycle");
@@ -116,7 +122,6 @@ async function retainedLifecycle() {
       return `LoadState=loaded\nActiveState=active\nInvocationID=${"a".repeat(32)}\nControlGroup=/system.slice/${unit}\n`;
     },
   };
-  const { SystemdOriginalPlacement } = await old.source("systemd-original-placement.mjs");
   const placement = new SystemdOriginalPlacement({ io });
   const scopes = [await placement.captureOriginalScope(), await placement.captureOriginalScope(selectedChild)];
   const helperChild = actors.child(helper);
@@ -163,9 +168,12 @@ async function retainedLifecycle() {
   await custody.confirmDelegation(helperJournal, next);
   helperJournal.bindOriginalMutator(custody, { epoch: 1 });
   const { OriginalRoleLaunches: HelperLaunches } = await helper.source("role-launches.mjs");
-  const recipient = new HelperLaunches({ journal: helperJournal, store, hostInstanceId: transferId, parent: helper.parent });
+  const { SystemdOriginalPlacement: HelperPlacement } = await helper.source("systemd-original-placement.mjs");
+  const recipientPlacement = new HelperPlacement({ io: placementSource.io });
+  const recipient = new HelperLaunches({ journal: helperJournal, store, placement: recipientPlacement,
+    hostInstanceId: transferId, parent: helper.parent });
   return { actors, journal, helperJournal, launches, recipient, runtime, observed,
-    transferId, offer, roleChild, helperChild, custody };
+    transferId, offer, roleChild, helperChild, custody, placementSource, recipientPlacement };
 }
 
 it("delivers an original passive lifecycle through durable helper custody before selection without granting ownership", async () => {
@@ -217,6 +225,7 @@ it("cannot reconstruct recipient custody from durable rows without its original 
   const before = await f.helperJournal.read();
   const reconstructed = new f.recipient.constructor({
     journal: f.helperJournal, store: {}, hostInstanceId: f.transferId,
+    placement: f.recipientPlacement,
     parent: Object.assign(new EventEmitter(), { connected: true, pid: 888, ppid: process.pid }),
   });
   await expect(reconstructed.acceptCustody(f.observed.launchRef, f.transferId)).rejects.toThrow(/original parent sendHandle delivery/i);
@@ -224,4 +233,65 @@ it("cannot reconstruct recipient custody from durable rows without its original 
   expect(f.actors.network.servers).toHaveLength(1);
   expect(f.actors.network.sockets.every((socket) => !socket.destroyed)).toBe(true);
   await f.custody.assertCurrent();
+});
+
+it.each(["manager invocation", "process group", "membership"])(
+  "refuses transferred role %s drift before a peer ACK without granting ownership or releasing roots",
+  async (boundary) => {
+    const subject = await retainedLifecycle();
+    await subject.launches.offerCustody(subject.observed.launchRef, subject.transferId);
+    const before = await subject.helperJournal.read();
+    const scope = before.operations.original.roleLaunches.lifecycle.placement;
+    const writes = subject.actors.network.writes.length;
+    if (boundary === "manager invocation")
+      subject.placementSource.units.get(scope.unit).invocationId = "b".repeat(32);
+    if (boundary === "process group")
+      subject.placementSource.groups.set(999, "/system.slice/old.service");
+    if (boundary === "membership") {
+      const readFile = subject.placementSource.io.readFile;
+      subject.placementSource.io.readFile = async (file) =>
+        file.endsWith("/cgroup.procs") ? "" : readFile(file);
+    }
+    await expect(subject.recipient.acceptCustody(subject.observed.launchRef, subject.transferId))
+      .rejects.toThrow(/role.*placement|role.*invocation|membership/i);
+    expect(subject.actors.network.writes).toHaveLength(writes);
+    expect(await subject.helperJournal.read()).toEqual(before);
+    expect(subject.runtime.identity().admission).toBe("passive");
+    expect(subject.actors.network.sockets.every((socket) => !socket.destroyed)).toBe(true);
+  },
+);
+
+it("rechecks transferred placement after the genuine role peer ACK and retains every root on drift", async () => {
+  const subject = await retainedLifecycle();
+  await subject.launches.offerCustody(subject.observed.launchRef, subject.transferId);
+  const before = await subject.helperJournal.read();
+  const scope = before.operations.original.roleLaunches.lifecycle.placement;
+  const counterpart = subject.helperChild.sends.find(({ message }) => message.type === "cloudx-role-custody-receive").handle;
+  counterpart.on("data", () => {
+    subject.placementSource.units.get(scope.unit).invocationId = "b".repeat(32);
+  });
+  const writes = subject.actors.network.writes.length;
+  await expect(subject.recipient.acceptCustody(subject.observed.launchRef, subject.transferId))
+    .rejects.toThrow(/role.*invocation|role.*placement/i);
+  const exchange = subject.actors.network.writes.slice(writes).map(({ bytes }) => JSON.parse(bytes.toString()));
+  expect(exchange.map(({ type }) => type)).toEqual(["cloudx-role-custody-ack", "cloudx-role-custody-receipt"]);
+  expect(exchange[1].identity.instanceId).toBe(subject.runtime.identity().instanceId);
+  expect(await subject.helperJournal.read()).toEqual(before);
+  expect(subject.runtime.identity().admission).toBe("passive");
+  expect(subject.actors.network.sockets.every((socket) => !socket.destroyed)).toBe(true);
+});
+
+it("does not turn received placement observation into original stop-scope authority", async () => {
+  const subject = await retainedLifecycle();
+  await subject.launches.offerCustody(subject.observed.launchRef, subject.transferId);
+  const accepted = await subject.recipient.acceptCustody(subject.observed.launchRef, subject.transferId);
+  await subject.recipient.assertCustodyAccepted(accepted);
+  const state = await subject.helperJournal.read();
+  const scope = state.operations.original.roleLaunches.lifecycle.placement;
+  const observed = await subject.recipientPlacement.observeRoleScope(scope);
+  expect(observed).toEqual(scope);
+  await expect(subject.recipientPlacement.assertOriginalScope(observed)).rejects.toThrow(/reconstructed/i);
+  await expect(subject.recipientPlacement.assertRoleInvocation({ child: subject.roleChild, scope: observed, failure: null }))
+    .rejects.toThrow(/exact original/i);
+  expect(await subject.helperJournal.read()).toEqual(state);
 });

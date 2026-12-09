@@ -31,6 +31,8 @@ import { LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
 import { ApplicationRequests } from "./lifecycle/ApplicationRequests.js";
 import { HookRegistry } from "./hooks/HookRegistry.js";
 import { PathPolicy } from "./pathPolicy.js";
+import { WorkspaceLayoutStore } from "./workspace/WorkspaceLayoutStore.js";
+import { JsonStateFile } from "./jsonStateFile.js";
 
 const web = { generation: "2", manifestDigest: "b".repeat(64) };
 const deferred = () => {
@@ -49,7 +51,7 @@ beforeEach(() => {
   vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
     file === "/proc/self/ns/pid" ? "pid:[304]" : Reflect.apply(link, fs, [file, ...args])) as typeof link);
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.clearAllMocks(); vi.restoreAllMocks(); });
 
 async function fixture() {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "application-corrections-"));
@@ -70,15 +72,16 @@ async function fixture() {
     const finish = vi.spyOn(runtime.applicationRequests!, "finish");
     await runtime.openAdmission();
     const domain = runtime.domain("workspace");
-    const workspace = vi.fn(() => domain.run(async () => ({ windows: [] })));
+    const workspaceWork = vi.spyOn(domain, "run");
+    const policy = new PathPolicy([root]);
+    const workspace = new WorkspaceLayoutStore(path.join(root, "data"), policy);
     const hooks = new HookRegistry();
     const hook = vi.fn(async () => ({ completed: true }));
     hooks.register({ id: "fixture.work", owner: { kind: "app" }, title: "Inert work", description: "No external effects", exposures: ["http"], inputSchema: { type: "object" }, execute: hook });
     const services = {
       plugins: { list: () => [], values: () => [] },
       sessions: { listTabs: () => [], getActiveTabId: () => undefined, setLifecycleAdmission: () => {} },
-      pathPolicy: new PathPolicy([root]),
-      workspace: { state: workspace, setLifecycleAdmission: () => {}, persistenceStatus: () => undefined, onPersistenceStatusChange: () => () => {} },
+      pathPolicy: policy, workspace,
       workspaceCommands: { setLifecycleAdmission: () => {} },
       hooks, triggers: {}, automation: { beginShutdown: () => {}, dispose: async () => {}, persistenceStatus: () => undefined, onPersistenceStatusChange: () => () => {} },
       config: { getVoiceModel: () => "inert", isAiControlEnabled: () => true }, voice: {}, asr: {},
@@ -98,7 +101,7 @@ async function fixture() {
       return { binding, lease, headers: { host: "localhost", "x-cloudx-web-generation": web.generation,
         "x-cloudx-web-manifest": web.manifestDigest, "x-cloudx-ingress-request": Buffer.from(JSON.stringify(binding)).toString("base64url") } };
     }
-    return { app, root, close, runtime, state, hooks, hook, workspace, allocation, finish,
+    return { app, root, close, runtime, state, hooks, hook, workspace, workspaceWork, allocation, finish,
       pauseSelection: () => {
         const entered = deferred(), resume = deferred();
         selectionRead = async () => { entered.resolve(); await resume.promise; return { web, lifecycle: web }; };
@@ -172,7 +175,7 @@ it.each(["aborted-entry", "destroyed-entry", "closed-entry", "abort-during-admis
     }
     selection.resume(); await pending.catch(() => {});
     await vi.waitFor(() => expect(f.runtime.applicationRequests!.observe().find(value => value.requestId === request.binding.requestId)).toBeDefined());
-    expect(f.workspace).not.toHaveBeenCalled();
+    expect(f.workspaceWork).not.toHaveBeenCalled();
     expect(f.runtime.applicationRequests!.observe().find(value => value.requestId === request.binding.requestId))
       .toMatchObject({ local: "unknown", application: "retained" });
     await expect(f.runtime.applicationRequests!.finish(raw.request.raw)).rejects.toThrow(
@@ -183,13 +186,28 @@ it.each(["aborted-entry", "destroyed-entry", "closed-entry", "abort-during-admis
 });
 
 it("keeps a live original workspace request admitted and joins it locally", async () => {
-  const f = await fixture(), request = f.allocation("/api/workspace");
+  const f = await fixture(), request = f.allocation("/api/workspace"), started = deferred(), release = deferred();
+  const write = JsonStateFile.prototype.write;
+  vi.spyOn(JsonStateFile.prototype, "write").mockImplementationOnce(async function(this: JsonStateFile, value) {
+    started.resolve(); await release.promise; return write.call(this, value);
+  });
+  const persisted = f.workspace.persistDurably();
+  let pending: Promise<Awaited<ReturnType<typeof f.app.inject>>> | undefined;
   try {
-    const response = await f.app.inject({ url: request.binding.target, headers: request.headers });
-    expect(response.statusCode).toBe(200); expect(f.workspace).toHaveBeenCalledOnce();
+    await started.promise;
+    pending = Promise.resolve(f.app.inject({ url: request.binding.target, headers: request.headers }));
+    await vi.waitFor(() => expect(f.workspaceWork).toHaveBeenCalledTimes(2));
+    expect(f.runtime.applicationRequests!.observe()[0]).toMatchObject({ local: "pending", application: "retained" });
+    expect(f.state.leases[`ingress:${request.binding.requestId}`]).toEqual(request.lease);
+    release.resolve(); await persisted;
+    const response = await pending;
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject(JSON.parse(JSON.stringify(f.workspace.snapshot())));
+    const original = transport.received.get(request.binding.target)!.request.raw;
+    await f.runtime.applicationRequests!.finish(original);
     expect(f.runtime.applicationRequests!.observe()[0]).toMatchObject({ local: "joined", application: "retained" });
     expect(f.state.leases[`ingress:${request.binding.requestId}`]).toEqual(request.lease);
-  } finally { await f.close(); }
+  } finally { release.resolve(); await persisted; await pending; await f.close(); }
 });
 
 it.each([undefined, false, 0, new Error("original hook")])("ends a real hook stream with its original failure %s and disposes once", async reason => {

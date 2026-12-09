@@ -7,6 +7,9 @@ const placementMethods = [
   "assertOriginalScope",
   "launchBootstrap",
   "assertBootstrapInvocation",
+  "placeRole",
+  "assertRoleInvocation",
+  "observeRoleScope",
 ];
 
 it("keeps original process placement authority out of the candidate manager", () => {

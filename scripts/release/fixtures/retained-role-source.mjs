@@ -6,7 +6,10 @@ import { fileURLToPath } from "node:url";
 import { createInertNet } from "./connected-channel-source.mjs";
 
 /** Separate fixed-component module graphs. Process/net/manager I/O and import hooks are inert. */
-export function retainedRoleActors() {
+export function retainedRoleActors({
+  identity = (pid) => `11111111-1111-1111-1111-111111111111:${pid === 999 ? 10 : pid}`,
+  pidNamespace = "pid:[304]",
+} = {}) {
   const network = { sockets: [], servers: [], writes: [], options: {} };
   const tcp = createInertNet(network).default;
   const locks = [];
@@ -37,9 +40,8 @@ export function retainedRoleActors() {
   const sourceFs = {
     ...fs,
     readlink: async (file, ...args) => /^\/proc\/\d+\/ns\/pid$/.test(String(file))
-      ? "pid:[304]" : fs.readlink(file, ...args),
+      ? pidNamespace : fs.readlink(file, ...args),
   };
-  const identity = (pid) => `11111111-1111-1111-1111-111111111111:${pid === 999 ? 10 : pid}`;
   const base = new URL("../", import.meta.url);
   const files = new Set([
     "manifest.mjs", "indexed-records.mjs", "journal.mjs", "installation-lock.mjs",
@@ -49,7 +51,7 @@ export function retainedRoleActors() {
   ]);
   const builtins = new Set([
     "node:crypto", "node:fs", "node:path", "node:sqlite", "node:url",
-    "node:util", "node:http", "node:stream", "node:stream/promises", "node:async_hooks",
+    "node:util", "node:http", "node:https", "node:stream", "node:stream/promises", "node:async_hooks",
   ]);
   function actor(pid, ppid) {
     const parent = Object.assign(new EventEmitter(), {

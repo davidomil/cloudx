@@ -99,13 +99,21 @@ export class OriginalRoleLaunches {
   #custodyObservations = new WeakMap();
   #custodyReservations = new Map();
   #recipientParentFailure;
+  #placement;
   constructor({
     journal,
     store,
     hostInstanceId,
     configurations = {},
     parent = process,
+    placement,
   }) {
+    assert(
+      placement instanceof SystemdOriginalPlacement &&
+        Object.getPrototypeOf(placement) === SystemdOriginalPlacement.prototype,
+      "Original role launches require the concrete original placement authority.",
+    );
+    this.#placement = placement;
     this.journal = journal;
     this.store = store;
     this.hostInstanceId = hostInstanceId;
@@ -482,9 +490,23 @@ export class OriginalRoleLaunches {
           attemptId: allocation.attempt,
         },
       };
+      live.invocation = await this.#placement.placeRole(child, {
+        allocationId: allocation.allocationId,
+        role,
+      });
+      assert(
+        live.invocation.child === child &&
+          live.invocation.scope?.execution.pid === live.execution.pid &&
+          live.invocation.scope.execution.processIdentity === live.execution.identity &&
+          live.invocation.scope.execution.pidNamespace === live.execution.pidNamespace,
+        "Original role placement does not match the actual launched execution.",
+      );
+      allocation.placement = structuredClone(live.invocation.scope);
+      await this.#rolePlacementCurrent(allocation, live);
       await this.#record(allocation, (stored) => {
         stored.stage = "dispatched";
         stored.execution = live.execution;
+        stored.placement = structuredClone(allocation.placement);
       });
       await this.#current(allocation);
       assert(!live.fault, "Original role invocation changed before bootstrap.");
@@ -569,9 +591,35 @@ export class OriginalRoleLaunches {
     );
     return structuredClone(allocation);
   }
+  async #rolePlacementCurrent(allocation, live) {
+    const scope = allocation.placement;
+    assert(
+      scope?.execution.pid === live.execution.pid &&
+        scope.execution.processIdentity === live.execution.identity &&
+        scope.execution.pidNamespace === live.execution.pidNamespace,
+      "Original role scope does not match its allocated execution.",
+    );
+    if (live.custody) {
+      const observed = await this.#placement.observeRoleScope(scope);
+      assert(same(observed, scope), "Received role manager scope changed during observation.");
+    } else {
+      assert(
+        live.invocation?.child === live.child && same(live.invocation.scope, scope),
+        "Original role placement invocation or allocated scope changed.",
+      );
+      const checked = await this.#placement.assertRoleInvocation(live.invocation);
+      assert(
+        checked === undefined && live.invocation.child === live.child &&
+          same(live.invocation.scope, scope),
+        "Original role placement currentness cannot grant reconstructed authority.",
+      );
+    }
+  }
   async #current(allocation) {
-    const failure = this.#live.get(allocation.allocationId)?.failure;
+    const live = this.#live.get(allocation.allocationId);
+    const failure = live?.failure;
     if (failure) throw failure.reason;
+    if (live?.execution) await this.#rolePlacementCurrent(allocation, live);
     const state = this.#readSnapshot(allocation);
     const selected = state.active?.runtimes?.[allocation.role];
     assert(
@@ -592,6 +640,9 @@ export class OriginalRoleLaunches {
           this.hostInstanceId,
       "Original role allocation changed during launch.",
     );
+    if (live?.execution) {
+      assert(same(stored.placement, allocation.placement), "Original allocated role placement changed.");
+    }
   }
   async #record(allocation, change) {
     await this.journal.withTransaction((state) => {
@@ -615,6 +666,11 @@ export class OriginalRoleLaunches {
       live.admission === "passive" && live.child && !live.fault,
       "Original writer admission is not pending on this original child.",
     );
+    await this.#rolePlacementCurrent(allocation, live);
+    assert(
+      live.admission === "passive" && live.child && !live.fault,
+      "Original writer admission is not pending on this original child.",
+    );
     live.admission = "opening";
     try {
       await this.#record(allocation, (stored) => {
@@ -624,6 +680,8 @@ export class OriginalRoleLaunches {
         );
         stored.admission = "opening";
       });
+      await this.#current(allocation);
+      assertRoleOwnership(this.#readSnapshot(ref), allocation, this.hostInstanceId);
       const admitted = waitForRoleMessage(
         live.child,
         "cloudx-role-admitted",
@@ -642,6 +700,7 @@ export class OriginalRoleLaunches {
           ),
       );
       const acknowledgement = await admitted;
+      await this.#rolePlacementCurrent(allocation, live);
       assert(
         acknowledgement.allocationDigest === allocation.allocationDigest &&
           acknowledgement.instanceId === live.receipt.instanceId &&
@@ -812,6 +871,8 @@ export class OriginalRoleLaunches {
 
   async #custodyActorsCurrent(reservation) {
     this.#assertCustodyActors(reservation);
+    await this.#rolePlacementCurrent(reservation.offer.allocation, reservation.live);
+    this.#assertCustodyActors(reservation);
     const checked = await reservation.placement.assertBootstrapInvocation(reservation.invocation);
     this.#assertCustodyActors(reservation);
     assert(checked === undefined, "Original manager currentness cannot return an authorization flag.");
@@ -888,7 +949,7 @@ export class OriginalRoleLaunches {
         nonce: offer.nonce, signal: reservation.signal, timeoutMs: reservation.binding.deadlineMs,
       });
       await current();
-      const roleAcknowledgement = await this.#sendCustodyHandle(reservation,
+      const roleAcknowledgement = await this.#sendCustodyHandle(reservation, checkpoint,
         reservation.live.child, {
           type: "cloudx-role-custody-offer", transferId,
           allocationDigest: offer.allocationDigest, nonce: offer.nonce,
@@ -902,7 +963,7 @@ export class OriginalRoleLaunches {
           );
         });
       await current();
-      await this.#sendCustodyHandle(reservation, reservation.child, {
+      await this.#sendCustodyHandle(reservation, checkpoint, reservation.child, {
         type: "cloudx-role-custody-receive", transferId,
         allocationId: ref.allocationId, offer: structuredClone(offer),
       }, reservation.pair.second);
@@ -923,7 +984,11 @@ export class OriginalRoleLaunches {
     }
   }
 
-  #sendCustodyHandle(reservation, child, message, handle, acknowledge) {
+  async #sendCustodyHandle(reservation, checkpoint, child, message, handle, acknowledge) {
+    await this.#rolePlacementCurrent(reservation.offer.allocation, reservation.live);
+    const state = this.#readSnapshot(reservation.ref);
+    this.#assertCustodyState(reservation, state, checkpoint.transfer.stage);
+    assertCustodyCheckpoint(state, checkpoint);
     return new Promise((resolve, reject) => {
       let settled = false, sent = false, answer, answered = !acknowledge;
       const disposers = [];
@@ -1141,6 +1206,15 @@ export class OriginalRoleLaunches {
     const namespace = await fs.readlink(`/proc/${received.parent.pid}/ns/pid`);
     this.#assertReceivedCustody(state, allocation, transferId, received, checkpoint);
     assert(namespace === offer.target.pidNamespace, "Original custody recipient namespace changed.");
+    assert(
+      allocation.execution && allocation.placement &&
+        allocation.placement.execution.pid === allocation.execution.pid &&
+        allocation.placement.execution.processIdentity === allocation.execution.identity &&
+        allocation.placement.execution.pidNamespace === allocation.execution.pidNamespace,
+      "Received role scope does not match its allocated execution.",
+    );
+    const observed = await this.#placement.observeRoleScope(allocation.placement);
+    assert(same(observed, allocation.placement), "Received role manager scope changed during custody observation.");
     return this.#assertReceivedCustody(this.#readSnapshot(allocation), allocation, transferId, received, checkpoint);
   }
 
@@ -1199,6 +1273,7 @@ export class OriginalRoleLaunches {
     const stored = state.operations[ref.operationId]?.roleLaunches?.[ref.role];
     assert(
       stored?.allocationDigest === original.allocation.allocationDigest &&
+        same(stored.placement, original.allocation.placement) &&
         same(state.active?.runtimes?.[ref.role]?.launchRef, ref),
       "Original role selection changed before custody commit.",
     );
@@ -1304,6 +1379,7 @@ export class OriginalRoleLaunches {
           live.execution.pidNamespace,
       "The original role invocation is no longer live and proven.",
     );
+    await this.#rolePlacementCurrent(allocation, live);
     if (live.custody) {
       const observation = await live.custody.request({
         type: forOwnership ? "cloudx-role-custody-ack" : "cloudx-role-observe",
@@ -1321,7 +1397,8 @@ export class OriginalRoleLaunches {
     const endpointIdentity =
       live.admission === "passive"
         ? null
-        : await observeRoleEndpoint(allocation, live, forOwnership);
+        : await observeRoleEndpoint(allocation, live, forOwnership,
+          () => this.#rolePlacementCurrent(allocation, live));
     if (live.endpointIdentity && endpointIdentity)
       assert(
         same(endpointIdentity, live.endpointIdentity),
@@ -1352,6 +1429,7 @@ export class OriginalRoleLaunches {
           live.execution.pidNamespace,
       "Original role changed during observation.",
     );
+    await this.#rolePlacementCurrent(allocation, live);
     if (live.custody) {
       const current = this.#readSnapshot(ref);
       if (forOwnership)
@@ -1420,13 +1498,14 @@ async function privateSocketIdentity(endpoint) {
   );
   return { device: info.dev, inode: info.ino, uid: info.uid };
 }
-async function observeRoleEndpoint(allocation, live, forOwnership = false) {
+async function observeRoleEndpoint(allocation, live, forOwnership, assertPlacement) {
   const before = await privateSocketIdentity(allocation.endpoint);
   // The pathname alone is not ownership. Correlate the kernel Unix socket with the original child descriptor.
   const inode = await originalSocketInode(
     allocation.endpoint,
     live.execution.pid,
   );
+  await assertPlacement();
   let value;
   if (allocation.role === "broker") {
     if (live.custody)

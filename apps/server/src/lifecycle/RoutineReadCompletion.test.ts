@@ -1,5 +1,4 @@
 import { EventEmitter, once } from "node:events";
-import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -17,11 +16,13 @@ import { VoiceController } from "../voice/VoiceController.js";
 import { ApplicationRequests } from "./ApplicationRequests.js";
 import { LifecycleRuntime } from "./LifecycleRuntime.js";
 import { forwardWebHeaders } from "./WebGeneration.js";
-import { OriginalRoleLaunches, assertRoleOwnership } from "../../../../scripts/release/role-launches.mjs";
-import { StableIngress } from "../../../../scripts/release/stable-ingress.mjs";
+import { assertRoleOwnership } from "../../../../scripts/release/role-launches.mjs";
+import { originalLifecycleRole } from "../fixtures/OriginalLifecycleRole.js";
 import { listPanes } from "../workspace/WorkspaceLayoutStore.js";
 
-vi.mock("node:child_process", async importOriginal => ({ ...await importOriginal<typeof import("node:child_process")>(), spawn: vi.fn() }));
+vi.mock("node:child_process", async importOriginal => ({ ...await importOriginal<typeof import("node:child_process")>(),
+  spawn: () => { throw new Error("Unplanned inert role dispatch."); },
+}));
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -126,9 +127,8 @@ async function fixture() {
         endpoint: message.allocation.endpoint, instanceId: identity.instanceId, pid: process.pid, processIdentity: `${identity.bootId}:${identity.processStarted}` }));
     },
   });
-  vi.mocked(spawn).mockImplementationOnce(() => { queueMicrotask(() => child.emit("spawn")); return child as never; });
-  const launches = new OriginalRoleLaunches({ journal: journal as never, store: { componentPath: (value: string) => `/inert/artifacts/${value.slice(7)}`, has: async () => true } as never,
-    hostInstanceId: "host", configurations: { lifecycle: { endpoint: "/inert/lifecycle.sock", env: {} } } });
+  const { launches, StableIngress } = await originalLifecycleRole({ journal: journal as never, store: { componentPath: (value: string) => `/inert/artifacts/${value.slice(7)}`, has: async () => true } as never,
+    hostInstanceId: "host", child, identity, configurations: { lifecycle: { endpoint: "/inert/lifecycle.sock", env: {} } } });
   const passive = await launches.launch("update", "lifecycle");
   const observed = await launches.admit(passive.launchRef);
   const server = Object.assign(new EventEmitter(), { listening: false,

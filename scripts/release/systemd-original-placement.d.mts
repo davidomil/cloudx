@@ -22,6 +22,11 @@ export interface OriginalBootstrapInvocation {
   binding: { invocationId: string; controlGroup: string };
   failure: Error | null;
 }
+export interface OriginalRoleInvocation {
+  readonly child: import("node:child_process").ChildProcess;
+  readonly scope: OriginalManagerScope;
+  failure: Error | null;
+}
 export class SystemdOriginalPlacement {
   #private;
   constructor(options?: { io?: OriginalPlacementIO });
@@ -29,6 +34,12 @@ export class SystemdOriginalPlacement {
     actor?: NodeJS.Process | import("node:child_process").ChildProcess,
   ): Promise<OriginalManagerScope>;
   assertOriginalScope(scope: OriginalManagerScope): Promise<void>;
+  placeRole(
+    child: import("node:child_process").ChildProcess,
+    allocation: { allocationId: string; role: "web" | "lifecycle" | "broker" },
+  ): Promise<OriginalRoleInvocation>;
+  assertRoleInvocation(invocation: OriginalRoleInvocation): Promise<void>;
+  observeRoleScope(scope: OriginalManagerScope): Promise<OriginalManagerScope>;
   launchBootstrap(input: {
     allocation: {
       root: string;

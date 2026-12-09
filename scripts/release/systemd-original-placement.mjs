@@ -1,4 +1,5 @@
 import { assert, canonicalJson } from "./manifest.mjs";
+import process from "node:process";
 import { spawnOriginalChild, assertOriginalChild } from "./original-child.mjs";
 import { fields } from "./systemd-manager-io.mjs";
 import { originalPlacementIO } from "./original-placement-io.mjs";
@@ -10,6 +11,8 @@ const within = (group, scope) =>
 export class SystemdOriginalPlacement {
   #originalScopes = new WeakMap();
   #bootstrapInvocations = new WeakMap();
+  #roleInvocations = new WeakMap();
+  #roleChildren = new WeakSet();
   #uid;
   constructor({ io = originalPlacementIO } = {}) {
     this.io = io;
@@ -93,19 +96,29 @@ export class SystemdOriginalPlacement {
         (actor === process || (actor.connected && actor.exitCode == null)),
       "The original scope process is unavailable.",
     );
+    return this.#execution(
+      actor.pid,
+      actor === process ? undefined : process.pid,
+    );
+  }
+  async #execution(pid, expectedParent) {
+    assert(
+      Number.isSafeInteger(pid) && pid > 0,
+      "An exact live process identity is required.",
+    );
     const bootId = (
       await this.io.readFile("/proc/sys/kernel/random/boot_id")
     ).trim();
-    const stat = await this.io.readFile(`/proc/${actor.pid}/stat`);
+    const stat = await this.io.readFile(`/proc/${pid}/stat`);
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
     const start = fields[19];
     assert(
       /^[a-f0-9-]{36}$/.test(bootId) &&
         /^\d+$/.test(start) &&
-        (actor === process || Number(fields[1]) === process.pid),
+        (expectedParent === undefined || Number(fields[1]) === expectedParent),
       "An original child start and parent identity are required for manager scope observation.",
     );
-    const group = (await this.io.readFile(`/proc/${actor.pid}/cgroup`))
+    const group = (await this.io.readFile(`/proc/${pid}/cgroup`))
       .trim()
       .split("\n");
     assert(
@@ -118,9 +131,9 @@ export class SystemdOriginalPlacement {
       "Invalid original process cgroup.",
     );
     return {
-      pid: actor.pid,
+      pid,
       processIdentity: `${bootId}:${start}`,
-      pidNamespace: await this.io.readlink(`/proc/${actor.pid}/ns/pid`),
+      pidNamespace: await this.io.readlink(`/proc/${pid}/ns/pid`),
       controlGroup,
     };
   }
@@ -189,6 +202,181 @@ export class SystemdOriginalPlacement {
       "The original manager stop scope was replaced.",
     );
   }
+  async #requireManager() {
+    assert(
+      process.platform === "linux",
+      "Original process placement requires Linux.",
+    );
+    const capabilities = fields(
+      await this.io.exec("/usr/bin/systemctl", [
+        this.#manager(),
+        "show",
+        "--property=Version",
+      ]),
+    );
+    assert(
+      Number.parseInt(capabilities.Version) >= 257 &&
+        (await this.io.readlink("/proc/self/ns/mnt")) ===
+          (await this.#managerNamespace()),
+      "Original process placement requires systemd 257+ and the original manager mount namespace.",
+    );
+  }
+  #placeChild(child, unit, description) {
+    return this.io.exec("/usr/bin/busctl", [
+      this.#manager(),
+      "--allow-interactive-authorization=no",
+      "call",
+      "org.freedesktop.systemd1",
+      "/org/freedesktop/systemd1",
+      "org.freedesktop.systemd1.Manager",
+      "StartTransientUnit",
+      "ssa(sv)a(sa(sv))",
+      unit,
+      "fail",
+      "3",
+      "PIDs",
+      "au",
+      "1",
+      String(child.pid),
+      "Slice",
+      "s",
+      this.#manager() === "--system" ? "system.slice" : "app.slice",
+      "Description",
+      "s",
+      description,
+      "0",
+    ]);
+  }
+  async observeRoleScope(scope) {
+    const expected = structuredClone(scope);
+    assert(
+      expected &&
+        typeof expected === "object" &&
+        !Array.isArray(expected) &&
+        Object.keys(expected).sort().join() ===
+          "controlGroup,execution,invocationId,unit" &&
+        expected.execution &&
+        typeof expected.invocationId === "string" &&
+        typeof expected.controlGroup === "string",
+      "The original recorded role placement is required for observation.",
+    );
+    const execution = await this.#execution(expected.execution.pid);
+    const unit = await this.#scopeUnit(expected.unit);
+    assert(
+      same(execution, expected.execution) &&
+        unit.InvocationID === expected.invocationId &&
+        unit.ControlGroup === expected.controlGroup &&
+        execution.controlGroup === unit.ControlGroup,
+      "Original role manager invocation or process placement changed.",
+    );
+    const members = (
+      await this.io.readFile(`/sys/fs/cgroup${unit.ControlGroup}/cgroup.procs`)
+    )
+      .trim()
+      .split(/\s+/)
+      .map(Number);
+    assert(
+      members.includes(execution.pid),
+      "Original role cgroup membership is unavailable.",
+    );
+    assert(
+      same(await this.#execution(execution.pid), execution),
+      "Original role process changed during placement observation.",
+    );
+    const current = await this.#scopeUnit(expected.unit);
+    assert(
+      current.InvocationID === unit.InvocationID &&
+        current.ControlGroup === unit.ControlGroup,
+      "Original role manager changed during placement observation.",
+    );
+    return Object.freeze({
+      unit: expected.unit,
+      invocationId: current.InvocationID,
+      controlGroup: current.ControlGroup,
+      execution: Object.freeze(execution),
+    });
+  }
+  async placeRole(child, allocation) {
+    assertOriginalChild(child);
+    const { allocationId, role } = allocation ?? {};
+    assert(
+      allocation &&
+        typeof allocation === "object" &&
+        !Array.isArray(allocation) &&
+        Object.keys(allocation).sort().join() === "allocationId,role" &&
+        ["web", "lifecycle", "broker"].includes(role) &&
+        typeof allocationId === "string" &&
+        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(allocationId),
+      "A fixed original role and its exact allocation identity are required.",
+    );
+    assert(
+      !this.#roleChildren.has(child),
+      "Original role placement cannot be replayed for the same child.",
+    );
+    this.#roleChildren.add(child);
+    await this.#requireManager();
+    const parent = await this.captureOriginalScope();
+    const execution = await this.#actor(child);
+    const invocation = { child, scope: null, failure: null };
+    const original = { child, parent, scope: null, failure: null };
+    this.#roleInvocations.set(invocation, original);
+    const failed = (error) => {
+      original.failure ??= error;
+      invocation.failure ??= original.failure;
+    };
+    child.once("error", failed);
+    child.once("disconnect", () =>
+      failed(new Error("Original role placement lost its IPC child.")),
+    );
+    child.once("exit", () =>
+      failed(new Error("Original placed role exited; keep its roots.")),
+    );
+    try {
+      await this.assertOriginalScope(parent);
+      assert(
+        !original.failure && same(await this.#actor(child), execution),
+        "Original passive role changed before scope placement.",
+      );
+      const unit = `cloudx-role-${allocationId}.scope`;
+      await this.#placeChild(child, unit, `CloudX original ${role} role`);
+      const scope = await this.captureOriginalScope(child);
+      assert(
+        scope.unit === unit &&
+          scope.execution.pid === execution.pid &&
+          scope.execution.processIdentity === execution.processIdentity &&
+          scope.execution.pidNamespace === execution.pidNamespace,
+        "Original passive role was not placed in its allocated manager scope.",
+      );
+      original.scope = scope;
+      invocation.scope = scope;
+      await this.assertRoleInvocation(invocation);
+      return invocation;
+    } catch (error) {
+      failed(error);
+      throw Object.assign(error, { roleInvocation: invocation });
+    }
+  }
+  async assertRoleInvocation(invocation) {
+    const original = this.#roleInvocations.get(invocation);
+    assert(
+      original &&
+        original.child === invocation.child &&
+        original.scope &&
+        original.scope === invocation.scope,
+      "An exact original placed role invocation is required.",
+    );
+    if (original.failure) throw original.failure;
+    await this.assertOriginalScope(original.parent);
+    await this.assertOriginalScope(original.scope);
+    assert(
+      original.scope.unit !== original.parent.unit &&
+        !within(original.scope.controlGroup, original.parent.controlGroup) &&
+        !within(original.parent.controlGroup, original.scope.controlGroup),
+      "Original role must remain outside its parent's termination scope.",
+    );
+    await this.observeRoleScope(original.scope);
+    if (original.failure) throw original.failure;
+  }
   async launchBootstrap({ allocation, stopScopes, signal }) {
     assert(
       process.platform === "linux",
@@ -219,19 +407,7 @@ export class SystemdOriginalPlacement {
           scope.execution.pidNamespace === expected.pidNamespace,
         "Original termination scopes must match the reserved old and selected host executions.",
       );
-    const capabilities = fields(
-      await this.io.exec("/usr/bin/systemctl", [
-        this.#manager(),
-        "show",
-        "--property=Version",
-      ]),
-    );
-    assert(
-      Number.parseInt(capabilities.Version) >= 257 &&
-        (await this.io.readlink("/proc/self/ns/mnt")) ===
-          (await this.#managerNamespace()),
-      "Bootstrap transfer requires systemd 257+ and the original manager mount namespace.",
-    );
+    await this.#requireManager();
     signal.throwIfAborted();
     assert(
       allocation?.command?.startsWith("/") &&
@@ -286,30 +462,11 @@ export class SystemdOriginalPlacement {
       invocation.execution = await this.#actor(child);
       signal.throwIfAborted();
       // Move the still-passive original IPC child. systemd-run cannot preserve this channel.
-      await this.io.exec("/usr/bin/busctl", [
-        this.#manager(),
-        "--allow-interactive-authorization=no",
-        "call",
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-        "StartTransientUnit",
-        "ssa(sv)a(sa(sv))",
+      await this.#placeChild(
+        child,
         invocation.unit,
-        "fail",
-        "3",
-        "PIDs",
-        "au",
-        "1",
-        String(child.pid),
-        "Slice",
-        "s",
-        this.#manager() === "--system" ? "system.slice" : "app.slice",
-        "Description",
-        "s",
         "CloudX one-use original bootstrap custody",
-        "0",
-      ]);
+      );
       const unit = await this.#scopeUnit(invocation.unit);
       invocation.binding = {
         invocationId: unit.InvocationID,

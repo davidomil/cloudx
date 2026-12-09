@@ -394,3 +394,41 @@ live or quarantined ordinary lease remains, including after reconstruction.
 The original AccountStore retains unresolved per-account joins and their errors.
 This source implementation does not enable those missing
 producers, claim successful native planning, or authorize live adoption/deployment.
+
+### Original role placement and standalone gateway contracts
+
+The host passes its concrete `SystemdOriginalPlacement` to
+`OriginalRoleLaunches`. There is no implicit placement constructor. The launcher
+places each original web, lifecycle or broker child in its own manager scope
+before it sends the role startup message. The durable allocation records that
+scope. Admission and subsequent observations check its current invocation,
+membership, process birth and PID namespace. A failed or unknown placement keeps
+the allocation and its roots protected.
+
+Only the original placement object can validate its own opaque invocation.
+Transferred-role observation checks the complete recorded scope without granting
+original-child or stop-scope custody. Placement input is captured before the first
+await. Observation also captures the full expected scope before asynchronous
+reads, then returns observed facts rather than a mutable caller object.
+
+The manager adapter still submits numeric PIDs. Its before-and-after checks do
+not establish atomic process-handle binding during manager dispatch. This source
+path is not platform acceptance. The actual supported-manager validation and
+native handle contract remain required before deployment or merge. The
+[systemd 257 manager interface](https://www.freedesktop.org/software/systemd/man/257/org.freedesktop.systemd1.html)
+is the authoritative API reference; inert manager I/O is not evidence that the
+running installation meets that contract.
+
+`RuntimeIdentity` owns the shared generation, selection and terminal-output
+protocol contract. Standalone gateway code imports that module instead of the
+lifecycle owner. It no longer imports `ApplicationRequests`, `SessionStore` or
+domain service implementations through the identity helpers. A static dependency
+test checks the actual bundled local module graph. This is a coordinated internal
+module-path change; the old lifecycle module does not re-export compatibility
+aliases. It does not change the serialized runtime identity or selection format.
+
+The receiving-work fixtures use distinct inert coordinator and lifecycle actors
+with the original role launcher, placement and ingress source in one module
+graph. They do not qualify a process as its own parent or replace original
+placement authority with a successful observation stub. These fixtures prove
+source behavior only, not kernel placement or complete installed startup.

@@ -206,7 +206,7 @@ async function fixture({ uid = 0 } = {}) {
           999,
           faults.helperInsideOld
             ? "/system.slice/old.service"
-            : `/system.slice/cloudx-bootstrap-${transferId}.scope`,
+            : `/system.slice/${args[8]}`,
         );
         return 'o "/org/freedesktop/systemd1/job/1"';
       }
@@ -281,6 +281,7 @@ async function fixture({ uid = 0 } = {}) {
   };
   const launches = new OriginalRoleLaunches({
     journal, store, hostInstanceId: custody.identity.hostInstanceId,
+    placement,
     parent: Object.assign(new EventEmitter(), { connected: true }),
   });
   const transfer = new BootstrapTransfer({
@@ -424,6 +425,146 @@ it.each([
   expect(context.state.handoffs["original-bootstrap"].stage).toBe("unknown");
   expect(context.state.leases).toEqual(roots);
   expect(context.io.exec.mock.calls.some(([, args]) => args.includes("StartTransientUnit"))).toBe(false);
+});
+
+async function originalRoleFixture() {
+  const context = await fixture();
+  fake.spawn.mockReturnValueOnce(context.child);
+  const child = spawnOriginalChild("/source-fake/role", [], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  fake.spawn.mockClear();
+  return { ...context, child, allocation: { role: "lifecycle", allocationId: "11111111-2222-4333-8444-555555555556" } };
+}
+
+it("places the original passive role outside its parent scope before any role input", async () => {
+  const context = await originalRoleFixture();
+  const invocation = await context.placement.placeRole(context.child, context.allocation);
+  expect(invocation.child).toBe(context.child);
+  expect(invocation.scope.unit).toBe(`cloudx-role-${context.allocation.allocationId}.scope`);
+  expect(invocation.scope.execution.pid).toBe(context.child.pid);
+  expect(invocation.scope.controlGroup).not.toBe(context.stopScopes[0].controlGroup);
+  expect(context.child.send).not.toHaveBeenCalled();
+  await expect(context.placement.assertRoleInvocation(invocation)).resolves.toBeUndefined();
+  const observed = await context.placement.observeRoleScope(structuredClone(invocation.scope));
+  expect(observed).toEqual(invocation.scope);
+  await expect(context.placement.assertOriginalScope(observed)).rejects.toThrow(/reconstructed manager scope/);
+  await expect(context.placement.assertRoleInvocation({ ...invocation })).rejects.toThrow(/exact original placed role/);
+  await expect(new SystemdOriginalPlacement({ io: context.io }).assertRoleInvocation(invocation)).rejects.toThrow(/exact original placed role/);
+  await expect(context.placement.placeRole(context.child, context.allocation)).rejects.toThrow(/cannot be replayed/);
+});
+
+it.each(["web", "broker"])("qualifies a fixed %s role with the same original-placement boundary", async (role) => {
+  const context = await originalRoleFixture();
+  const invocation = await context.placement.placeRole(context.child, { ...context.allocation, role });
+  await expect(context.placement.assertRoleInvocation(invocation)).resolves.toBeUndefined();
+  expect(context.child.send).not.toHaveBeenCalled();
+});
+
+it("captures placement allocation values before awaiting manager qualification", async () => {
+  const context = await originalRoleFixture();
+  const allocation = { ...context.allocation };
+  const exec = context.io.exec.getMockImplementation();
+  context.io.exec.mockImplementation((file, args) => {
+    if (args.includes("--property=Version")) {
+      context.allocation.allocationId = "not-a-uuid";
+      context.allocation.role = "unapproved-role";
+    }
+    return exec(file, args);
+  });
+  const invocation = await context.placement.placeRole(context.child, context.allocation);
+  expect(invocation.scope.unit).toBe(`cloudx-role-${allocation.allocationId}.scope`);
+  const dispatch = context.io.exec.mock.calls.find(([, args]) => args.includes("StartTransientUnit"));
+  expect(dispatch[1]).toContain(`CloudX original ${allocation.role} role`);
+  expect(context.child.send).not.toHaveBeenCalled();
+});
+
+it("snapshots observation input before a final manager read can mutate the caller's metadata", async () => {
+  const context = await originalRoleFixture();
+  const invocation = await context.placement.placeRole(context.child, context.allocation);
+  const scope = structuredClone(invocation.scope);
+  const exec = context.io.exec.getMockImplementation();
+  let reads = 0;
+  context.io.exec.mockImplementation((file, args) => {
+    if (args[2]?.startsWith("cloudx-role-") && ++reads === 2) {
+      scope.invocationId = "b".repeat(32);
+      scope.controlGroup = "/foreign/scope";
+    }
+    return exec(file, args);
+  });
+  const observed = await context.placement.observeRoleScope(scope);
+  expect(observed).toEqual(invocation.scope);
+  expect(observed.controlGroup).toBe(observed.execution.controlGroup);
+  expect(observed.invocationId).not.toBe(scope.invocationId);
+  await expect(context.placement.assertOriginalScope(observed)).rejects.toThrow(/reconstructed manager scope/);
+});
+
+it("does not accept reconstructed child fields or unknown role placement", async () => {
+  const context = await originalRoleFixture();
+  await expect(context.placement.placeRole({ ...context.child }, context.allocation)).rejects.toThrow(/exact original spawn-returned/);
+  await expect(context.placement.placeRole(context.child, { ...context.allocation, role: "host" })).rejects.toThrow(/fixed original role/);
+  expect(context.io.exec.mock.calls.some(([, args]) => args.includes("StartTransientUnit"))).toBe(false);
+});
+
+it.each(["dispatch unknown", "inside parent", "lost process", "reused unit", "changed child", "missing membership"])(
+  "never treats %s as an admitted original role placement", async (fault) => {
+    const context = await originalRoleFixture();
+    if (fault === "dispatch unknown") context.faults.startError = new Error("Unknown role dispatch.");
+    if (fault === "inside parent") context.faults.helperInsideOld = true;
+    if (fault === "dispatch unknown" || fault === "inside parent") {
+      await expect(context.placement.placeRole(context.child, context.allocation)).rejects.toThrow(/unknown role dispatch|not placed/i);
+    } else {
+      const invocation = await context.placement.placeRole(context.child, context.allocation);
+      if (fault === "lost process") { context.child.emit("exit", 0); invocation.failure = null; }
+      if (fault === "reused unit") {
+        const exec = context.io.exec.getMockImplementation();
+        context.io.exec.mockImplementation(async (file, args) => {
+          const value = String(await exec(file, args));
+          return args[2]?.startsWith("cloudx-role-") ? value.replace(/InvocationID=a{32}/, `InvocationID=${"b".repeat(32)}`) : value;
+        });
+      }
+      if (fault === "changed child") invocation.child = { ...context.child };
+      if (fault === "missing membership") {
+        const readFile = context.io.readFile;
+        context.io.readFile = (file) => file.endsWith("/cgroup.procs") ? "123\n" : readFile(file);
+      }
+      await expect(context.placement.assertRoleInvocation(invocation)).rejects.toThrow(/original|placed role/i);
+    }
+    expect(context.child.send).not.toHaveBeenCalled();
+    expect(context.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+  },
+);
+
+it("rejects a manager role scope nested under the original parent's termination scope", async () => {
+  const context = await originalRoleFixture();
+  const exec = context.io.exec.getMockImplementation();
+  const nested = (value) => value.replaceAll("/system.slice/cloudx-role-", "/system.slice/old.service/cloudx-role-");
+  context.io.exec.mockImplementation(async (file, args) => nested(String(await exec(file, args))));
+  const readFile = context.io.readFile;
+  context.io.readFile = async (file) => nested(await readFile(file));
+  await expect(context.placement.placeRole(context.child, context.allocation)).rejects.toThrow(/outside its parent's termination scope/);
+  expect(context.child.send).not.toHaveBeenCalled();
+  expect(context.state.leases[`bootstrap:${transferId}`]).toBeDefined();
+});
+
+it.each(["process", "manager"])("refuses %s changes within an observation-only role scope read", async (fault) => {
+  const context = await originalRoleFixture();
+  const invocation = await context.placement.placeRole(context.child, context.allocation);
+  let reads = 0;
+  if (fault === "process") {
+    const readFile = context.io.readFile;
+    context.io.readFile = async (file) => {
+      const value = await readFile(file);
+      return file === "/proc/999/stat" && ++reads > 1 ? value.replace(/999$/, "1000") : value;
+    };
+  } else {
+    const exec = context.io.exec.getMockImplementation();
+    context.io.exec.mockImplementation(async (file, args) => {
+      const value = String(await exec(file, args));
+      return args[2]?.startsWith("cloudx-role-") && ++reads > 1
+        ? value.replace(/InvocationID=a{32}/, `InvocationID=${"b".repeat(32)}`) : value;
+    });
+  }
+  await expect(context.placement.observeRoleScope(invocation.scope)).rejects.toThrow(/changed during placement observation/);
+  expect(context.child.send).not.toHaveBeenCalled();
 });
 
 it.each([

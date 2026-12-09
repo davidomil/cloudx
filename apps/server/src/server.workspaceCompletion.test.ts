@@ -7,14 +7,9 @@ import type { FastifyReply, FastifyRequest, FastifyServerOptions } from "fastify
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { descriptorFromPlugin, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
 
-const roleTransport = vi.hoisted(() => ({ child: undefined as any, identity: "" }));
 vi.mock("node:child_process", async original => ({
   ...await original<typeof import("node:child_process")>(),
-  spawn: (_command: string, _args: string[], options: any) => {
-    if (!roleTransport.child || !options.env?.CLOUDX_ROLE_ALLOCATION_ID) throw new Error("Unplanned inert role dispatch.");
-    const child = roleTransport.child; roleTransport.child = undefined;
-    queueMicrotask(() => child.emit("spawn")); return child;
-  },
+  spawn: () => { throw new Error("Unplanned inert role dispatch."); },
 }));
 const transport = vi.hoisted(() => ({
   received: new Map<string, { request: FastifyRequest; reply: FastifyReply }>(),
@@ -43,9 +38,8 @@ import { HookRegistry } from "./hooks/HookRegistry.js";
 import http from "node:http";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
-import { assertRoleOwnership, OriginalRoleLaunches } from "../../../scripts/release/role-launches.mjs";
+import { assertRoleOwnership } from "../../../scripts/release/role-launches.mjs";
 import { ArtifactStore } from "../../../scripts/release/artifact-store.mjs";
-import { StableIngress } from "../../../scripts/release/stable-ingress.mjs";
 import { lockActor } from "../../../scripts/release/fixtures/installation-lock-source.mjs";
 import type { DependencyLease, InstallationState } from "../../../scripts/release/journal.mjs";
 import type { RoleObservation } from "../../../scripts/release/role-launches.mjs";
@@ -59,7 +53,9 @@ import { SessionStateStore } from "./workspace/SessionStateStore.js";
 import { WorkspaceCommandService } from "./workspace/WorkspaceCommandService.js";
 import { TabContextService } from "./context/TabContextService.js";
 import { ownedContextFiles } from "./fixtures/OwnedContextFiles.js";
+import { originalLifecycleRole } from "./fixtures/OriginalLifecycleRole.js";
 import { LocalWebPlugin } from "./plugins/LocalWebPlugin.js";
+import { isRoutineApplicationRead } from "../../../scripts/release/application-request.mjs";
 
 const web = { generation: "2", manifestDigest: "b".repeat(64) };
 type FixtureSnapshot = InstallationState & {
@@ -83,7 +79,7 @@ beforeEach(() => {
   vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
     file === "/proc/self/ns/pid" ? "pid:[304]" : Reflect.apply(link, fs, [file, ...args])) as typeof link);
 });
-afterEach(() => { if (!sharedOrdinaryFixture) vi.restoreAllMocks(); });
+afterEach(() => { vi.clearAllMocks(); if (!sharedOrdinaryFixture) vi.restoreAllMocks(); });
 
 async function fixture(memoryJournal = false, withSessions = false, restoreLocalWeb = false) {
   const boundedTelemetry = memoryJournal && withSessions;
@@ -167,24 +163,19 @@ async function fixture(memoryJournal = false, withSessions = false, restoreLocal
     close(done: () => void) { this.listening = false; done(); },
   });
   vi.spyOn(http, "createServer").mockReturnValue(listener as any);
-  const launches = new OriginalRoleLaunches({ journal, store, hostInstanceId: "host",
-    parent: new EventEmitter() as any, configurations: { lifecycle: { endpoint: "/inert/lifecycle.sock", env: {} } } });
-  const ingress = new StableIngress({ journal, launches, hostInstanceId: "host", host: "127.0.0.1", port: 3001, trustedOrigins: ["http://localhost:3001"] });
-  await ingress.listen();
   let endpointInode = 10;
-  const identity = runtime.identity(); roleTransport.identity = `${identity.bootId}:${identity.processStarted}`;
+  const identity = runtime.identity();
   const child = Object.assign(new EventEmitter(), { pid: process.pid, connected: true, exitCode: null, signalCode: null,
     send: (message: any, done: (error?: Error) => void) => {
       if (message.type === "cloudx-role-start") {
         originalAllocation = message.allocation;
         done(); queueMicrotask(() => child.emit("message", { type: "cloudx-role-ready", allocationDigest: message.allocation.allocationDigest,
-          endpoint: message.allocation.endpoint, instanceId: identity.instanceId, pid: process.pid, processIdentity: roleTransport.identity }));
+          endpoint: message.allocation.endpoint, instanceId: identity.instanceId, pid: process.pid, processIdentity: `${identity.bootId}:${identity.processStarted}` }));
       } else if (message.type === "cloudx-role-admit") {
         void runtime.openAdmission().then(() => { done(); child.emit("message", { type: "cloudx-role-admitted",
           allocationDigest: message.allocationDigest, instanceId: identity.instanceId }); }, done);
       } else throw new Error("Unplanned inert role command.");
     } });
-  roleTransport.child = child;
   const lstat = fsp.lstat, realpath = fsp.realpath, readFile = fsp.readFile, readlink = fsp.readlink, readdir = fsp.readdir;
   vi.spyOn(fsp, "lstat").mockImplementation((async (file: any, ...args: any[]) =>
     file === "/inert" || file === "/inert/lifecycle.sock" ? { isDirectory: () => file === "/inert", isSocket: () => file.endsWith(".sock"),
@@ -243,6 +234,10 @@ async function fixture(memoryJournal = false, withSessions = false, restoreLocal
     });
     return upload;
   }) as typeof http.request);
+  const { launches, StableIngress } = await originalLifecycleRole({ journal, store, hostInstanceId: "host", child, identity,
+    configurations: { lifecycle: { endpoint: "/inert/lifecycle.sock", env: {} } } });
+  const ingress = new StableIngress({ journal, launches, hostInstanceId: "host", host: "127.0.0.1", port: 3001, trustedOrigins: ["http://localhost:3001"] });
+  await ingress.listen();
   const passive = await launches.launch("update", "lifecycle");
   const observation = await launches.admit(passive.launchRef);
   const current = journal.readExisting((value: any) => structuredClone(value.active));
@@ -449,11 +444,15 @@ it.each([undefined, false, 0])("retains a request-local cancellation before prep
 });
 
 it("keeps an unconverted real workspace read held and refuses a second completion offer", async () => {
-  const f = await fixture();
+  const f = await fixture(), target = "/api/workspace?refresh=1";
   try {
-    expect((await f.send("/api/workspace", "GET")).status).toBe(200);
+    expect(isRoutineApplicationRead({ method: "GET", target, kind: "http" })).toBe(false);
+    const response = await f.send(target, "GET");
+    expect(response.status, response.body).toBe(200);
+    expect(JSON.parse(response.body)).toMatchObject(JSON.parse(JSON.stringify(f.workspace.snapshot())));
     await expect(f.ingress.close()).rejects.toThrow(/unsettled/);
     const binding = Object.values(f.state().leases)[0]!.consumer.application;
+    expect(binding).toMatchObject({ target });
     const body = { binding, challenge: randomUUID() };
     const first = await f.app.inject({ method: "POST", url: "/internal/lifecycle/requests/prepare", headers: { host: "localhost:3001" }, payload: body });
     expect(first.statusCode).toBe(200); expect(first.json().completion).toBeNull();
@@ -821,8 +820,12 @@ it.each(cancelledOwnerFaults)("preserves first cancellation $reason while a rest
 
 it.each(["method", "path"] as const)("rejects current %s owner drift on a held unconverted real read", async identity => {
   const f = await fixture(), originalMethod = f.workspace.persistDurably, originalPath = f.workspace.workspacePath;
+  const target = "/api/workspace?refresh=1";
   try {
-    expect((await f.send("/api/workspace", "GET")).status).toBe(200);
+    expect(isRoutineApplicationRead({ method: "GET", target, kind: "http" })).toBe(false);
+    const response = await f.send(target, "GET");
+    expect(response.status, response.body).toBe(200);
+    expect(JSON.parse(response.body)).toMatchObject(JSON.parse(JSON.stringify(f.workspace.snapshot())));
     await expect(f.ingress.close()).rejects.toThrow(/unsettled/);
     if (identity === "method") f.workspace.persistDurably = async () => {};
     else Object.assign(f.workspace, { workspacePath: path.join(f.root, "replacement-workspace.json") });
@@ -1111,7 +1114,7 @@ describe.each(["action", "update"] as const)("sustained ordinary %s requests", o
     });
     afterAll(async () => {
       try { await f?.close(); }
-      finally { sharedOrdinaryFixture = false; vi.restoreAllMocks(); }
+      finally { sharedOrdinaryFixture = false; vi.clearAllMocks(); vi.restoreAllMocks(); }
     });
     for (let batch = 0; batch < 11; batch++) it(`retires batch ${batch + 1} while the original receiving roots stay held`, async () => {
       const current = f!, window = current.workspace.getActiveWindow();

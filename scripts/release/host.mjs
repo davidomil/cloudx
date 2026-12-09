@@ -141,6 +141,7 @@ export function createReleaseHost({
     store,
     hostInstanceId,
     configurations: roleConfigurations,
+    placement,
   });
   owner.bindRoleLaunches(launches);
   const ingress = ingressOptions

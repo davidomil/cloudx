@@ -89,6 +89,7 @@ import net from "node:net";
 import { RoleCustodyChannel } from "./role-custody.mjs";
 import { SystemdCandidateManager } from "./systemd-candidate-manager.mjs";
 import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
+import { originalRolePlacementSource } from "./fixtures/original-role-placement-source.mjs";
 
 const hash = (letter) => `sha256:${letter.repeat(64)}`;
 function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
@@ -172,11 +173,14 @@ function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
       return true;
     }),
   };
+  const placementSource = originalRolePlacementSource();
+  const rolePlacement = new SystemdOriginalPlacement({ io: placementSource.io });
   const make = (hostInstanceId = "original-host") =>
     new OriginalRoleLaunches({
       journal,
       store,
       hostInstanceId,
+      placement: rolePlacement,
       parent: Object.assign(new EventEmitter(), { connected: true }),
       configurations: {
         web: {
@@ -189,7 +193,7 @@ function fixture({ dependencies = ["node", "bootstrap"] } = {}) {
       },
     });
   const launches = make();
-  return { state, journal, store, launches, make };
+  return { state, journal, store, launches, make, placementSource, rolePlacement };
 }
 beforeEach(() => {
   fake.spawn.mockReset();
@@ -460,6 +464,22 @@ it("starts the selected original lifecycle without a circular lifecycle endpoint
     /not pending/i,
   );
 });
+it("admits one original writer when duplicate requests overlap placement checks", async () => {
+  const subject = initialLifecycleFixture();
+  const ready = await subject.launches.launch("update", "lifecycle");
+  subject.state.handoffs["original-bootstrap"].stage = "ownership-committed";
+  const results = await Promise.allSettled([
+    subject.launches.admit(ready.launchRef),
+    subject.launches.admit(ready.launchRef),
+  ]);
+  expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+  const rejected = results.find(result => result.status === "rejected");
+  expect(rejected.reason.message).toMatch(/not pending/i);
+  expect(subject.state.operations.update.roleLaunches.lifecycle.admission).toBe("active");
+  expect((await subject.launches.observe(ready.launchRef)).admission).toBe("active");
+  expect(Object.keys(subject.state.leases)).toHaveLength(1);
+});
+
 it("observes and admits the original selected writer after final successor custody", async () => {
   const f = initialLifecycleFixture();
   const ready = await f.launches.launch("update", "lifecycle");
@@ -590,6 +610,7 @@ async function retainedCustodyFixture(role = "web") {
     hostInstanceId: identity.hostInstanceId,
     configurations: f.launches.configurations,
     parent,
+    placement: new SystemdOriginalPlacement({ io: f.placementSource.io }),
   });
   const helper = Object.assign(new EventEmitter(), {
     pid: identity.pid,
@@ -1246,7 +1267,7 @@ it.each(["execution", "receipt"])("refuses current allocation %s drift during re
   expect(Object.keys(f.state.leases)).toHaveLength(1);
 });
 
-it.each(["execution", "receipt", "stage"])("refuses current allocation %s drift at custody commit", async (changed) => {
+it.each(["execution", "receipt", "stage", "placement"])("refuses current allocation %s drift at custody commit", async (changed) => {
   const f = await retainedCustodyFixture();
   await f.reserve();
   f.select();
@@ -1256,6 +1277,7 @@ it.each(["execution", "receipt", "stage"])("refuses current allocation %s drift 
   const current = f.state.operations.update.roleLaunches.web;
   if (changed === "execution") current.execution.pid++;
   else if (changed === "receipt") current.receipt.instanceId = "foreign";
+  else if (changed === "placement") current.placement.invocationId = "b".repeat(32);
   else current.stage = "unknown";
   expect(() => f.recipient.commitCustody(f.state, f.ready.launchRef, observed))
     .toThrow(/allocation|custody|changed/i);
@@ -1346,6 +1368,7 @@ it.each([
   ["execution", (f) => { f.state.operations.update.roleLaunches.web.execution.executionId = "foreign"; }],
   ["receipt", (f) => { f.state.operations.update.roleLaunches.web.receipt.instanceId = "foreign"; }],
   ["allocation stage", (f) => { f.state.operations.update.roleLaunches.web.stage = "unknown"; }],
+  ["placement", (subject) => { subject.state.operations.update.roleLaunches.web.placement.invocationId = "b".repeat(32); }],
   ["custody", (f) => { f.state.operations.update.roleLaunches.web.custody.transferId = "foreign"; }],
   ["lease roots", (f) => { f.state.leases[`role:${f.allocation.allocationId}`].components = []; }],
   ["extra lease field", (f) => { f.state.leases[`role:${f.allocation.allocationId}`].authority = "foreign"; }],
@@ -1401,3 +1424,165 @@ it("refuses environment keys outside the selected role's closed configuration", 
   expect(fake.spawn).not.toHaveBeenCalled();
   expect(f.state.leases).toEqual({});
 });
+
+it.each([
+  ["missing placement", () => undefined],
+  ["candidate manager", () => new SystemdCandidateManager()],
+  ["placement lookalike", () => ({ placeRole() {}, assertRoleInvocation() {}, observeRoleScope() {} })],
+])("rejects a %s as role placement authority", (_name, authority) => {
+  expect(() => new OriginalRoleLaunches({ placement: authority() }))
+    .toThrow(/concrete original placement authority/i);
+});
+
+it("waits for actual manager placement and stores its scope before sending startup input", async () => {
+  const subject = fixture();
+  const execute = subject.placementSource.io.exec;
+  let releasePlacement;
+  subject.placementSource.io.exec = async (file, args) => {
+    const result = await execute(file, args);
+    if (file === "/usr/bin/busctl")
+      await new Promise((resolve) => { releasePlacement = resolve; });
+    return result;
+  };
+  const launched = subject.launches.launch("update", "web");
+  await untilStarted(() => typeof releasePlacement === "function");
+  const allocation = subject.state.operations.update.roleLaunches.web;
+  const roots = structuredClone(subject.state.leases);
+  expect(allocation.stage).toBe("accepted");
+  expect(allocation.placement).toBeUndefined();
+  expect(fake.ready).toBeNull();
+  releasePlacement();
+  const observed = await launched;
+  const stored = subject.state.operations.update.roleLaunches.web;
+  expect(stored.placement).toEqual({
+    unit: `cloudx-role-${allocation.allocationId}.scope`,
+    invocationId: "a".repeat(32),
+    controlGroup: subject.placementSource.groups.get(999),
+    execution: {
+      pid: observed.owner.pid, processIdentity: observed.owner.identity,
+      pidNamespace: observed.owner.execution.pidNamespace,
+      controlGroup: subject.placementSource.groups.get(999),
+    },
+  });
+  expect(fake.ready.allocation.placement).toEqual(stored.placement);
+  expect(subject.state.leases).toEqual(roots);
+});
+
+it.each(["parent scope", "nested parent scope", "different birth", "different namespace", "unknown dispatch"])(
+  "refuses %s before sending any role startup input and keeps all roots",
+  async (boundary) => {
+    const subject = fixture();
+    const source = subject.placementSource;
+    const execute = source.io.exec;
+    if (boundary === "different birth") source.starts.set(999, "11");
+    if (boundary === "different namespace") source.namespaces.set(999, "pid:[305]");
+    source.io.exec = async (file, args) => {
+      if (file === "/usr/bin/busctl" && boundary === "parent scope") return 'o "/fixture/job/1"';
+      const result = await execute(file, args);
+      if (file === "/usr/bin/busctl") {
+        if (boundary === "nested parent scope") {
+          const unit = source.units.get(args[8]);
+          unit.controlGroup = `${source.groups.get(process.pid)}/${args[8]}`;
+          source.groups.set(999, unit.controlGroup);
+        }
+        if (boundary === "unknown dispatch") throw Error("Inert role placement outcome is unknown.");
+      }
+      return result;
+    };
+    try {
+      await expect(subject.launches.launch("update", "web")).rejects.toThrow(/scope|execution|placement/i);
+      expect(fake.ready).toBeNull();
+      expect(fake.spawn).toHaveBeenCalledTimes(1);
+      expect(subject.state.operations.update.roleLaunches.web.stage).toBe("unknown");
+      const roots = structuredClone(subject.state.leases);
+      expect(Object.keys(roots)).toHaveLength(1);
+      await expect(subject.launches.launch("update", "web")).rejects.toThrow(/cannot be replayed/i);
+      expect(subject.state.leases).toEqual(roots);
+    } finally {
+      fake.spawn.mock.results[0].value.emit("exit");
+    }
+  },
+);
+
+it("rechecks original placement after its durable dispatch checkpoint and before startup send", async () => {
+  const subject = fixture();
+  const transaction = subject.journal.withTransaction;
+  subject.journal.withTransaction = async (change) => {
+    const result = await transaction(change);
+    const allocation = subject.state.operations.update.roleLaunches?.web;
+    if (allocation?.stage === "dispatched")
+      subject.placementSource.units.get(allocation.placement.unit).invocationId = "b".repeat(32);
+    return result;
+  };
+  try {
+    await expect(subject.launches.launch("update", "web")).rejects.toThrow(/scope|invocation|placement/i);
+    expect(fake.ready).toBeNull();
+    expect(subject.state.operations.update.roleLaunches.web.stage).toBe("unknown");
+    expect(Object.keys(subject.state.leases)).toHaveLength(1);
+  } finally {
+    fake.spawn.mock.results[0].value.emit("exit");
+  }
+});
+
+it.each(["before admission", "during admission checkpoint"])(
+  "refuses role scope drift %s without sending writer admission",
+  async (boundary) => {
+    const subject = initialLifecycleFixture();
+    const observed = await subject.launches.launch("update", "lifecycle");
+    subject.state.handoffs["original-bootstrap"].stage = "ownership-committed";
+    const allocation = subject.state.operations.update.roleLaunches.lifecycle;
+    const roots = structuredClone(subject.state.leases);
+    const send = vi.spyOn(fake.spawn.mock.results[0].value, "send");
+    const drift = () => { subject.placementSource.units.get(allocation.placement.unit).invocationId = "b".repeat(32); };
+    if (boundary === "before admission") drift();
+    else {
+      const transaction = subject.journal.withTransaction;
+      subject.journal.withTransaction = async (change) => {
+        const result = await transaction(change);
+        if (subject.state.operations.update.roleLaunches.lifecycle.admission === "opening") drift();
+        return result;
+      };
+    }
+    await expect(subject.launches.admit(observed.launchRef)).rejects.toThrow(/scope|invocation|placement/i);
+    expect(send).not.toHaveBeenCalled();
+    expect(subject.state.leases).toEqual(roots);
+  },
+);
+
+it("rejects edited local placement metadata without replacing its opaque invocation", async () => {
+  const subject = fixture();
+  const observed = await subject.launches.launch("update", "web");
+  const allocation = subject.state.operations.update.roleLaunches.web;
+  allocation.placement.invocationId = "b".repeat(32);
+  subject.placementSource.units.get(allocation.placement.unit).invocationId = allocation.placement.invocationId;
+  await expect(subject.launches.observe(observed.launchRef)).rejects.toThrow(/invocation|scope changed/i);
+  expect(Object.keys(subject.state.leases)).toHaveLength(1);
+});
+
+it.each(["accepted receipt", "ownership observation", "committed observation"])(
+  "requires current transferred placement before %s and keeps all custody guards",
+  async (boundary) => {
+    const subject = await retainedCustodyFixture();
+    await subject.reserve();
+    subject.select();
+    await subject.launches.offerCustody(subject.ready.launchRef, subject.transferId);
+    const accepted = await subject.recipient.acceptCustody(subject.ready.launchRef, subject.transferId);
+    if (boundary === "committed observation") {
+      const observed = await subject.recipient.observeForOwnership(subject.ready.launchRef);
+      subject.recipient.commitCustody(subject.state, subject.ready.launchRef, observed);
+    }
+    const before = structuredClone(subject.state);
+    const writes = fake.net.writes.length;
+    subject.placementSource.units.get(subject.allocation.placement.unit).invocationId = "b".repeat(32);
+    const result = boundary === "accepted receipt"
+      ? subject.recipient.assertCustodyAccepted(accepted)
+      : boundary === "ownership observation"
+        ? subject.recipient.observeForOwnership(subject.ready.launchRef)
+        : subject.recipient.observe(subject.ready.launchRef);
+    await expect(result).rejects.toThrow(/role.*invocation|role.*placement/i);
+    expect(fake.net.writes).toHaveLength(writes);
+    expect(subject.state).toEqual(before);
+    expect(subject.pair.first.destroyed).toBe(false);
+    expect(subject.pair.second.destroyed).toBe(false);
+  },
+);

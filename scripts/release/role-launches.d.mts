@@ -1,6 +1,7 @@
 import type { ReleaseJournal } from "./journal.mjs";
 import type { ArtifactStore } from "./artifact-store.mjs";
 import type { Entrypoint } from "./manifest.mjs";
+import type { OriginalManagerScope, SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 export interface RoleLaunchReference {
   operationId: string;
   role: string;
@@ -31,6 +32,7 @@ export interface RoleAllocation {
   assetsDirectory?: string;
   observationHost: string;
   configurationDigest: string;
+  placement?: OriginalManagerScope;
   stage: "accepted" | "dispatched" | "live" | "unknown";
 }
 export interface RoleObservation {
@@ -73,6 +75,7 @@ export class OriginalRoleLaunches {
     store: ArtifactStore;
     hostInstanceId: string;
     parent?: NodeJS.Process;
+    placement: SystemdOriginalPlacement;
     configurations?: Record<
       string,
       {
