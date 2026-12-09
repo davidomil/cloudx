@@ -79,6 +79,10 @@ export class ReleaseHost {
   listen(): Promise<this>;
   close(): Promise<void>;
   drainEndpoints(): Promise<void>;
+  install(input: {
+    operationId: string;
+    selection: { channel: string } | { digest: string };
+  }): Promise<import("./journal.mjs").ActiveGeneration>;
   initialize(input: { operationId: string; expectedGeneration: 0 }): Promise<unknown>;
   update(input: import("@cloudx/shared").InstallationUpdateRequest): Promise<{ operationId: string; stage: import("./journal.mjs").ReleaseOperation["stage"] }>;
   updateStatus(): Promise<import("@cloudx/shared").InstallationUpdateStatus>;

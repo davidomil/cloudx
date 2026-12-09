@@ -30,6 +30,15 @@ export function startFreshReleaseHost(
   input: { domains: string[] },
 ): Promise<import("./host.mjs").ReleaseHost>;
 
+export function installRelease(
+  configurationFile: string,
+  input: {
+    domains: string[];
+    operationId: string;
+    selection: { channel: string } | { digest: string };
+  },
+): Promise<import("./journal.mjs").ActiveGeneration>;
+
 export function startReleaseHostCommand(
   args: readonly string[],
 ): Promise<import("./host.mjs").ReleaseHost>;

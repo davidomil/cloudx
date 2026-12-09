@@ -181,6 +181,30 @@ export async function startFreshReleaseHost(configurationFile, { domains }) {
   return host.listen();
 }
 
+export async function installRelease(configurationFile, value) {
+  value = structuredClone(value);
+  assert(
+    value && Object.getPrototypeOf(value) === Object.prototype &&
+      Object.keys(value).sort().join() === "domains,operationId,selection" &&
+      typeof value.operationId === "string" &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value.operationId) &&
+      !["__proto__", "constructor", "prototype"].includes(value.operationId) &&
+      Array.isArray(value.domains) && value.domains.length > 0 && value.domains.length <= 64 &&
+      new Set(value.domains).size === value.domains.length &&
+      value.domains.every(domain => typeof domain === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(domain)) &&
+      value.selection && Object.getPrototypeOf(value.selection) === Object.prototype &&
+      Object.keys(value.selection).length === 1 &&
+      ((Object.hasOwn(value.selection, "channel") && typeof value.selection.channel === "string" &&
+        /^[a-z][a-z0-9-]{0,31}$/.test(value.selection.channel)) ||
+       (Object.hasOwn(value.selection, "digest") && typeof value.selection.digest === "string" &&
+        /^sha256:[a-f0-9]{64}$/.test(value.selection.digest))),
+    "First installation requires only explicit domains, operationId and approved selection.",
+  );
+  const { domains, ...request } = value;
+  const host = await startFreshReleaseHost(configurationFile, { domains });
+  return host.install(request);
+}
+
 export async function startReceivedReleaseHost(configurationFile) {
   const configuration = await readHostConfiguration(configurationFile);
   const { runBootstrapHelper } = await import("./bootstrap-entry.mjs");

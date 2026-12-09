@@ -72,6 +72,17 @@ function input(value, keys, required = keys) {
 const conflict = (message) =>
   Object.assign(new Error(message), { statusCode: 409 });
 
+async function joinReleaseJob(job) {
+  const [admission, completion] = await Promise.allSettled([
+    job.admission,
+    job.finished,
+  ]);
+  if (completion.status === "rejected") throw completion.reason;
+  if (job.failure) throw job.failure.reason;
+  if (admission.status === "rejected") throw admission.reason;
+  return { admission: admission.value, result: completion.value };
+}
+
 /** Explicit installation startup. Role launch and observation retain their original host authority. */
 export function createReleaseHost({
   root,
@@ -199,6 +210,25 @@ export async function createFreshReleaseHost(options, { domains }) {
 
 /** This operation owner survives web generations; clients submit fixed protocol actions. */
 export class ReleaseHost {
+  #installationStarted = false;
+  #installing = false;
+  #controlActions = 0;
+
+  #assertControlAvailable() {
+    if (this.#installing)
+      throw conflict("The original first installation still owns control mutations.");
+  }
+
+  async #controlAction(action) {
+    this.#assertControlAvailable();
+    this.#controlActions++;
+    try {
+      return await action();
+    } finally {
+      this.#controlActions--;
+    }
+  }
+
   constructor({
     root,
     socketPath,
@@ -371,7 +401,8 @@ export class ReleaseHost {
 
   async handle(request, response) {
     let code = 200,
-      body;
+      body,
+      mutating = false;
     try {
       if (request.headers.origin || request.headers.authorization)
         throw Object.assign(new Error("Use the private installation client."), {
@@ -382,6 +413,9 @@ export class ReleaseHost {
       else if (request.method === "GET" && request.url === "/v1/status")
         body = await this.status();
       else if (request.method === "POST") {
+        this.#assertControlAvailable();
+        this.#controlActions++;
+        mutating = true;
         let length = 0;
         const chunks = [];
         for await (const chunk of request) {
@@ -446,6 +480,8 @@ export class ReleaseHost {
     } catch (error) {
       code = error.statusCode ?? (error.code === "EADDRINUSE" ? 409 : 400);
       body = { error: error.message };
+    } finally {
+      if (mutating) this.#controlActions--;
     }
     response.writeHead(code, {
       "content-type": "application/json",
@@ -454,7 +490,58 @@ export class ReleaseHost {
     response.end(JSON.stringify(body ?? {}));
   }
 
+  async install(value) {
+    value = input(structuredClone(value), ["operationId", "selection"]);
+    assert(!this.#installationStarted, "First installation cannot be replayed.");
+    assert(
+      this.originalAllocation?.grant && this.bootstrap &&
+        this.custody === this.originalAllocation.custody && !this.job && !this.#controlActions,
+      "First installation requires this listening original installer without a competing operation.",
+    );
+    this.#installationStarted = true;
+    this.#installing = true;
+    try {
+      const before = await this.journal.read();
+      assert(!before.active && before.handoffs["original-bootstrap"]?.stage === "installer-custody",
+        "First installation requires unused original installer custody, not an existing selection.");
+      const preparation = await this.#prepareJob({ ...value, expectedGeneration: 0 });
+      const { result: prepared } = await joinReleaseJob(preparation);
+      const ready = (await this.journal.read()).operations[value.operationId];
+      assert(prepared?.id === value.operationId && prepared.stage === "ready" &&
+        prepared.expectedGeneration === 0 && canonicalJson(ready) === canonicalJson(prepared),
+      "First installation requires its exact completed ready preparation.");
+      const initialization = this.#initializeJob({ operationId: value.operationId, expectedGeneration: 0 });
+      const { admission } = await joinReleaseJob(initialization);
+      const state = await this.journal.read();
+      const operation = state.operations[value.operationId];
+      const transfer = state.handoffs["original-bootstrap"];
+      assert(operation?.stage === "active" && operation.attempt === prepared.attempt &&
+        operation.manifestDigest === prepared.manifestDigest &&
+        transfer?.stage === "complete" && transfer.previous === null &&
+        transfer.operationId === value.operationId && transfer.attempt === prepared.attempt &&
+        transfer.transferId === admission.transferId &&
+        state.active?.operationId === value.operationId && state.active.generation === 1 &&
+        state.active.manifestDigest === prepared.manifestDigest &&
+        canonicalJson(state.active) === canonicalJson(transfer.selected),
+      "First installation requires its exact completed bootstrap and observed active release.");
+      return structuredClone(state.active);
+    } finally {
+      this.#installing = false;
+    }
+  }
+
   async prepare(value) {
+    return this.#controlAction(async () => {
+      const job = await this.#prepareJob(value);
+      await job.admission;
+      return {
+        operationId: value.operationId,
+        stage: (await this.journal.read()).operations[value.operationId].stage,
+      };
+    });
+  }
+
+  async #prepareJob(value) {
     const existing = (await this.journal.read()).operations[value.operationId];
     let release;
     if (existing) {
@@ -476,13 +563,14 @@ export class ReleaseHost {
         this.job.expectedGeneration !== value.expectedGeneration)
     )
       throw conflict("Another release operation is preparing.");
-    if (!this.job) {
+    let job = this.job;
+    if (!job) {
       let admitted, failed;
       const admission = new Promise((resolve, reject) => {
         admitted = resolve;
         failed = reject;
       });
-      const job = {
+      job = {
         kind: "prepare",
         id: value.operationId,
         digest: release.approvedDigest,
@@ -499,20 +587,21 @@ export class ReleaseHost {
           onAdmitted: admitted,
         })
         .catch((error) => {
+          job.failure = { reason: error };
           failed(error);
         })
         .finally(() => {
           if (this.job === job) this.job = undefined;
         });
     }
-    await this.job?.admission;
-    return {
-      operationId: value.operationId,
-      stage: (await this.journal.read()).operations[value.operationId].stage,
-    };
+    return job;
   }
 
   async update(value) {
+    return this.#controlAction(() => this.#update(value));
+  }
+
+  async #update(value) {
     value = structuredClone(value);
     input(value, ["operationId", "selection", "expectedGeneration"]);
     const before = await this.journal.read();
@@ -583,13 +672,17 @@ export class ReleaseHost {
   }
 
   async initialize(value) {
+    return this.#controlAction(() => this.#initializeJob(value).admission);
+  }
+
+  #initializeJob(value) {
     value = structuredClone(value);
     assert(value.expectedGeneration === 0 && this.originalAllocation?.grant && this.bootstrap,
       "First startup requires an original installer and expected generation zero.");
     if (this.job) {
       assert(this.job.kind === "initialize" && this.job.id === value.operationId,
         "Another installation operation is already running.");
-      return this.job.admission;
+      return this.job;
     }
     let admitted, failed;
     const admission = new Promise((resolve, reject) => { admitted = resolve; failed = reject; });
@@ -601,6 +694,7 @@ export class ReleaseHost {
       const scope = await this.placement.captureOriginalScope();
       return this.dispatchBootstrap(reference, { stopScopes: [scope], signal: new AbortController().signal });
     })().catch(async (error) => {
+      job.failure = { reason: error };
       failed(error);
       const diagnostic = String(error?.message ?? error).slice(0, 4096);
       this.bootstrapFailure = { operationId: value.operationId, diagnostic };
@@ -615,18 +709,20 @@ export class ReleaseHost {
     }).finally(() => {
       if (this.job === job) this.job = undefined;
     });
-    return admission;
+    return job;
   }
 
   async beginBootstrapTransfer(input, options) {
-    assert(input.previous === null,
-      "Existing installation ownership requires sealed maintenance before host replacement.");
-    assert(
-      this.bootstrap,
-      "The original installation host must hold current bootstrap custody.",
-    );
-    const reference = await this.bootstrap.reserve(input);
-    return this.dispatchBootstrap(reference, options);
+    return this.#controlAction(async () => {
+      assert(input.previous === null,
+        "Existing installation ownership requires sealed maintenance before host replacement.");
+      assert(
+        this.bootstrap,
+        "The original installation host must hold current bootstrap custody.",
+      );
+      const reference = await this.bootstrap.reserve(input);
+      return this.dispatchBootstrap(reference, options);
+    });
   }
 
   async dispatchBootstrap(reference, options) {
