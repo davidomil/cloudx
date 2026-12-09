@@ -5,14 +5,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { ArtifactStore } from "../release/artifact-store.mjs";
 import {
   assert,
   canonicalJson,
   digestPattern,
   relativePath,
 } from "../release/manifest.mjs";
-import { RuntimeCompatibilityProducer } from "../release/runtime-compatibility-producer.mjs";
 
 const componentDependencies = {
   node: [],
@@ -293,6 +291,9 @@ export async function verifyAssemblyArtifacts({
     same((await fs.readdir(artifactDirectory)).sort(), expected),
     "Assembly upload must contain exactly its source, JSON and six archives.",
   );
+  const { ArtifactStore } = await import("../release/artifact-store.mjs");
+  const { RuntimeCompatibilityProducer } =
+    await import("../release/runtime-compatibility-producer.mjs");
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-ci-assembly-"));
   const failures = [];
   try {

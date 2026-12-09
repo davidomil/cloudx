@@ -27,9 +27,9 @@ afterEach(async () => {
     await fs.rm(root, { recursive: true, force: true });
 });
 
-async function temporaryRoot() {
+async function temporaryRoot(directory = os.tmpdir()) {
   const root = await fs.mkdtemp(
-    path.join(os.tmpdir(), "cloudx-ci-assembly-test-"),
+    path.join(directory, "cloudx-ci-assembly-test-"),
   );
   roots.push(root);
   return root;
@@ -429,8 +429,8 @@ it.each(["missing package", "duplicate package", "missing package file"])(
   },
 );
 
-async function sourceFixture() {
-  const repository = await temporaryRoot();
+async function sourceFixture(directory) {
+  const repository = await temporaryRoot(directory);
   const git = (...args) =>
     execFileSync("git", args, {
       cwd: repository,
@@ -448,6 +448,79 @@ async function sourceFixture() {
   git("commit", "-m", "Inert source identity fixture");
   return { repository, commit: git("rev-parse", "HEAD"), git };
 }
+
+it("records before dependency installation from the actual copied script and builtin-only helper", async () => {
+  const fixture = await sourceFixture("/tmp");
+  const copiedVerifier = path.join(
+    fixture.repository,
+    "scripts/ci/release-assembly.mjs",
+  );
+  const copiedManifest = path.join(
+    fixture.repository,
+    "scripts/release/manifest.mjs",
+  );
+  await fs.mkdir(path.dirname(copiedVerifier), { recursive: true });
+  await fs.mkdir(path.dirname(copiedManifest), { recursive: true });
+  await fs.copyFile(verifier, copiedVerifier);
+  await fs.copyFile(
+    fileURLToPath(new URL("../release/manifest.mjs", import.meta.url)),
+    copiedManifest,
+  );
+  fixture.git("add", "scripts");
+  fixture.git(
+    "commit",
+    "-m",
+    "Copy exact recorder and builtin manifest helper",
+  );
+  const commit = fixture.git("rev-parse", "HEAD");
+  for (
+    let directory = fixture.repository;
+    ;
+    directory = path.dirname(directory)
+  ) {
+    await expect(
+      fs.lstat(path.join(directory, "node_modules")),
+    ).rejects.toHaveProperty("code", "ENOENT");
+    if (directory === path.dirname(directory)) break;
+  }
+  const result = spawnSync(
+    process.execPath,
+    [copiedVerifier, "record", fixture.repository, commit],
+    {
+      cwd: fixture.repository,
+      env: {
+        PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`,
+        HOME: fixture.repository,
+        NODE_OPTIONS: "--max-old-space-size=1536",
+        NODE_PATH: "",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GITHUB_SHA: workflow.sha,
+        GITHUB_RUN_ID: workflow.runId,
+        GITHUB_RUN_ATTEMPT: workflow.runAttempt,
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    kind: "unqualified-assembly-source",
+    commit,
+    tree: fixture.git("rev-parse", "HEAD^{tree}"),
+    lockDigest: digest(
+      await fs.readFile(path.join(fixture.repository, "package-lock.json")),
+    ),
+    node: {
+      version: process.version,
+      path: await fs.realpath(process.execPath),
+    },
+    workflow,
+  });
+  expect(fixture.git("status", "--porcelain", "--untracked-files=all")).toBe(
+    "",
+  );
+});
 
 it("records the actual clean commit, tree, lockfile, interpreter and distinct workflow identity", async () => {
   const fixture = await sourceFixture();
