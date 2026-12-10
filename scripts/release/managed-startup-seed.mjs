@@ -12,18 +12,13 @@ import { OriginalInstallationLock } from "./installation-lock.mjs";
 import { assertManagedInstallerCustody } from "./managed-host-installer.mjs";
 import { validateExecutionProfile } from "./validation.mjs";
 import { readManagedMountInfo } from "./managed-storage-observation.mjs";
+import { readManagedCandidateProfile } from "./managed-candidate-profile.mjs";
 
 const construction = Symbol("managed startup seed");
 const plain = value => value && Object.getPrototypeOf(value) === Object.prototype;
 const closed = (value, fields) => plain(value) && Object.keys(value).sort().join() === [...fields].sort().join();
 const inside = (file, directory) => file === directory || file.startsWith(directory + path.sep);
 const absolute = value => typeof value === "string" && !value.includes("\0") && path.isAbsolute(value) && path.resolve(value) === value;
-const profileLimits = {
-  memoryBytes: [16 * 1024 * 1024, 4 * 1024 ** 3], maxProcesses: [2, 1024], cpuQuotaPercent: [1, 100],
-  cpuTimeMs: [1, 300000], wallTimeMs: [1, 300000], stopTimeoutMs: [1, 30000], fixtureBytes: [4096, 1024 ** 3],
-  fixtureInodes: [8, 65536], maxOutputBytes: [1, 1024 ** 2], ioReadBytes: [1, 1024 ** 3], ioWriteBytes: [1, 1024 ** 3],
-  ioBytesPerSecond: [1, 1024 ** 3], ioOperationsPerSecond: [1, 100000], pollIntervalMs: [1, 1000],
-};
 
 async function ownedDirectory(directory, immutable = false) {
   assert(absolute(directory) && await fs.realpath(directory) === directory, "Seed directories must be exact canonical paths without links.");
@@ -220,24 +215,7 @@ export class ManagedStartupSeed {
     const declaration = component.files.find(file => file.path === "candidate-profile.json");
     assert(declaration?.mode === 0o444 && declaration.size <= 65536, "A bounded immutable signed candidate profile template is required.");
     const { bytes } = await hashFile(path.join(this.#store.componentPath(component.digest), declaration.path), declaration, { capture: true, immutable: true });
-    let template;
-    try { template = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
-    catch { throw new Error("Signed candidate profile template is not valid bounded JSON."); }
-    assert(closed(template, ["schema", "kind", "profile"]) && template.schema === 1 && template.kind === "managed-candidate-profile" &&
-      closed(template.profile, [...Object.keys(profileLimits), "id", "rootfsComponentId", "rootfsDigest", "pythonPath", "runnerPath"]),
-    "The signed candidate template must be closed and cannot supply caller I/O device authority.");
-    for (const [name, [minimum, maximum]] of Object.entries(profileLimits))
-      assert(Number.isSafeInteger(template.profile[name]) && template.profile[name] >= minimum && template.profile[name] <= maximum,
-        "The signed candidate profile exceeds a finite execution budget.");
-    assert([template.profile.id, template.profile.rootfsComponentId].every(value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value)) &&
-      [template.profile.pythonPath, template.profile.runnerPath].every(value => typeof value === "string" && /^\/[A-Za-z0-9/_.-]+$/.test(value) && path.resolve(value) === value) &&
-      template.profile.pythonPath !== template.profile.runnerPath, "The signed candidate profile must name exact managed interpreter and supervisor paths.");
-    const rootfs = this.#selected.manifest.components.find(component => component.id === template.profile.rootfsComponentId);
-    assert(rootfs?.digest === template.profile.rootfsDigest && rootfs.dependencies.length === 0,
-      "The signed finite profile must name the exact dependency-free selected rootfs.");
-    assert(rootfs.files.some(file => file.path === template.profile.pythonPath.slice(1) && file.mode === 0o555) &&
-      rootfs.files.some(file => file.path === template.profile.runnerPath.slice(1)), "The signed candidate profile lacks its managed interpreter or supervisor.");
-    return template;
+    return readManagedCandidateProfile(bytes, this.#selected.manifest);
   }
 
   async executionProfile(allocation) {
