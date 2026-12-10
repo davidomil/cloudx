@@ -56,6 +56,19 @@ export class ReleaseJournal {
   file: string;
   read(): Promise<InstallationState>;
   readExisting<T>(read: (state: InstallationState) => T): T;
+  readManagedEpochSnapshot<T>(
+    read: (state: InstallationState, storageDigest: string) => T,
+  ): T;
+  beginManagedEpoch(input: {
+    grant: import("./installation-restart-reconciler.mjs").ManagedRestartGrant;
+    custody: import("./installation-lock.mjs").OriginalInstallationLock;
+  }): Promise<
+    Readonly<{
+      mode: "cold-boot" | "sealed-restart";
+      previous: Readonly<OriginalJournalMutator>;
+      next: Readonly<OriginalJournalMutator>;
+    }>
+  >;
   readActive(): Promise<ActiveGeneration | null>;
   initialize(): Promise<void>;
   bindOriginalMutator(

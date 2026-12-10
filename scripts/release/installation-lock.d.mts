@@ -18,9 +18,36 @@ export interface InstallationLockReceipt {
   readonly nonce: string;
   readonly identity: Readonly<OriginalLockIdentity>;
 }
+export interface ManagedHostServiceBinding {
+  readonly unit: string;
+  readonly invocationId: string;
+  readonly controlGroup: string;
+  readonly pid: number;
+  readonly uid: number;
+  readonly uniqueName: string;
+  readonly version: string;
+  readonly startTime: string;
+  readonly executable: string;
+}
+export interface ManagedInstallationLockOffer {
+  readonly type: "cloudx-managed-host-lock-offer";
+  readonly root: string;
+  readonly transfer: BootstrapReference;
+  readonly nonce: string;
+  readonly source: Readonly<OriginalLockIdentity>;
+  readonly target: Readonly<OriginalLockIdentity>;
+  readonly service: Readonly<ManagedHostServiceBinding>;
+  readonly bootTargetDigest: string;
+}
+export interface ManagedInstallationLockReceipt {
+  readonly type: "cloudx-managed-host-lock-ack";
+  readonly transfer: BootstrapReference;
+  readonly nonce: string;
+  readonly identity: Readonly<OriginalLockIdentity>;
+}
 export interface ReceivedInstallationLock {
   readonly custody: OriginalInstallationLock;
-  readonly offer: InstallationLockOffer;
+  readonly offer: InstallationLockOffer | ManagedInstallationLockOffer;
   readonly reservation: {
     readonly deadlineMs: number;
     readonly mutator: {
@@ -32,7 +59,7 @@ export interface ReceivedInstallationLock {
 }
 export function installationLockAddress(root: string, uid?: number): string;
 export function assertOriginalLockReceipt(
-  receipt: InstallationLockReceipt,
+  receipt: InstallationLockReceipt | ManagedInstallationLockReceipt,
   input: {
     custody: OriginalInstallationLock;
     transfer: BootstrapReference;
@@ -76,6 +103,14 @@ export class OriginalInstallationLock {
     signal: AbortSignal;
     timeoutMs?: number;
   }): Promise<InstallationLockReceipt>;
+  offerManagedHost(input: {
+    placement: import("./systemd-managed-host-placement.mjs").SystemdManagedHostPlacement;
+    invocation: import("./systemd-managed-host-placement.mjs").ManagedHostChildInvocation;
+    transfer: BootstrapReference;
+    target: OriginalLockIdentity;
+    signal: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<ManagedInstallationLockReceipt>;
   revokeAfterDelegation(): void;
   closeDelegatedCopy(): Promise<void>;
 }

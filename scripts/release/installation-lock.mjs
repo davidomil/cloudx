@@ -103,6 +103,7 @@ export class OriginalInstallationLock {
     let record;
     let timer;
     let rejectDelivery;
+    const startedAt = performance.now();
     const parentPid = process.ppid;
     const fail = (reason) => {
       if (record) failCustody(record, reason);
@@ -118,13 +119,20 @@ export class OriginalInstallationLock {
     const detach = () =>
       disposeAll([
         () => clearTimeout(timer),
+        () => clearTimeout(record?.managedTimer),
         () => process.removeListener("message", delivered),
         () => process.removeListener("disconnect", lost),
         () => process.removeListener("error", fail),
         () => signal?.removeEventListener("abort", cancelled),
       ]);
     const delivered = (message, server) => {
-      if (message?.type !== "cloudx-bootstrap-lock-offer") return;
+      if (
+        ![
+          "cloudx-bootstrap-lock-offer",
+          "cloudx-managed-host-lock-offer",
+        ].includes(message?.type)
+      )
+        return;
       if (record) {
         fail(new Error("Duplicate original installation lock offer."));
         return;
@@ -148,6 +156,8 @@ export class OriginalInstallationLock {
           revoked: false,
           waiters: new Set(),
           detach,
+          startedAt,
+          expiresAt: startedAt + timeoutMs,
         };
         // Capture the event and install continuity observers before any validation await.
         const custody = new OriginalInstallationLock(originals, record);
@@ -180,6 +190,17 @@ export class OriginalInstallationLock {
       const received = await delivery;
       await received.custody.assertCurrent();
       record.reservation = await reservedTransfer(record);
+      if (isManaged(record))
+        record.managedTimer = setTimeout(
+          () =>
+            failCustody(
+              record,
+              new Error(
+                "Managed custody exceeded its original finite reservation deadline.",
+              ),
+            ),
+          remainingManaged(record),
+        );
       await received.custody.assertCurrent();
       return Object.freeze({ ...received, reservation: record.reservation });
     } catch (error) {
@@ -237,6 +258,7 @@ export class OriginalInstallationLock {
         );
       }
       if (record.journalFile) await assertJournalFile(record);
+      if (isManaged(record)) await assertManagedKernel(record);
       this.assertHeld();
     } catch (error) {
       if (record) failCustody(record, error);
@@ -258,7 +280,9 @@ export class OriginalInstallationLock {
       );
       await this.assertCurrent();
       await sendCustody(record, {
-        type: "cloudx-bootstrap-lock-ack",
+        type: isManaged(record)
+          ? "cloudx-managed-host-lock-ack"
+          : "cloudx-bootstrap-lock-ack",
         transfer: record.offer.transfer,
         nonce: record.offer.nonce,
         identity: record.identity,
@@ -323,14 +347,44 @@ export class OriginalInstallationLock {
       throw error;
     }
   }
-  async offer({
-    placement,
-    invocation,
-    transfer,
-    target,
-    signal,
-    timeoutMs = 10000,
-  }) {
+  async offer(input) {
+    return this.#offer(input, false);
+  }
+  async offerManagedHost(input) {
+    const record = originals.get(this);
+    try {
+      assert(
+        input &&
+          ["placement", "invocation", "transfer", "target", "signal"].every(
+            (key) => Object.hasOwn(input, key),
+          ) &&
+          Object.keys(input).every((key) =>
+            [
+              "placement",
+              "invocation",
+              "transfer",
+              "target",
+              "signal",
+              "timeoutMs",
+            ].includes(key),
+          ),
+        "A managed lock offer requires the exact closed original invocation input.",
+      );
+      closedKeys(input.transfer, "attempt,operationId,transferId");
+      closedKeys(
+        input.target,
+        "hostInstanceId,pid,pidNamespace,processIdentity",
+      );
+      return await this.#offer(input, true);
+    } catch (error) {
+      if (record) failCustody(record, error);
+      throw error;
+    }
+  }
+  async #offer(
+    { placement, invocation, transfer, target, signal, timeoutMs = 10000 },
+    managed,
+  ) {
     const record = originals.get(this);
     assert(
       record &&
@@ -347,26 +401,98 @@ export class OriginalInstallationLock {
     );
     const child = invocation?.child;
     record.offerUsed = true;
-    const { SystemdOriginalPlacement } =
-      await import("./systemd-original-placement.mjs");
-    assert(
-      placement instanceof SystemdOriginalPlacement,
-      "The original manager placement producer is required.",
-    );
-    const assertInvocation = async () => {
-      assert(invocation.child === child, "Original bootstrap child changed.");
+    let assertInvocation, managedRecord;
+    if (managed) {
+      const startedAt = performance.now();
+      const { SystemdManagedHostPlacement } =
+        await import("./systemd-managed-host-placement.mjs");
       assert(
-        (await placement.assertBootstrapInvocation(invocation)) === undefined,
-        "Original manager invocation currentness must not return an authorization flag.",
+        placement instanceof SystemdManagedHostPlacement,
+        "The concrete original managed host placement producer is required.",
       );
-      assert(invocation.child === child, "Original bootstrap child changed.");
-    };
+      closedKeys(transfer, "attempt,operationId,transferId");
+      closedKeys(target, "hostInstanceId,pid,pidNamespace,processIdentity");
+      await placement.assertHost(invocation);
+      assert(
+        invocation.transferId === transfer.transferId &&
+          invocation.child === child,
+        "Original managed child transfer changed.",
+      );
+      managedRecord = {
+        root: record.root,
+        identity: target,
+        startedAt,
+        expiresAt: startedAt + timeoutMs,
+      };
+      const journal = await existingJournal(managedRecord);
+      const row = journal.readExisting(
+        (state) => state.handoffs["original-bootstrap"],
+      );
+      const service = managedService(row?.helper?.manager);
+      managedRecord.offer = {
+        type: "cloudx-managed-host-lock-offer",
+        transfer,
+        source: record.identity,
+        target,
+        service,
+        bootTargetDigest: row?.bootstrap?.bootTargetDigest,
+      };
+      assertInvocation = async () => {
+        try {
+          remainingManaged(managedRecord);
+          assert(
+            invocation.child === child &&
+              invocation.transferId === transfer.transferId,
+            "Original managed host child changed.",
+          );
+          const observed = await placement.assertHost(invocation);
+          const actual = await placement.assertHostService(invocation);
+          assert(
+            same(service, {
+              unit: actual.unit.id,
+              invocationId: actual.unit.invocationId,
+              controlGroup: actual.unit.controlGroup,
+              ...actual.manager,
+            }) &&
+              invocation.unit === service.unit &&
+              invocation.invocationId === service.invocationId &&
+              observed.pid === target.pid &&
+              observed.parentPID === record.identity.pid,
+            "Managed offer must match the full actual original manager and service.",
+          );
+          await reservedTransfer(managedRecord);
+          await assertManagedKernel(managedRecord);
+          remainingManaged(managedRecord);
+        } catch (error) {
+          failCustody(record, error);
+          throw error;
+        }
+      };
+    } else {
+      const { SystemdOriginalPlacement } =
+        await import("./systemd-original-placement.mjs");
+      assert(
+        placement instanceof SystemdOriginalPlacement,
+        "The original manager placement producer is required.",
+      );
+      assertInvocation = async () => {
+        assert(invocation.child === child, "Original bootstrap child changed.");
+        assert(
+          (await placement.assertBootstrapInvocation(invocation)) === undefined,
+          "Original manager invocation currentness must not return an authorization flag.",
+        );
+        assert(invocation.child === child, "Original bootstrap child changed.");
+      };
+    }
     await assertInvocation();
     await this.assertCurrent();
     await assertInvocation();
     signal.throwIfAborted();
     this.assertHeld();
     const nonce = cryptoNonce();
+    const acknowledgementType = managed
+      ? "cloudx-managed-host-lock-ack"
+      : "cloudx-bootstrap-lock-ack";
     const receipt = await new Promise((resolve, reject) => {
       let timer,
         settled = false,
@@ -407,8 +533,9 @@ export class OriginalInstallationLock {
         );
       const cancelled = () => failed(signal.reason);
       const received = (message) => {
-        if (message?.type !== "cloudx-bootstrap-lock-ack") return;
+        if (message?.type !== acknowledgementType) return;
         try {
+          if (managed) closedKeys(message, "identity,nonce,transfer,type");
           assert(
             !acknowledgement &&
               same(message.transfer, transfer) &&
@@ -417,7 +544,7 @@ export class OriginalInstallationLock {
             "Foreign, duplicate or drifting original installation lock custody ACK.",
           );
           acknowledgement = Object.freeze({
-            type: "cloudx-bootstrap-lock-ack",
+            type: acknowledgementType,
             transfer,
             nonce,
             identity: target,
@@ -440,7 +567,7 @@ export class OriginalInstallationLock {
                 "Original bootstrap lock custody ACK is unknown after its deadline.",
               ),
             ),
-          timeoutMs,
+          managed ? remainingManaged(managedRecord) : timeoutMs,
         );
         assert(
           child.connected && child.exitCode == null,
@@ -449,12 +576,20 @@ export class OriginalInstallationLock {
         signal.throwIfAborted();
         child.send(
           {
-            type: "cloudx-bootstrap-lock-offer",
+            type: managed
+              ? "cloudx-managed-host-lock-offer"
+              : "cloudx-bootstrap-lock-offer",
             root: record.root,
             transfer,
             nonce,
             source: record.identity,
             target,
+            ...(managed
+              ? {
+                  service: managedRecord.offer.service,
+                  bootTargetDigest: managedRecord.offer.bootTargetDigest,
+                }
+              : {}),
           },
           record.server,
           (error) => {
@@ -543,7 +678,10 @@ export function takeReceivedInstallationJournal(custody) {
     "Original received-host journal requires completed parent delegation.",
   );
   custody.assertHeld();
-  assert(!record.journalClaimed, "Claim the original received-host journal exactly once.");
+  assert(
+    !record.journalClaimed,
+    "Claim the original received-host journal exactly once.",
+  );
   record.journalClaimed = true;
   return record.delegatedJournal;
 }
@@ -571,6 +709,7 @@ export function originalMutatorBinding(custody) {
     assertHeld() {
       try {
         if (record.failure) throw record.failure.reason;
+        if (isManaged(record) && record.requireParent) remainingManaged(record);
         assert(
           !record.revoked &&
             record.server.listening &&
@@ -632,6 +771,20 @@ function lockIdentity(value) {
   });
 }
 function lockOffer(value) {
+  const managed = value.type === "cloudx-managed-host-lock-offer";
+  if (managed) {
+    closedKeys(
+      value,
+      "bootTargetDigest,nonce,root,service,source,target,transfer,type",
+    );
+    closedKeys(value.transfer, "attempt,operationId,transferId");
+    closedKeys(value.source, "hostInstanceId,pid,pidNamespace,processIdentity");
+    closedKeys(value.target, "hostInstanceId,pid,pidNamespace,processIdentity");
+    assert(
+      /^sha256:[a-f0-9]{64}$/.test(value.bootTargetDigest),
+      "An exact managed boot target digest is required.",
+    );
+  }
   assert(
     typeof value.root === "string" &&
       value.root.length <= 4096 &&
@@ -648,13 +801,130 @@ function lockOffer(value) {
     "Original parent and receiving process identities must match the delivery.",
   );
   return Object.freeze({
-    type: "cloudx-bootstrap-lock-offer",
+    type: value.type,
     root: value.root,
     transfer: transferReference(value.transfer),
     nonce: value.nonce,
     source,
     target,
+    ...(managed
+      ? {
+          service: managedService(value.service),
+          bootTargetDigest: value.bootTargetDigest,
+        }
+      : {}),
   });
+}
+
+const isManaged = (record) =>
+  record.offer?.type === "cloudx-managed-host-lock-offer";
+function closedKeys(value, keys) {
+  assert(
+    value && Object.keys(value).sort().join() === keys,
+    "Managed custody requires exact closed keys.",
+  );
+}
+function managedService(value) {
+  closedKeys(
+    value,
+    "controlGroup,executable,invocationId,pid,startTime,uid,uniqueName,unit,version",
+  );
+  assert(
+    typeof value.unit === "string" &&
+      value.unit.length <= 256 &&
+      /^[A-Za-z0-9_.@:-]+\.service$/.test(value.unit) &&
+      /^[a-f0-9]{32}$/.test(value.invocationId) &&
+      !/^0+$/.test(value.invocationId) &&
+      typeof value.controlGroup === "string" &&
+      value.controlGroup.length <= 4096 &&
+      value.controlGroup.startsWith("/") &&
+      !/[\x00-\x20\x7f]/.test(value.controlGroup) &&
+      path.posix.normalize(value.controlGroup) === value.controlGroup &&
+      (value.controlGroup === "/" || !value.controlGroup.endsWith("/")) &&
+      Number.isSafeInteger(value.pid) &&
+      value.pid > 1 &&
+      value.pid <= 2147483647 &&
+      Number.isSafeInteger(value.uid) &&
+      value.uid >= 0 &&
+      typeof value.uniqueName === "string" &&
+      value.uniqueName.length <= 128 &&
+      /^:\d+\.\d+$/.test(value.uniqueName) &&
+      typeof value.version === "string" &&
+      value.version.length <= 256 &&
+      /^\d+(?:\D|$)/.test(value.version) &&
+      Number.parseInt(value.version, 10) >= 259 &&
+      typeof value.startTime === "string" &&
+      value.startTime.length <= 32 &&
+      /^[1-9]\d*$/.test(value.startTime) &&
+      typeof value.executable === "string" &&
+      value.executable.length <= 4096 &&
+      !value.executable.includes("\0") &&
+      path.isAbsolute(value.executable),
+    "Managed custody requires the exact bounded original service and full manager birth.",
+  );
+  return Object.freeze({ ...value });
+}
+function remainingManaged(record) {
+  const remaining = Math.ceil(record.expiresAt - performance.now());
+  assert(
+    remaining > 0,
+    "Managed custody exceeded its original finite reservation deadline.",
+  );
+  return remaining;
+}
+async function assertManagedKernel(record) {
+  if (record.requireParent !== false) remainingManaged(record);
+  const { observeManagedProcess } =
+    await import("./managed-host-kernel-io.mjs");
+  const { service, source, target } = record.offer;
+  const child = await observeManagedProcess(target.pid);
+  const manager = await observeManagedProcess(service.pid);
+  const matchesIdentity = (facts, expected) =>
+    facts.pid === expected.pid &&
+    `${facts.bootId}:${facts.startTime}` === expected.processIdentity &&
+    facts.pidNamespace === expected.pidNamespace;
+  assert(
+    matchesIdentity(child, target) &&
+      child.uid === process.getuid() &&
+      child.controlGroup === service.controlGroup &&
+      manager.uid === service.uid &&
+      manager.uid === child.uid &&
+      manager.bootId === child.bootId &&
+      manager.startTime === service.startTime &&
+      manager.executable === service.executable,
+    "Managed source, child or manager kernel identity changed.",
+  );
+  const childContinuity = { ...child };
+  delete childContinuity.parentPID;
+  const current = { child: childContinuity, manager };
+  if (record.requireParent !== false) {
+    const parent = await observeManagedProcess(source.pid);
+    assert(
+      matchesIdentity(parent, source) &&
+        child.parentPID === parent.pid &&
+        parent.parentPID === manager.pid &&
+        parent.uid === child.uid &&
+        parent.bootId === child.bootId &&
+        parent.controlGroup === service.controlGroup &&
+        ["pidNamespace", "mountNamespace", "networkNamespace"].every(
+          (key) => parent[key] === child[key],
+        ),
+      "Managed original parent, child, namespaces or exact service cgroup changed.",
+    );
+    if (record.managedParent)
+      assert(
+        same(record.managedParent, parent),
+        "Managed original source identity drifted.",
+      );
+    record.managedParent ??= parent;
+  }
+  if (record.managedKernel)
+    assert(
+      same(record.managedKernel, current),
+      "Managed child or manager birth and namespaces drifted.",
+    );
+  record.managedKernel ??= current;
+  if (record.requireParent !== false) remainingManaged(record);
 }
 function fileIdentity(stat) {
   assert(
@@ -753,6 +1023,29 @@ async function reservedTransfer(record) {
     "Original reserved journal, placement, source, target, transfer and epoch must agree before custody ACK.",
   );
   boundedDeadline(row.deadlineMs);
+  if (isManaged(record)) {
+    assert(
+      row.bootstrap?.topology === "managed-service-child" &&
+        /^sha256:[a-f0-9]{64}$/.test(row.bootstrap.bootTargetDigest) &&
+        row.bootstrap.bootTargetDigest === record.offer.bootTargetDigest &&
+        same(managedService(row.helper.manager), record.offer.service) &&
+        same(row.bootstrap.service, {
+          unit: record.offer.service.unit,
+          invocationId: record.offer.service.invocationId,
+          controlGroup: record.offer.service.controlGroup,
+        }),
+      "Managed reservation topology, boot target and full original service must agree.",
+    );
+    record.expiresAt = Math.min(
+      record.expiresAt,
+      record.startedAt + row.deadlineMs,
+    );
+    remainingManaged(record);
+  } else
+    assert(
+      row.bootstrap?.topology !== "managed-service-child",
+      "The ordinary lock wire cannot adopt managed service topology.",
+    );
   if (record.reservedRow)
     assert(
       same(row, record.reservedRow),
@@ -794,7 +1087,9 @@ function sendCustody(record, message) {
     const timer = setTimeout(
       () =>
         lost(new Error("Original custody ACK is unknown after its deadline.")),
-      record.reservation.deadlineMs,
+      isManaged(record)
+        ? remainingManaged(record)
+        : record.reservation.deadlineMs,
     );
     record.waiters.add(lost);
     try {
