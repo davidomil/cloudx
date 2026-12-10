@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { assert, canonicalJson } from "./manifest.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
 import { credentialFileEffect } from "./credential-file-effect.mjs";
-import { OriginalCredentialProgram, readCredentialEvidence } from "./original-credential-program.mjs";
-import { findOperationByDigest } from "./journal.mjs";
-import { assertPlannerLedger, plannerLimits, readPlannerCommand, readPlannerSource, reservePlannerAllocation, sealPlannerAllocation } from "./planner-executions.mjs";
+import { readCredentialEvidence } from "./original-credential-program.mjs";
+import { OriginalMutationAllocations } from "./original-mutation-allocations.mjs";
+import { readPlannerCommand, readPlannerSource } from "./planner-executions.mjs";
 
 const original = Symbol("original planner preparation");
 const preparations = new WeakSet();
@@ -28,7 +28,7 @@ export class OriginalPlannerPreparation {
     assert(preparations.has(value), "The exact original parent preparation is required; copied data is not authority.");
   }
 
-  async qualificationInputs() {
+  qualificationInputs() {
     OriginalPlannerPreparation.assertOriginal(this);
     return this.#registry.readPreparationInputs(this, this.#description.preparationId);
   }
@@ -36,89 +36,88 @@ export class OriginalPlannerPreparation {
 
 export class OriginalPlannerEnrollments {
   #owner;
+  #allocations;
   #sources = new Map();
   #preparations = new Map();
 
-  constructor(owner) {
-    assert(owner instanceof InstallationOwner && Object.getPrototypeOf(owner) === InstallationOwner.prototype,
-      "The actual original installation planner owner is required.");
+  constructor(owner, allocations) {
+    assert(owner instanceof InstallationOwner && Object.getPrototypeOf(owner) === InstallationOwner.prototype && allocations instanceof OriginalMutationAllocations,
+      "The actual original installation planner owner and allocator are required.");
+    owner.assertMutationAllocator(allocations);
     this.#owner = owner;
+    this.#allocations = allocations;
   }
 
-  #ledger(state, allocation) {
-    this.#owner.plannerContext(this, state, allocation);
-    const ledger = state.handoffs["planner-enrollments"] ?? { schema: 1, kind: "planner-enrollments", custody: allocation.hostInstanceId, allocations: [] };
-    assertPlannerLedger(ledger, allocation.hostInstanceId);
-    assert(ledger.allocations.every(entry => same(entry, entry.kind === "source" ? this.#sources.get(entry.id)?.record : this.#preparations.get(entry.id)?.record)),
-      "Unknown, changed or inherited planner evidence cannot be adopted by this original owner.");
-    return structuredClone(ledger);
+  reserveSource(state, role, writer, program, allocation) {
+    this.#owner.plannerContext(this, state, role);
+    assert(!this.#sources.has(writer.mutation.mutationId), "The original source producer is already enrolled.");
+    const record = this.#allocations.record(state, role, allocation);
+    assert(record.purpose === "planner-source" && record.stage === "reserved" && same(record.proof, { writer, program: program.describe() }),
+      "The exact original pre-effect source reservation is required.");
+    this.#sources.set(writer.mutation.mutationId, { role, writer: structuredClone(writer), program, allocation });
+    const components = [...new Set([...role.components, ...program.describe().components])].sort();
+    assert(components.length <= 256, "Original planner source dependency capacity is exhausted.");
+    state.leases[`planner-source-reservation:${writer.mutation.mutationId}`] = { kind: "planner-source-reservation", components, consumer: writer };
   }
 
-  reserveSource(state, allocation, writer, program) {
-    const ledger = this.#ledger(state, allocation);
-    reservePlannerAllocation(ledger, { id: writer.mutation.mutationId, kind: "source", stage: "reserved", proof: { writer, program: program.describe() } });
-    state.handoffs["planner-enrollments"] = ledger;
-  }
-
-  async programFor(state, allocation, writer) {
-    const ledger = this.#ledger(state, allocation);
+  commitSourceReservation(state, role, writer) {
     const source = this.#sources.get(writer.mutation.mutationId);
-    const components = source ? [...new Set([...allocation.components, ...source.program.describe().components])].sort() : [];
-    assert(source?.allocation === allocation && same(source.writer, writer) && !source.checkpoint &&
-      ledger.allocations.some(entry => entry.id === writer.mutation.mutationId && same(entry, source.record)) &&
-      same(state.leases[`planner-source-reservation:${writer.mutation.mutationId}`]?.components, components) &&
-      same(state.leases[`planner-source-reservation:${writer.mutation.mutationId}`]?.consumer, writer),
-    "The exact original pre-effect source reservation is required.");
-    await source.program.assertCurrent();
-    return source.program;
-  }
-
-  commitSourceReservation(state, allocation, writer) {
-    this.#ledger(state, allocation);
+    assert(source?.role === role && same(source.writer, writer), "Original source reservation custody changed.");
+    this.#allocations.record(state, role, source.allocation);
     const leaseId = `planner-source-reservation:${writer.mutation.mutationId}`;
-    const source = this.#sources.get(writer.mutation.mutationId);
-    assert(source?.allocation === allocation && same(state.leases[leaseId]?.consumer, writer), "The original reserved source dependencies changed.");
+    assert(same(state.leases[leaseId]?.consumer, writer), "The original reserved source dependencies changed.");
     delete state.leases[leaseId];
   }
 
-  rememberSource(allocation, writer, program) {
-    assert(!this.#sources.has(writer.mutation.mutationId), "The original planner credential source cannot be replayed.");
-    this.#sources.set(writer.mutation.mutationId, { allocation, writer: structuredClone(writer), program,
-      record: { id: writer.mutation.mutationId, kind: "source", stage: "reserved", proof: { writer: structuredClone(writer), program: program.describe() },
-        reservedBytes: plannerLimits.allocationBytes } });
-  }
-
-  retainSource(state, allocation, writer, checkpoint, account, components) {
+  retainSource(state, role, writer, proof) {
     const source = this.#sources.get(writer.mutation.mutationId);
-    const ledger = this.#ledger(state, allocation);
-    assert(source && source.allocation === allocation && same(source.writer, writer) && !source.checkpoint &&
-      ledger.allocations.some(entry => entry.id === writer.mutation.mutationId && entry.stage === "reserved" && same(entry.proof.writer, writer)),
-    "The original fresh credential source custody is unavailable.");
+    assert(source?.role === role && same(source.writer, writer) && !source.checkpoint &&
+      this.#allocations.record(state, role, source.allocation).stage === "reserved", "The original fresh source custody is unavailable.");
     const leaseId = `planner-source:${writer.mutation.mutationId}`;
     assert(!state.leases[leaseId], "The original planner source already has retained roots.");
     source.descriptor = readPlannerSource({ kind: "owned-api-key-generation", providerId: "claude", accountId: writer.mutation.accountId,
       sourceId: `api-key-source:${writer.mutation.mutationId}`, principalId: `api-key-generation:${writer.mutation.mutationId}`,
-      credentialRevision: writer.mutation.mutationId, sourceRevision: checkpoint.effectDigest, storeId: writer.mutation.storeId,
-      lifecycleInstanceId: writer.mutation.lifecycleInstanceId, lifecycleGeneration: String(allocation.generation), manifestDigest: allocation.manifestDigest });
-    source.checkpoint = structuredClone(checkpoint);
-    source.account = structuredClone(account);
-    source.components = [...components];
-    state.leases[leaseId] = { kind: "planner-source", components: [...components], consumer: structuredClone(source.descriptor) };
+      credentialRevision: writer.mutation.mutationId, sourceRevision: proof.checkpoint.effectDigest, storeId: writer.mutation.storeId,
+      lifecycleInstanceId: writer.mutation.lifecycleInstanceId, lifecycleGeneration: String(role.generation), manifestDigest: role.manifestDigest });
+    source.checkpoint = structuredClone(proof.checkpoint);
+    source.account = structuredClone(proof.pendingAccount);
+    source.components = [...proof.components];
+    source.originalProof = structuredClone(proof);
+    this.#allocations.update(state, role, source.allocation, "reserved", { source: source.descriptor, account: source.account,
+      originalProof: proof, program: source.program.describe() });
+    state.leases[leaseId] = { kind: "planner-source", components: [...source.components], consumer: structuredClone(source.descriptor) };
+    return source.allocation.describe();
+  }
+
+  async assertContinuation(state, role, proof) {
+    const source = this.#sources.get(proof.writer.mutation.mutationId);
+    assert(source?.role === role && source.published && same(source.allocation.describe(), proof.sourceAllocation) &&
+      this.#allocations.record(state, role, source.allocation).stage === "source-retained" &&
+      same(state.leases[`planner-source:${source.descriptor.credentialRevision}`]?.consumer, source.descriptor) &&
+      same(state.leases[`planner-source:${source.descriptor.credentialRevision}`]?.components, source.components),
+    "Continuing original source proof and dependency charges must remain pinned before credential retirement.");
+    const { sourceAllocation: _sourceAllocation, ...originalProof } = proof;
+    assert(same(originalProof, source.originalProof), "The original continuing source proof changed.");
+    await source.program.assertCurrent();
+    const context = this.#owner.plannerContext(this, state, role);
+    assert(await credentialFileEffect(path.join(context.dataDir, "agent-accounts", "claude", source.descriptor.accountId)) === source.descriptor.sourceRevision,
+      "The continuing source effect changed before original credential retirement.");
   }
 
   async #assertSource(state, source, published) {
-    const context = this.#owner.plannerContext(this, state, source.allocation);
+    const context = this.#owner.plannerContext(this, state, source.role);
+    this.#allocations.record(state, source.role, source.allocation);
     assert(source.descriptor && source.checkpoint && same(state.leases[`planner-source:${source.descriptor.credentialRevision}`]?.consumer, source.descriptor) &&
       same(state.leases[`planner-source:${source.descriptor.credentialRevision}`]?.components, source.components), "Original planner source roots or generation changed.");
     await source.program.assertCurrent();
     const evidence = await readCredentialEvidence(path.join(context.dataDir, "agent-accounts.json"), 1024 * 1024);
-    let document;
-    try { document = JSON.parse(evidence.bytes.toString("utf8")); } catch { throw new Error("The original planner account document is invalid."); }
+    const document = JSON.parse(evidence.bytes.toString("utf8"));
     assert(same(document.credentialWriterOwner, { storeId: source.descriptor.storeId, lifecycleInstanceId: source.descriptor.lifecycleInstanceId,
       lifecycleGeneration: source.descriptor.lifecycleGeneration }) && Array.isArray(document.accounts) && Array.isArray(document.credentialWriters),
     "Original planner account document ownership changed.");
     const pending = document.credentialWriters.find(writer => writer.id === source.descriptor.credentialRevision);
     assert(published ? !document.credentialWriters.some(writer => writer.accountId === source.descriptor.accountId) &&
+      !(document.credentialRetirements ?? []).some(entry => entry.id === source.descriptor.credentialRevision) &&
       same(document.accounts.find(account => account.id === source.descriptor.accountId), source.account) :
       pending?.status === "active" && pending.storeId === source.descriptor.storeId &&
       same(pending.pendingAccount, source.account) && !document.accounts.some(account => account.id === source.descriptor.accountId),
@@ -128,64 +127,41 @@ export class OriginalPlannerEnrollments {
     return { context, document };
   }
 
-  async dispatch(allocation, value) {
+  async dispatch(role, value) {
     const command = readPlannerCommand(value);
     const state = await this.#owner.journal.read();
-    const ledger = this.#ledger(state, allocation);
-    if (command.kind === "reserve-planner-source") {
-      const context = this.#owner.plannerContext(this, state, allocation);
-      assert(command.mutation.lifecycleInstanceId === context.instanceId, "Original source reservation requires its actual lifecycle instance.");
-      const writer = { kind: "owned-credential-mutation", mutation: command.mutation, before: command.before,
-        allocationDigest: allocation.allocationDigest,
-        role: { operationId: allocation.operationId, role: allocation.role, allocationId: allocation.allocationId }, execution: context.execution };
-      const origin = findOperationByDigest(state, allocation.manifestDigest);
-      const program = await OriginalCredentialProgram.fromSelection(this.#owner.store, origin.manifest, allocation.manifestDigest, "claude");
-      await this.#owner.journal.withTransaction(current => {
-        assert(same(this.#ledger(current, allocation), ledger), "Original planner reservation changed before its pre-effect checkpoint.");
-        this.reserveSource(current, allocation, writer, program);
-        const components = [...new Set([...allocation.components, ...program.describe().components])].sort();
-        assert(components.length <= 256, "Original planner source dependency capacity is exhausted.");
-        current.leases[`planner-source-reservation:${command.mutation.mutationId}`] = { kind: "planner-source-reservation", components, consumer: writer };
-      });
-      this.rememberSource(allocation, writer, program);
-      return { stage: "source-reserved", mutationId: command.mutation.mutationId };
-    }
     const mutationId = command.kind === "publish-planner-source" ? command.mutationId : command.source.credentialRevision;
     const source = this.#sources.get(mutationId);
-    assert(source?.allocation === allocation, "Only this original lifecycle's private fresh source may enroll; serialized adoption is refused.");
+    assert(source?.role === role, "Only this original lifecycle's private fresh source may enroll; serialized adoption is refused.");
     const { context, document } = await this.#assertSource(state, source, command.kind !== "publish-planner-source");
     if (command.kind === "publish-planner-source") {
-      assert(!source.published && digest(document) === command.documentDigest &&
-        same(state.consumedSettlements[mutationId]?.checkpoint, source.checkpoint), "The exact original fresh source checkpoint is required.");
-      sealPlannerAllocation(ledger, mutationId, "source-retained", { source: source.descriptor, account: source.account,
-        originalMutationId: mutationId, documentDigest: command.documentDigest });
+      assert(!source.published && digest(document) === command.documentDigest && same(source.originalProof.checkpoint, source.checkpoint),
+        "The exact original fresh source checkpoint is required.");
       await this.#owner.journal.withTransaction(current => {
-        this.#owner.plannerContext(this, current, allocation);
-        assert(same(this.#ledger(current, allocation), this.#ledger(state, allocation)), "Original planner source ledger changed during publication.");
-        current.handoffs["planner-enrollments"] = ledger;
+        const record = this.#allocations.record(current, role, source.allocation);
+        assert(record.stage === "reserved", "The original source publication was already consumed.");
+        this.#allocations.update(current, role, source.allocation, "source-retained", record.proof, true);
       });
       source.published = true;
-      source.record = structuredClone(ledger.allocations.find(entry => entry.id === mutationId));
       return { stage: "source-retained", source: structuredClone(source.descriptor) };
     }
     assert(source.published && same(command.source, source.descriptor) && command.execution.bootId === context.execution.bootId &&
       command.execution.pidNamespace === context.execution.pidNamespace && command.operation.model.startsWith("claude-"),
     "Original planner source, operation or request process identity changed.");
-    assert(!ledger.allocations.some(entry => entry.kind === "preparation" && ["executionId", "taskId", "voiceRequestId", "attemptId"].some(key => {
-      const prior = key === "executionId" ? entry.proof.execution?.executionId : entry.proof.execution?.owner?.[key];
+    assert(![...this.#preparations.values()].some(entry => ["executionId", "taskId", "voiceRequestId", "attemptId"].some(key => {
+      const prior = key === "executionId" ? entry.description.execution.executionId : entry.description.execution.owner[key];
       return prior === (key === "executionId" ? command.execution.executionId : command.execution.owner[key]);
     })), "The original planner request, task and attempt cannot be replayed.");
     const { kind: _kind, ...description } = command;
-    reservePlannerAllocation(ledger, { id: command.preparationId, kind: "preparation", stage: "preparation-begun", proof: description });
     const preparation = new OriginalPlannerPreparation(original, this, description);
-    await this.#owner.journal.withTransaction(current => {
-      this.#owner.plannerContext(this, current, allocation);
-      assert(same(this.#ledger(current, allocation), this.#ledger(state, allocation)), "Original planner admission changed during verification.");
-      current.handoffs["planner-enrollments"] = ledger;
+    const allocation = await this.#owner.journal.withTransaction(current => {
+      this.#owner.plannerContext(this, current, role);
+      const allocation = this.#allocations.reserve(current, role, "planner-preparation", description);
+      this.#allocations.update(current, role, allocation, "preparation-begun", description);
       current.leases[`planner-preparation:${command.preparationId}`] = { kind: "planner-preparation", components: [...source.components], consumer: description };
+      return allocation;
     });
-    this.#preparations.set(command.preparationId, { preparation, description, source,
-      record: structuredClone(ledger.allocations.find(entry => entry.id === command.preparationId)) });
+    this.#preparations.set(command.preparationId, { preparation, description, source, allocation });
     return { stage: "preparation-begun", ...structuredClone(description) };
   }
 
@@ -194,7 +170,7 @@ export class OriginalPlannerEnrollments {
     const entry = this.#preparations.get(id);
     assert(entry?.preparation === preparation, "The exact original preparation registry is required.");
     const state = await this.#owner.journal.read();
-    this.#ledger(state, entry.source.allocation);
+    this.#allocations.record(state, entry.source.role, entry.allocation);
     await this.#assertSource(state, entry.source, true);
     assert(same(state.leases[`planner-preparation:${id}`]?.consumer, entry.description), "Original planner preparation custody changed.");
     return Object.freeze({ ...structuredClone(entry.description), program: entry.source.program.describe(), policyInputs: null, probe: "not-enrolled" });

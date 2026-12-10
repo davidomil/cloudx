@@ -119,6 +119,39 @@ async function fixture() {
     receive: () => Client.receive(allocation) };
 }
 
+it("keeps the modeled original transport usable after an exact pre-effect capacity refusal without retiring any allocation", async () => {
+  const original = await fixture();
+  const client = original.receive();
+  const channel = client.reserveAccountCredentialMutations().claim();
+  const command = { kind: "reserve-credential-mutation", before: digest(20), mutation: { mutationId: randomUUID(), accountId: "codex-original",
+    storeId: randomUUID(), lifecycleInstanceId: randomUUID(), providerId: "codex", purpose: "delete-owned-unlaunched" } };
+  const pending = channel.reserve(command);
+  original.sent[0].done(null);
+  const result = { stage: "capacity-refused", mutationId: command.mutation.mutationId, reason: "proof-capacity" };
+  original.native.emit("message", original.response(0, { result }));
+  await expect(pending).resolves.toEqual(result);
+  const receiving = client.apply(original.command);
+  original.sent[1].done(null);
+  await original.serve(1);
+  await expect(receiving).resolves.toEqual(original.response(1).result);
+  expect(original.sent).toHaveLength(2);
+});
+
+it("still fences the modeled original transport on an unknown credential reservation error", async () => {
+  const original = await fixture();
+  const client = original.receive();
+  const channel = client.reserveAccountCredentialMutations().claim();
+  const command = { kind: "reserve-credential-mutation", before: digest(20), mutation: { mutationId: randomUUID(), accountId: "codex-original",
+    storeId: randomUUID(), lifecycleInstanceId: randomUUID(), providerId: "codex", purpose: "delete-owned-unlaunched" } };
+  const pending = channel.reserve(command);
+  original.sent[0].done(null);
+  const { result: _result, ...failure } = original.response(0, { ok: false, error: "Original reservation outcome is uncertain." });
+  original.native.emit("message", failure);
+  await expect(pending).rejects.toThrow(/uncertain/);
+  await expect(client.apply(original.command)).rejects.toThrow(/uncertain/);
+  expect(original.sent).toHaveLength(1);
+});
+
 it("checks original credential-writer currentness without issuing a receiving command", async () => {
   const original = await fixture();
   const client = original.receive();

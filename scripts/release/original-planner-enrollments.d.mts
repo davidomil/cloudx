@@ -4,6 +4,8 @@ import type { RoleAllocation } from "./role-launches.mjs";
 import type { CredentialMutation } from "./credential-mutations.mjs";
 import type { OriginalCredentialProgram, CredentialProgramDescription } from "./original-credential-program.mjs";
 import type { PlannerPreparationDescription, PlannerCommand, PlannerResult } from "./planner-executions.mjs";
+import type { OriginalMutationAllocations, OriginalMutationAllocation } from "./original-mutation-allocations.mjs";
+import type { MutationAllocation } from "./mutation-allocation-ledger.mjs";
 
 export interface OriginalPlannerCredentialWriter {
   kind: "owned-credential-mutation";
@@ -26,13 +28,11 @@ export class OriginalPlannerPreparation {
 }
 export class OriginalPlannerEnrollments {
   #private;
-  constructor(owner: InstallationOwner);
-  reserveSource(state: InstallationState, allocation: RoleAllocation, writer: OriginalPlannerCredentialWriter, program: OriginalCredentialProgram): void;
-  programFor(state: InstallationState, allocation: RoleAllocation, writer: OriginalPlannerCredentialWriter): Promise<OriginalCredentialProgram>;
+  constructor(owner: InstallationOwner, allocations: OriginalMutationAllocations);
+  reserveSource(state: InstallationState, allocation: RoleAllocation, writer: OriginalPlannerCredentialWriter, program: OriginalCredentialProgram, sourceAllocation: OriginalMutationAllocation): void;
   commitSourceReservation(state: InstallationState, allocation: RoleAllocation, writer: OriginalPlannerCredentialWriter): void;
-  rememberSource(allocation: RoleAllocation, writer: OriginalPlannerCredentialWriter, program: OriginalCredentialProgram): void;
-  retainSource(state: InstallationState, allocation: RoleAllocation, writer: OriginalPlannerCredentialWriter,
-    checkpoint: { documentDigest: string; effectDigest: string }, account: unknown, components: string[]): void;
+  retainSource(state: InstallationState, allocation: RoleAllocation, writer: OriginalPlannerCredentialWriter, proof: Record<string, unknown>): MutationAllocation;
+  assertContinuation(state: InstallationState, allocation: RoleAllocation, proof: Record<string, unknown>): Promise<void>;
   dispatch(allocation: RoleAllocation, command: PlannerCommand): Promise<PlannerResult>;
   readPreparationInputs(preparation: OriginalPlannerPreparation, id: string): Promise<Readonly<PlannerQualificationInputs>>;
 }

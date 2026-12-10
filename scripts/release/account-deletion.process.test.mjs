@@ -42,30 +42,35 @@ it("settles fresh never-launched deletion using native child IPC, actual runtime
   expect(report.result.homeExists).toBe(false);
   expect(report.result.document).toMatchObject({ accounts: [], credentialWriters: [] });
   expect(report.result.checkpointSucceeded).toBe(true);
-  expect(report.commands.map(command => command.kind)).toEqual(["begin-credential-mutation", "settle-credential-mutation"]);
-  expect(report.handoff).not.toHaveProperty("credentialWriter");
+  expect(report.commands.map(command => command.kind)).toEqual(["reserve-credential-mutation", "begin-credential-mutation", "settle-credential-mutation", "retire-credential-mutation"]);
+  expect(report.handoff).toBeUndefined();
   expect(report.leases.some(lease => lease.startsWith("account-credential:"))).toBe(false);
-  expect(report.consumed).toEqual([expect.objectContaining({ purpose: "owned-credential-mutation" })]);
+  expect(report.consumed).toEqual([]);
+  expect(report.mutationLedger.outstanding).toEqual([]);
 }, 30000);
 
 it.each(["exposed", "contents", "replacement", "legacy", "old-hold", "capacity", "checkpoint", "effect-checkpoint", "dropped-reply"])("retains %s uncertainty across the real native IPC path", async mode => {
   const report = await deletion(mode);
   expect(report.result.failure).toBeTruthy();
   expect(report.result.checkpointSucceeded).toBe(false);
-  if (["exposed", "checkpoint", "legacy"].includes(mode)) expect(report.commands).toEqual([]);
+  if (["exposed", "legacy"].includes(mode)) expect(report.commands).toEqual([]);
+  if (["checkpoint", "old-hold", "capacity"].includes(mode)) expect(report.commands.map(command => command.kind)).toEqual(["reserve-credential-mutation"]);
   if (["contents", "replacement", "old-hold", "capacity"].includes(mode)) {
-    expect(report.commands.map(command => command.kind)).toEqual(["begin-credential-mutation"]);
-    if (mode !== "capacity") expect(report.handoff).toHaveProperty("credentialWriter");
+    if (["contents", "replacement"].includes(mode)) {
+      expect(report.commands.map(command => command.kind)).toEqual(["reserve-credential-mutation", "begin-credential-mutation"]);
+      expect(report.handoff).toHaveProperty("credentialWriter");
+    }
     expect(report.result.homeExists).toBe(true);
   }
   if (mode === "effect-checkpoint") {
-    expect(report.commands.map(command => command.kind)).toEqual(["begin-credential-mutation"]);
+    expect(report.commands.map(command => command.kind)).toEqual(["reserve-credential-mutation", "begin-credential-mutation"]);
     expect(report.result.homeExists).toBe(false);
     expect(report.handoff).toHaveProperty("credentialWriter");
   }
   if (mode === "capacity") expect(report.consumedCount).toBe(1024);
   if (mode === "dropped-reply") {
-    expect(report.consumed).toHaveLength(1);
+    expect(report.consumed).toEqual([]);
+    expect(report.mutationLedger.outstanding[0].stage).toBe("effect-settled");
     expect(report.result.document.credentialWriters).toHaveLength(1);
     expect(report.result.homeExists).toBe(false);
   }

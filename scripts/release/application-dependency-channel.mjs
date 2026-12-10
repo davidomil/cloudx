@@ -135,7 +135,6 @@ export class OriginalApplicationDependencyClient {
         return this.#apply(command);
       };
       this.#plannerChannel = Object.freeze({
-        reserveSource: command => apply("reserve-planner-source", command),
         publishSource: command => apply("publish-planner-source", command),
         beginPreparation: command => apply("begin-planner-preparation", command),
       });
@@ -152,10 +151,12 @@ export class OriginalApplicationDependencyClient {
       return this.#apply(originalCommand);
     };
     this.#credentialChannel = Object.freeze({
+      reserve: command => apply("reserve-credential-mutation", command),
       begin: command => apply("begin-credential-mutation", command),
       reserveExecution: command => apply("reserve-credential-execution", command),
       completeExecution: command => apply("complete-credential-execution", command),
       settle: command => apply("settle-credential-mutation", command),
+      retire: command => apply("retire-credential-mutation", command),
     });
     return this.#credentialChannel;
   }
@@ -214,12 +215,14 @@ export class OriginalApplicationDependencyClient {
         if (pending.message.command.kind === "reserve-session") reservationResult(message.result, pending.message.command);
         else if (credentialMutationKinds.includes(pending.message.command.kind)) {
           const result = readCredentialMutationResult(message.result, pending.message.command);
+          assert(result.stage !== "reserved" || result.allocation.custodyId === this.#allocation.hostInstanceId,
+            "The original credential reservation must belong to this exact parent custody.");
           assert(result.stage !== "begun" || result.program === null || result.program.manifestDigest === this.#allocation.manifestDigest,
             "The original credential program must belong to this exact received allocation manifest.");
         }
         else if (plannerCommandKinds.includes(pending.message.command.kind)) {
           const result = readPlannerResult(message.result, pending.message.command);
-          assert(result.stage === "source-reserved" || result.source.manifestDigest === this.#allocation.manifestDigest && result.source.lifecycleGeneration === String(this.#allocation.generation),
+          assert(result.source.manifestDigest === this.#allocation.manifestDigest && result.source.lifecycleGeneration === String(this.#allocation.generation),
             "The original planner source must belong to this exact selected lifecycle allocation.");
         }
         else assert(message.result === null, "Original socket dependency result must encode undefined as null.");

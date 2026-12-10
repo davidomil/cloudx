@@ -39,7 +39,7 @@ it("transfers the actual fresh key generation into original source and voice-req
   expect(report.sourceReservedBeforeData).toBe(true);
   expect(report.result.plannerFailure).toMatch(/qualification/);
   expect(report.result.source).toMatchObject({ kind: "owned-api-key-generation", providerId: "claude" });
-  expect(report.result.source.principalId).toBe(`api-key-generation:${report.consumed[0].writer.mutation.mutationId}`);
+  expect(report.result.source.principalId).toBe(`api-key-generation:${report.mutationLedger.outstanding[0].proof.originalProof.writer.mutation.mutationId}`);
   expect(report.result.preparation.operation.kind).toBe("voice-plan");
   expect(report.result.preparation.execution.owner.serviceId).toBe("voice-planner");
   expect(report.result.forgedPlannerOwnerRefused).toBe(true);
@@ -48,8 +48,10 @@ it("transfers the actual fresh key generation into original source and voice-req
   expect(report.result.plannerRepeatedBindingRefused).toBe(true);
   expect(report.result.forgedPreparationRefused).toBe(true);
   expect(report.result.replayedRequestRefused).toBe(true);
-  expect(report.commands.slice(-2).map(command => command.kind)).toEqual(["publish-planner-source", "begin-planner-preparation"]);
-  expect(report.plannerLedger.allocations.map(entry => entry.kind)).toEqual(["source", "preparation"]);
+  expect(report.commands.slice(-3).map(command => command.kind)).toEqual(["publish-planner-source", "retire-credential-mutation", "begin-planner-preparation"]);
+  expect(report.mutationLedger.outstanding.map(entry => entry.purpose)).toEqual(["planner-source", "planner-preparation"]);
+  expect(report.mutationLedger.outstanding[1].reservedBytes).toBe(2 * 1024 * 1024);
+  expect(report.mutationLedger.outstanding[0].proof.originalProof.executions).toHaveLength(2);
   expect(report.result.document.credentialWriters).toEqual([]);
   expect(report.result.visible).toHaveLength(1);
   expect(report.leases.some(lease => lease.startsWith("voice-plan-"))).toBe(false);
@@ -59,7 +61,7 @@ it("refuses changed original secret-file identity before planner preparation adm
   const report = await source("create-planner-drift");
   expect(report.result.plannerFailure).toMatch(/credential|source|changed/);
   expect(report.commands.some(command => command.kind === "begin-planner-preparation")).toBe(false);
-  expect(report.plannerLedger.allocations).toHaveLength(1);
+  expect(report.mutationLedger.outstanding).toHaveLength(1);
 }, 65000);
 
 it("refuses a copied real voice request before sending a preparation command", async () => {
@@ -75,5 +77,6 @@ it("retains durable pending account capacity when original source acknowledgemen
   expect(report.result.document.credentialWriters).toHaveLength(1);
   expect(report.result.document.accounts).toEqual([]);
   expect(report.result.visible).toEqual([]);
-  expect(report.plannerLedger.allocations[0].stage).toBe("source-retained");
+  expect(report.mutationLedger.outstanding.map(entry => entry.stage)).toEqual(["effect-settled", "source-retained"]);
+  expect(report.mutationLedger.outstanding[1].proof.originalProof.executions).toHaveLength(2);
 }, 65000);

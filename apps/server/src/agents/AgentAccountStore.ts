@@ -38,6 +38,7 @@ import { OwnedAccountDeletion } from "./OwnedAccountDeletion.js";
 import { OwnedApiKeyCredential } from "./OwnedApiKeyCredential.js";
 import { LifecyclePlannerExecutions, type PlannerPreparation } from "./LifecyclePlannerExecutions.js";
 import type { CredentialMutation, CredentialStep } from "../../../../scripts/release/credential-mutations.mjs";
+import { mutationLimits, readMutationAllocation, type MutationAllocation } from "../../../../scripts/release/mutation-allocation-ledger.mjs";
 
 import { InstallationOwner, type ConversationContextAccountBinding, type ConversationContextAuthorityReference } from "../../../../scripts/release/release-owner.mjs";
 import type { ServiceQuery, ServiceQueryInput, ServiceQueryScope } from "../../../../scripts/release/provider-state.mjs";
@@ -148,6 +149,7 @@ interface StoredAccounts {
   accounts: StoredAgentAccount[];
   credentialWriters?: CredentialWriterRecord[];
   credentialWriterOwner?: CredentialWriterOwner;
+  credentialRetirements?: CredentialRetirementRecord[];
   // Providers whose own home was already offered as an account. A user who
   // removes the imported account does not get it back on the next read.
   importedProviders: AgentProviderId[];
@@ -165,6 +167,14 @@ interface CredentialWriterRecord extends CredentialWriterOwner {
   status: "active" | "settled";
   executions: TerminalExecutionBinding[];
   pendingAccount?: StoredAgentAccount;
+  allocation?: MutationAllocation;
+}
+
+interface CredentialRetirementRecord {
+  id: string;
+  allocation: MutationAllocation;
+  checkpoint: { documentDigest: string; effectDigest: string };
+  pendingAccount?: StoredAgentAccount;
 }
 
 interface OwnedCredentialMutationRecord {
@@ -173,6 +183,8 @@ interface OwnedCredentialMutationRecord {
   gate: ConversationContextGate;
   writer: CredentialWriterRecord;
   checkpoint?: { documentDigest: string; effectDigest: string };
+  allocation?: MutationAllocation;
+  retirementDocumentDigest?: string;
 }
 
 export interface AgentLoginCommand {
@@ -233,10 +245,11 @@ export class AgentAccountStore {
   #credentialWriterOwner?: CredentialWriterOwner;
   #credentialMutations?: LifecycleAccountCredentialMutations;
   #unlaunchedHomes = new Map<string, { effect: OwnedAccountDeletion; account: AgentAccount }>();
-  #ownedCredentialMutations = new WeakMap<object, OwnedCredentialMutationRecord>();
+  #ownedCredentialMutations = new Map<object, OwnedCredentialMutationRecord>();
   #pendingCredentialAccounts = new Set<string>();
   #retainedCredentialEffects = new Map<string, OwnedApiKeyCredential>();
   #plannerExecutions?: LifecyclePlannerExecutions;
+  #credentialRetirements = new Map<string, CredentialRetirementRecord>();
 
   constructor(
     readonly dataDir: string,
@@ -273,13 +286,14 @@ export class AgentAccountStore {
       throw new PluginSessionOwnershipError("The store's exact original credential runtime is required.");
   }
 
-  readOwnedAccountMutation(token: object, owner: LifecycleAccountCredentialMutations): Pick<OwnedCredentialMutationRecord, "mutation" | "before" | "checkpoint"> {
+  readOwnedAccountMutation(token: object, owner: LifecycleAccountCredentialMutations): Pick<OwnedCredentialMutationRecord, "mutation" | "before" | "checkpoint" | "retirementDocumentDigest"> {
     const record = this.#ownedCredentialMutations.get(token);
     if (owner !== this.#credentialMutations || !record || this.contextGates.get(record.mutation.accountId) !== record.gate ||
       record.gate.failed || this.#activeCredentialWriters.get(record.writer.id) !== record.mutation.accountId)
       throw new PluginSessionOwnershipError("The exact original private account deletion allocation is required.");
     owner.assertCurrent();
-    return structuredClone({ mutation: record.mutation, before: record.before, ...(record.checkpoint ? { checkpoint: record.checkpoint } : {}) });
+    return structuredClone({ mutation: record.mutation, before: record.before, ...(record.checkpoint ? { checkpoint: record.checkpoint } : {}),
+      ...(record.retirementDocumentDigest ? { retirementDocumentDigest: record.retirementDocumentDigest } : {}) });
   }
 
   bindPlannerExecutions(owner: LifecyclePlannerExecutions): void {
@@ -300,14 +314,40 @@ export class AgentAccountStore {
     return { mutation: structuredClone(record.mutation), checkpoint: structuredClone(record.checkpoint), effect, account: publicAccount(record.writer.pendingAccount) };
   }
 
-  readOwnedPlannerReservation(token: object, planner: LifecyclePlannerExecutions, credentials: LifecycleAccountCredentialMutations) {
+  readOwnedMutationReservation(token: object, credentials: LifecycleAccountCredentialMutations) {
     const record = this.#ownedCredentialMutations.get(token);
-    if (planner !== this.#plannerExecutions || credentials !== this.#credentialMutations || !record ||
+    if (credentials !== this.#credentialMutations || !record || record.allocation ||
       this.contextGates.get(record.mutation.accountId) !== record.gate || record.gate.failed ||
-      !this.#pendingCredentialAccounts.has(record.mutation.accountId) || this.#activeCredentialWriters.has(record.writer.id))
-      throw new PluginSessionOwnershipError("The exact original pre-effect fresh creation is required.");
+      this.#activeCredentialWriters.has(record.writer.id))
+      throw new PluginSessionOwnershipError("The exact original pre-effect credential intent is required.");
     credentials.assertCurrent();
     return structuredClone({ mutation: record.mutation, before: record.before });
+  }
+
+  bindOwnedMutationReservation(token: object, owner: LifecycleAccountCredentialMutations, allocation: MutationAllocation): void {
+    this.readOwnedMutationReservation(token, owner);
+    const record = this.#ownedCredentialMutations.get(token)!;
+    record.allocation = readMutationAllocation(allocation);
+    record.writer.allocation = structuredClone(record.allocation);
+  }
+
+  discardUnadmittedCredentialMutation(token: object, owner: LifecycleAccountCredentialMutations): void {
+    this.readOwnedMutationReservation(token, owner);
+    const record = this.#ownedCredentialMutations.get(token)!;
+    owner.consumeReservationRefusal(token, this);
+    this.#ownedCredentialMutations.delete(token);
+    this.#pendingCredentialAccounts.delete(record.mutation.accountId);
+    this.contextGates.delete(record.mutation.accountId);
+  }
+
+  private registerOwnedCredentialMutation(token: object, record: OwnedCredentialMutationRecord): void {
+    if (this.#ownedCredentialMutations.size >= mutationLimits.allocations)
+      throw new PluginSessionOwnershipError("Original outstanding mutation capacity is exhausted; no effect is permitted.");
+    if (record.writer.pendingAccount && this.#pendingCredentialAccounts.size >= MAX_ACCOUNTS)
+      throw new PluginSessionOwnershipError("Original pending account intent capacity is exhausted; no effect is permitted.");
+    this.contextGates.set(record.mutation.accountId, record.gate);
+    this.#ownedCredentialMutations.set(token, record);
+    if (record.writer.pendingAccount) this.#pendingCredentialAccounts.add(record.mutation.accountId);
   }
 
   async assertPlannerSourceCurrent(owner: LifecyclePlannerExecutions, expected: AgentAccount): Promise<void> {
@@ -343,9 +383,7 @@ export class AgentAccountStore {
       const token = Object.freeze({});
       const record: OwnedCredentialMutationRecord = { mutation, before: `sha256:${createHash("sha256").update(JSON.stringify(account)).digest("hex")}`, gate, writer: writerRecord };
       if (this.contextGates.has(account.id)) throw new PluginSessionOwnershipError("The original pending account already has a credential gate.");
-      this.contextGates.set(account.id, gate);
-      this.#pendingCredentialAccounts.add(account.id);
-      this.#ownedCredentialMutations.set(token, record);
+      this.registerOwnedCredentialMutation(token, record);
       try {
         await this.serialized(async () => {
           const stored = await this.readContextAccounts();
@@ -353,7 +391,7 @@ export class AgentAccountStore {
           if (this.accountCapacity(stored) + this.#pendingAccountCreates >= MAX_ACCOUNTS || stored.credentialWriters!.length >= 1024 || stored.accounts.some(current => current.id === account.id))
             throw new PluginSessionOwnershipError("Original account or credential-writer pending capacity is exhausted.");
         });
-        await planners.reserveSource(token, owner);
+        await owner.reserve(token);
         await this.serialized(async () => {
           const stored = await this.readContextAccounts();
           this.requireCredentialWritersJoined(stored, account.id);
@@ -426,10 +464,13 @@ export class AgentAccountStore {
           await effect.checkpoint();
           await planners.publishSource(token, owner);
           this.#retainedCredentialEffects.delete(writerRecord.id);
+          await this.persistOwnedCredentialRetirement(stored, record);
+          await owner.retire(token);
           assertCurrent();
           stored.accounts.push(published);
-          stored.credentialWriters = stored.credentialWriters!.filter(current => current.id !== writerRecord.id);
+          stored.credentialRetirements = stored.credentialRetirements!.filter(current => current.id !== writerRecord.id);
           await this.persistCredentialWriters(stored);
+          this.#credentialRetirements.delete(writerRecord.id);
           this.#activeCredentialWriters.delete(writerRecord.id);
           this.#credentialWriters.delete(writer);
           this.#ownedCredentialMutations.delete(token);
@@ -446,7 +487,8 @@ export class AgentAccountStore {
   }
 
   private accountCapacity(stored: StoredAccounts): number {
-    return stored.accounts.length + (stored.credentialWriters?.filter(writer => writer.pendingAccount && !stored.accounts.some(account => account.id === writer.accountId)).length ?? 0);
+    return stored.accounts.length + (stored.credentialWriters?.filter(writer => writer.pendingAccount && !stored.accounts.some(account => account.id === writer.accountId)).length ?? 0) +
+      (stored.credentialRetirements?.filter(entry => entry.pendingAccount && !stored.accounts.some(account => account.id === entry.pendingAccount!.id)).length ?? 0);
   }
 
   deleteOwnedUnlaunchedAccount(accountId: string, owner: LifecycleAccountCredentialMutations, signal?: AbortSignal): Promise<void> {
@@ -458,8 +500,6 @@ export class AgentAccountStore {
       if (!original || this.contextGates.has(accountId) || this.activeContextGrants.has(accountId) || this.#plannerWork.has(accountId))
         throw new PluginSessionOwnershipError("Original never-launched account writer provenance is unavailable; inherited or untracked writers require adoption.");
       const gate: ConversationContextGate = { invalidated: true, credentialMutation: "deletion" };
-      this.contextGates.set(accountId, gate);
-      this.#unlaunchedHomes.delete(accountId);
       const token = Object.freeze({});
       const identity = owner.identity();
       const writer: CredentialWriterRecord = {
@@ -470,10 +510,18 @@ export class AgentAccountStore {
         providerId: original.account.providerId, purpose: "delete-owned-unlaunched" };
       const before = `sha256:${createHash("sha256").update(JSON.stringify({ account: original.account, home: original.effect.fingerprint() })).digest("hex")}`;
       const record: OwnedCredentialMutationRecord = { mutation, before, gate, writer };
-      this.#ownedCredentialMutations.set(token, record);
+      this.registerOwnedCredentialMutation(token, record);
+      this.#unlaunchedHomes.delete(accountId);
       let originalDocument!: StoredAccounts;
       let documentIdentity!: BigIntStats;
       try {
+        await this.serialized(async () => {
+          const stored = await this.readContextAccounts();
+          this.requireCredentialWritersJoined(stored, accountId);
+          if (!isDeepStrictEqual(stored.accounts.find(account => account.id === accountId), original.account) || stored.credentialWriters!.length >= 1024)
+            throw new PluginSessionOwnershipError("The original never-launched account document or writer capacity changed.");
+        });
+        await owner.reserve(token);
         await this.serialized(async () => {
           signal?.throwIfAborted();
           owner.assertCurrent();
@@ -515,8 +563,11 @@ export class AgentAccountStore {
           signal?.throwIfAborted();
           await owner.settle(token);
           await this.checkpointOwnedDeletionDocument(stored, documentIdentity);
-          stored.credentialWriters = stored.credentialWriters!.filter(current => current.id !== writer.id);
+          await this.persistOwnedCredentialRetirement(stored, record);
+          await owner.retire(token);
+          stored.credentialRetirements = stored.credentialRetirements!.filter(current => current.id !== writer.id);
           await this.persistCredentialWriters(stored);
+          this.#credentialRetirements.delete(writer.id);
           owner.assertCurrent();
           signal?.throwIfAborted();
           this.#activeCredentialWriters.delete(writer.id);
@@ -561,6 +612,20 @@ export class AgentAccountStore {
     const checkpoint = await this.file.readAndSync(MAX_ACCOUNT_DOCUMENT_BYTES, parseStoredAccounts);
     if (!isDeepStrictEqual(checkpoint, stored))
       throw new PluginSessionOwnershipError("The original account credential document changed during its checkpoint.");
+  }
+
+  private async persistOwnedCredentialRetirement(stored: StoredAccounts, record: OwnedCredentialMutationRecord): Promise<void> {
+    if (!record.allocation || !record.checkpoint ||
+      !isDeepStrictEqual(stored.credentialWriters?.find(writer => writer.id === record.writer.id), record.writer) ||
+      (stored.credentialRetirements?.length ?? 0) >= 1024 || stored.credentialRetirements?.some(entry => entry.id === record.writer.id))
+      throw new PluginSessionOwnershipError("The original completed credential writer cannot enter durable retirement.");
+    const marker: CredentialRetirementRecord = { id: record.writer.id, allocation: structuredClone(record.allocation), checkpoint: structuredClone(record.checkpoint),
+      ...(record.writer.pendingAccount ? { pendingAccount: structuredClone(record.writer.pendingAccount) } : {}) };
+    this.#credentialRetirements.set(marker.id, marker);
+    stored.credentialRetirements = [...(stored.credentialRetirements ?? []), marker];
+    stored.credentialWriters = stored.credentialWriters!.filter(writer => writer.id !== marker.id);
+    await this.persistCredentialWriters(stored);
+    record.retirementDocumentDigest = `sha256:${createHash("sha256").update(JSON.stringify(stored)).digest("hex")}`;
   }
 
   async withCredentialWriter<T>(accountId: string, signal: AbortSignal | undefined, operation: (account: Readonly<AgentAccount>, writer: AccountCredentialWriter) => Promise<T>): Promise<T> {
@@ -1242,11 +1307,18 @@ export class AgentAccountStore {
 
   private async readContextAccounts(): Promise<StoredAccounts> {
     const stored = parseStoredAccounts(await this.file.read<unknown>());
+    this.assertCredentialRetirements(stored);
     if (stored.accounts.length > MAX_ACCOUNTS)
       throw new AgentAccountError(
         "Conversation context account count exceeds its limit.",
       );
     return stored;
+  }
+
+  private assertCredentialRetirements(stored: StoredAccounts): void {
+    if ((stored.credentialRetirements?.length ?? 0) !== this.#credentialRetirements.size ||
+      stored.credentialRetirements?.some(entry => !isDeepStrictEqual(this.#credentialRetirements.get(entry.id), entry)))
+      throw new PluginSessionOwnershipError("Original client retirement evidence is unknown or changed; adoption is refused.");
   }
 
   private async contextAuthority(account: AgentAccount, signal?: AbortSignal) {
@@ -1426,7 +1498,7 @@ export class AgentAccountStore {
         return stored;
       },
     );
-    if (this.#activeCredentialWriters.size || document.credentialWriters?.length ||
+    if (this.#activeCredentialWriters.size || document.credentialWriters?.length || document.credentialRetirements?.length || this.#credentialRetirements.size ||
       document.credentialWriterOwner && !isDeepStrictEqual(document.credentialWriterOwner, this.#credentialWriterOwner))
       throw new PluginSessionOwnershipError("The original account credential writers require explicit settlement or adoption before checkpoint.");
     signal?.throwIfAborted();
@@ -1974,6 +2046,7 @@ export class AgentAccountStore {
 
   private async readWithImports(): Promise<{ stored: StoredAccounts; changed: boolean }> {
     const stored = parseStoredAccounts(await this.file.read<unknown>());
+    this.assertCredentialRetirements(stored);
     let changed = false;
     for (const providerId of AGENT_PROVIDER_IDS) {
       if (stored.importedProviders.includes(providerId)) continue;
@@ -2052,8 +2125,18 @@ function parseStoredAccounts(value: unknown): StoredAccounts {
       throw new Error("Agent account credential writer evidence contains duplicate allocations.");
   }
   const credentialWriterOwner = value.credentialWriterOwner === undefined ? undefined : parseCredentialWriterOwner(value.credentialWriterOwner);
+  let credentialRetirements: CredentialRetirementRecord[] | undefined;
+  if (value.credentialRetirements !== undefined) {
+    if (!Array.isArray(value.credentialRetirements) || value.credentialRetirements.length > 1024)
+      throw new Error("Agent account credential retirement evidence is invalid.");
+    credentialRetirements = value.credentialRetirements.map(parseCredentialRetirement);
+    if (new Set(credentialRetirements.map(entry => entry.id)).size !== credentialRetirements.length ||
+      credentialRetirements.some(entry => credentialWriters?.some(writer => writer.id === entry.id)))
+      throw new Error("Agent account credential retirement evidence is duplicated or torn.");
+  }
   return { version: 1, accounts, importedProviders: value.importedProviders.filter(isAgentProviderId),
     ...(credentialWriterOwner ? { credentialWriterOwner } : {}),
+    ...(credentialRetirements ? { credentialRetirements } : {}),
     ...(credentialWriters ? { credentialWriters } : {}) };
 }
 
@@ -2068,7 +2151,7 @@ function parseCredentialWriterOwner(value: unknown): CredentialWriterOwner {
 
 function parseCredentialWriter(value: unknown): CredentialWriterRecord {
   const uuid = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
-  if (!isRecord(value) || Object.keys(value).sort().join() !== ["accountId", "executions", "id", "lifecycleGeneration", "lifecycleInstanceId", "status", "storeId", ...(value.pendingAccount === undefined ? [] : ["pendingAccount"])].sort().join() ||
+  if (!isRecord(value) || Object.keys(value).sort().join() !== ["accountId", "executions", "id", "lifecycleGeneration", "lifecycleInstanceId", "status", "storeId", ...(value.pendingAccount === undefined ? [] : ["pendingAccount"]), ...(value.allocation === undefined ? [] : ["allocation"])].sort().join() ||
     !uuid(value.id) || !uuid(value.storeId) || !uuid(value.lifecycleInstanceId) || typeof value.accountId !== "string" || !AGENT_ACCOUNT_ID_PATTERN.test(value.accountId) ||
     typeof value.lifecycleGeneration !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value.lifecycleGeneration) ||
     !["active", "settled"].includes(value.status as string) || !Array.isArray(value.executions) || value.executions.length > 128 ||
@@ -2081,7 +2164,24 @@ function parseCredentialWriter(value: unknown): CredentialWriterRecord {
     if (pending.id !== value.accountId || pending.providerId !== "claude" || pending.kind !== "api-key" || pending.imported || value.status !== "active")
       throw new Error("Original pending account credential capacity evidence is invalid.");
   }
+  if (value.allocation !== undefined) readMutationAllocation(value.allocation);
   return structuredClone(value) as unknown as CredentialWriterRecord;
+}
+
+function parseCredentialRetirement(value: unknown): CredentialRetirementRecord {
+  if (!isRecord(value) || Object.keys(value).sort().join() !== ["id", "allocation", "checkpoint", ...(value.pendingAccount === undefined ? [] : ["pendingAccount"])].sort().join() ||
+    typeof value.id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.id) || !isRecord(value.checkpoint) ||
+    Object.keys(value.checkpoint).sort().join() !== "documentDigest,effectDigest" ||
+    typeof value.checkpoint.documentDigest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(value.checkpoint.documentDigest) ||
+    typeof value.checkpoint.effectDigest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(value.checkpoint.effectDigest))
+    throw new Error("Original account credential retirement marker is invalid.");
+  const pendingAccount = value.pendingAccount === undefined ? undefined : parseStoredAccount(value.pendingAccount);
+  if (pendingAccount && (pendingAccount.providerId !== "claude" || pendingAccount.kind !== "api-key" || pendingAccount.imported ||
+    pendingAccount.loggedIn !== true || pendingAccount.authMethod !== "api_key"))
+    throw new Error("Original pending account retirement capacity is invalid.");
+  return { id: value.id, allocation: readMutationAllocation(value.allocation),
+    checkpoint: { documentDigest: value.checkpoint.documentDigest, effectDigest: value.checkpoint.effectDigest },
+    ...(pendingAccount ? { pendingAccount } : {}) };
 }
 
 function parseStoredAccount(value: unknown): StoredAgentAccount {

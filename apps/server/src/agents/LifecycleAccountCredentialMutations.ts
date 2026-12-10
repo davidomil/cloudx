@@ -5,10 +5,14 @@ import { AgentAccountStore } from "./AgentAccountStore.js";
 import type { AgentAccount } from "@cloudx/shared";
 import type { CredentialStep, CredentialExecution } from "../../../../scripts/release/credential-mutations.mjs";
 import type { CredentialProgramDescription } from "../../../../scripts/release/original-credential-program.mjs";
+import type { MutationAllocation } from "../../../../scripts/release/mutation-allocation-ledger.mjs";
 
 export class LifecycleAccountCredentialMutations {
   #channel?: AccountCredentialMutationChannel;
   #begun = new WeakSet<object>();
+  #reserved = new WeakSet<object>();
+  #reservationRefusals = new WeakSet<object>();
+  #allocations = new WeakMap<object, MutationAllocation>();
   #accounts: AgentAccountStore;
   #runtime: LifecycleRuntime;
   #client: OriginalApplicationDependencyClient;
@@ -69,11 +73,40 @@ export class LifecycleAccountCredentialMutations {
     this.assertCurrent();
     if (this.#begun.has(token)) throw new PluginSessionOwnershipError("The original account deletion allocation cannot be replayed.");
     const { mutation, before } = this.#accounts.readOwnedAccountMutation(token, this);
+    const allocation = this.#allocations.get(token);
+    if (!allocation) throw new PluginSessionOwnershipError("The original pre-effect mutation reservation is required.");
     this.#channel ??= this.#claim();
     this.#begun.add(token);
-    const result = await this.#channel.begin({ kind: "begin-credential-mutation", mutation, before });
+    const result = await this.#channel.begin({ kind: "begin-credential-mutation", mutation, before, allocation });
     this.assertCurrent();
     return result.program;
+  }
+
+  async reserve(token: object): Promise<void> {
+    this.assertCurrent();
+    if (this.#reserved.has(token)) throw new PluginSessionOwnershipError("The original credential reservation cannot be repeated.");
+    const { mutation, before } = this.#accounts.readOwnedMutationReservation(token, this);
+    this.#channel ??= this.#claim();
+    this.#reserved.add(token);
+    const result = await this.#channel.reserve({ kind: "reserve-credential-mutation", mutation, before });
+    this.assertCurrent();
+    if (result.stage === "capacity-refused") {
+      this.#reservationRefusals.add(token);
+      this.#accounts.discardUnadmittedCredentialMutation(token, this);
+      this.#reserved.delete(token);
+      throw new PluginSessionOwnershipError(result.reason === "outstanding-capacity" ?
+        "Original outstanding mutation capacity is exhausted; no effect is permitted." :
+        "Original retained mutation proof capacity is exhausted; no effect is permitted.");
+    }
+    this.#accounts.bindOwnedMutationReservation(token, this, result.allocation);
+    this.#allocations.set(token, structuredClone(result.allocation));
+  }
+
+  consumeReservationRefusal(token: object, accounts: AgentAccountStore): void {
+    this.assertStore(accounts);
+    this.assertCurrent();
+    if (!this.#reservationRefusals.delete(token))
+      throw new PluginSessionOwnershipError("Only the exact original unadmitted reservation refusal can discard its local intent.");
   }
 
   async reserveExecution(token: object, step: CredentialStep): Promise<CredentialExecution> {
@@ -93,7 +126,9 @@ export class LifecycleAccountCredentialMutations {
     this.assertCurrent();
     if (!this.#begun.has(token) || !this.#channel) throw new PluginSessionOwnershipError("The original private credential mutation is not enrolled.");
     const { mutation, before } = this.#accounts.readOwnedAccountMutation(token, this);
-    return { mutation, before };
+    const allocation = this.#allocations.get(token);
+    if (!allocation) throw new PluginSessionOwnershipError("The exact original credential reservation is unavailable.");
+    return { mutation, before, allocation };
   }
 
   async settle(token: object): Promise<void> {
@@ -101,8 +136,17 @@ export class LifecycleAccountCredentialMutations {
     if (!this.#begun.has(token) || !this.#channel) throw new PluginSessionOwnershipError("The original account deletion allocation is unavailable.");
     const { mutation, before, checkpoint } = this.#accounts.readOwnedAccountMutation(token, this);
     if (!checkpoint) throw new PluginSessionOwnershipError("Original account deletion effect and document checkpoints are unavailable.");
-    await this.#channel.settle({ kind: "settle-credential-mutation", mutation, before, checkpoint });
+    await this.#channel.settle({ kind: "settle-credential-mutation", ...this.scope(token), checkpoint });
+    this.assertCurrent();
+  }
+
+  async retire(token: object): Promise<void> {
+    const scope = this.scope(token);
+    const { retirementDocumentDigest } = this.#accounts.readOwnedAccountMutation(token, this);
+    if (!retirementDocumentDigest) throw new PluginSessionOwnershipError("Original durable client retirement is unavailable.");
+    await this.#channel!.retire({ kind: "retire-credential-mutation", ...scope, documentDigest: retirementDocumentDigest });
     this.assertCurrent();
     this.#begun.delete(token);
+    this.#allocations.delete(token);
   }
 }

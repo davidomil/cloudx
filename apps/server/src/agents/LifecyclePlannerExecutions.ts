@@ -98,16 +98,6 @@ export class LifecyclePlannerExecutions {
     this.#sources.set(account.id, { descriptor: structuredClone(source), effect, account: structuredClone(account) });
   }
 
-  async reserveSource(token: object, credentials: LifecycleAccountCredentialMutations): Promise<void> {
-    this.assertCurrent();
-    const { mutation, before } = this.#accounts.readOwnedPlannerReservation(token, this, credentials);
-    if (mutation.purpose !== "create-api-key" || mutation.providerId !== "claude")
-      throw new PluginSessionOwnershipError("Reserve only the original private fresh Claude creation.");
-    this.#channel ??= this.#claim();
-    await this.#channel.reserveSource({ kind: "reserve-planner-source", mutation, before });
-    this.assertCurrent();
-  }
-
   async prepare(request: PlannerRequest, operation: PlannerOperation): Promise<PlannerPreparation> {
     return this.#runtime.run([this.#runtime.domain("planner-executions"), this.#runtime.domain("account-credentials")], async () => {
       if (!this.#voice) throw new PluginSessionOwnershipError("The actual original voice request producer is unavailable.");

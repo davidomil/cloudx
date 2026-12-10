@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { assert, digestPattern } from "./manifest.mjs";
+import { readMutationAllocation } from "./mutation-allocation-ledger.mjs";
 
 const uuid = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
-export const credentialMutationKinds = ["begin-credential-mutation", "reserve-credential-execution", "complete-credential-execution", "settle-credential-mutation"];
+export const credentialMutationKinds = ["reserve-credential-mutation", "begin-credential-mutation", "reserve-credential-execution", "complete-credential-execution", "settle-credential-mutation", "retire-credential-mutation"];
 const closed = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value) &&
   Object.keys(value).sort().join() === [...keys].sort().join();
 
@@ -12,8 +13,8 @@ export function readCredentialMutationCommand(value) {
   const command = JSON.parse(encoded);
   assert(isDeepStrictEqual(command, value) && credentialMutationKinds.includes(command?.kind), "A closed credential mutation command is required.");
   const extra = command.kind === "reserve-credential-execution" ? ["step"] : command.kind === "complete-credential-execution" ? ["executionId"]
-    : command.kind === "settle-credential-mutation" ? ["checkpoint"] : [];
-  assert(closed(command, ["kind", "mutation", "before", ...extra]) &&
+    : command.kind === "settle-credential-mutation" ? ["checkpoint"] : command.kind === "retire-credential-mutation" ? ["documentDigest"] : [];
+  assert(closed(command, ["kind", "mutation", "before", ...(command.kind === "reserve-credential-mutation" ? [] : ["allocation"]), ...extra]) &&
     closed(command.mutation, ["mutationId", "accountId", "storeId", "lifecycleInstanceId", "providerId", "purpose"]) &&
     [command.mutation.mutationId, command.mutation.storeId, command.mutation.lifecycleInstanceId].every(uuid) &&
     ["codex", "claude"].includes(command.mutation.providerId) &&
@@ -22,6 +23,9 @@ export function readCredentialMutationCommand(value) {
     ["create-api-key", "delete-owned-unlaunched"].includes(command.mutation.purpose) &&
     (command.mutation.purpose !== "create-api-key" || command.mutation.providerId === "claude") &&
     typeof command.before === "string" && digestPattern.test(command.before), "The complete original purpose-tagged credential mutation is required.");
+  if (command.kind !== "reserve-credential-mutation") readMutationAllocation(command.allocation);
+  if (command.kind === "retire-credential-mutation")
+    assert(typeof command.documentDigest === "string" && digestPattern.test(command.documentDigest), "The original durable client retirement document checkpoint is required.");
   if (command.kind === "reserve-credential-execution")
     assert(command.mutation.purpose === "create-api-key" && ["policy-version", "authentication-status"].includes(command.step), "Only fixed credential inspection steps can enroll.");
   if (command.kind === "complete-credential-execution")
@@ -34,11 +38,17 @@ export function readCredentialMutationCommand(value) {
 }
 
 export function readCredentialMutationResult(result, command) {
-  const stage = ({ "begin-credential-mutation": "begun", "reserve-credential-execution": "execution-reserved",
-    "complete-credential-execution": "execution-completed", "settle-credential-mutation": "settled" })[command.kind];
-  const extra = stage === "begun" ? ["program"] : stage === "execution-reserved" ? ["execution"] : stage === "execution-completed" ? ["executionId"] : [];
+  if (command.kind === "reserve-credential-mutation" && result?.stage === "capacity-refused") {
+    assert(closed(result, ["mutationId", "stage", "reason"]) && result.mutationId === command.mutation.mutationId &&
+      ["outstanding-capacity", "proof-capacity"].includes(result.reason), "Only an exact original pre-effect capacity refusal is valid.");
+    return result;
+  }
+  const stage = ({ "reserve-credential-mutation": "reserved", "begin-credential-mutation": "begun", "reserve-credential-execution": "execution-reserved",
+    "complete-credential-execution": "execution-completed", "settle-credential-mutation": "settled", "retire-credential-mutation": "retired" })[command.kind];
+  const extra = stage === "reserved" ? ["allocation"] : stage === "begun" ? ["program"] : stage === "execution-reserved" ? ["execution"] : stage === "execution-completed" ? ["executionId"] : [];
   assert(closed(result, ["mutationId", "stage", ...extra]) && result.mutationId === command.mutation.mutationId && result.stage === stage,
     "The exact committed original credential mutation result is required.");
+  if (stage === "reserved") readMutationAllocation(result.allocation);
   if (stage === "begun") {
     const program = result.program;
     assert(command.mutation.purpose === "delete-owned-unlaunched" ? program === null :

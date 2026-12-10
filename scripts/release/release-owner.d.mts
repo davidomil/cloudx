@@ -1,3 +1,4 @@
+import type { InstallationState } from "./journal.mjs";
 import type {
   SettlementExecution,
   SettlementAuthority,
@@ -105,6 +106,13 @@ export interface BootstrapReservation extends BootstrapReference {
   deadlineMs: number;
 }
 export class InstallationOwner {
+  assertMutationAllocatorConstruction(): void;
+  assertMutationAllocator(registry: import("./original-mutation-allocations.mjs").OriginalMutationAllocations): void;
+  mutationAllocationContext(registry: import("./original-mutation-allocations.mjs").OriginalMutationAllocations,
+    state: InstallationState, allocation: import("./role-launches.mjs").RoleAllocation):
+    { instanceId: string; dataDir: string; execution: SettlementExecution & { pid: number; identity: string } };
+  assertMutationContinuation(registry: import("./original-mutation-allocations.mjs").OriginalMutationAllocations,
+    state: InstallationState, allocation: import("./role-launches.mjs").RoleAllocation, proof: Record<string, unknown>): Promise<void>;
   plannerContext(registry: import("./original-planner-enrollments.mjs").OriginalPlannerEnrollments,
     state: import("./journal.mjs").InstallationState, allocation: import("./role-launches.mjs").RoleAllocation):
     { instanceId: string; dataDir: string; execution: SettlementExecution & { pid: number; identity: string } };
