@@ -38,7 +38,7 @@ export function forgeWorkerContext(worker: ForgeWorker) {
 
 export type ForgeWorkerLogContext = ReturnType<typeof forgeWorkerContext>;
 
-const sourceRoot = fileURLToPath(new URL("../../../../", import.meta.url));
+const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const errorTypes = new Set<string>(FORGE_EXECUTION_ERROR_TYPES);
 const errorCodes = new Set<string>(FORGE_EXECUTION_ERROR_CODES);
 const nativeStackGetter = Object.getOwnPropertyDescriptor(new Error(), "stack")?.get;

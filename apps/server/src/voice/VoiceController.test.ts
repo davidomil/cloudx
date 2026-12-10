@@ -6,6 +6,23 @@ import { VoiceController } from "./VoiceController.js";
 import type { VoicePlanner } from "./VoicePlanner.js";
 
 describe("VoiceController", () => {
+  it("B1 forwards only the explicit request account with its original composed signal", async () => {
+    const request = new AbortController();
+    const context = vi.fn(async () => ({}));
+    const planner = { plan: vi.fn(async () => ({ transcript: "run", summary: "", actions: [] })) };
+    const sessions = { createUnhandledVoiceAction: () => undefined };
+    const voice = new VoiceController(sessions as never, planner, { context });
+    try {
+      await voice.handleTranscript("run", undefined, { contextAccountId: "untrusted-layout-account" }, { signal: request.signal, contextAccountId: "explicit-account" });
+      const [tab, signal, account] = context.mock.calls[0]! as unknown as [unknown, AbortSignal, string];
+      expect(tab).toBeUndefined();
+      expect(account).toBe("explicit-account");
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal).not.toBe(request.signal);
+      await voice.handleTranscript("run");
+      expect((context.mock.calls[1] as unknown[])[2]).toBeUndefined();
+    } finally { await voice.dispose(); }
+  });
   it("propagates caller cancellation through planning and action execution", async () => {
     const controller = new AbortController();
     const planner: VoicePlanner = {
@@ -538,4 +555,43 @@ describe("VoiceController", () => {
     expect(entries[3]?.fields).toMatchObject({ input: { text: "ls", submit: true } });
     expect(entries[4]?.fields).toMatchObject({ result: { typed: 2, echoed: "ls" } });
   });
+});
+
+it("passes the original composed cancellation through context and awaits its cleanup", async () => {
+  const controller = new AbortController();
+  const reason = new Error("original context cancelled");
+  let signal: AbortSignal | undefined;
+  let finish!: () => void;
+  const cleanup = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const planner = { plan: vi.fn() };
+  const provider = {
+    async context(_tab?: string, requestSignal?: AbortSignal) {
+      signal = requestSignal;
+      await cleanup;
+      requestSignal?.throwIfAborted();
+      return {};
+    },
+    dispose: vi.fn(async () => {}),
+  };
+  const voice = new VoiceController({} as never, planner, provider);
+  const reading = voice.handleTranscript("inspect", undefined, undefined, {
+    signal: controller.signal,
+  });
+  const outcome = reading.catch((error) => error);
+  await vi.waitFor(() => expect(signal).toBeDefined());
+  controller.abort(reason);
+  expect(signal?.reason).toBe(reason);
+  let done = false;
+  const disposal = voice.dispose().then(() => {
+    done = true;
+  });
+  await Promise.resolve();
+  expect(done).toBe(false);
+  expect(planner.plan).not.toHaveBeenCalled();
+  finish();
+  expect(await outcome).toBe(reason);
+  await disposal;
+  expect(provider.dispose).toHaveBeenCalledOnce();
 });

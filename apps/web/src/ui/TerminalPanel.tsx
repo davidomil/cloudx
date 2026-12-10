@@ -3,7 +3,7 @@ import { Info } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 
-import { isAgentTab, terminalInputMessages, agentProviderLabel, type TerminalCapabilities, type RecoverTabRequest, type TabRecovery, type WorkspaceTab } from "@cloudx/shared";
+import { isAgentTab, terminalInputMessages, parseTerminalOutputMessage, agentProviderLabel, type TerminalCapabilities, type TerminalOutputBinding, type TerminalResumeIdentity, type RecoverTabRequest, type TabRecovery, type WorkspaceTab } from "@cloudx/shared";
 import { installTerminalMobileScroller } from "./terminalMobileScroll.js";
 import { bottomRevealScrollDelta, rowsFittingTerminalViewport, shouldFocusTerminalAfterFit, visualViewportBottomInset } from "./terminalSizing.js";
 import { readTerminalColorTheme } from "./theme.js";
@@ -32,6 +32,9 @@ interface TerminalView {
   terminal: Terminal;
   fit: FitAddon;
   socket: WebSocket;
+  outputBinding?: TerminalOutputBinding;
+  resumeIdentity: TerminalResumeIdentity | null;
+  attachment?: { socket: WebSocket; binding: TerminalOutputBinding };
   reconnectTimer?: number;
   reconnectAttempt: number;
   disposed: boolean;
@@ -142,7 +145,7 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
     viewRef.current = view;
     view.onReconnect = () => setConnectionRevision(value => value + 1);
     view.onConnectionChange = setConnected;
-    setConnected(view.socket.readyState === WebSocket.OPEN);
+    setConnected(hasTerminalAttachment(view));
     view.clipboardRequest?.setActive(activeRef.current);
     view.terminal.options.disableStdin = preserveOutput;
     if (preserveOutput) {
@@ -209,7 +212,7 @@ export function TerminalPanel({ tab, active, uiScale, onRecover }: {
     sendTerminalShortcut({
       terminal: view.terminal,
       active: active && view.active && !starting,
-      connected: view.socket.readyState === WebSocket.OPEN,
+      connected: hasTerminalAttachment(view),
       disposed: view.disposed
     }, shortcut, readTerminalPreferences().shiftEnter);
   }} />;
@@ -226,6 +229,7 @@ function disposeTerminalViewInternal(tabId: string): void {
   const view = terminalViews.get(tabId);
   if (!view) return;
   view.disposed = true;
+  view.attachment = undefined;
   window.clearTimeout(view.reconnectTimer);
   cancelScheduledFit(view);
   cancelTerminalKeyboardInsetUpdate(view);
@@ -272,7 +276,7 @@ function getTerminalView(tab: WorkspaceTab, container: HTMLDivElement, uiScale: 
   terminal.loadAddon(fit);
 
   const socket = createTerminalSocket(tab.id);
-  const view: TerminalView = { tabId: tab.id, tabUpdatedAt: tab.updatedAt, executionId, providerId: capabilities?.providerId, pluginId: tab.pluginId, terminal, fit, socket, uiScale, reconnectAttempt: 0, disposed: false, active: true };
+  const view: TerminalView = { tabId: tab.id, tabUpdatedAt: tab.updatedAt, executionId, providerId: capabilities?.providerId, pluginId: tab.pluginId, terminal, fit, socket, uiScale, reconnectAttempt: 0, disposed: false, active: true, resumeIdentity: null };
   terminalViews.set(tab.id, view);
   view.links = new TerminalLinks(terminal, { tabId: tab.id, cwd: tab.cwd });
   terminal.attachCustomKeyEventHandler(event => {
@@ -319,35 +323,61 @@ function createTerminalSocket(tabId: string): WebSocket {
 function subscribeTerminalSocket(view: TerminalView): void {
   const socket = view.socket;
   const tabUpdatedAt = view.tabUpdatedAt;
+  view.attachment = undefined;
+  view.onConnectionChange?.(false);
   const isCurrentSocket = () => !view.disposed && view.socket === socket;
+  let attachment: TerminalOutputBinding | undefined;
+  let sequence = 0;
+  let rejected = false;
+  const rejectOutput = () => {
+    rejected = true;
+    view.attachment = undefined;
+    view.onConnectionChange?.(false);
+    socket.close(1003, "Invalid terminal output attachment or sequence.");
+  };
 
   socket.addEventListener("message", (event) => {
-    if (!isCurrentSocket() || socket.readyState !== WebSocket.OPEN) return;
-    const message = parseTerminalSocketMessage(event.data);
-    if (!message) {
+    if (!isCurrentSocket() || rejected || socket.readyState !== WebSocket.OPEN) return;
+    const message = parseTerminalOutputMessage(event.data);
+    if (!message) { rejectOutput(); return; }
+    if (message.type === "attached") {
+      const previous = view.outputBinding;
+      const sameBrokerProcess = view.resumeIdentity !== null && message.resumeIdentity !== null &&
+        view.resumeIdentity.brokerInstanceId === message.resumeIdentity.brokerInstanceId && view.resumeIdentity.allocationId === message.resumeIdentity.allocationId;
+      const unchangedProcessBinding = sameBrokerProcess || view.resumeIdentity === null && message.resumeIdentity === null;
+      if (attachment || message.tabId !== view.tabId || previous && (
+        !unchangedProcessBinding || previous.sessionAllocationId !== message.sessionAllocationId && !sameBrokerProcess ||
+        previous.attachmentId === message.attachmentId || previous.connectionId === message.connectionId
+      )) { rejectOutput(); return; }
+      attachment = { tabId: message.tabId, sessionAllocationId: message.sessionAllocationId, attachmentId: message.attachmentId, connectionId: message.connectionId };
+      view.outputBinding = attachment;
+      view.resumeIdentity = message.resumeIdentity;
+      view.attachment = { socket, binding: attachment };
+      view.reconnectAttempt = 0;
+      view.onConnectionChange?.(true);
+      view.onReconnect?.();
+      fitAndResize(view);
       return;
     }
-    if (message.type === "screen" && message.data !== undefined && message.cols && message.rows) {
+    if (!attachment || message.tabId !== attachment.tabId || message.sessionAllocationId !== attachment.sessionAllocationId ||
+      message.attachmentId !== attachment.attachmentId || message.connectionId !== attachment.connectionId ||
+      message.sequence !== sequence + 1) { rejectOutput(); return; }
+    sequence = message.sequence;
+    if (message.type === "screen") {
       view.selectionCopy?.preserveBeforeRedraw();
       view.terminal.resize(message.cols, message.rows);
       view.terminal.write(`${TERMINAL_RESET_SEQUENCE}${message.data}`, () => {
         if (isCurrentSocket()) fitAndResize(view);
       });
-    } else if (message.type === "data" && message.data) {
+    } else if (message.data) {
       view.terminal.write(message.data);
     }
   });
-  socket.addEventListener("open", () => {
-    if (!isCurrentSocket()) return;
-    view.reconnectAttempt = 0;
-    view.onConnectionChange?.(true);
-    view.onReconnect?.();
-    fitAndResize(view);
-  });
   socket.addEventListener("close", (event) => {
     if (!isCurrentSocket()) return;
+    view.attachment = undefined;
     view.onConnectionChange?.(false);
-    if (view.terminal.options.disableStdin) return;
+    if (rejected || view.terminal.options.disableStdin) return;
     if (event.code === 1008) {
       view.connectionError = {
         tabUpdatedAt,
@@ -369,30 +399,6 @@ function subscribeTerminalSocket(view: TerminalView): void {
 function reconnectTerminalSocket(view: TerminalView): void {
   view.socket = createTerminalSocket(view.tabId);
   subscribeTerminalSocket(view);
-}
-
-function parseTerminalSocketMessage(data: unknown): { type?: string; data?: string; cols?: number; rows?: number } | undefined {
-  if (typeof data !== "string") {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(data) as unknown;
-    if (!isRecord(parsed)) {
-      return undefined;
-    }
-    return {
-      type: typeof parsed.type === "string" ? parsed.type : undefined,
-      data: typeof parsed.data === "string" ? parsed.data : undefined,
-      cols: Number.isInteger(parsed.cols) && Number(parsed.cols) > 0 && Number(parsed.cols) <= 10_000 ? Number(parsed.cols) : undefined,
-      rows: Number.isInteger(parsed.rows) && Number(parsed.rows) > 0 && Number(parsed.rows) <= 10_000 ? Number(parsed.rows) : undefined
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function attachTerminalView(view: TerminalView, container: HTMLDivElement): void {
@@ -455,12 +461,16 @@ function installAttachmentsForView(view: TerminalView): void {
   view.attachments?.dispose();
   view.attachments = undefined;
   if (isAgentTab(view) && view.terminal.element && view.container) {
-    view.attachments = new TerminalAttachments(view.terminal, view.container, { tabId: view.tabId, connection: () => view.socket, connected: () => view.active && !view.disposed && view.socket.readyState === WebSocket.OPEN && !view.terminal.options.disableStdin });
+    view.attachments = new TerminalAttachments(view.terminal, view.container, { tabId: view.tabId, connection: () => view.socket, connected: () => view.active && hasTerminalAttachment(view) && !view.terminal.options.disableStdin });
   }
 }
 
+function hasTerminalAttachment(view: TerminalView): boolean {
+  return !view.disposed && view.socket.readyState === WebSocket.OPEN && view.attachment?.socket === view.socket && view.attachment.binding === view.outputBinding;
+}
+
 function sendTerminalInput(view: TerminalView, data: string): boolean {
-  if (view.socket.readyState !== WebSocket.OPEN) return false;
+  if (!hasTerminalAttachment(view)) return false;
   for (const message of terminalInputMessages(data)) view.socket.send(message);
   return true;
 }
@@ -491,7 +501,7 @@ function fitAndResize(view: TerminalView, focus = false): void {
   } else if (keyboardInsetUpdate.changed && keyboardInsetUpdate.inset > 0) {
     scheduleTerminalInputReveal(view);
   }
-  if (view.socket.readyState === WebSocket.OPEN) {
+  if (hasTerminalAttachment(view)) {
     view.socket.send(JSON.stringify({ type: "resize", cols: view.terminal.cols, rows: view.terminal.rows }));
   }
 }

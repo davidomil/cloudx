@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { expect, it, vi } from "vitest";
 
 import { isRecord, type WorkspaceTab } from "@cloudx/shared";
+import { createAppServerTestClient } from "../appServer/AppServerTestContext.js";
 import { AppServerClient, StdioAppServerTransport } from "../appServer/AppServerClient.js";
 import { CodexConversationRecovery } from "./CodexConversationRecovery.js";
 import { CodexStateSources } from "./CodexStateSources.js";
@@ -48,13 +49,29 @@ it.skipIf(!codexBinary)("requires selection after native resume changes conversa
     };
     await sources.bind(tab.id, await sources.resolve());
     const recovery = new CodexConversationRecovery(sources.viewPath(tab.id));
-    const native = spawn(codexBinary!, [...recovery.launchArgs(), "app-server", "--listen", "stdio://"], {
-      cwd: home, env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home },
-      stdio: ["pipe", "pipe", "ignore"]
+    const fixture = await createAppServerTestClient(async (owner) => {
+      const native = spawn(
+        codexBinary!,
+        [...recovery.launchArgs(), "app-server", "--listen", "stdio://"],
+        {
+          cwd: home,
+          env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home },
+          stdio: ["pipe", "pipe", "ignore"],
+        },
+      );
+      const stopped = new Promise((resolve) => native.once("close", resolve));
+      const transport = new StdioAppServerTransport(owner, {
+        process: native,
+        stop: () => {
+          native.kill("SIGKILL");
+        },
+      });
+      const client = new AppServerClient(owner, () => transport);
+      return { client, transport, stopped, native };
     });
-    stopped = new Promise(resolve => native.once("close", resolve));
-    const transport = new StdioAppServerTransport({ process: native, stop: () => { native.kill("SIGKILL"); } });
-    client = new AppServerClient(transport);
+    ({ client, stopped } = fixture);
+    const transport = fixture.transport;
+    const native = fixture.native;
     await client.request("initialize", {
       clientInfo: { name: "cloudx_native_recovery", version: "1" },
       capabilities: { experimentalApi: true }
@@ -96,7 +113,7 @@ it.skipIf(!codexBinary)("requires selection after native resume changes conversa
     expect(description).not.toHaveProperty("conversationId");
     expect(description.message).toMatch(/select a saved session/i);
   } finally {
-    client?.close();
+    await client?.dispose();
     await stopped;
     await sources.dispose();
     await fs.rm(root, { recursive: true, force: true });

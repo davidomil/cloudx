@@ -50,6 +50,7 @@ function fitsVerifierTmpfs(directory: string): boolean {
 export default defineConfig({
   test: {
     environment: "node",
+    execArgv: ["--experimental-vm-modules"],
     sequence: { sequencer: MeasuredSequencer },
     include: [
       "packages/**/*.test.ts",
@@ -76,6 +77,13 @@ export default defineConfig({
   },
   resolve: {
     alias: [
+      {
+        find: /^@cloudx\/shared\/terminal-output$/,
+        replacement: path.join(
+          repoRoot,
+          "packages/shared/src/terminalOutput.ts",
+        ),
+      },
       {
         find: /^@cloudx\/shared$/,
         replacement: path.join(repoRoot, "packages/shared/src/index.ts"),

@@ -4,6 +4,7 @@ import { createServer as createHttpServer, type Server } from "node:http";
 import path from "node:path";
 import { createServer, type ViteDevServer } from "vite";
 import { NativeCodexCopySession } from "./fixtures/native-codex-copy.js";
+import { TerminalOutputFixture } from "./fixtures/terminal-output.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 let server: ViteDevServer;
@@ -47,10 +48,9 @@ test("keeps the native composer draft, caret, selection, focus and input through
   );
   try {
     await page.routeWebSocket("**/ws/terminal/*", (socket) => {
+      const output = TerminalOutputFixture.attach(socket);
       socket.onMessage((message) => native.input(JSON.parse(String(message))));
-      void native.start({ cols: 100, rows: 30 }, (chunk) =>
-        socket.send(JSON.stringify({ type: "data", data: chunk })),
-      );
+      void native.start({ cols: 100, rows: 30 }, (chunk) => output.data(chunk));
     });
     await page.goto(baseUrl);
     const terminal = page.locator(".xterm-rows");

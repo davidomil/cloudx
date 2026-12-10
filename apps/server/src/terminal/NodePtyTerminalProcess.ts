@@ -6,6 +6,8 @@ import type { IPty } from "node-pty";
 import type { TerminalProducer, TerminalProducerFactory, TerminalSpawnOptions } from "./TerminalProcess.js";
 import { TerminalSupervisor, type TerminalExit } from "./TerminalSupervisor.js";
 import { terminalSupervisorSource } from "./TerminalSupervisorRuntime.js";
+import { OriginalBrokerCredentialPrograms, isManagedCredentialSpawnOptions } from "../../../../scripts/release/original-broker-credential-programs.mjs";
+import { isManagedProgramEnvironment } from "./ManagedProgramEnvironment.js";
 
 export class NodePtyTerminalProcess implements TerminalProducer {
   private exited = false;
@@ -78,8 +80,30 @@ export class NodePtyTerminalProcess implements TerminalProducer {
 }
 
 export class NodePtyTerminalProcessFactory implements TerminalProducerFactory {
-  async spawn(command: string, args: string[], options: TerminalSpawnOptions): Promise<TerminalProducer> {
+  #programs?: OriginalBrokerCredentialPrograms;
+
+  static managed(programs: OriginalBrokerCredentialPrograms): NodePtyTerminalProcessFactory {
+    if (Object.getPrototypeOf(programs) !== OriginalBrokerCredentialPrograms.prototype)
+      throw new Error("The exact original broker program source is required.");
+    OriginalBrokerCredentialPrograms.prototype.assertOriginal.call(programs);
+    const factory = new NodePtyTerminalProcessFactory();
+    factory.#programs = programs;
+    return factory;
+  }
+
+  async spawn(command: string, args: string[], options: TerminalSpawnOptions, brokerInstanceId?: string): Promise<TerminalProducer> {
     if (process.platform !== "linux") throw new Error("Owned terminal processes currently require Linux subreaper support.");
+    const managed = "managedCredential" in options;
+    if (managed && (!this.#programs || !brokerInstanceId || !isManagedCredentialSpawnOptions(options)))
+      throw new Error("Managed credential terminals require the original broker source and closed descriptor; direct fallback is forbidden.");
+    if (managed) {
+      options = structuredClone(options);
+      args = [...args];
+    }
+    if (!managed) this.#programs?.assertUnmanaged(options);
+    const program = managed ? await this.#programs!.prepare(brokerInstanceId!, command, args, options as import("../../../../scripts/release/original-broker-credential-programs.mjs").ManagedCredentialSpawnOptions) : undefined;
+    const environment = program ? await this.#programs!.launchEnvironment(program) : options.env;
+    if (program && !isManagedProgramEnvironment(environment)) throw new Error("The managed launch environment must stay sealed.");
     let pty: typeof import("node-pty");
     try {
       pty = await import("node-pty");
@@ -88,19 +112,31 @@ export class NodePtyTerminalProcessFactory implements TerminalProducerFactory {
     }
 
     const directory = options.execution?.directory ?? await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-"));
-    if (options.execution && (await fs.readdir(directory)).length) throw new Error("Terminal execution receipt directory must be empty before launch.");
+    if (options.execution) {
+      const entries = (await fs.readdir(directory)).sort();
+      if (JSON.stringify(entries) !== JSON.stringify(program ? ["launch-environment.json"] : []))
+        throw new Error(program ? "Managed terminal receipt directory must contain only its original launch inputs before dispatch."
+          : "Terminal execution receipt directory must be empty before launch.");
+    }
     let supervisor: TerminalSupervisor | undefined;
     try {
-      const native = pty.spawn("python3", ["-I", "-S", "-c", terminalSupervisorSource, directory, String(process.pid), JSON.stringify(options.execution ?? null), command, ...args], {
+      if (program) await this.#programs!.assertCurrent(program);
+      const invocation = managed ? { command: program!.describe().supervisor.command,
+        args: [...program!.describe().supervisor.args, program!.describe().supervisor.helper] }
+        : { command: "python3", args: ["-I", "-S", "-c", terminalSupervisorSource] };
+      const native = pty.spawn(invocation.command, [
+        ...invocation.args,
+        directory, String(process.pid), JSON.stringify(options.execution ?? null), command, ...args], {
         name: "xterm-256color",
         cwd: options.cwd,
-        env: options.env,
+        env: environment,
         cols: options.cols,
         rows: options.rows
       });
       supervisor = new TerminalSupervisor(native, directory, options.execution);
       const terminal = new NodePtyTerminalProcess(native, supervisor);
       await supervisor.ready();
+      if (program) await this.#programs!.assertCurrent(program);
       return terminal;
     } catch (error) {
       if (supervisor) {

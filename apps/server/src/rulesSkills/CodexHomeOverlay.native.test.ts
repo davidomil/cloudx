@@ -9,6 +9,7 @@ import type { FastifyInstance } from "fastify";
 import WebSocket from "ws";
 import { expect, it, vi } from "vitest";
 import type { WorkspaceTab } from "@cloudx/shared";
+import { createAppServerTestClient } from "../appServer/AppServerTestContext.js";
 import { AppServerClient, StdioAppServerTransport, type AppServerTransport } from "../appServer/AppServerClient.js";
 import { CLOUDX_CODEX_CONFIGURATION_ARGS, materializeCodexTemplate } from "../plugins/CodexTerminalPlugin.js";
 import { CodexStateSources } from "../plugins/CodexStateSources.js";
@@ -77,11 +78,23 @@ it.skipIf(!codex)("discovers the exact selected/system/default catalog without t
       }
       const stderrPath = path.join(root, `${tabId}.stderr`);
       const log = await fs.open(stderrPath, "w");
-      const native = spawn(codex!, ["app-server", "--listen", "stdio://"], { cwd, env: { ...env, ...launch.env }, stdio: ["pipe", "pipe", log.fd] });
-      await log.close();
-      const stopped = new Promise(resolve => native.once("close", resolve));
-      const transport = new StdioAppServerTransport({ process: native as ChildProcessByStdio<Writable, Readable, null>, stop: () => { native.kill("SIGKILL"); } });
-      const client = new AppServerClient(transport);
+      const { client, stopped } = await createAppServerTestClient(async (owner) => {
+        const native = spawn(codex!, ["app-server", "--listen", "stdio://"], {
+          cwd,
+          env: { ...env, ...launch.env },
+          stdio: ["pipe", "pipe", log.fd],
+        });
+        await log.close();
+        const stopped = new Promise((resolve) => native.once("close", resolve));
+        const transport = new StdioAppServerTransport(owner, {
+          process: native as ChildProcessByStdio<Writable, Readable, null>,
+          stop: () => {
+            native.kill("SIGKILL");
+          },
+        });
+        const client = new AppServerClient(owner, () => transport);
+        return { client, stopped };
+      });
       children.push({ client, stopped });
       await client.initialize();
       const inventory = await client.request("skills/list", { cwds: [cwd], forceReload: true }) as { data: Array<{ skills: Array<{ name: string; path: string; interface: { displayName: string; iconSmall: string } }>; errors: unknown[] }> };
@@ -99,7 +112,7 @@ it.skipIf(!codex)("discovers the exact selected/system/default catalog without t
         expect(await fs.readFile(path.join(source, "assets/icon.svg"), "utf8")).toContain("<svg");
         expect(execFileSync(process.execPath, [path.join(source, "scripts/check.cjs")], { encoding: "utf8" })).toBe("runtime available: Original reference\n");
       }
-      client.close();
+      await client.dispose();
       await stopped;
       expect(await fs.readFile(stderrPath, "utf8")).not.toMatch(/traversal limit|failed to (walk|scan)/i);
       return overlay;
@@ -113,7 +126,7 @@ it.skipIf(!codex)("discovers the exact selected/system/default catalog without t
     await fs.rm(path.join(first.codexHome, "skills"), { recursive: true });
     expect(await fs.readFile(path.join(skill, "node_modules/dependency-0/SKILL.md"), "utf8")).toContain("unwanted");
   } finally {
-    for (const child of children) child.client.close();
+    await Promise.all(children.map(child => child.client.dispose()));
     await Promise.all(children.map(child => child.stopped));
     await sources.dispose();
     await fs.rm(root, { recursive: true, force: true });
@@ -201,7 +214,7 @@ it.skipIf(!codex || process.platform !== "linux")("refreshes legacy skills durin
       websocket.once("open", resolve);
       websocket.once("error", reject);
     });
-    client = new AppServerClient(new NativeWebSocketTransport(websocket));
+    ({ client } = await createAppServerTestClient(async owner => ({ client: new AppServerClient(owner, () => new NativeWebSocketTransport(websocket)) })));
     await client.initialize();
     const conversation = await client.request("thread/start", { cwd, model: "cloudx-native", modelProvider: "synthetic" }) as { thread: { id: string } };
     await client.request("skills/list", { cwds: [cwd], forceReload: true });
@@ -277,7 +290,7 @@ it.skipIf(!codex || process.platform !== "linux")("refreshes legacy skills durin
     expect(await Promise.all(sourceSkills.map(source => fs.readFile(path.join(source, "SKILL.md"), "utf8")))).toEqual(originalInstructions);
     expect(await fs.readFile(dependencySkill, "utf8")).toContain("unwanted");
   } finally {
-    client?.close();
+    await client?.dispose();
     original?.detach?.();
     await app?.close();
     if (brokerStarted) await broker.stop();
@@ -300,7 +313,10 @@ async function seedNativeResourceSkill(source: string): Promise<void> {
 }
 
 class NativeWebSocketTransport implements AppServerTransport {
-  constructor(private readonly socket: WebSocket) {}
+  private readonly closed: Promise<void>;
+  constructor(private readonly socket: WebSocket) {
+    this.closed = new Promise(resolve => socket.once("close", () => resolve()));
+  }
   send(message: Record<string, unknown>): void { this.socket.send(JSON.stringify(message)); }
   onMessage(listener: (message: Record<string, unknown>) => void): void {
     this.socket.on("message", data => listener(JSON.parse(data.toString()) as Record<string, unknown>));
@@ -310,4 +326,5 @@ class NativeWebSocketTransport implements AppServerTransport {
     this.socket.on("close", () => listener(new Error("Native test app-server connection closed.")));
   }
   close(): void { this.socket.close(); }
+  async dispose(): Promise<void> { this.close(); await this.closed; }
 }

@@ -294,6 +294,10 @@ export class RulesSkillsPlugin implements WorkspacePlugin {
 class RulesSkillsSession implements PluginSession {
   constructor(public readonly tab: CreatePluginSessionInput["tab"]) {}
 
+  hasExited(): boolean {
+    return true;
+  }
+
   snapshot() {
     return {
       tabId: this.tab.id,

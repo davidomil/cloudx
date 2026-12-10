@@ -16,6 +16,7 @@ import { NodePtyTerminalProcessFactory } from "../../../apps/server/src/terminal
 import { TerminalBroker } from "../../../apps/server/src/terminal/TerminalBroker.js";
 import { SessionStateStore } from "../../../apps/server/src/workspace/SessionStateStore.js";
 import { WorkspaceLayoutStore } from "../../../apps/server/src/workspace/WorkspaceLayoutStore.js";
+import { TerminalOutputFixture } from "./terminal-output.js";
 
 /** Real session, pane, persistence, broker and native bridge owners; only transport and model output are fixtures. */
 export class CodexForkWorkspace {
@@ -328,16 +329,21 @@ if (server) {
           session.write!(event.data);
         if (event.type === "resize") session.resize!(event.cols, event.rows);
       });
-      let attached = false;
+      let output: TerminalOutputFixture | undefined;
       const live: string[] = [];
-      const attachment = await session.attachTerminal!((data) => {
-        if (attached) socket.send(JSON.stringify({ type: "data", data }));
-        else live.push(data);
-      });
-      socket.send(JSON.stringify({ type: "screen", ...attachment.screen }));
-      attached = true;
-      for (const data of live)
-        socket.send(JSON.stringify({ type: "data", data }));
+      const attachment = await this.store.attachTerminal(
+        tabId,
+        session,
+        (data) => {
+          if (output) output.data(data);
+          else live.push(data);
+        },
+      );
+      output = TerminalOutputFixture.attach(socket, attachment);
+      if (!attachment.screen)
+        throw new Error("Missing terminal replay screen.");
+      output.screen(attachment.screen);
+      for (const data of live) output.data(data);
       socket.onClose(() => attachment.dispose());
     });
   }

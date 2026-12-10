@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { withoutSqliteExperimentalWarning } from "../../../../scripts/helpers/child-probe-stderr.mjs";
 import { ForgeWriterLease } from "./ForgeWriterLease.js";
 import { ForgeWorkflowStore } from "./ForgeWorkflowStore.js";
 import { PluginDataStore } from "../plugins/PluginDataStore.js";
@@ -71,7 +72,7 @@ it.skipIf(process.platform !== "linux").each(["SIGINT", "SIGTERM"] as const)
     await store.claimWriter();
     expect((await store.read())[0]).toMatchObject({ status: "paused", mergeQueue: { phase: "blocked", active: false } });
     expect((await fs.stat(file)).ino).toBe(identity.ino);
-    expect(stderr).toBe("");
+    expect(withoutSqliteExperimentalWarning(stderr)).toBe("");
   } finally {
     if (owner.exitCode === null && owner.signalCode === null) process.kill(-owner.pid!, "SIGKILL");
     await exited;

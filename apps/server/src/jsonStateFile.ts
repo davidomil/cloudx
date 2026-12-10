@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
 
 import { assertDirectoryIdentity, directoryIdentityFromHandle, type DirectoryIdentity } from "./directoryIdentity.js";
 
@@ -50,6 +51,133 @@ export class JsonStateFile {
   async write(value: unknown): Promise<void> {
     await writeTextFileAtomic(this.rootPath, this.filePath, stringifyJsonDocument(value, `${this.label} file`), `${this.label} file`, this.mode);
   }
+
+  async readAndSync<T>(
+    maximumBytes: number,
+    parse: (value: unknown) => T,
+  ): Promise<T> {
+    if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1)
+      throw new Error("A bounded document size is required.");
+    let directory: Awaited<ReturnType<typeof fsp.open>> | undefined;
+    let file: Awaited<ReturnType<typeof fsp.open>> | undefined;
+    let originalFile: fs.BigIntStats | undefined;
+    let originalDirectory: fs.BigIntStats | undefined;
+    let value: T | undefined;
+    const errors: unknown[] = [];
+    try {
+      if (
+        !(await requireSafeDirectory(this.rootPath, this.rootPath, {
+          create: false,
+          label: this.label,
+        })) ||
+        (await fsp.realpath(this.rootPath)) !== this.rootPath
+      )
+        throw new Error(
+          `${this.label} checkpoint requires its original directory.`,
+        );
+      directory = await openDirectoryNoFollow(this.rootPath, this.label);
+      originalDirectory = await directory.stat({ bigint: true });
+      file = await fsp.open(
+        this.filePath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      originalFile = await file.stat({ bigint: true });
+      const ownerId = process.getuid?.();
+      if (
+        !originalFile.isFile() ||
+        originalFile.nlink !== 1n ||
+        ownerId === undefined ||
+        originalFile.uid !== BigInt(ownerId) ||
+        originalFile.size < 0n ||
+        originalFile.size > BigInt(maximumBytes)
+      )
+        throw new Error(
+          `${this.label} checkpoint requires a bounded original regular file.`,
+        );
+      const bytes = Buffer.alloc(maximumBytes + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await file.read(
+          bytes,
+          offset,
+          bytes.length - offset,
+          offset,
+        );
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset > maximumBytes || BigInt(offset) !== originalFile.size)
+        throw new Error(
+          `${this.label} checkpoint document changed or exceeds its size limit.`,
+        );
+      value = parse(
+        JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(
+            bytes.subarray(0, offset),
+          ),
+        ),
+      );
+      await file.sync();
+      const current = await file.stat({ bigint: true });
+      if (!sameDocumentFile(originalFile, current))
+        throw new Error(`${this.label} checkpoint document changed.`);
+    } catch (error) {
+      errors.push(error);
+    }
+    if (file) {
+      try {
+        await file.close();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (!errors.length && directory) {
+      try {
+        await directory.sync();
+        const namedFile = await fsp.lstat(this.filePath, { bigint: true });
+        const namedDirectory = await fsp.lstat(this.rootPath, { bigint: true });
+        if (
+          !sameDocumentFile(originalFile!, namedFile) ||
+          !namedDirectory.isDirectory() ||
+          namedDirectory.dev !== originalDirectory!.dev ||
+          namedDirectory.ino !== originalDirectory!.ino
+        )
+          throw new Error(`${this.label} checkpoint ownership changed.`);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (directory) {
+      try {
+        await directory.close();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length)
+      throw new AggregateError(
+        errors,
+        `${this.label} checkpoint persistence and original cleanup failed.`,
+        { cause: errors[0] },
+      );
+    return value!;
+  }
+}
+
+function sameDocumentFile(
+  original: fs.BigIntStats,
+  current: fs.BigIntStats,
+): boolean {
+  return (
+    current.isFile() &&
+    current.nlink === 1n &&
+    original.dev === current.dev &&
+    original.ino === current.ino &&
+    original.size === current.size &&
+    original.mtimeNs === current.mtimeNs &&
+    original.ctimeNs === current.ctimeNs
+  );
 }
 
 export interface OwnedTextFile {
@@ -148,7 +276,10 @@ export async function writeTextFileAtomic(rootPath: string, filePath: string, co
     await fsp.writeFile(tempPath, content, { encoding: "utf8", flag: "wx", mode });
     await fsp.rename(tempPath, resolvedFile);
   } catch (error) {
-    await fsp.rm(tempPath, { force: true }).catch(() => undefined);
+    try { await fsp.rm(tempPath, { force: true }); }
+    catch (cleanup) {
+      throw new PluginSessionLaunchCleanupError(error, cleanup, `${label} publication and original temporary-file cleanup failed.`);
+    }
     throw error;
   }
 }

@@ -1,23 +1,86 @@
-import type { ApplyWorkspaceLayoutTemplateRequest, CreateTabRequest, CreateTabResponse, WorkspaceWindow } from "@cloudx/shared";
+import { isAgentTab, type ApplyWorkspaceLayoutTemplateRequest, type CreateTabRequest, type CreateTabResponse, type UpdateWorkspaceWindowRequest, type WorkspaceWindow, type WorkspaceStateResponse } from "@cloudx/shared";
 import type { PluginSessionLaunchOptions } from "@cloudx/plugin-api";
 
 import type { SessionStore } from "../sessionStore.js";
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
+import type { LifecycleRuntime } from "../lifecycle/LifecycleRuntime.js";
 import type { WorkspaceLayoutStore } from "./WorkspaceLayoutStore.js";
+import { ApplicationRequests } from "../lifecycle/ApplicationRequests.js";
 
 export class WorkspaceCommandService {
   private commandQueue: Promise<void> = Promise.resolve();
+  private commandWorkStarted = false;
+  private lifecycle?: { runtime: LifecycleRuntime; domains: LifecycleDomainAdmission[] };
 
   constructor(
     private readonly sessions: SessionStore,
     private readonly workspace: WorkspaceLayoutStore
   ) {}
 
+  setLifecycleAdmission(runtime: LifecycleRuntime): void {
+    if (this.lifecycle || this.commandWorkStarted)
+      throw new Error("Workspace command admission must be bound once before commands start.");
+    this.lifecycle = { runtime, domains: [runtime.domain("workspace"), runtime.domain("sessions")] };
+    runtime.applicationRequests?.bindCommands(this, this.lifecycle.domains);
+  }
+
   createTab(request: CreateTabRequest, launchOptions?: PluginSessionLaunchOptions): Promise<CreateTabResponse> {
+    if (ApplicationRequests.ownerScopeRequired(this) && this.lifecycle?.runtime.applicationRequests)
+      return this.lifecycle.runtime.applicationRequests.runCommand(this, "createTab", [request, launchOptions]);
     return this.serialize(() => this.createTabNow(request, launchOptions));
   }
 
-  applyLayoutTemplate(templateId: string, input: ApplyWorkspaceLayoutTemplateRequest): Promise<{ window: WorkspaceWindow }> {
-    return this.serialize(() => this.applyLayoutTemplateNow(templateId, input));
+  applyLayoutTemplate(templateId: string, input: ApplyWorkspaceLayoutTemplateRequest): Promise<{ window: WorkspaceWindow; workspace: WorkspaceStateResponse }> {
+    if (ApplicationRequests.ownerScopeRequired(this) && this.lifecycle?.runtime.applicationRequests)
+      return this.lifecycle.runtime.applicationRequests.runCommand(this, "applyLayoutTemplate", [templateId, input]);
+    return this.serialize(async () => {
+      const result = await this.applyLayoutTemplateNow(templateId, input);
+      return { ...result, workspace: await this.state() };
+    });
+  }
+
+  updateWindow(windowId: string, input: UpdateWorkspaceWindowRequest): Promise<WorkspaceStateResponse> {
+    if (ApplicationRequests.ownerScopeRequired(this) && this.lifecycle?.runtime.applicationRequests)
+      return this.lifecycle.runtime.applicationRequests.runCommand(this, "updateWindow", [windowId, input]);
+    return this.runProducer(async () => {
+      await this.updateWindowNow(windowId, input, true);
+      return this.state();
+    });
+  }
+
+  updateWindowMetadata(windowId: string, pluginMetadata: UpdateWorkspaceWindowRequest["pluginMetadata"]): Promise<{ window: WorkspaceWindow; workspace: WorkspaceStateResponse }> {
+    if (ApplicationRequests.ownerScopeRequired(this) && this.lifecycle?.runtime.applicationRequests)
+      return this.lifecycle.runtime.applicationRequests.runCommand(this, "updateWindowMetadata", [windowId, pluginMetadata]);
+    return this.runProducer(async () => {
+      const window = await this.updateWindowNow(windowId, { pluginMetadata }, false);
+      return { window, workspace: await this.state() };
+    });
+  }
+
+  deleteWindow(windowId: string): Promise<WorkspaceStateResponse> {
+    if (ApplicationRequests.ownerScopeRequired(this) && this.lifecycle?.runtime.applicationRequests)
+      return this.lifecycle.runtime.applicationRequests.runCommand(this, "deleteWindow", [windowId]);
+    return this.runProducer(async () => {
+      for (const tabId of this.workspace.tabIdsForWindow(windowId)) await this.sessions.closeTab(tabId);
+      await this.workspace.deleteWindow(windowId);
+      return this.state();
+    });
+  }
+
+  private state(): Promise<WorkspaceStateResponse> {
+    return this.workspace.state(() => ({ tabs: this.sessions.listTabs(), activeTabId: this.sessions.getActiveTabId() }));
+  }
+
+  private async updateWindowNow(windowId: string, input: UpdateWorkspaceWindowRequest, applyRuntimeContext: boolean): Promise<WorkspaceWindow> {
+    const window = await this.workspace.updateWindow(windowId, input);
+    if (input.pluginMetadata !== undefined) {
+      await this.sessions.refreshRuntimeIndicators(windowId);
+      if (applyRuntimeContext) {
+        const tabIds = new Set(this.workspace.tabIdsForWindow(windowId));
+        await this.sessions.applyRuntimeContexts(tab => isAgentTab(tab) && tabIds.has(tab.id), "Applying window rules/skills template changes.");
+      }
+    }
+    return window;
   }
 
   private async createTabNow(request: CreateTabRequest, launchOptions?: PluginSessionLaunchOptions): Promise<CreateTabResponse> {
@@ -109,9 +172,16 @@ export class WorkspaceCommandService {
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const run = this.commandQueue.then(operation);
-    this.commandQueue = run.then(() => undefined, () => undefined);
-    return run;
+    return this.runProducer(() => {
+      const run = this.commandQueue.then(operation);
+      this.commandQueue = run.then(() => undefined, () => undefined);
+      return run;
+    });
+  }
+
+  private runProducer<T>(operation: () => Promise<T>): Promise<T> {
+    this.commandWorkStarted = true;
+    return this.lifecycle ? this.lifecycle.runtime.run(this.lifecycle.domains, operation) : operation();
   }
 
   private async rollbackPreparedTabs(tabIds: string[], cause: unknown): Promise<void> {

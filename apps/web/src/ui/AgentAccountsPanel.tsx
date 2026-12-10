@@ -7,9 +7,11 @@ import {
   type AgentAccount,
   type AgentAccountKind,
   type AgentAccountsState,
-  type AgentProviderId
+  type AgentProviderId,
+  type ConversationContextPermissionView
 } from "@cloudx/shared";
 
+import { fetchJson } from "../api.js";
 import { ControlButton } from "./Control.js";
 import type { UiContributionRenderContext } from "./uiContributions.js";
 
@@ -31,6 +33,7 @@ export function AgentAccountsPanel({ callHook, onOpenLogin }: AgentAccountsPanel
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
   const [confirmRemove, setConfirmRemove] = useState<string>();
+  const [contextPermission, setContextPermission] = useState<ConversationContextPermissionView>();
   const [draft, setDraft] = useState<{ providerId: AgentProviderId; label: string; kind: AgentAccountKind; apiKey: string }>({
     providerId: "claude", label: "", kind: "subscription", apiKey: ""
   });
@@ -73,6 +76,18 @@ export function AgentAccountsPanel({ callHook, onOpenLogin }: AgentAccountsPanel
     });
   }
 
+  function decideContextPermission(decision: "allow" | "revoke") {
+    if (!contextPermission) return;
+    const reviewed = contextPermission;
+    void run(`context:${reviewed.accountId}`, async () => {
+      const result = await fetchJson<ConversationContextPermissionView>(`/api/agent-accounts/${encodeURIComponent(reviewed.accountId)}/conversation-context`, {
+        method: "PUT",
+        body: JSON.stringify({ accountId: reviewed.accountId, purpose: reviewed.purpose, decision, expectedView: reviewed.viewRevision }),
+      });
+      setContextPermission(result);
+    });
+  }
+
   const accounts = state?.accounts ?? [];
   return <section className="agent-accounts-panel" aria-label="Agent accounts" aria-busy={Boolean(busy)}>
     <div className="agent-accounts-header">
@@ -99,8 +114,19 @@ export function AgentAccountsPanel({ callHook, onOpenLogin }: AgentAccountsPanel
               <strong>{account.label}</strong>
               {account.isDefault ? <span className="agent-badge">Default</span> : null}
               <small>{accountStatus(account)}</small>
+              {contextPermission?.accountId === account.id ? <div aria-label="Conversation context permission">
+                <strong>Conversation context: {contextPermission.decision === "allow" ? "Allowed" : contextPermission.decision === "revoke" ? "Revoked" : "Not allowed"}</strong>
+                <ul>{contextPermission.summary.map((line, index) => <li key={index}>{line}</li>)}</ul>
+                {contextPermission.blockedReason ? <p>{contextPermission.blockedReason}</p> : null}
+                <ControlButton size="compact" disabled={Boolean(busy) || Boolean(contextPermission.blockedReason) || contextPermission.decision === "allow"} onClick={() => decideContextPermission("allow")}>Allow conversation context</ControlButton>
+                <ControlButton size="compact" disabled={Boolean(busy) || contextPermission.decision !== "allow"} onClick={() => decideContextPermission("revoke")}>Revoke conversation context</ControlButton>
+              </div> : null}
             </div>
             <div className="agent-account-actions">
+              <ControlButton size="compact" disabled={Boolean(busy)} onClick={() => void run(`context:${account.id}`, async () => {
+                const reviewed = await fetchJson<ConversationContextPermissionView>(`/api/agent-accounts/${encodeURIComponent(account.id)}/conversation-context`, { cache: "no-store" });
+                setContextPermission(reviewed);
+              })}>Conversation context</ControlButton>
               {account.kind === "subscription" ? <ControlButton size="compact" disabled={Boolean(busy)} onClick={() => void run(`login:${account.id}`, () => openLogin(account.id))}><LogIn size={14} /> Sign in</ControlButton> : null}
               <ControlButton size="compact" disabled={Boolean(busy)} onClick={() => void run(`verify:${account.id}`, async () => { await callHook(AGENT_ACCOUNT_HOOKS.verify, { accountId: account.id }); await reload(); })}>
                 <KeyRound size={14} /> Check

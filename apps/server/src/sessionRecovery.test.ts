@@ -469,12 +469,20 @@ describe("workspace recovery after server updates", () => {
     const { running, factory, createStore } = await fixture();
     const store = createStore();
     const { tab } = await store.open("standard-terminal");
-    let stopped!: () => void;
-    running.get(tab.id)!.terminate.mockImplementation(() => new Promise(resolve => { stopped = resolve; }));
+    let confirmStopping!: () => void, releaseTerminal!: () => void;
+    const stopping = new Promise<void>(resolve => { confirmStopping = resolve; });
+    const stopped = new Promise<void>(resolve => { releaseTerminal = resolve; });
+    running.get(tab.id)!.terminate.mockImplementation(() => {
+      confirmStopping();
+      return stopped;
+    });
     const restart = store.sessions.restartTab(tab.id);
-    await Promise.resolve();
-    expect(factory.spawn).toHaveBeenCalledOnce();
-    stopped();
+    try {
+      await stopping;
+      expect(factory.spawn).toHaveBeenCalledOnce();
+    } finally {
+      releaseTerminal();
+    }
     expect((await restart).id).toBe(tab.id);
     expect(factory.spawn).toHaveBeenCalledTimes(2);
     expect(factory.spawn.mock.calls[1]![2].sessionId).toBe(tab.id);

@@ -45,6 +45,7 @@ import { cooperationLaunchEnv } from "../cooperationAgent/AgentCooperationContex
 import { hardwareLaunchEnv } from "../hardware/AgentHardwareContext.js";
 import { AgentLaunchRecords } from "../agents/AgentLaunchRecords.js";
 import { preparationAgentCli, readAgentProviderStatus, type AgentCliRunner } from "../agents/agentCli.js";
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 
 // Provider services the agent terminal needs beyond the Codex state sources.
 export interface AgentTerminalProviders {
@@ -122,6 +123,21 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
   }
 
   private readonly claude: ClaudeTerminal | undefined;
+  private lifecycleAdmission?: LifecycleDomainAdmission;
+  private producerWorkStarted = false;
+
+  setLifecycleAdmission(admission: LifecycleDomainAdmission): void {
+    if (this.lifecycleAdmission || this.producerWorkStarted)
+      throw new Error("Provider lifecycle admission must be bound once before producer work starts.");
+    if (admission.snapshot().domainId !== "sessions")
+      throw new Error("Provider lifecycle admission requires the sessions domain.");
+    this.lifecycleAdmission = admission;
+  }
+
+  private runProducer<T>(operation: () => Promise<T>): Promise<T> {
+    this.producerWorkStarted = true;
+    return this.lifecycleAdmission ? this.lifecycleAdmission.run(operation) : operation();
+  }
 
   descriptor() {
     return {
@@ -156,9 +172,9 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
   }
 
   private async startSession(input: CreatePluginSessionInput, recovering: boolean): Promise<PluginSession> {
-    return this.cacheLifecycle
+    return this.runProducer(() => this.cacheLifecycle
       ? this.cacheLifecycle.withProfile(input.tab.id, () => this.startSessionNow(input, recovering))
-      : this.startSessionNow(input, recovering);
+      : this.startSessionNow(input, recovering));
   }
 
   private async startSessionNow(input: CreatePluginSessionInput, recovering: boolean): Promise<PluginSession> {
@@ -322,6 +338,7 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
       ...(!input.tab.ownerPluginId ? { sessionId: input.tab.id } : {})
     });
     return new CodexTerminalSession(input.tab, terminalProcess, input.controls, {
+      lifecycleAdmission: this.lifecycleAdmission,
       closeOnExit: !input.tab.ownerPluginId && !recovering,
       closeOnExitAfterMs: CODEX_CLOSE_ON_EXIT_GRACE_MS,
       replayBytes: this.replayBytes,
@@ -379,9 +396,9 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
   }
 
   async restoreSession(input: CreatePluginSessionInput): Promise<PluginSession> {
-    return this.cacheLifecycle
+    return this.runProducer(() => this.cacheLifecycle
       ? this.cacheLifecycle.withProfile(input.tab.id, () => this.restoreSessionNow(input))
-      : this.restoreSessionNow(input);
+      : this.restoreSessionNow(input));
   }
 
   private async restoreSessionNow(input: CreatePluginSessionInput): Promise<PluginSession> {
@@ -417,6 +434,7 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
     try { initialNativeWork = work?.readForExecution(input.tab.id, restoredInput.codexExecutionId); }
     catch { /* An unverified receipt cannot authorize native recovery. */ }
     return new CodexTerminalSession(input.tab, terminal, input.controls, {
+      lifecycleAdmission: this.lifecycleAdmission,
       closeOnExit: input.initialInput?.codexRecovered !== true,
       closeOnExitAfterMs: CODEX_CLOSE_ON_EXIT_GRACE_MS,
       replayBytes: this.replayBytes,
@@ -525,6 +543,10 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
   }
 
   async recoverSession(input: CreatePluginSessionInput): Promise<PluginSession> {
+    return this.runProducer(() => this.recoverSessionNow(input));
+  }
+
+  private async recoverSessionNow(input: CreatePluginSessionInput): Promise<PluginSession> {
     const resume = codexResumeInput(input.initialInput);
     if (readAgentSelection(input.initialInput?.agent)?.providerId === "claude") await this.requireClaude().assertRecoverable(input);
     else if (resume?.mode === "session" && resume.sessionId) await this.requireConversation(input.tab.id, resume.sessionId, true);
@@ -543,6 +565,10 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
   }
 
   async prepareNativeRecovery(input: CreatePluginSessionInput, request: RecoverTabRequest): Promise<CreatePluginSessionInput> {
+    return this.runProducer(() => this.prepareNativeRecoveryNow(input, request));
+  }
+
+  private async prepareNativeRecoveryNow(input: CreatePluginSessionInput, request: RecoverTabRequest): Promise<CreatePluginSessionInput> {
     if (request.action !== "restart-native" || !this.sources || readAgentSelection(input.initialInput?.agent)?.providerId === "claude")
       throw new Error("Native recovery requires a bound Codex conversation.");
     const home = this.sources.viewPath(input.tab.id);
@@ -590,11 +616,17 @@ export class CodexTerminalPlugin implements WorkspacePlugin {
   }
 
   async reconcileOwnership(input: CreatePluginSessionInput, request: DirectoryOwnershipReconciliation): Promise<void> {
-    if (!this.sources) throw new Error("The Codex conversation store is unavailable. Check Codex settings before reconciling its ownership.");
-    await this.sources.reconcileOwnership(input.tab.id, request);
+    return this.runProducer(async () => {
+      if (!this.sources) throw new Error("The Codex conversation store is unavailable. Check Codex settings before reconciling its ownership.");
+      await this.sources.reconcileOwnership(input.tab.id, request);
+    });
   }
 
   async prepareAgentSwitch(input: CreatePluginSessionInput, request: AgentSwitchRequest): Promise<Record<string, unknown>> {
+    return this.runProducer(() => this.prepareAgentSwitchNow(input, request));
+  }
+
+  private async prepareAgentSwitchNow(input: CreatePluginSessionInput, request: AgentSwitchRequest): Promise<Record<string, unknown>> {
     if (!this.providers) throw new Error("Agent accounts are unavailable in this CloudX instance.");
     return prepareAgentSwitch({
       cwd: input.cwd,
@@ -959,6 +991,7 @@ function codexReadinessAction(): PluginActionDefinition {
 }
 
 interface TerminalSessionOptions {
+  lifecycleAdmission?: LifecycleDomainAdmission;
   providerId?: "codex" | "claude";
   closeOnExit: boolean;
   closeOnExitAfterMs?: number;
@@ -1075,7 +1108,7 @@ export class CodexTerminalSession implements PluginSession {
   private codexBusy = false;
   private readonly statusListeners = new Set<(status: WorkspaceTab["status"], message?: string) => void>();
   private readonly readinessListeners = new Set<() => void>();
-  private readonly pendingSubmitTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly pendingSubmitTimers = new Map<ReturnType<typeof setTimeout>, (submit: boolean) => void>();
   private readyQuietTimer: ReturnType<typeof setTimeout> | undefined;
   private lastOutputAt = 0;
   private terminalClosed = false;
@@ -1205,6 +1238,10 @@ export class CodexTerminalSession implements PluginSession {
     return () => this.nativeWorkListeners.delete(listener);
   }
 
+  terminalAttachment() {
+    return this.terminalProcess.observeAttachment?.();
+  }
+
   hasExited(): boolean {
     return this.terminalClosed;
   }
@@ -1214,10 +1251,12 @@ export class CodexTerminalSession implements PluginSession {
   }
 
   write(data: string): void {
+    this.options.lifecycleAdmission?.assertOpen();
     this.terminalProcess.write(data);
   }
 
   resize(cols: number, rows: number): void {
+    this.options.lifecycleAdmission?.assertOpen();
     const dimensions = [requireTerminalDimension(cols, "cols"), requireTerminalDimension(rows, "rows")] as const;
     if (!this.terminalClosed) {
       this.screen.resize(...dimensions);
@@ -1318,6 +1357,10 @@ export class CodexTerminalSession implements PluginSession {
   }
 
   async applyRuntimeContext(runtimeContext?: WorkspaceRuntimeContext): Promise<Record<string, unknown>> {
+    return this.runProducer(() => this.applyRuntimeContextNow(runtimeContext));
+  }
+
+  private async applyRuntimeContextNow(runtimeContext?: WorkspaceRuntimeContext): Promise<Record<string, unknown>> {
     if (!this.options.applyRuntimeContext) {
       return { applied: false };
     }
@@ -1375,6 +1418,15 @@ export class CodexTerminalSession implements PluginSession {
   }
 
   handleAction(action: string, input: Record<string, unknown>, context: PluginActionContext = {}): Promise<Record<string, unknown>> | Record<string, unknown> {
+    if (action === "command_details" || action === "wait_until_ready") return this.handleActionNow(action, input, context);
+    return this.runProducer(() => this.handleActionNow(action, input, context));
+  }
+
+  private runProducer<T>(operation: () => T | Promise<T>): T | Promise<T> {
+    return this.options.lifecycleAdmission ? this.options.lifecycleAdmission.run(async () => operation()) : operation();
+  }
+
+  private handleActionNow(action: string, input: Record<string, unknown>, context: PluginActionContext): Promise<Record<string, unknown>> | Record<string, unknown> {
     if (action === "command_details") {
       if (Object.keys(input).length) throw new Error("Command details do not accept input.");
       return Promise.resolve(this.options.commandDetails?.() ?? unavailableCommandDetails(this.tab.id)).then(snapshot => ({ ...snapshot }));
@@ -1552,21 +1604,30 @@ export class CodexTerminalSession implements PluginSession {
   private submit(): void {
     const delayMs = this.options.submitDelayMs ?? 0;
     if (delayMs > 0) {
-      const timer = setTimeout(() => {
-        this.pendingSubmitTimers.delete(timer);
-        if (!this.terminalClosed) {
-          this.write("\r");
-        }
-      }, delayMs);
-      this.pendingSubmitTimers.add(timer);
+      // This child owns its timer after the submitting action has settled.
+      const pending = this.runProducer(async () => {
+        if (this.terminalClosed) return;
+        const submit = await new Promise<boolean>(resolve => {
+          const timer = setTimeout(() => {
+            this.pendingSubmitTimers.delete(timer);
+            resolve(true);
+          }, delayMs);
+          this.pendingSubmitTimers.set(timer, resolve);
+        });
+        if (submit && !this.terminalClosed) this.write("\r");
+      });
+      void Promise.resolve(pending).catch(error => {
+        this.setStatus("failed", `Delayed terminal input failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
       return;
     }
     this.write("\r");
   }
 
   private clearPendingSubmitTimers(): void {
-    for (const timer of this.pendingSubmitTimers) {
+    for (const [timer, finish] of this.pendingSubmitTimers) {
       clearTimeout(timer);
+      finish(false);
     }
     this.pendingSubmitTimers.clear();
   }

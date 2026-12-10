@@ -1,8 +1,8 @@
 export class AudioChunkQueue implements AsyncIterable<Buffer> {
   private readonly chunks: Buffer[] = [];
-  private waiting: { resolve: (result: IteratorResult<Buffer>) => void; reject: (error: Error) => void } | undefined;
+  private waiting: { resolve: (result: IteratorResult<Buffer>) => void; reject: (error: unknown) => void } | undefined;
   private ended = false;
-  private failure: Error | undefined;
+  private failure: { reason: unknown } | undefined;
 
   push(chunk: Buffer): void {
     if (this.ended) {
@@ -13,6 +13,11 @@ export class AudioChunkQueue implements AsyncIterable<Buffer> {
       this.waiting = undefined;
       resolve({ value: chunk, done: false });
       return;
+    }
+    if (this.chunks.length >= 1024) {
+      const reason = new Error("Original audio chunk budget is exhausted.");
+      this.fail(reason);
+      throw reason;
     }
     this.chunks.push(chunk);
   }
@@ -26,14 +31,14 @@ export class AudioChunkQueue implements AsyncIterable<Buffer> {
     }
   }
 
-  fail(error: Error): void {
-    this.failure = error;
+  fail(error: unknown): void {
+    this.failure ??= { reason: error };
     this.ended = true;
     this.chunks.splice(0);
     if (this.waiting) {
       const { reject } = this.waiting;
       this.waiting = undefined;
-      reject(error);
+      reject(this.failure.reason);
     }
   }
 
@@ -41,7 +46,7 @@ export class AudioChunkQueue implements AsyncIterable<Buffer> {
     return {
       next: () => {
         if (this.failure) {
-          return Promise.reject(this.failure);
+          return Promise.reject(this.failure.reason);
         }
         const chunk = this.chunks.shift();
         if (chunk) {

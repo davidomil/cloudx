@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { PluginSessionOwnershipError } from "@cloudx/plugin-api";
+import { PluginSessionOwnershipError, type TerminalForgeExecutionOwner } from "@cloudx/plugin-api";
 
 import { isDurableDirectoryIdentity } from "../directoryIdentity.js";
 import { JsonStateFile, openOwnedDirectoryNoFollow, requireSafeDirectory, type OwnedDirectoryIdentity } from "../jsonStateFile.js";
 import type { TerminalExecutionBinding } from "../terminal/TerminalProcess.js";
 
 export interface ForgeExecution extends TerminalExecutionBinding {
+  owner?: TerminalForgeExecutionOwner;
   receiptDirectory: OwnedDirectoryIdentity;
   notDispatched?: true;
 }
@@ -32,7 +33,8 @@ export class ForgeDiagnosticPersistenceError extends PluginSessionOwnershipError
 export class ForgeExecutionRecovery {
   constructor(private readonly dataDir: string) {}
 
-  async prepare(owner?: TerminalExecutionBinding["owner"]): Promise<ForgeExecution> {
+  async prepare(owner?: TerminalForgeExecutionOwner): Promise<ForgeExecution> {
+    if (owner !== undefined && !isForgeOwner(owner)) throw new Error("Forge execution owner is invalid");
     const executionId = randomUUID();
     const environment = await executionEnvironment();
     const parent = this.directory();
@@ -87,7 +89,7 @@ export class ForgeExecutionRecovery {
   private validate(value: ForgeExecution): void {
     if (!value || !isUuid(value.executionId) || !isUuid(value.bootId) || !/^pid:\[\d+\]$/u.test(value.pidNamespace) ||
       (value.notDispatched !== undefined && value.notDispatched !== true) ||
-      (value.owner !== undefined && (!value.owner || [value.owner.workerId, value.owner.attemptId, value.owner.tabId].some(part => typeof part !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(part)))) ||
+      (value.owner !== undefined && !isForgeOwner(value.owner)) ||
       value.directory !== path.join(this.directory(), value.executionId) || value.receiptDirectory?.path !== value.directory ||
       !/^\d+$/u.test(value.receiptDirectory?.dev) || !/^\d+$/u.test(value.receiptDirectory?.ino) ||
       value.receiptDirectory?.durable !== undefined && !isDurableDirectoryIdentity(value.receiptDirectory.durable))
@@ -130,9 +132,16 @@ function isSupervisorReceipt(value: Record<string, unknown> | undefined, executi
     Number.isSafeInteger(value.pid) && (value.pid as number) > 0 && typeof value.started === "string" && /^\d+$/u.test(value.started));
 }
 
-function sameOwner(value: unknown, owner: NonNullable<TerminalExecutionBinding["owner"]>): boolean {
+function isForgeOwner(value: unknown): value is TerminalForgeExecutionOwner {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 3) return false;
+  const owner = value as Record<string, unknown>;
+  return ["workerId", "attemptId", "tabId"].every(key =>
+    typeof owner[key] === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/u.test(owner[key]));
+}
+
+function sameOwner(value: unknown, owner: TerminalForgeExecutionOwner): boolean {
   const actual = value as Partial<typeof owner> | undefined;
-  return actual?.workerId === owner.workerId && actual?.attemptId === owner.attemptId && actual?.tabId === owner.tabId;
+  return isForgeOwner(actual) && actual.workerId === owner.workerId && actual.attemptId === owner.attemptId && actual.tabId === owner.tabId;
 }
 
 function isExit(value: Record<string, unknown>): boolean {

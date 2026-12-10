@@ -4,6 +4,7 @@ import { createServer as createHttpServer, type Server } from "node:http";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { createServer, type ViteDevServer } from "vite";
+import { TerminalOutputFixture } from "./fixtures/terminal-output.js";
 import type {
   CodexNativeWork,
   WorkspaceTab,
@@ -67,14 +68,13 @@ async function openFixture(page: Page, healthy = false) {
   await page.routeWebSocket("**/ws/terminal/*", (socket) => {
     const tabId = socket.url().split("/").at(-1)!;
     sockets[tabId].push(socket);
-    socket.send(
-      JSON.stringify({ type: "data", data: `Codex ${tabId} prompt > ` }),
-    );
+    const output = TerminalOutputFixture.attach(socket);
+    output.data(`Codex ${tabId} prompt > `);
     socket.onMessage((message) => {
       const event = JSON.parse(String(message));
       if (event.type === "input") {
         input[tabId].push(event.data);
-        socket.send(JSON.stringify({ type: "data", data: event.data }));
+        output.data(event.data);
       }
     });
   });

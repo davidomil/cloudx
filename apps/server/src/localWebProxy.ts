@@ -4,6 +4,8 @@ import WebSocketClient, { type RawData, type WebSocket } from "ws";
 
 import { LOCAL_WEB_PLUGIN_ID } from "./plugins/LocalWebPlugin.js";
 import type { SessionStore } from "./sessionStore.js";
+import { ApplicationRequests } from "./lifecycle/ApplicationRequests.js";
+import type { ApplicationWebSocket } from "./lifecycle/ApplicationWebSocket.js";
 import { redactUrlSearchAndHash, redactUrlSearchAndHashInText } from "./urlRedaction.js";
 
 const HOP_BY_HOP_HEADERS = new Set(["connection", "content-encoding", "content-length", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"]);
@@ -62,6 +64,7 @@ export class LocalWebProxy {
 
   async handle(tabId: string, proxiedPath: string | undefined, requestUrl: string | undefined, reply: FastifyReply, request: LocalWebProxyRequest = {}): Promise<void> {
     reply.header("content-security-policy", LOCAL_WEB_PROXY_SANDBOX);
+    await ApplicationRequests.track(() => this.sessions.prepareApplicationSession(tabId));
     const targetBaseUrl = this.readTargetUrl(tabId);
     let targetUrl = resolveTargetUrl(targetBaseUrl, proxiedPath ?? "", requestUrl ?? "");
     let response: Response;
@@ -96,25 +99,50 @@ export class LocalWebProxy {
     reply.send(body);
   }
 
-  handleWebSocket(tabId: string, proxiedPath: string | undefined, requestUrl: string | undefined, protocols: string[] | undefined, client: WebSocket): void {
+  handleWebSocket(tabId: string, proxiedPath: string | undefined, requestUrl: string | undefined, protocols: string[] | undefined, client: WebSocket, custody: ApplicationWebSocket): void {
+    client.pause();
+    void custody.setup(async () => {
+      ApplicationRequests.retain("upstream");
+      await this.sessions.prepareApplicationSession(tabId);
+      custody.assertReceiving();
+      const dispose = this.openWebSocket(tabId, proxiedPath, requestUrl, protocols, client, custody);
+      try { custody.assertReceiving(); client.resume(); }
+      catch (error) { custody.fail(error); await dispose(); throw error; }
+      return dispose;
+    }).catch(error => {
+      custody.fail(error);
+      safeCloseWebSocket(client, 1011, proxyFailureReason(error));
+    });
+  }
+
+  private openWebSocket(tabId: string, proxiedPath: string | undefined, requestUrl: string | undefined, protocols: string[] | undefined, client: WebSocket, custody: ApplicationWebSocket): () => Promise<void> {
     let targetUrl: string;
+    const session = this.sessions.getSession(tabId);
+    const targetBaseUrl = this.readTargetUrl(tabId);
+    const assertTarget = () => {
+      if (this.sessions.getSession(tabId) !== session || this.readTargetUrl(tabId) !== targetBaseUrl)
+        throw new Error("The original local web target changed.");
+    };
     try {
-      const targetBaseUrl = this.readTargetUrl(tabId);
       targetUrl = resolveTargetWebSocketUrl(targetBaseUrl, proxiedPath ?? "", requestUrl ?? "");
     } catch (error) {
+      custody.fail(error);
       safeCloseWebSocket(client, 1011, proxyFailureReason(error));
-      return;
+      throw error;
     }
     const upstream = new WebSocketClient(targetUrl, protocols);
     const pending: Array<{ data: RawData; isBinary: boolean; bytes: number }> = [];
     let pendingBytes = 0;
     let proxyClosed = false;
+    let pendingSendBytes = 0;
+    let pendingSends = 0;
 
     const clearPending = () => {
       pending.length = 0;
       pendingBytes = 0;
     };
     const failProxy = (error: unknown) => {
+      custody.fail(error);
       if (proxyClosed) {
         return;
       }
@@ -122,6 +150,20 @@ export class LocalWebProxy {
       clearPending();
       safeCloseWebSocket(upstream, 1011, proxyFailureReason(error));
       safeCloseWebSocket(client, 1011, proxyFailureReason(error));
+    };
+    const send = (peer: WebSocket, data: RawData, isBinary: boolean): boolean => {
+      const bytes = rawDataByteLength(data);
+      if (pendingSends >= 1024 || pendingSendBytes + bytes > LOCAL_WEB_WS_MAX_BUFFERED_BYTES) {
+        failProxy(new Error("Original local web websocket send budget is exhausted."));
+        return false;
+      }
+      pendingSends++; pendingSendBytes += bytes;
+      void custody.run(() => new Promise<void>((resolve, reject) => {
+        assertTarget();
+        if (!safeSendWebSocket(peer, data, isBinary, reject, resolve))
+          reject(new Error("Original local web websocket output was not sent."));
+      })).catch(failProxy).finally(() => { pendingSends--; pendingSendBytes -= bytes; });
+      return true;
     };
     const queuePending = (data: RawData, isBinary: boolean) => {
       const bytes = rawDataByteLength(data);
@@ -140,14 +182,14 @@ export class LocalWebProxy {
     upstream.on("open", () => {
       for (const message of pending.splice(0)) {
         pendingBytes -= message.bytes;
-        if (!safeSendWebSocket(upstream, message.data, message.isBinary, failProxy)) {
+        if (!send(upstream, message.data, message.isBinary)) {
           break;
         }
       }
       pendingBytes = 0;
     });
     upstream.on("message", (data, isBinary) => {
-      safeSendWebSocket(client, data, isBinary, failProxy);
+      if (!proxyClosed) send(client, data, isBinary);
     });
     upstream.on("close", (code, reason) => {
       if (proxyClosed) {
@@ -164,7 +206,7 @@ export class LocalWebProxy {
         return;
       }
       if (upstream.readyState === WebSocketClient.OPEN) {
-        safeSendWebSocket(upstream, data, isBinary, failProxy);
+        send(upstream, data, isBinary);
         return;
       }
       if (upstream.readyState === WebSocketClient.CONNECTING) {
@@ -181,7 +223,8 @@ export class LocalWebProxy {
       clearPending();
       safeCloseWebSocket(upstream);
     });
-    client.on("error", () => {
+    client.on("error", (error: unknown) => {
+      custody.fail(error);
       if (proxyClosed) {
         return;
       }
@@ -189,6 +232,16 @@ export class LocalWebProxy {
       clearPending();
       safeCloseWebSocket(upstream);
     });
+    return async () => {
+      proxyClosed = true;
+      clearPending();
+      const close = (peer: WebSocket) => new Promise<void>(resolve => {
+        if (peer.readyState === WebSocketClient.CLOSED) { resolve(); return; }
+        peer.once("close", () => resolve());
+        safeCloseWebSocket(peer);
+      });
+      await Promise.all([close(upstream), close(client)]);
+    };
   }
 
   private readTargetUrl(tabId: string): string {
@@ -489,7 +542,7 @@ function isJavascriptContent(contentType: string, targetUrl: string): boolean {
   return new URL(targetUrl).pathname.endsWith(".js") || new URL(targetUrl).pathname.endsWith(".mjs") || new URL(targetUrl).pathname.endsWith(".ts") || new URL(targetUrl).pathname.endsWith(".tsx");
 }
 
-function safeSendWebSocket(socket: WebSocket, data: RawData, isBinary: boolean, onError: (error: Error) => void): boolean {
+function safeSendWebSocket(socket: WebSocket, data: RawData, isBinary: boolean, onError: (error: unknown) => void, onComplete?: () => void): boolean {
   if (socket.readyState !== WebSocketClient.OPEN) {
     return false;
   }
@@ -498,14 +551,17 @@ function safeSendWebSocket(socket: WebSocket, data: RawData, isBinary: boolean, 
     return false;
   }
   try {
+    let pending = true;
     socket.send(data, { binary: isBinary }, (error) => {
+      if (!pending) return;
+      pending = false;
       if (error) {
         onError(error);
-      }
+      } else onComplete?.();
     });
     return true;
   } catch (error) {
-    onError(error instanceof Error ? error : new Error(String(error)));
+    onError(error);
     return false;
   }
 }

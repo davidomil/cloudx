@@ -20,22 +20,31 @@ export class TerminalSupervisor {
   private termination: Promise<void> | undefined;
   private watcher: FSWatcher | undefined;
   private observationError: Error | undefined;
+  private observationFailure: { completion: SupervisorExit; error: Error } | undefined;
+  private readonly execution: TerminalExecutionBinding | undefined;
 
   constructor(
     private readonly process: Pick<IPty, "pid" | "onExit" | "kill">,
     private readonly directory: string,
-    private readonly execution?: TerminalExecutionBinding
+    execution?: TerminalExecutionBinding
   ) {
+    if (execution?.owner !== undefined && !isExecutionOwner(execution.owner)) throw new Error("Terminal execution owner is invalid");
+    this.execution = execution && Object.freeze({
+      ...execution, ...(execution.owner ? { owner: Object.freeze({ ...execution.owner }) } : {})
+    });
     this.started = processStarted(process.pid);
     this.completion = new Promise((resolve) => {
       process.onExit(() => {
         this.exited = true;
         this.watcher?.close();
         void this.confirmExit().then(result => {
-          resolve(this.observationError ? { event: { exitCode: 125 }, error: new Error(
+          if (!this.observationError) { resolve(result); return; }
+          const error = new Error(
             result.error ? "Terminal receipt observation failed and descendant ownership is unconfirmed." : "Terminal receipt observation failed; descendant cleanup was confirmed.",
             { cause: result.error ? new AggregateError([this.observationError, result.error]) : this.observationError }
-          ) } : result);
+          );
+          this.observationFailure = { completion: result, error };
+          resolve({ event: { exitCode: 125 }, error });
         }, (error: Error) => resolve({ event: { exitCode: 125 }, error }));
       });
     });
@@ -49,6 +58,11 @@ export class TerminalSupervisor {
         this.failObservation(error);
       }
     }
+  }
+
+  isConfirmedCleanupDiagnostic(error: unknown): boolean {
+    return this.observationFailure !== undefined && this.observationFailure.error === error
+      && this.observationFailure.completion.error === undefined;
   }
 
   async ready(): Promise<void> {
@@ -204,8 +218,23 @@ export class TerminalSupervisor {
 }
 
 function sameExecutionOwner(value: unknown, owner: NonNullable<TerminalExecutionBinding["owner"]>): boolean {
-  const actual = value as Partial<typeof owner> | undefined;
-  return actual?.workerId === owner.workerId && actual?.attemptId === owner.attemptId && actual?.tabId === owner.tabId;
+  return isExecutionOwner(value) && Object.entries(owner).every(([key, part]) => (value as unknown as Record<string, unknown>)[key] === part);
+}
+
+function isExecutionOwner(value: unknown): value is NonNullable<TerminalExecutionBinding["owner"]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const owner = value as Record<string, unknown>;
+  const serviceIdentityFields = ["lifecycleInstanceId", "taskId", "voiceRequestId",
+    ...(owner.serviceId === "voice-planner" ? ["attemptId"] : [])];
+  const fields = "kind" in owner
+    ? ["kind", "serviceId", "lifecycleGeneration", ...serviceIdentityFields]
+    : ["workerId", "attemptId", "tabId"];
+  if (Object.keys(owner).length !== fields.length || !fields.every(key => Object.hasOwn(owner, key))) return false;
+  if (!("kind" in owner)) return fields.every(key => typeof owner[key] === "string" && owner[key] !== "");
+  return owner.kind === "service" && (owner.serviceId === "voice-context" || owner.serviceId === "voice-planner")
+    && typeof owner.lifecycleGeneration === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u.test(owner.lifecycleGeneration)
+    && serviceIdentityFields.every(key =>
+      typeof owner[key] === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(owner[key]));
 }
 
 function isCompletionReceipt(value: Record<string, unknown> | undefined, pid: number): value is Record<string, unknown> & TerminalExit {

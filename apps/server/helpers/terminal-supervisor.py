@@ -6,6 +6,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import sys
@@ -13,7 +14,7 @@ import time
 import tempfile
 
 
-CLOUDX_TERMINAL_SUPERVISOR_CONTRACT = "execution-json-v2"
+CLOUDX_TERMINAL_SUPERVISOR_CONTRACT = "execution-json-v3"
 PR_SET_PDEATHSIG = 1
 PR_SET_CHILD_SUBREAPER = 36
 SUPERVISOR_SIGNALS = (
@@ -42,9 +43,9 @@ class TerminalSupervisor:
             raise RuntimeError("Terminal supervision requires Python 3.9 or newer")
         if not self.command or not self.command[0]:
             raise RuntimeError("Terminal supervisor command is missing")
+        self.bind_execution()
         self.children.read_text()
         self.own_orphaned_descendants()
-        self.bind_execution()
         self.record("ready")
         self.write_receipt("ready", self.identity)
         try:
@@ -161,6 +162,8 @@ class TerminalSupervisor:
             for key in ("executionId", "directory", "bootId", "pidNamespace")
         ):
             raise RuntimeError("Terminal execution binding is invalid")
+        if "owner" in self.execution:
+            validate_execution_owner(self.execution["owner"])
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         pid_namespace = os.readlink("/proc/self/ns/pid")
         started = Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()[19]
@@ -170,12 +173,7 @@ class TerminalSupervisor:
         })
         if "owner" in self.execution:
             owner = self.execution["owner"]
-            if not isinstance(owner, dict) or any(
-                not isinstance(owner.get(key), str) or not owner[key]
-                for key in ("workerId", "attemptId", "tabId")
-            ):
-                raise RuntimeError("Terminal execution owner is invalid")
-            self.identity["owner"] = owner
+            self.identity["owner"] = dict(owner)
         if (
             self.execution["directory"] != str(self.directory)
             or self.execution["bootId"] != boot_id
@@ -270,6 +268,31 @@ class TerminalSupervisor:
                 os.fsync(directory)
             finally:
                 os.close(directory)
+
+
+def validate_execution_owner(owner):
+    forge_fields = {"workerId", "attemptId", "tabId"}
+    if isinstance(owner, dict) and set(owner) == forge_fields and all(
+        isinstance(value, str) and value for value in owner.values()
+    ):
+        return
+    if not isinstance(owner, dict) or owner.get("kind") != "service":
+        raise RuntimeError("Terminal execution owner is invalid")
+    identity_fields = ("lifecycleInstanceId", "taskId", "voiceRequestId")
+    if owner.get("serviceId") == "voice-planner":
+        identity_fields += ("attemptId",)
+    elif owner.get("serviceId") != "voice-context":
+        raise RuntimeError("Terminal execution owner is invalid")
+    service_fields = {"kind", "serviceId", "lifecycleGeneration", *identity_fields}
+    if set(owner) == service_fields and (
+        isinstance(owner["lifecycleGeneration"], str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", owner["lifecycleGeneration"])
+        and all(isinstance(owner[key], str) and re.fullmatch(
+            r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", owner[key]
+        ) for key in identity_fields)
+    ):
+        return
+    raise RuntimeError("Terminal execution owner is invalid")
 
 
 if __name__ == "__main__":

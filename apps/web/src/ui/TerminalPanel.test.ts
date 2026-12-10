@@ -9,7 +9,7 @@ const terminalPanelMocks = vi.hoisted(() => ({
   fitCalls: [] as unknown[],
   installMobileScroller: vi.fn(),
   releaseMobileScroller: vi.fn(),
-  terminals: [] as Array<{ disposed: boolean; element?: HTMLElement; options: Record<string, unknown>; modes: { applicationCursorKeysMode: boolean }; input: (data: string, wasUserInput?: boolean) => void; focus: () => void; writelnCalls: string[]; writeCalls: string[]; inputHandlers: Array<(data: string) => void> }>,
+  terminals: [] as Array<{ disposed: boolean; element?: HTMLElement; options: Record<string, unknown>; modes: { applicationCursorKeysMode: boolean }; input: (data: string, wasUserInput?: boolean) => void; paste: (data: string) => void; keyHandler?: (event: KeyboardEvent) => boolean; focus: () => void; writelnCalls: string[]; writeCalls: string[]; inputHandlers: Array<(data: string) => void> }>,
   uploadFileBrowserFile: vi.fn(),
   readCodexCommandDetails: vi.fn(),
   readTerminalCapabilities: vi.fn()
@@ -246,6 +246,62 @@ describe("TerminalPanel", () => {
     expect(inputMessages(socket)).toEqual([]);
   });
 
+  it.each(["initial", "reconnected"])("drops every outbound control until the %s socket attachment is accepted", async connection => {
+    vi.useFakeTimers();
+    await act(async () => root!.render(createElement(TerminalPanel, { tab: { ...tab, pluginId: "codex-terminal" }, active: true, uiScale: 1 })));
+    const terminal = terminalPanelMocks.terminals[0]!;
+    const button = () => host!.querySelector<HTMLButtonElement>('[aria-label="Send Escape"]')!;
+    if (connection === "reconnected") {
+      act(() => TestWebSocket.latest!.open());
+      act(() => TestWebSocket.latest!.close(1001));
+      act(() => vi.advanceTimersByTime(500));
+    }
+    const socket = TestWebSocket.latest!;
+    act(() => socket.open(false));
+    act(() => {
+      terminal.input("unvalidated raw input\r", true);
+      terminal.paste("unvalidated paste");
+      terminal.keyHandler!(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, cancelable: true }));
+      button().click();
+      window.dispatchEvent(new Event("resize"));
+      terminal.element!.dispatchEvent(pasteImageEvent(new File([new Uint8Array([1])], "unvalidated.png", { type: "image/png" }), "unvalidated caption"));
+    });
+    await flushAsyncWork();
+
+    expect({ shortcutDisabled: button().disabled, controls: socket.sent, uploads: terminalPanelMocks.uploadFileBrowserFile.mock.calls }).toEqual({
+      shortcutDisabled: true, controls: [], uploads: []
+    });
+
+    act(() => socket.frame({ ...socket.binding, type: "attached", sequence: 0, resumeIdentity: socket.resumeIdentity }));
+    expect(button().disabled).toBe(false);
+    expect(socket.sent.map(data => JSON.parse(data))).toEqual([{ type: "resize", cols: 80, rows: 24 }]);
+    expect(inputMessages(socket)).toEqual([]);
+    act(() => {
+      terminal.input("validated raw input\r", true);
+      terminal.paste("validated paste");
+      terminal.keyHandler!(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, cancelable: true }));
+      button().click();
+    });
+    expect(inputMessages(socket).map(message => message.data)).toEqual([
+      "validated raw input\r", "\x1b[200~validated paste\x1b[201~", "\x1b[13;2u", "\x1b"
+    ]);
+  });
+
+  it("keeps a cached open socket disconnected until its attachment is accepted", () => {
+    const render = () => act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    render();
+    const socket = TestWebSocket.latest!;
+    act(() => socket.open(false));
+    act(() => root!.render(null));
+    render();
+    const button = host!.querySelector<HTMLButtonElement>('[aria-label="Send Escape"]')!;
+    act(() => button.click());
+    expect(button.disabled).toBe(true);
+    expect(socket.sent).toEqual([]);
+    act(() => socket.frame({ ...socket.binding, type: "attached", sequence: 0, resumeIdentity: socket.resumeIdentity }));
+    expect(button.disabled).toBe(false);
+  });
+
   it("keeps retained failed output read-only and does not refocus from touch shortcuts", () => {
     const render = (currentTab: WorkspaceTab) => act(() => root!.render(createElement(TerminalPanel, { tab: currentTab, active: true, uiScale: 1, onRecover: vi.fn() })));
     const codexTab = { ...tab, pluginId: "codex-terminal" };
@@ -365,6 +421,163 @@ describe("TerminalPanel", () => {
     expect(inputMessages(originalSocket)).toEqual([]);
     expect(inputMessages(replacementSocket)).toEqual([{ type: "input", data: "next command\r" }]);
     expect(replacementSocket.sent.map((data) => JSON.parse(data))).toContainEqual({ type: "resize", cols: 80, rows: 24 });
+  });
+
+  it("requires the original attachment before displaying output", () => {
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const socket = TestWebSocket.latest!;
+    socket.open(false);
+    socket.output("output before attachment");
+
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual([]);
+    expect(socket.closeCode).toBe(1003);
+  });
+
+  it.each(["tabId", "sessionAllocationId", "attachmentId", "connectionId"])("rejects output from a different %s", field => {
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const socket = TestWebSocket.latest!;
+    socket.open();
+    socket.screen("original screen");
+    socket.frame({ ...socket.binding, [field]: "foreign", type: "data", sequence: 2, data: "foreign output" });
+
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual(["\x1bcoriginal screen"]);
+    expect(socket.closeCode).toBe(1003);
+  });
+
+  it.each([1, 3])("rejects duplicate or skipped output sequence %s", sequence => {
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const socket = TestWebSocket.latest!;
+    socket.open();
+    socket.screen("original screen");
+    socket.frame({ ...socket.binding, type: "data", sequence, data: "unordered output" });
+
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual(["\x1bcoriginal screen"]);
+    expect(socket.closeCode).toBe(1003);
+  });
+
+  it("rejects a second attachment on the same connection", () => {
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const socket = TestWebSocket.latest!;
+    socket.open();
+    socket.frame({ ...socket.binding, type: "attached", sequence: 0, resumeIdentity: socket.resumeIdentity });
+    socket.output("output after repeated attachment");
+
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual([]);
+    expect(socket.closeCode).toBe(1003);
+  });
+
+  it("keeps the original session identity across reconnect without replaying input", () => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const original = TestWebSocket.latest!;
+    const terminal = terminalPanelMocks.terminals[0]!;
+    original.open();
+    original.screen("original session output");
+    terminal.inputHandlers.forEach(handler => handler("accepted command\r"));
+    original.close(1001);
+    terminal.inputHandlers.forEach(handler => handler("disconnected command\r"));
+    vi.advanceTimersByTime(500);
+    const replacement = TestWebSocket.latest!;
+    replacement.open(false);
+    terminal.inputHandlers.forEach(handler => handler("must not reach the replacement\r"));
+    const sentBeforeValidation = [...replacement.sent];
+    replacement.frame({ ...replacement.binding, sessionAllocationId: "replacement-session", type: "attached", sequence: 0, resumeIdentity: replacement.resumeIdentity });
+    replacement.output("replacement session output");
+    vi.advanceTimersByTime(10_000);
+
+    expect(terminal.writeCalls).toEqual(["\x1bcoriginal session output"]);
+    expect(inputMessages(original)).toEqual([{ type: "input", data: "accepted command\r" }]);
+    expect(sentBeforeValidation).toEqual([]);
+    expect(inputMessages(replacement)).toEqual([]);
+    expect(replacement.closeCode).toBe(1003);
+    expect(TestWebSocket.instances).toHaveLength(2);
+    expect(terminalPanelMocks.terminals).toHaveLength(1);
+  });
+
+  it.each(["attachmentId", "connectionId"])("rejects a reconnected socket that reuses the previous %s", field => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const original = TestWebSocket.latest!;
+    original.open();
+    original.screen("original screen");
+    original.close(1001);
+    vi.advanceTimersByTime(500);
+    const replacement = TestWebSocket.latest!;
+    replacement.open(false);
+    replacement.frame({ ...replacement.binding, [field]: original.binding[field as "attachmentId" | "connectionId"], type: "attached", sequence: 0, resumeIdentity: replacement.resumeIdentity });
+    replacement.output("replayed connection output");
+
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual(["\x1bcoriginal screen"]);
+    expect(replacement.closeCode).toBe(1003);
+  });
+
+  it("rebinds a restored session only to the same original broker allocation without replaying input", () => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const original = TestWebSocket.latest!;
+    original.resumeIdentity = { brokerInstanceId: "original-broker", allocationId: "original-native-allocation" };
+    const terminal = terminalPanelMocks.terminals[0]!;
+    original.open();
+    original.screen("before lifecycle restart");
+    original.close(1001);
+    terminal.inputHandlers.forEach(handler => handler("disconnected command\r"));
+    vi.advanceTimersByTime(500);
+    const restored = TestWebSocket.latest!;
+    restored.binding.sessionAllocationId = "restored-session";
+    restored.resumeIdentity = { ...original.resumeIdentity };
+    restored.open(false);
+    terminal.inputHandlers.forEach(handler => handler("before acknowledgement\r"));
+    expect(restored.sent).toEqual([]);
+    restored.frame({ ...restored.binding, type: "attached", sequence: 0, resumeIdentity: restored.resumeIdentity });
+    restored.screen("same running broker process");
+    original.frame({ ...original.binding, type: "data", sequence: 2, data: "stale output" });
+    terminal.inputHandlers.forEach(handler => handler("current command\r"));
+
+    expect(restored.closeCode).toBeUndefined();
+    expect(terminal.writeCalls).toEqual(["\x1bcbefore lifecycle restart", "\x1bcsame running broker process"]);
+    expect(inputMessages(original)).toEqual([]);
+    expect(inputMessages(restored)).toEqual([{ type: "input", data: "current command\r" }]);
+    expect(terminalPanelMocks.terminals).toHaveLength(1);
+    expect(terminal.disposed).toBe(false);
+    restored.frame({ ...original.binding, type: "data", sequence: 2, data: "foreign allocation on current socket" });
+    expect(restored.closeCode).toBe(1003);
+    expect(terminal.writeCalls).toHaveLength(2);
+  });
+
+  it.each(["missing", "broker", "allocation", "reused-connection", "reused-attachment"])("refuses restored session rebinding after %s identity drift", fault => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const original = TestWebSocket.latest!;
+    original.resumeIdentity = { brokerInstanceId: "original-broker", allocationId: "original-native-allocation" };
+    original.open();
+    original.screen("original process");
+    original.close(1001);
+    vi.advanceTimersByTime(500);
+    const restored = TestWebSocket.latest!;
+    restored.binding.sessionAllocationId = "restored-session";
+    restored.resumeIdentity = fault === "missing" ? null : { ...original.resumeIdentity,
+      ...(fault === "broker" ? { brokerInstanceId: "replacement-broker" } : fault === "allocation" ? { allocationId: "replacement-native-allocation" } : {}) };
+    if (fault === "reused-connection") restored.binding.connectionId = original.binding.connectionId;
+    if (fault === "reused-attachment") restored.binding.attachmentId = original.binding.attachmentId;
+    restored.open();
+    restored.output("unverified process output");
+    terminalPanelMocks.terminals[0]!.inputHandlers.forEach(handler => handler("must not send\r"));
+    expect(restored.closeCode).toBe(1003);
+    expect(inputMessages(restored)).toEqual([]);
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual(["\x1bcoriginal process"]);
+  });
+
+  it("rejects unbound legacy frames without scheduling another connection", () => {
+    vi.useFakeTimers();
+    act(() => root!.render(createElement(TerminalPanel, { tab, active: true, uiScale: 1 })));
+    const socket = TestWebSocket.latest!;
+    socket.open();
+    socket.frame({ type: "data", data: "unbound output" });
+    vi.advanceTimersByTime(10_000);
+
+    expect(terminalPanelMocks.terminals[0]!.writeCalls).toEqual([]);
+    expect(socket.closeCode).toBe(1003);
+    expect(TestWebSocket.instances).toHaveLength(1);
   });
 
   it("keeps a blocked native goal's terminal live through observation updates and reconnection", async () => {
@@ -1081,16 +1294,24 @@ class TestWebSocket extends EventTarget {
   static readonly instances: TestWebSocket[] = [];
   readyState = TestWebSocket.CONNECTING;
   readonly sent: string[] = [];
+  readonly binding: { tabId: string; sessionAllocationId: string; attachmentId: string; connectionId: string };
+  resumeIdentity: { brokerInstanceId: string; allocationId: string } | null = null;
+  closeCode?: number;
+  private sequence = 0;
 
   constructor(readonly url: string) {
     super();
     TestWebSocket.latest = this;
     TestWebSocket.instances.push(this);
+    const tabId = decodeURIComponent(new URL(url).pathname.split("/").at(-1)!);
+    const connection = TestWebSocket.instances.length;
+    this.binding = { tabId, sessionAllocationId: `session-${tabId}`, attachmentId: `attachment-${connection}`, connectionId: `connection-${connection}` };
   }
 
-  open(): void {
+  open(attach = true): void {
     this.readyState = TestWebSocket.OPEN;
     this.dispatchEvent(new Event("open"));
+    if (attach) this.frame({ ...this.binding, type: "attached", sequence: 0, resumeIdentity: this.resumeIdentity });
   }
 
   send(data: string): void {
@@ -1098,14 +1319,19 @@ class TestWebSocket extends EventTarget {
   }
 
   output(data: string): void {
-    this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "data", data }) }));
+    this.frame({ ...this.binding, type: "data", sequence: ++this.sequence, data });
   }
 
   screen(data: string, cols = 80, rows = 24): void {
-    this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "screen", data, cols, rows }) }));
+    this.frame({ ...this.binding, type: "screen", sequence: ++this.sequence, data, cols, rows });
+  }
+
+  frame(message: unknown): void {
+    this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
   }
 
   close(code = 1000): void {
+    this.closeCode = code;
     this.readyState = TestWebSocket.CLOSED;
     this.dispatchEvent(new CloseEvent("close", { code }));
   }

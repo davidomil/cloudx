@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
-import type { CodexGlobalSettings, CodexGlobalSettingsUpdate } from "@cloudx/shared";
+import type { AgentAccount, CodexGlobalSettings, CodexGlobalSettingsUpdate } from "@cloudx/shared";
 import { parse, stringify } from "smol-toml";
 import { parseTOML, type AST } from "toml-eslint-parser";
 
@@ -17,6 +17,26 @@ import { inspectCodexLaunchPolicy } from "./CodexLaunchPolicyInspection.js";
 
 export class CodexSettingsService {
   constructor(private readonly sources: CodexStateSources, private readonly env: NodeJS.ProcessEnv = process.env) {}
+
+  async inspectConversationContext(account: AgentAccount, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const summary = [
+      `Account: ${account.label} (${account.providerId === "codex" ? "Codex" : "Claude"}).`,
+      "Read recent conversation metadata for the selected account and authorized workspace.",
+    ];
+    if (account.providerId !== "codex")
+      return { summary, blockedReason: "Conversation context requires the original Codex account authority." };
+    const source = await this.sources.resolve(signal);
+    const text = await this.sources.readConfig(source, signal);
+    const profile = readCodexLaunchPreferences(text).configProfile;
+    if (profile) await this.sources.readConfig(source, signal, profile);
+    await this.sources.assertCurrent(source, signal);
+    signal?.throwIfAborted();
+    return {
+      summary: [...summary, `Conversation source: ${source.home}`],
+      blockedReason: "B1: Original managed credential/principal and native-policy authority, including project/admin/routing writers, are unavailable. Source identity and settings do not grant access.",
+    };
+  }
 
   inspectLaunch(tabId: string, signal?: AbortSignal) {
     return inspectCodexLaunchPolicy(this.sources, tabId, this.env, signal);

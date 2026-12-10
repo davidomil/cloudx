@@ -4,17 +4,18 @@ import websocket from "@fastify/websocket";
 import staticPlugin from "@fastify/static";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
-import { runtimeBuild } from "./system/RuntimeBuild.js";
+import { registerRuntimeMetadata, type RuntimeMetadataReader } from "./system/RuntimeMetadata.js";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { RawData, WebSocket } from "ws";
 
-import { AGENT_ACCOUNT_ID_PATTERN, HUMAN_REQUEST_ID_MAX_LENGTH, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot } from "@cloudx/shared";
+import { AGENT_ACCOUNT_ID_PATTERN, HUMAN_REQUEST_ID_MAX_LENGTH, isAgentProviderId, isAgentTab, isDirectoryOwnershipReconciliation, isAutomationGraphDocument, isUsableTabLayoutState, parseTerminalCapabilities, parseCodexCommandDetailsSnapshot, parsePlannerAccountSelection, type PlannerAccountSelection } from "@cloudx/shared";
 import type { HookCallContext } from "@cloudx/plugin-api";
 import type {
   ApplyWorkspaceLayoutTemplateRequest,
   AutomationDynamicOptionSource,
   AutomationPortOption,
+  ConversationContextPermissionInput,
   CloudxConfigValues,
   RulesSkillsStore,
   CreateTabRequest,
@@ -26,6 +27,8 @@ import type {
   AutomationTestCase,
   SearchWorkspaceWindowsRequest,
   StatePersistenceStatus,
+  TerminalOutputBinding,
+  TerminalResumeIdentity,
   TabLayoutNode,
   WorkspaceStateResponse,
   UpdateWorkspaceLayoutTemplateRequest,
@@ -53,7 +56,7 @@ import { CodexLaunchCacheLifecycle } from "./plugins/CodexLaunchCacheLifecycle.j
 import { ForgeArchiveRetirement } from "./forge/ForgeArchiveRetirement.js";
 import { CodexSettingsPlugin } from "./plugins/CodexSettingsPlugin.js";
 import { AgentAccountsPlugin } from "./plugins/AgentAccountsPlugin.js";
-import { AgentAccountStore } from "./agents/AgentAccountStore.js";
+import { AgentAccountStore, type AccountOwnerComposition } from "./agents/AgentAccountStore.js";
 import { ClaudeSettingsService } from "./agents/claude/ClaudeSettingsService.js";
 import { ClaudeSettingsPlugin } from "./plugins/ClaudeSettingsPlugin.js";
 import { AgentUsagePlugin } from "./plugins/AgentUsagePlugin.js";
@@ -158,10 +161,15 @@ import { hardwareCredentialResolver } from "./hardware/hardwareCredentials.js";
 import { HardwareSshPasswords } from "./hardware/HardwareSshPasswords.js";
 import { hardwareAgentReadiness } from "./hardware/HardwareAgentReadiness.js";
 import { AgentLaunchRecords } from "./agents/AgentLaunchRecords.js";
+import { registerLifecycleAdmission, registerLifecycleControl, registerLifecycleAttachments, type LifecycleRuntime } from "./lifecycle/LifecycleRuntime.js";
+import { ApplicationWebSocket } from "./lifecycle/ApplicationWebSocket.js";
+import { ApplicationRequests } from "./lifecycle/ApplicationRequests.js";
+import type { RoutineApplicationRead } from "../../../scripts/release/application-request.mjs";
 import { TerminalMemoryService } from "./system/TerminalMemoryService.js";
 import { registerTerminalMemoryRoutes } from "./system/TerminalMemoryRoutes.js";
 
 export interface AppServices {
+  terminalProcesses?: DurableTerminalProcessFactory;
   terminalMemory?: TerminalMemoryService;
   hardware?: HardwareService;
   hardwarePasswords?: HardwareSshPasswords;
@@ -238,7 +246,13 @@ const LOCAL_WEB_PROXY_HTTP_METHODS: HTTPMethods[] = ["GET", "HEAD", "POST", "PUT
 export type TerminalControlMessage = { type: "input"; data: string } | { type: "resize"; cols: number; rows: number };
 export type VoiceAudioControlMessage = { type?: string; clientContext?: unknown };
 
-export async function buildServer(config: AppConfig, services?: AppServices): Promise<FastifyInstance> {
+export async function buildServer(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime,
+  readRuntimeMetadata: RuntimeMetadataReader | undefined = lifecycle ? () => lifecycle.identity() : undefined): Promise<FastifyInstance> {
+  if (!lifecycle) return buildServerNow(config, services, lifecycle, readRuntimeMetadata);
+  return lifecycle.run(["workspace", "sessions", "forge", "hardware"].map(domain => lifecycle.domain(domain)), () => buildServerNow(config, services, lifecycle, readRuntimeMetadata));
+}
+
+async function buildServerNow(config: AppConfig, services?: AppServices, lifecycle?: LifecycleRuntime, readRuntimeMetadata?: RuntimeMetadataReader): Promise<FastifyInstance> {
   await fs.promises.mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const logs = services?.logs ?? new CloudxLogService();
   const app = Fastify({
@@ -254,14 +268,23 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       }
     },
     requestTimeout: 0,
-    https: config.https
+    https: config.https && !lifecycle
       ? {
           key: fs.readFileSync(config.https.keyPath),
           cert: fs.readFileSync(config.https.certPath)
         }
       : null
   });
-  services ??= buildServices(config, app.log);
+  const suppliedServices = services !== undefined;
+  services ??= buildServices(config, app.log, lifecycle);
+  if (lifecycle) {
+    services.forge?.setLifecycleAdmission(lifecycle.domain("forge"));
+    services.hardware?.setLifecycleAdmission(lifecycle.domain("hardware"));
+    if (suppliedServices) services.sessions.setLifecycleAdmission(lifecycle.domain("sessions"), lifecycle.domain("workspace"));
+    if (suppliedServices) for (const plugin of services.plugins.values()) {
+      if (plugin instanceof CodexTerminalPlugin) plugin.setLifecycleAdmission(lifecycle.domain("sessions"));
+    }
+  }
   services.logs = logs;
   services.codexStateSources ??= new CodexStateSources(config.dataDir);
   services.documentationIngestQueue ??= new DocumentationIngestQueue();
@@ -269,6 +292,12 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   services.config ??= new ConfigService(config.dataDir, () => services!.plugins.list(), { voiceModel: config.voiceModel });
   services.workspace ??= new WorkspaceLayoutStore(config.dataDir, services.pathPolicy, app.log);
   services.workspaceCommands ??= new WorkspaceCommandService(services.sessions, services.workspace);
+  if (lifecycle) {
+    services.workspace.setLifecycleAdmission(lifecycle.domain("workspace"), lifecycle.applicationRequests);
+    services.workspaceCommands.setLifecycleAdmission(lifecycle);
+    if (lifecycle.applicationRequests && services.sessions instanceof SessionStore)
+      services.sessions.setApplicationRequests(lifecycle.applicationRequests);
+  }
   services.pluginData ??= new PluginDataStore(config.dataDir);
   services.installedPlugins ??= new InstalledPluginService(config.dataDir, { logger: app.log });
   services.rulesSkills ??= new RulesSkillsCatalogService(config.dataDir);
@@ -278,7 +307,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       client: services.documentation,
       config: services.config,
       rulesSkills: services.rulesSkills,
-      runner: new CodexDocumentationEnrichmentRunner(config.voiceModel, config.documentationTimeoutMs),
+      runner: new CodexDocumentationEnrichmentRunner(config.voiceModel, config.documentationTimeoutMs, (model, prompt, options) => runCodexExec(model, prompt, options, lifecycle?.domain("sessions"))),
       asr: services.asr
     });
   }
@@ -447,6 +476,11 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       return reply.code(403).send({ error: "Forbidden" });
     }
   });
+  if (lifecycle) {
+    registerLifecycleAdmission(app, lifecycle);
+    registerLifecycleControl(app, lifecycle);
+    registerLifecycleAttachments(app, lifecycle, services.sessions, services.terminalProcesses);
+  }
 
   if (services.cooperation && services.cooperationContexts) {
     await registerCooperationRoutes(app, { boards: services.cooperation, contexts: services.cooperationContexts, sessions: services.sessions, feedback: services.cooperationFeedback });
@@ -462,17 +496,17 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     done(null, payload);
   });
 
-  app.get("/api/health", async () => ({
+  const routineRead = <HandlerArguments extends unknown[], T>(target: RoutineApplicationRead, handler: (...handlerArguments: HandlerArguments) => Promise<T>) => lifecycle?.applicationRequests
+    ? lifecycle.applicationRequests.routineRead(target, handler) : handler;
+
+  app.get("/api/health", routineRead("/api/health", async () => ({
     status: "ok",
     host: config.host,
     port: config.port,
     plugins: services.plugins.list().map((plugin) => plugin.id)
-  }));
+  })));
 
-  app.get("/api/runtime", async (_request, reply) => {
-    reply.header("cache-control", "no-store");
-    return runtimeBuild.identity;
-  });
+  registerRuntimeMetadata(app, readRuntimeMetadata);
 
   app.get("/api/ready", async (_request, reply) => {
     try {
@@ -517,7 +551,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   registerTerminalMemoryRoutes(app, services.terminalMemory ?? new TerminalMemoryService(), config.trustedOrigins);
 
   app.get("/api/plugins", async () => ({ plugins: services.plugins.list() }));
-  registerCloudxUpdateRoutes(app, services.updates ?? new CloudxUpdateService(config.dataDir, undefined, undefined, undefined, services.forge), config.trustedOrigins);
+  registerCloudxUpdateRoutes(app, services.updates ?? new CloudxUpdateService(), config.trustedOrigins);
   if (services.forge) {
     services.forgeResources ??= new ForgeDisposableResources(config.dataDir, async () => (await services.forge!.dashboard()).workers);
     registerForgeDisposableResourceRoutes(app, services.forgeResources, services.forge, config.trustedOrigins);
@@ -631,7 +665,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
 
   app.post<{ Params: { runId: string } }>("/api/automation/runs/:runId/cancel", async (request) => services.automation!.cancelRun(request.params.runId));
 
-  app.get("/api/config", async () => services.config!.getResponse());
+  app.get("/api/config", routineRead("/api/config", async () => services.config!.getResponse()));
 
   app.patch<{ Body: Partial<CloudxConfigValues> }>("/api/config", async (request) => services.config!.update(configPatchBody(request.body)));
 
@@ -645,10 +679,11 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
 
   app.get("/api/tabs", async () => ({ tabs: services.sessions.listTabs(), activeTabId: services.sessions.getActiveTabId() }));
 
-  app.get("/api/workspace", async () => workspaceState(services));
+  app.get("/api/workspace", routineRead("/api/workspace", async () => workspaceState(services)));
 
   app.post("/api/workspace/persist", async () => {
-    await services.workspace!.persistDurably();
+    if (lifecycle?.applicationRequests) await lifecycle.applicationRequests.persistWorkspace(services.workspace!);
+    else await services.workspace!.persistDurably();
     return { ok: true };
   });
 
@@ -660,16 +695,8 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
 
   app.patch<{ Params: { windowId: string }; Body: unknown }>("/api/windows/:windowId", async (request) => {
     const body = updateWindowBody(request.body);
-    await services.workspace!.updateWindow(request.params.windowId, body);
-    if (body.pluginMetadata !== undefined) {
-      await services.sessions.refreshRuntimeIndicators(request.params.windowId);
-      const windowTabIds = new Set(services.workspace!.tabIdsForWindow(request.params.windowId));
-      await services.sessions.applyRuntimeContexts(
-        (tab) => isAgentTab(tab) && windowTabIds.has(tab.id),
-        "Applying window rules/skills template changes."
-      );
-    }
-    return await workspaceState(services);
+    const state = await services.workspaceCommands!.updateWindow(request.params.windowId, body);
+    return { ...state, persistence: persistenceStatuses(services) };
   });
 
   app.post<{ Params: { windowId: string } }>("/api/windows/:windowId/active", async (request) => {
@@ -678,12 +705,8 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   });
 
   app.delete<{ Params: { windowId: string } }>("/api/windows/:windowId", async (request) => {
-    const tabIds = services.workspace!.tabIdsForWindow(request.params.windowId);
-    for (const tabId of tabIds) {
-      await services.sessions.closeTab(tabId);
-    }
-    await services.workspace!.deleteWindow(request.params.windowId);
-    return await workspaceState(services);
+    const state = await services.workspaceCommands!.deleteWindow(request.params.windowId);
+    return { ...state, persistence: persistenceStatuses(services) };
   });
 
   app.post<{ Body: SearchWorkspaceWindowsRequest }>("/api/windows/search-context", async (request) => {
@@ -699,7 +722,8 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     for (const tabId of services.workspace!.tabIdsForWindow(window.id)) {
       const tab = tabsById.get(tabId);
       if (!tab) continue;
-      const snapshot = services.sessions.getSession(tab.id).snapshot();
+      const session = await ApplicationRequests.track(() => services.sessions.prepareApplicationSession(tab.id));
+      const snapshot = session.snapshot();
       sources.push({ tab, initialInput: templateInitialInput(snapshot.state) });
     }
     const template = await services.workspace!.createTemplate(body, sources);
@@ -711,7 +735,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     const body = applyLayoutTemplateBody(request.body);
     const result = await services.workspaceCommands!.applyLayoutTemplate(request.params.templateId, body);
     reply.code(201);
-    return { window: result.window, workspace: await workspaceState(services) };
+    return { window: result.window, workspace: { ...result.workspace, persistence: persistenceStatuses(services) } };
   });
 
   app.patch<{ Params: { templateId: string }; Body: unknown }>("/api/layout-templates/:templateId", async (request) => {
@@ -742,7 +766,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   });
 
   app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/terminal-capabilities", async (request, reply) => {
-    const session = services.sessions.getSession(request.params.tabId);
+    const session = await ApplicationRequests.track(() => services.sessions.prepareApplicationSession(request.params.tabId));
     reply.header("cache-control", "no-store");
     const capabilities = parseTerminalCapabilities(session.snapshot().state?.terminalCapabilities ?? { tabId: session.tab.id, commandCapture: false });
     if (capabilities.tabId !== request.params.tabId) throw new Error("Terminal capabilities belong to a different tab.");
@@ -750,7 +774,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   });
 
   app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/command-details", async (request, reply) => {
-    const session = services.sessions.getSession(request.params.tabId);
+    const session = await ApplicationRequests.track(() => services.sessions.prepareApplicationSession(request.params.tabId));
     if (!isAgentTab(session.tab)) throwBadRequest("Command details require a Codex tab.");
     reply.header("cache-control", "no-store");
     const snapshot = parseCodexCommandDetailsSnapshot(await session.handleAction("command_details", {}));
@@ -794,8 +818,8 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     return services.sessions.switchAgent(request.params.tabId, { providerId: body.providerId, accountId, ...(model ? { model } : {}) });
   });
 
-  app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/ownership", async request =>
-    services.sessions.tabOwnershipAvailability(request.params.tabId));
+  app.get<{ Params: { tabId: string } }>("/api/tabs/:tabId/ownership", routineRead("/api/tabs/:tabId/ownership",
+    async (request: FastifyRequest<{ Params: { tabId: string } }>) => services.sessions.tabOwnershipAvailability(request.params.tabId)));
 
   app.post<{ Params: { tabId: string }; Body: unknown }>("/api/tabs/:tabId/ownership/preview", async request => {
     if (Object.keys(optionalRequestBody(request.body)).length) throwBadRequest("Ownership preview does not accept input fields.");
@@ -1023,6 +1047,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
           signal: abortScope.signal
         },
         services: services!,
+        onError: error => lifecycle?.applicationRequests?.cancel(request.raw, error),
         onDone: abortScope.dispose
       }));
     }
@@ -1041,6 +1066,23 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     }
   });
 
+  app.get<{ Params: { accountId: string } }>("/api/agent-accounts/:accountId/conversation-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!services.agentAccounts) return reply.code(503).send({ error: "The original account owner is unavailable." });
+    return services.agentAccounts.conversationContextView(request.params.accountId);
+  });
+
+  app.put<{ Params: { accountId: string }; Body: ConversationContextPermissionInput }>("/api/agent-accounts/:accountId/conversation-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!request.headers.origin || !trustedOrigins.has(request.headers.origin))
+      return reply.code(403).send({ error: "Change account purpose permission from a trusted CloudX browser origin." });
+    if (!services.agentAccounts) return reply.code(503).send({ error: "The original account owner is unavailable." });
+    const body = optionalRequestBody(request.body);
+    if (body.accountId !== request.params.accountId)
+      return reply.code(400).send({ error: "The reviewed account must match the selected account." });
+    return services.agentAccounts.setConversationContextPermission(body as unknown as ConversationContextPermissionInput);
+  });
+
   app.delete<{ Params: { tabId: string } }>("/api/tabs/:tabId", async (request) => {
     await services.sessions.closeTab(request.params.tabId);
     return { ok: true, activeTabId: services.sessions.getActiveTabId() };
@@ -1053,11 +1095,13 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     });
 
     localWebRoutes.get<{ Params: { tabId: string } }>("/api/local-web/:tabId/proxy-ws/", { websocket: true }, (socket, request) => {
-      localWebProxy.handleWebSocket(request.params.tabId, "", request.raw.url, parseWebSocketProtocols(request.headers["sec-websocket-protocol"]), socket as WebSocket);
+      const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, socket);
+      localWebProxy.handleWebSocket(request.params.tabId, "", request.raw.url, parseWebSocketProtocols(request.headers["sec-websocket-protocol"]), socket as WebSocket, custody);
     });
 
     localWebRoutes.get<{ Params: { tabId: string; "*": string } }>("/api/local-web/:tabId/proxy-ws/*", { websocket: true }, (socket, request) => {
-      localWebProxy.handleWebSocket(request.params.tabId, request.params["*"], request.raw.url, parseWebSocketProtocols(request.headers["sec-websocket-protocol"]), socket as WebSocket);
+      const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, socket);
+      localWebProxy.handleWebSocket(request.params.tabId, request.params["*"], request.raw.url, parseWebSocketProtocols(request.headers["sec-websocket-protocol"]), socket as WebSocket, custody);
     });
 
     localWebRoutes.route<{ Params: { tabId: string }; Body: Buffer }>({
@@ -1087,75 +1131,121 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     });
   });
 
-  app.post<{ Body: { transcript: string; activeTabId?: string; clientContext?: Record<string, unknown> } }>("/api/voice/transcript", async (request) => {
+  app.get("/api/voice/planner-accounts", async (_request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!services.agentAccounts) return reply.code(503).send({ error: "The original account owner is unavailable." });
+    return services.agentAccounts.configuredPlannerAccounts(services.config!.getVoiceModel());
+  });
+
+  const admitPlannerAccount = async (value: unknown, signal?: AbortSignal) => {
+    const selection = plannerAccountSelection(value);
+    signal?.throwIfAborted();
+    if (!services.agentAccounts) throw Object.assign(new Error("The original account owner is unavailable."), { statusCode: 503 });
+    const model = services.config!.getVoiceModel();
+    await services.agentAccounts.resolvePlannerSelection(selection, model, signal);
+    signal?.throwIfAborted();
+    if (services.config!.getVoiceModel() !== model)
+      throw Object.assign(new Error("The planner model changed. Confirm a current account choice again."), { statusCode: 409 });
+    return selection;
+  };
+
+  app.post<{ Body: PlannerAccountSelection & { transcript: string; activeTabId?: string; contextAccountId?: string; clientContext?: Record<string, unknown> } }>("/api/voice/transcript", async (request, reply) => {
     assertAiControlEnabled(services.config!);
     assertVoiceCommandsEnabled(services.config!);
     const body = voiceTranscriptBody(request.body);
-    const voiceRequestId = randomUUID();
-    request.log.info(
-      {
-        event: "voice_manual_transcript_received",
+    const abortScope = hookRequestAbortScope(request, reply);
+    try {
+      const selection = await admitPlannerAccount(body, abortScope.signal);
+      const voiceRequestId = randomUUID();
+      request.log.info(
+        {
+          event: "voice_manual_transcript_received",
+          voiceRequestId,
+          activeTabId: body.activeTabId,
+          clientContext: summarizeClientContext(body.clientContext),
+          ...transcriptLogFields(body.transcript, config.voiceDebugTranscripts ?? false)
+        },
+        "manual voice transcript received"
+      );
+      const result = await services.voice.handleTranscript(body.transcript, body.activeTabId, body.clientContext, {
         voiceRequestId,
-        activeTabId: body.activeTabId,
-        clientContext: summarizeClientContext(body.clientContext),
-        ...transcriptLogFields(body.transcript, config.voiceDebugTranscripts ?? false)
-      },
-      "manual voice transcript received"
-    );
-    const result = await services.voice.handleTranscript(body.transcript, body.activeTabId, body.clientContext, {
-      voiceRequestId,
-      source: "manual"
-    });
-    request.log.info(
-      {
-        event: "voice_manual_transcript_completed",
-        voiceRequestId,
-        accepted: result.accepted,
-        actionCount: result.plan.actions.length,
-        failedCount: result.results.filter((actionResult) => actionResult.status === "failed").length,
-        skippedCount: result.results.filter((actionResult) => actionResult.status === "skipped").length
-      },
-      "manual voice transcript completed"
-    );
-    return result;
+        source: "manual",
+        signal: abortScope.signal,
+        ...selection,
+        contextAccountId: body.contextAccountId,
+      });
+      request.log.info(
+        {
+          event: "voice_manual_transcript_completed",
+          voiceRequestId,
+          accepted: result.accepted,
+          actionCount: result.plan.actions.length,
+          failedCount: result.results.filter((actionResult) => actionResult.status === "failed").length,
+          skippedCount: result.results.filter((actionResult) => actionResult.status === "skipped").length
+        },
+        "manual voice transcript completed"
+      );
+      return result;
+    } finally { abortScope.dispose(); }
   });
 
-  app.post<{ Querystring: { activeTabId?: string; filename?: string }; Body: Buffer }>("/api/voice/audio", async (request) => {
+  app.post<{ Querystring: PlannerAccountSelection & { activeTabId?: string; filename?: string; contextAccountId?: string }; Body: Buffer }>("/api/voice/audio", async (request, reply) => {
     assertAiControlEnabled(services.config!);
     assertVoiceCommandsEnabled(services.config!);
     assertMicrophoneEnabled(services.config!);
-    const voiceRequestId = randomUUID();
-    request.log.info(
-      {
-        event: "voice_audio_upload_received",
-        voiceRequestId,
-        activeTabId: request.query.activeTabId,
-        filename: request.query.filename ?? "voice.webm",
-        audioBytes: request.body.byteLength
-      },
-      "voice audio upload received"
-    );
-    const transcript = await services.asr.transcribe(request.body, request.query.filename ?? "voice.webm");
-    request.log.info(
-      {
-        event: "voice_audio_upload_transcribed",
-        voiceRequestId,
-        activeTabId: request.query.activeTabId,
-        filename: request.query.filename ?? "voice.webm",
-        language: transcript.language,
-        languageProbability: transcript.language_probability,
-        ...transcriptLogFields(transcript.text, config.voiceDebugTranscripts ?? false)
-      },
-      "voice audio upload transcribed"
-    );
-    assertSpeechDetected(transcript.text);
-    return services.voice.handleTranscript(transcript.text, request.query.activeTabId, undefined, { voiceRequestId, source: "audio-upload" });
+    const contextAccountId = conversationContextAccountId(request.query.contextAccountId);
+    const abortScope = hookRequestAbortScope(request, reply);
+    try {
+      const selection = await admitPlannerAccount(request.query, abortScope.signal);
+      const voiceRequestId = randomUUID();
+      request.log.info(
+        {
+          event: "voice_audio_upload_received",
+          voiceRequestId,
+          activeTabId: request.query.activeTabId,
+          filename: request.query.filename ?? "voice.webm",
+          audioBytes: request.body.byteLength
+        },
+        "voice audio upload received"
+      );
+      const transcript = await services.asr.transcribe(request.body, request.query.filename ?? "voice.webm");
+      request.log.info(
+        {
+          event: "voice_audio_upload_transcribed",
+          voiceRequestId,
+          activeTabId: request.query.activeTabId,
+          filename: request.query.filename ?? "voice.webm",
+          language: transcript.language,
+          languageProbability: transcript.language_probability,
+          ...transcriptLogFields(transcript.text, config.voiceDebugTranscripts ?? false)
+        },
+        "voice audio upload transcribed"
+      );
+      abortScope.signal.throwIfAborted();
+      assertSpeechDetected(transcript.text);
+      return await services.voice.handleTranscript(transcript.text, request.query.activeTabId, undefined, { voiceRequestId, source: "audio-upload", contextAccountId, ...selection, signal: abortScope.signal });
+    } finally { abortScope.dispose(); }
   });
 
-  app.get<{ Querystring: { activeTabId?: string; filename?: string } }>("/ws/voice/audio", { websocket: true }, (socket, request) => {
+  app.get<{ Querystring: PlannerAccountSelection & { activeTabId?: string; filename?: string; contextAccountId?: string } }>("/ws/voice/audio", {
+    websocket: true,
+    preValidation: async (request, reply) => {
+      assertAiControlEnabled(services.config!);
+      assertVoiceCommandsEnabled(services.config!);
+      assertMicrophoneEnabled(services.config!);
+      conversationContextAccountId(request.query.contextAccountId);
+      const abortScope = hookRequestAbortScope(request, reply);
+      try { await admitPlannerAccount(request.query, abortScope.signal); }
+      finally { abortScope.dispose(); }
+    },
+  }, (socket, request) => {
     const ws = socket as WebSocket;
+    const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, ws);
+    const controller = new AbortController();
     const chunks = new AudioChunkQueue();
     const filename = request.query.filename ?? "voice.webm";
+    const selection = plannerAccountSelection(request.query);
+    const contextAccountId = conversationContextAccountId(request.query.contextAccountId);
     const voiceRequestId = randomUUID();
     let finished = false;
     let clientClosed = false;
@@ -1166,6 +1256,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     let audioBytes = 0;
     let audioChunks = 0;
     let partialCount = 0;
+    let streamFailure: { reason: unknown } | undefined;
     const startedAt = Date.now();
     let resolveStart: () => void = () => undefined;
     const started = new Promise<void>((resolve) => {
@@ -1173,14 +1264,30 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
     });
 
     const send = (payload: unknown) => {
-      sendWebSocketJson(ws, payload, (error) => request.log.debug({ err: serializeError(error) }, "voice audio websocket send failed"));
+      const work = custody.run(() => new Promise<void>((resolve, reject) => {
+        if (!sendWebSocketJson(ws, payload, reject, TERMINAL_WS_MAX_BUFFERED_BYTES, "Voice output", resolve))
+          reject(new Error("Original voice output was not sent."));
+      }));
+      void work.catch(error => {
+        custody.fail(error);
+        controller.abort(error);
+        chunks.fail(error);
+        request.log.debug({ err: serializeError(error) }, "voice audio websocket send failed");
+        closeWebSocketSafely(ws, 1011, "Voice output failed.");
+      });
+      return work;
     };
-    const failStream = (error: Error) => {
+    const failStream = (error: unknown) => {
+      streamFailure ??= { reason: error };
+      custody.fail(streamFailure.reason);
       if (!startResolved) {
         startResolved = true;
         resolveStart();
       }
-      chunks.fail(error);
+      chunks.fail(streamFailure.reason);
+    };
+    const throwIfStreamFailed = () => {
+      if (streamFailure) throw streamFailure.reason;
     };
     const pushAudioChunk = (chunk: Buffer) => {
       if (audioLimitExceeded) {
@@ -1207,15 +1314,18 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       }
       audioBytes = nextAudioBytes;
       audioChunks += 1;
-      chunks.push(chunk);
+      try { chunks.push(chunk); } catch (error) { failStream(error); }
     };
 
-    void (async () => {
+    void custody.run(async () => {
       try {
+        ApplicationRequests.retain("asr");
         assertAiControlEnabled(services.config!);
         assertVoiceCommandsEnabled(services.config!);
         assertMicrophoneEnabled(services.config!);
         await started;
+        throwIfStreamFailed();
+        controller.signal.throwIfAborted();
         request.log.info(
           {
             event: "voice_audio_ws_started",
@@ -1228,6 +1338,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
         );
         send({ type: "status", status: "receiving", message: "Streaming microphone audio to Faster Whisper. Press the mic again to stop." });
         const transcript = await services.asr.transcribeStream(chunks, filename, (partial) => {
+          if (finished || streamFailure) return;
           partialCount += 1;
           request.log.info(
             {
@@ -1242,6 +1353,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
           );
           send({ type: "partial_transcript", transcript: partial.text });
         });
+        throwIfStreamFailed();
         if (clientClosed) {
           throw new Error("Voice audio websocket closed before a result was received.");
         }
@@ -1265,7 +1377,10 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
         send({ type: "status", status: "thinking", message: "AI is thinking and controlling Cloudx." });
         const result = await services.voice.handleTranscript(transcript.text, request.query.activeTabId, clientContext, {
           voiceRequestId,
-          source: "audio-websocket"
+          source: "audio-websocket",
+          signal: controller.signal,
+          ...selection,
+          contextAccountId,
         });
         finished = true;
         request.log.info(
@@ -1280,9 +1395,10 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
           },
           "voice audio websocket completed"
         );
-        send({ type: "result", result });
+        await send({ type: "result", result });
         ws.close();
       } catch (error) {
+        custody.fail(error);
         finished = true;
         request.log.error(
           {
@@ -1296,12 +1412,19 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
           },
           "voice audio websocket failed"
         );
-        send({ type: "error", message: error instanceof Error ? error.message : String(error) });
+        // This one failure notification belongs to the still-running original
+        // voice operation. Ordinary socket work remains closed after failure.
+        if (!clientClosed) await new Promise<void>((resolve, reject) => {
+          if (!sendWebSocketJson(ws, { type: "error", message: error instanceof Error ? error.message : String(error) },
+            reject, TERMINAL_WS_MAX_BUFFERED_BYTES, "Voice failure output", resolve))
+            reject(new Error("Original voice failure output was not sent."));
+        }).catch(reason => custody.fail(reason));
         ws.close();
       }
-    })();
+    }).catch(error => { custody.fail(error); });
 
-    ws.on("message", (raw, isBinary) => {
+    const receiveAudio = (raw: RawData, isBinary: boolean) => {
+      if (clientClosed || finished || streamFailure) return;
       if (!isBinary) {
         const message = parseVoiceAudioControlMessage(raw);
         if (!message) {
@@ -1314,11 +1437,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
             },
             "voice audio websocket invalid control message"
           );
-          if (!startResolved) {
-            failStream(error);
-          } else {
-            chunks.fail(error);
-          }
+          failStream(error);
           return;
         }
         if (message.type === "start") {
@@ -1366,7 +1485,7 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
               },
               "voice audio websocket invalid audio"
             );
-            chunks.fail(error);
+            failStream(error);
             return;
           }
           send({ type: "status", status: "transcribing", message: "Transcribing with local Faster Whisper." });
@@ -1383,10 +1502,16 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
         return;
       }
       pushAudioChunk(Buffer.from(raw as ArrayBuffer));
+    };
+    ws.on("message", (raw, isBinary) => {
+      if (clientClosed || finished || streamFailure) return;
+      void custody.run(async () => { receiveAudio(raw, isBinary); })
+        .catch(error => { failStream(error); closeWebSocketSafely(ws, 1011, "Voice input failed."); });
     });
     ws.on("close", () => {
       clientClosed = true;
       if (!finished) {
+        controller.abort();
         request.log.info(
           {
             event: "voice_audio_ws_closed_before_finish",
@@ -1408,57 +1533,57 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
 
   app.get("/ws/workspace", { websocket: true }, (socket, request) => {
     const ws = socket as WebSocket;
+    const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, ws);
     const send = (payload: unknown) => {
-      sendWebSocketJson(ws, payload, (error) => request.log.debug({ err: serializeError(error) }, "workspace websocket send failed"));
+      const work = custody.run(() => new Promise<void>((resolve, reject) => {
+        if (!sendWebSocketJson(ws, payload, reject, TERMINAL_WS_MAX_BUFFERED_BYTES, "Workspace output", resolve))
+          reject(new Error("Original browser output was not sent."));
+      }));
+      void work.catch(error => request.log.debug({ err: serializeError(error) }, "workspace websocket send failed"));
+      return work;
     };
     const sendWorkspace = () => {
-      void workspaceState(services)
-        .then((state) => send({ type: "workspace", ...state }))
-        .catch((error) => request.log.debug({ err: serializeError(error) }, "workspace websocket state failed"));
+      const work = custody.enqueue(async () => {
+        let state: WorkspaceStateResponse;
+        try {
+          state = await workspaceState(services);
+        } catch (error) {
+          request.log.debug({ err: serializeError(error) }, "workspace websocket state failed");
+          return;
+        }
+        await send({ type: "workspace", ...state });
+      }, 0);
+      void work.catch(error => request.log.debug({ err: serializeError(error) }, "workspace websocket state failed"));
+      return work;
     };
+    const sendUpdate = (payload: unknown) => custody.enqueue(() => send(payload), 0);
     sendWorkspace();
-    const disposeTabs = services.sessions.onTabsChange(sendWorkspace);
-    const disposeWorkspace = services.workspace!.onChange(sendWorkspace);
-    const disposeNotifications = services.notifications?.onNotification((notification) => send({ type: "notification", notification })) ?? (() => undefined);
-    const disposeAutomationRuns = services.automation?.onRunsChange((runs) => send({ type: "automation-runs", runs })) ?? (() => undefined);
-    const disposeAutomationUi = services.automation?.onUiInstruction((instruction) => send({ type: "ui-instruction", instruction })) ?? (() => undefined);
-    ws.on("close", () => {
-      disposeTabs();
-      disposeWorkspace();
-      disposeNotifications();
-      disposeAutomationRuns();
-      disposeAutomationUi();
-    });
+    custody.subscribe(() => services.sessions.onTabsChange(sendWorkspace));
+    custody.subscribe(() => services.workspace!.onChange(sendWorkspace));
+    custody.subscribe(() => services.notifications?.onNotification((notification) => sendUpdate({ type: "notification", notification })) ?? (() => undefined));
+    custody.subscribe(() => services.automation?.onRunsChange((runs) => sendUpdate({ type: "automation-runs", runs })) ?? (() => undefined));
+    custody.subscribe(() => services.automation?.onUiInstruction((instruction) => sendUpdate({ type: "ui-instruction", instruction })) ?? (() => undefined));
   });
 
   app.get("/ws/terminal/:tabId", { websocket: true }, (socket, request) => {
     const tabId = (request.params as { tabId: string }).tabId;
     const ws = socket as WebSocket;
-    let session: ReturnType<SessionStore["getSession"]>;
-    try {
-      session = services.sessions.getSession(tabId);
-    } catch (error) {
-      request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket session not found");
-      closeWebSocketSafely(ws, 1008, "Unknown terminal tab.");
-      return;
-    }
+    const custody = new ApplicationWebSocket(lifecycle?.applicationRequests, request.raw, ws);
+    let session: ReturnType<SessionStore["getSession"]> | undefined;
+    let resolveSession!: (session: ReturnType<SessionStore["getSession"]>) => void, rejectSession!: (reason: unknown) => void;
+    const preparedSession = new Promise<ReturnType<SessionStore["getSession"]>>((resolve, reject) => { resolveSession = resolve; rejectSession = reject; });
+    void preparedSession.catch(() => {});
     let disposed = false;
-    let disposeData: (() => void) | undefined;
     const cleanup = () => {
       if (disposed) {
         return;
       }
       disposed = true;
       sender.invalidate();
-      const currentDispose = disposeData;
-      disposeData = undefined;
-      try {
-        currentDispose?.();
-      } catch (error) {
-        request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket listener cleanup failed");
-      }
+      void custody.close().catch(error => request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket listener cleanup failed"));
     };
-    const failSend = (error: Error) => {
+    const failSend = (error: unknown) => {
+      custody.fail(error);
       if (disposed) {
         return;
       }
@@ -1466,8 +1591,24 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
       cleanup();
       closeWebSocketSafely(ws, 1011, "Terminal websocket send failed.");
     };
-    const sender = new TerminalWebSocketSender(ws, config.terminalReplayBytes, failSend);
-
+    const sender = new TerminalWebSocketSender(ws, config.terminalReplayBytes, failSend, custody);
+    const handleControl = (message: TerminalControlMessage, target: ReturnType<SessionStore["getSession"]>) => {
+      try {
+        if (message.type === "input") {
+          // Input during an agent switch could start a turn the switch then ends.
+          services.sessions.writeInput(tabId, message.data, target);
+        }
+        if (message.type === "resize") {
+          services.sessions.resizeTerminal(tabId, message.cols, message.rows, target);
+        }
+      } catch (error) {
+        custody.fail(error);
+        request.log.warn({ tabId, command: message.type, err: serializeError(error) }, "terminal websocket command failed");
+        cleanup();
+        closeWebSocketSafely(ws, 1011, "Terminal command failed.");
+      }
+    };
+    let pendingControls = 0;
     ws.on("message", (raw, isBinary) => {
       if (disposed) return;
       const message = parseTerminalControlMessage(raw, isBinary);
@@ -1476,54 +1617,73 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
         closeWebSocketSafely(ws, 1003, "Invalid terminal message.");
         return;
       }
-      try {
-        if (message.type === "input") {
-          // Input during an agent switch could start a turn the switch then ends.
-          if (services.sessions.acceptsInput(tabId)) session.write?.(message.data);
+      ws.pause();
+      pendingControls++;
+      void custody.enqueue(async () => {
+        if (disposed) return;
+        try {
+          const target = await preparedSession;
+          await lifecycle?.admit();
+          if (!disposed) handleControl(message, target);
+        } catch (error) {
+          custody.fail(error);
+          cleanup();
+          closeWebSocketSafely(ws, 1013, "Lifecycle admission is closed.");
         }
-        if (message.type === "resize") {
-          session.resize?.(message.cols, message.rows);
-        }
-      } catch (error) {
-        request.log.warn({ tabId, command: message.type, err: serializeError(error) }, "terminal websocket command failed");
-        cleanup();
-        closeWebSocketSafely(ws, 1011, "Terminal command failed.");
-      }
+      }, rawDataByteLength(raw)).catch(error => {
+        custody.fail(error); cleanup(); closeWebSocketSafely(ws, 1013, "Terminal control admission failed.");
+      }).finally(() => {
+        if (--pendingControls === 0) ws.resume();
+      });
     });
     ws.on("close", cleanup);
-    ws.on("error", cleanup);
+    ws.on("error", error => { custody.fail(error); cleanup(); });
 
-    if (session.attachTerminal) {
+    void custody.setup(async () => {
+      const target = await services.sessions.prepareApplicationSession(tabId);
+      session = target;
+      resolveSession(target);
+      if (disposed) return () => {};
       const live: string[] = [];
-      let attached = false;
-      void session.attachTerminal((data) => {
-        if (attached) sender.sendLive(data); else live.push(data);
-      }).then(({ screen, dispose }) => {
-        if (disposed) { dispose(); return; }
-        disposeData = dispose;
-        if (!sender.sendReplay(screen.data, screen) || disposed) return;
-        attached = true;
-        for (const data of live) sender.sendLive(data);
-      }, (error: unknown) => failSend(error instanceof Error ? error : new Error(String(error))));
-      return;
-    }
-    const snapshot = session.snapshot();
-    if (!sender.sendReplay(snapshot.recentOutput ?? "") || disposed) {
-      return;
-    }
-    const registeredDispose = session.onData?.((data) => {
-      sender.sendLive(data);
-    });
-    if (registeredDispose) {
-      if (disposed) {
-        registeredDispose();
-      } else {
-        disposeData = registeredDispose;
+      let liveBytes = 0, attached = false;
+      const receive = (data: string) => {
+        if (disposed) return;
+        if (attached) { sender.sendLive(data); return; }
+        const bytes = Buffer.byteLength(data, "utf8");
+        if (live.length >= 1024 || liveBytes + bytes > TERMINAL_WS_MAX_BUFFERED_BYTES) {
+          failSend(new Error("Original terminal attachment output budget is exhausted.")); return;
+        }
+        live.push(data); liveBytes += bytes;
+      };
+      const attachment = target.attachTerminal
+        ? await services.sessions.attachTerminal(tabId, target, receive)
+        : services.sessions.subscribeTerminalOutput(tabId, target, receive);
+      if (!attachment) throw new Error("The original terminal output attachment is unavailable.");
+      const dispose = typeof attachment === "function" ? attachment : attachment.dispose;
+      if (disposed) return dispose;
+      custody.subscribe(() => dispose);
+      custody.assertReceiving();
+      const binding = { tabId, sessionAllocationId: attachment.sessionAllocationId, attachmentId: attachment.attachmentId, connectionId: custody.connectionId };
+      if (!sender.sendAttached(binding, attachment.resumeIdentity)) return () => {};
+      const screen = typeof attachment === "function" ? undefined : attachment.screen;
+      const replay = screen?.data ?? target.snapshot().recentOutput ?? "";
+      if (!sender.sendReplay(replay, screen) || disposed) return () => {};
+      attached = true;
+      for (const data of live) { if (!sender.sendLive(data)) break; }
+      return () => {};
+    }).then(() => {
+      if (!session) rejectSession(new Error("Original terminal setup closed before session preparation."));
+    }).catch(error => {
+      rejectSession(error);
+      request.log.warn({ tabId, err: serializeError(error) }, "terminal websocket attachment failed");
+      if (!session) {
+        custody.fail(error); cleanup(); closeWebSocketSafely(ws, 1008, "Unknown terminal tab."); return;
       }
-    }
+      failSend(error);
+    });
   });
 
-  if (fs.existsSync(config.webDistDir)) {
+  if (!lifecycle && fs.existsSync(config.webDistDir)) {
     await app.register(staticPlugin, {
       root: config.webDistDir,
       prefix: "/"
@@ -1541,12 +1701,22 @@ export async function buildServer(config: AppConfig, services?: AppServices): Pr
   return app;
 }
 
-export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger): AppServices {
+export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger, lifecycle?: LifecycleRuntime, composeAccountOwner?: AccountOwnerComposition): AppServices {
+  if (lifecycle) for (const domain of ["workspace", "sessions", "forge", "hardware"]) lifecycle.domain(domain).assertOpen();
+  const sessionAdmission = lifecycle?.domain("sessions");
+  const codexStateSources = new CodexStateSources(config.dataDir);
+  const codexSettings = new CodexSettingsService(codexStateSources);
+  const agentAccounts = new AgentAccountStore(config.dataDir, process.env, {
+    credentialWriterRuntime: lifecycle,
+    conversationContextAuthority: { inspect: (account, signal) => codexSettings.inspectConversationContext(account, signal) },
+  });
+  lifecycle?.ownAccountCredentialMutations(agentAccounts);
+  lifecycle?.ownPlannerExecutions(agentAccounts);
+  if (composeAccountOwner) agentAccounts.assertInstallationOwner(composeAccountOwner(agentAccounts));
   const plugins = new PluginRegistry();
   const pathPolicy = new PathPolicy([...config.allowedRoots, path.join(config.dataDir, "forge-workers", "checkouts")]);
   const workspace = new WorkspaceLayoutStore(config.dataDir, pathPolicy, logger);
   const terminalFactory = new DurableTerminalProcessFactory(terminalSocketPath(config.dataDir), new NodePtyTerminalProcessFactory(), config.terminalReplayBytes);
-  const codexStateSources = new CodexStateSources(config.dataDir);
   const codexUpdates = new CodexUpdateService(config.dataDir);
   const pluginData = new PluginDataStore(config.dataDir);
   const installedPlugins = new InstalledPluginService(config.dataDir, { logger });
@@ -1604,8 +1774,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   });
   const cooperationNative = new NativeAgentFeedbackPort({ contexts: cooperationContexts });
   let documentationEnrichment: DocumentationEnrichmentService | undefined;
-  const agentAccounts = new AgentAccountStore(config.dataDir);
-  const agentExec = createAgentExec(agentAccounts, runCodexExec);
+  const agentExec = createAgentExec(agentAccounts, (model, prompt, options) => runCodexExec(model, prompt, options, sessionAdmission), process.env, sessionAdmission);
   const claudeSettings = new ClaudeSettingsService(config.dataDir, () => agentAccounts.providerHome("claude"));
   const usageLedger = new AgentUsageLedger(config.dataDir);
   const usagePricing = new AgentPricing(config.dataDir);
@@ -1620,11 +1789,13 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   // request owns that initial window; published tabs follow the live layout.
   const usageRecorder = new AgentUsageRecorder(usageLedger, agentAccounts, error => logger?.warn({ err: error }, "Agent usage could not be recorded."),
     (tabId, launchWindow) => workspace.findWindowForTab(tabId)?.id ?? launchWindow);
-  plugins.register(new CodexTerminalPlugin(terminalFactory, config.terminalReplayBytes, config.dataDir, codexStateSources, process.env, {
+  const agentTerminal = new CodexTerminalPlugin(terminalFactory, config.terminalReplayBytes, config.dataDir, codexStateSources, process.env, {
     accounts: agentAccounts,
     claudeSettings,
     usage: usageRecorder
-  }, codexLaunchCaches));
+  }, codexLaunchCaches);
+  if (sessionAdmission) agentTerminal.setLifecycleAdmission(sessionAdmission);
+  plugins.register(agentTerminal);
   const usageOwners = () => {
     const windows = workspace.snapshot().windows;
     return {
@@ -1646,7 +1817,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   };
   plugins.register(new AgentAccountsPlugin(agentAccounts, terminalFactory, config.terminalReplayBytes));
   plugins.register(new ClaudeSettingsPlugin(claudeSettings));
-  plugins.register(new CodexSettingsPlugin(new CodexSettingsService(codexStateSources), codexUpdates, new CodexConfigRepairService(codexStateSources), new CodexStorageService(codexStateSources)));
+  plugins.register(new CodexSettingsPlugin(codexSettings, codexUpdates, new CodexConfigRepairService(codexStateSources), new CodexStorageService(codexStateSources)));
   plugins.register(new StandardTerminalPlugin(terminalFactory, config.terminalReplayBytes));
   plugins.register(new FileBrowserPlugin(pathPolicy));
   plugins.register(new LocalWebPlugin());
@@ -1716,6 +1887,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   }, (error, details) => {
     logger?.error({ err: serializeError(error), ...details }, "session background operation failed");
   }, new SessionStateStore(config.dataDir));
+  if (lifecycle) sessions.setLifecycleAdmission(lifecycle.domain("sessions"), lifecycle.domain("workspace"));
   const unbindCacheCleanup = sessions.onTabRemoved(tab => codexLaunchCaches.reclaimClosed(tab.id));
   const disposeCodexLaunchCaches = async () => { unbindCacheCleanup(); await codexLaunchCaches.dispose(); };
   const cooperationHost = new CooperationHost(cooperation, cooperationContexts, sessions,
@@ -1825,9 +1997,10 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   voice = new VoiceController(
     sessions,
     new CodexExecVoicePlanner(() => configService.getVoiceModel(), logger, { includeText: config.voiceDebugTranscripts ?? false }, agentExec),
-    new AppServerContextProvider(sessions, config.appServerEnabled ? () => new AppServerClient() : undefined),
+    new AppServerContextProvider(sessions, config.appServerEnabled ? owner => new AppServerClient(owner) : undefined, lifecycle ? { runtime: lifecycle, domains: [lifecycle.domain("workspace"), lifecycle.domain("sessions")] } : undefined, { accounts: agentAccounts }),
     logger,
-    { includeText: config.voiceDebugTranscripts ?? false }
+    { includeText: config.voiceDebugTranscripts ?? false },
+    { accounts: agentAccounts, model: () => configService.getVoiceModel(), runtime: lifecycle }
   );
   const fileTransfer = new FileTransferService(pathPolicy);
   const hooks = buildHookRegistry({ plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, fileTransfer });
@@ -1838,7 +2011,7 @@ export function buildServices(config: AppConfig, logger?: StructuredVoiceLogger)
   sessions.setTriggerRegistry(triggers);
   jiraPolling = new JiraPollingService(jira, pluginData, () => triggers, logger);
   automation = createAutomationService(automationRepository, { agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, pluginData, rulesSkills, fileTransfer }, config, logger);
-  return { humanRequests, hardwareHumanRequests, forgeReports, hardware, hardwarePasswords, hardwareContexts, hardwareMonitor, cooperation, cooperationContexts, cooperationReady, cooperationHost, cooperationFeedback, cooperationNative, cooperationForge, agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, automation, pluginData, installedPlugins, rulesSkills, fileTransfer, notifications, documentation, documentationIngestQueue, documentationEnrichment, jira, jiraPolling, forge, forgeResources, forgeConnections, pluginContributionsReady, disposeRulesSkillsUpdates, disposeAgentUsage, codexStateSources, codexUpdates, codexLaunchCaches, disposeCodexLaunchCaches };
+  return { terminalProcesses: terminalFactory, humanRequests, hardwareHumanRequests, forgeReports, hardware, hardwarePasswords, hardwareContexts, hardwareMonitor, cooperation, cooperationContexts, cooperationReady, cooperationHost, cooperationFeedback, cooperationNative, cooperationForge, agentAccounts, plugins, sessions, pathPolicy, voice, asr, config: configService, workspace, workspaceCommands, hooks, triggers, automation, pluginData, installedPlugins, rulesSkills, fileTransfer, notifications, documentation, documentationIngestQueue, documentationEnrichment, jira, jiraPolling, forge, forgeResources, forgeConnections, pluginContributionsReady, disposeRulesSkillsUpdates, disposeAgentUsage, codexStateSources, codexUpdates, codexLaunchCaches, disposeCodexLaunchCaches };
 }
 
 function isStreamingHookRequest(request: FastifyRequest<{ Querystring: { stream?: string } }>): boolean {
@@ -1851,6 +2024,7 @@ function hookRequestAbortScope(request: FastifyRequest, reply: FastifyReply): { 
   const abort = () => controller.abort();
   request.raw.on("aborted", abort);
   reply.raw.on("close", abort);
+  if (request.raw.aborted || reply.raw.destroyed) abort();
   return {
     signal: controller.signal,
     dispose: () => {
@@ -1865,19 +2039,35 @@ function hookProgressStream(input: {
   input: Record<string, unknown>;
   context: HookCallContext;
   services: AppServices;
+  onError?: (error: unknown) => void;
   onDone?: () => void;
 }): Readable {
   const events = new AsyncEventQueue<Record<string, unknown>>();
-  void input.services.hooks!.call(input.hookId, input.input, {
-    ...input.context,
-    reportProgress: (progress) => events.push({ type: "progress", hookId: input.hookId, at: new Date().toISOString(), ...progress })
-  }).then((result) => {
-    events.push({ type: "result", hookId: input.hookId, at: new Date().toISOString(), result });
-  }).catch((error) => {
+  let completed = false;
+  const complete = () => {
+    if (completed) return;
+    completed = true;
+    try { input.onDone?.(); }
+    finally { events.end(); }
+  };
+  void ApplicationRequests.track(async () => {
+    try {
+      const result = await ApplicationRequests.track(() => input.services.hooks!.call(input.hookId, input.input, {
+        ...input.context,
+        reportProgress: (progress) => events.push({ type: "progress", hookId: input.hookId, at: new Date().toISOString(), ...progress })
+      }));
+      events.push({ type: "result", hookId: input.hookId, at: new Date().toISOString(), result });
+    } catch (error) {
+      input.onError?.(error);
+      events.push({ type: "error", hookId: input.hookId, at: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
+    } finally {
+      complete();
+    }
+  }).catch(error => {
+    input.onError?.(error);
     events.push({ type: "error", hookId: input.hookId, at: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
-  }).finally(() => {
-    input.onDone?.();
-    events.end();
+    try { complete(); }
+    catch (cleanup) { input.onError?.(cleanup); }
   });
   return Readable.from(ndjsonEvents(events));
 }
@@ -2227,11 +2417,25 @@ function updateLayoutTemplateBody(body: unknown): UpdateWorkspaceLayoutTemplateR
   };
 }
 
-function voiceTranscriptBody(body: unknown): { transcript: string; activeTabId?: string; clientContext?: Record<string, unknown> } {
+function conversationContextAccountId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !AGENT_ACCOUNT_ID_PATTERN.test(value))
+    throwBadRequest("Choose an explicit conversation context account.");
+  return value;
+}
+
+function plannerAccountSelection(value: unknown): PlannerAccountSelection {
+  try { return parsePlannerAccountSelection(value); }
+  catch { throwBadRequest("Choose and confirm a current planner account for this request."); }
+}
+
+function voiceTranscriptBody(body: unknown): PlannerAccountSelection & { transcript: string; activeTabId?: string; contextAccountId?: string; clientContext?: Record<string, unknown> } {
   const payload = optionalRequestBody(body);
   return {
     transcript: requiredNonEmptyBodyString(payload.transcript, "transcript"),
     activeTabId: optionalBodyString(payload.activeTabId, "activeTabId"),
+    contextAccountId: conversationContextAccountId(payload.contextAccountId),
+    ...plannerAccountSelection(payload),
     clientContext: optionalBodyRecord(payload.clientContext, "clientContext")
   };
 }
@@ -2507,12 +2711,36 @@ export class TerminalWebSocketSender {
   private replayState: "available" | "pending" | "settled" | "invalidated" = "available";
   private replayDebt = 0;
   private pendingLiveBytes = 0;
+  private binding?: Readonly<TerminalOutputBinding>;
+  private sequence = 0;
+  private transmission = Promise.resolve();
 
   constructor(
     private readonly ws: WebSocket,
     private readonly rawReplayByteLimit: number,
-    private readonly onError: (error: Error) => void,
+    private readonly onError: (error: unknown) => void,
+    private readonly custody?: ApplicationWebSocket,
   ) {}
+
+  sendAttached(binding: TerminalOutputBinding, resumeIdentity: TerminalResumeIdentity | null): boolean {
+    if (this.binding || this.isInvalidated()) return false;
+    this.binding = Object.freeze({ ...binding });
+    const payload = { type: "attached", ...this.binding, sequence: 0, resumeIdentity: resumeIdentity === null ? null : { ...resumeIdentity } };
+    const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8"), wireBytes = terminalFrameWireBytes(bytes);
+    if (Math.max(this.pendingLiveBytes, this.ws.bufferedAmount) + bytes > TERMINAL_WS_MAX_BUFFERED_BYTES) {
+      this.fail(new Error(`Terminal websocket buffered output exceeded the ${TERMINAL_WS_MAX_BUFFERED_BYTES} byte limit.`));
+      return false;
+    }
+    this.pendingLiveBytes += wireBytes;
+    const send = () => new Promise<void>((resolve, reject) => {
+      if (this.isInvalidated()) throw new Error("Original terminal connection closed before attachment was sent.");
+      if (!sendWebSocketJson(this.ws, payload, reject, TERMINAL_WS_MAX_BUFFERED_BYTES, "Terminal attachment", resolve))
+        reject(new Error("Original terminal attachment was not sent."));
+    });
+    const release = () => { if (!this.isInvalidated()) this.pendingLiveBytes -= wireBytes; };
+    void this.transmitInOrder(send).then(release, error => { release(); this.fail(error); });
+    return true;
+  }
 
   invalidate(): void {
     this.replayState = "invalidated";
@@ -2536,12 +2764,25 @@ export class TerminalWebSocketSender {
     return this.replayState === "invalidated";
   }
 
+  private transmitInOrder(send: () => Promise<void>): Promise<void> {
+    if (!this.custody) return send();
+    const previous = this.transmission;
+    const work = this.custody.run(async assertCurrent => {
+      await previous;
+      assertCurrent();
+      await send();
+    });
+    this.transmission = work;
+    return work;
+  }
+
   private fail(error: unknown): void {
     if (this.replayState === "invalidated") {
       return;
     }
     this.invalidate();
-    this.onError(error instanceof Error ? error : new Error(String(error)));
+    this.custody?.fail(error);
+    this.onError(error);
   }
 
   private send(data: string, replay: boolean, screen?: { cols: number; rows: number }): boolean {
@@ -2552,11 +2793,12 @@ export class TerminalWebSocketSender {
     // cannot settle another send or revive a disconnected connection.
     let pending = true;
     let wireBytes = 0;
+    let finishLocal: ((error?: unknown) => void) | undefined;
     const complete = (error?: Error) => {
-      if (!pending || this.replayState === "invalidated") {
-        return;
-      }
+      if (!pending) return;
       pending = false;
+      finishLocal?.(error);
+      if (this.replayState === "invalidated") return;
       if (error) {
         this.fail(error);
       } else if (replay) {
@@ -2571,7 +2813,7 @@ export class TerminalWebSocketSender {
         throw new Error("Terminal websocket is not open.");
       }
       const replayLimit = screen ? MAX_TERMINAL_SCREEN_BYTES : this.rawReplayByteLimit;
-      const limit = replay ? terminalReplaySerializedByteLimit(replayLimit) : TERMINAL_WS_MAX_BUFFERED_BYTES;
+      let limit = replay ? terminalReplaySerializedByteLimit(replayLimit) : TERMINAL_WS_MAX_BUFFERED_BYTES;
       if (replay && Buffer.byteLength(data, "utf8") > replayLimit) {
         throw new Error(`Terminal replay raw output exceeded the ${replayLimit} byte limit.`);
       }
@@ -2579,7 +2821,11 @@ export class TerminalWebSocketSender {
         complete();
         return true;
       }
-      const serialized = JSON.stringify(screen ? { type: "screen", data, cols: screen.cols, rows: screen.rows } : { type: "data", data });
+      const output = screen ? { type: "screen", data, cols: screen.cols, rows: screen.rows } : { type: "data", data };
+      const plain = JSON.stringify(output);
+      if (this.binding && !Number.isSafeInteger(this.sequence + 1)) throw new Error("Original terminal output sequence is exhausted.");
+      const serialized = this.binding ? JSON.stringify({ ...output, ...this.binding, sequence: ++this.sequence }) : plain;
+      if (replay) limit += Buffer.byteLength(serialized, "utf8") - Buffer.byteLength(plain, "utf8");
       const payloadBytes = Buffer.byteLength(serialized, "utf8");
       wireBytes = terminalFrameWireBytes(payloadBytes);
       const bufferedBefore = this.ws.bufferedAmount;
@@ -2593,12 +2839,22 @@ export class TerminalWebSocketSender {
       if (!replay) {
         this.pendingLiveBytes += wireBytes;
       }
-      this.ws.send(serialized, complete);
-      if (replay && pending && this.replayState === "pending") {
-        // Credit only bytes observed from this actual replay send, never its
-        // configured ceiling. A synchronous completion installs no debt.
-        this.replayDebt = Math.min(wireBytes, Math.max(0, this.ws.bufferedAmount - bufferedBefore));
-      }
+      const transmit = () => {
+        if (this.isInvalidated()) throw new Error("Original terminal connection closed before output was sent.");
+        const beforeSend = this.ws.bufferedAmount;
+        this.ws.send(serialized, complete);
+        if (replay && pending && this.replayState === "pending") {
+          // Credit only bytes observed from this actual replay send, never its
+          // configured ceiling. A synchronous completion installs no debt.
+          this.replayDebt = Math.min(wireBytes, Math.max(0, this.ws.bufferedAmount - beforeSend));
+        }
+      };
+      if (this.custody) {
+        void this.transmitInOrder(() => new Promise<void>((resolve, reject) => {
+          finishLocal = error => error == null ? resolve() : reject(error);
+          try { transmit(); } catch (error) { pending = false; reject(error); }
+        })).catch(error => this.fail(error));
+      } else transmit();
       return !this.isInvalidated();
     } catch (error) {
       if (pending) {
@@ -2613,7 +2869,7 @@ export class TerminalWebSocketSender {
 function sendWebSocketJson(
   ws: WebSocket,
   payload: unknown,
-  onError: (error: Error) => void,
+  onError: (error: unknown) => void,
   maxBufferedBytes = Number.POSITIVE_INFINITY,
   label = "Websocket output",
   onComplete?: () => void,
@@ -2622,12 +2878,15 @@ function sendWebSocketJson(
     return false;
   }
   try {
+    let pending = true;
     const serialized = JSON.stringify(payload);
     if (ws.bufferedAmount + Buffer.byteLength(serialized, "utf8") > maxBufferedBytes) {
       onError(new Error(`${label} exceeded the ${maxBufferedBytes} byte limit.`));
       return false;
     }
     ws.send(serialized, (error) => {
+      if (!pending) return;
+      pending = false;
       if (error) {
         onError(error);
         return;
@@ -2635,12 +2894,12 @@ function sendWebSocketJson(
       try {
         onComplete?.();
       } catch (completionError) {
-        onError(completionError instanceof Error ? completionError : new Error(String(completionError)));
+        onError(completionError);
       }
     });
     return true;
   } catch (error) {
-    onError(error instanceof Error ? error : new Error(String(error)));
+    onError(error);
     return false;
   }
 }

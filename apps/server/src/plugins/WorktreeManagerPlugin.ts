@@ -283,6 +283,10 @@ class WorktreeManagerSession implements PluginSession {
     private readonly app?: CloudxAppContext
   ) {}
 
+  hasExited(): boolean {
+    return true;
+  }
+
   snapshot(): PluginSessionSnapshot {
     return {
       tabId: this.tab.id,

@@ -115,6 +115,10 @@ class LocalWebSession implements PluginSession {
     this.state = initialUrl ? { url: initialUrl, updatedAt: new Date().toISOString() } : {};
   }
 
+  hasExited(): boolean {
+    return true;
+  }
+
   snapshot(): PluginSessionSnapshot {
     return {
       tabId: this.tab.id,

@@ -5,6 +5,9 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PathPolicy } from "../pathPolicy.js";
+import { TabContextService } from "../context/TabContextService.js";
+import { PluginRegistry } from "../pluginRegistry.js";
+import { SessionStore } from "../sessionStore.js";
 import { JsonStateFile } from "../jsonStateFile.js";
 import { ForgeRuntime, type ForgeRuntimeDependencies, type ForgeWorkspace } from "./ForgeRuntime.js";
 
@@ -21,6 +24,7 @@ let dependencies: ForgeRuntimeDependencies;
 let source: ForgeWorkspace;
 let commands: Array<{ cwd: string; args: string[] }>;
 let failTargetFetch: boolean;
+let contextSessions: SessionStore;
 
 async function git(cwd: string, ...args: string[]) {
   const { stdout } = await execute("git", args, { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }, timeout: 10_000 });
@@ -84,6 +88,7 @@ beforeEach(async () => {
   await git(repository, "push", origin, "main");
   commands = [];
   failTargetFetch = false;
+  contextSessions = new SessionStore(new PluginRegistry(), new PathPolicy([root]), new TabContextService(path.join(root, "context")));
   dependencies = {
     dataDir: path.join(root, "data"), pathPolicy: new PathPolicy([root]),
     gitAccess: vi.fn(async () => ({ cloneUrl, authorization: "Basic fixture" })),
@@ -95,7 +100,7 @@ beforeEach(async () => {
         GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }, timeout: 10_000 });
       return args.includes("-z") ? stdout : stdout.trim();
     },
-    sessions: { listTabs: vi.fn(() => []), getTab: vi.fn(), getSession: vi.fn(), getContextDirectory: vi.fn(),
+    sessions: { withAppServerContext: contextSessions.withAppServerContext.bind(contextSessions), listTabs: vi.fn(() => []), getTab: vi.fn(), getSession: vi.fn(), getContextDirectory: vi.fn(),
       executePluginAction: vi.fn(), discardPreparedTab: vi.fn(), getActiveTabId: vi.fn() },
     workspaceCommands: { createTab: vi.fn() }, workspace: { state: vi.fn() }, rulesSkills: { list: vi.fn() },
   };
@@ -108,7 +113,7 @@ beforeEach(async () => {
   await fs.writeFile(path.join(source.worktreePath, "notes.txt"), "retained untracked notes\n");
   await fs.writeFile(path.join(source.worktreePath, "evidence.log"), "retained ignored evidence\n");
 });
-afterEach(async () => { await fs.rm(root, { recursive: true, force: true }); });
+afterEach(async () => { await contextSessions.dispose(); await fs.rm(root, { recursive: true, force: true }); });
 
 describe("owned batch recovery", () => {
   it("inspects a linear history including deleted paths without changing source files, index or ownership", async () => {

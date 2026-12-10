@@ -3,6 +3,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import type { HardwareAccessContext, HardwareConnection, HardwareTypeProvider } from "@cloudx/plugin-api";
 import { DEFAULT_SSH_ONLINE_CHECK_INTERVAL_MS, hardwareId, hardwareInteger, hardwareRecord, hardwareText, isRecord, parseHardwareConnectionObservation, parseHardwareItem, parseHardwareOwner, validateHardwareJson, validateHardwareStatusValue, type BashScript, type CapabilityTag, type HardwareConnectionObservation, type HardwareConnectionResult, type HardwareEndpointInspection, type HardwareFilter, type HardwareItem, type HardwareMutationResult, type HardwareOwner, type HardwareReservation, type HardwareReservationRecord, type HardwareRetentionSettings, type HardwareStateView, type HardwareSummary, type JsonObject, type OperationReceipt, type PhysicalResource, type ProviderOutcome, type ReservationRef, type SshConfig, type StatusDefinition, type StatusObservation } from "@cloudx/shared";
 import type { PathPolicy } from "../pathPolicy.js";
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
 import { HardwareError, hardwareInput, requireHardware } from "./HardwareError.js";
 import { HardwareScriptRunner, type HardwareScriptResult } from "./HardwareScriptRunner.js";
 import { emptyHardwareState, HardwareStore, type HardwareStoredState, type StoredHardwareReceipt } from "./HardwareStore.js";
@@ -74,6 +75,7 @@ export class HardwareService {
   private readonly retention: HardwareRetentionSettings;
   private readonly capacity = new HardwareCapacity();
   private readonly replayedRequests = new WeakSet<HardwareStoredState>();
+  private lifecycleAdmission?: LifecycleDomainAdmission;
 
   constructor(private readonly options: HardwareServiceOptions) {
     this.store = new HardwareStore(options.dataDir, error => this.suspendAdmission(error, "writer_assert"));
@@ -83,6 +85,14 @@ export class HardwareService {
   }
 
   init(): Promise<void> { return this.initialization ??= this.initialize(); }
+  setLifecycleAdmission(admission: LifecycleDomainAdmission): void {
+    requireHardware(!this.initialization && !this.lifecycleAdmission, "INVALID_PHASE", "Hardware lifecycle admission must be bound once before initialization.");
+    requireHardware(admission.snapshot().domainId === "hardware", "INVALID_INPUT", "Hardware lifecycle admission requires the hardware domain.");
+    this.lifecycleAdmission = admission;
+  }
+  private runProducer<T>(operation: () => Promise<T>): Promise<T> {
+    return this.lifecycleAdmission ? this.lifecycleAdmission.run(operation) : operation();
+  }
   private async initialize(): Promise<void> {
     try {
       this.state = await this.store.init();
@@ -138,6 +148,10 @@ export class HardwareService {
   }
 
   async execute(action: string, candidate: unknown, candidateOwner: HardwareOwner): Promise<unknown> {
+    return this.runProducer(() => this.executeAdmitted(action, candidate, candidateOwner));
+  }
+
+  private async executeAdmitted(action: string, candidate: unknown, candidateOwner: HardwareOwner): Promise<unknown> {
     const owner = hardwareInput(() => parseHardwareOwner(candidateOwner));
     const input = hardwareInput(() => hardwareRecord(candidate));
     if (action === "hardware.state" || action === "hardware.readiness") return this.snapshot(owner);
@@ -1384,7 +1398,7 @@ export class HardwareService {
     const group = claim?.acquiredItem.physicalResourceId ?? this.state.items.find(item => item.id === hardwareIdValue)?.physicalResourceId ?? hardwareIdValue;
     const previous = this.lanes.get(group) ?? Promise.resolve();
     let started = false;
-    const promise = previous.catch(() => undefined).then(async () => {
+    const promise = this.runProducer(() => previous.catch(() => undefined).then(async () => {
       controller.signal.throwIfAborted(); this.assertAdmission(true);
       started = true;
       await run(controller.signal);
@@ -1396,7 +1410,9 @@ export class HardwareService {
         const check = next.checkHolds.find(check => check.runId === runId);
         if (check) { if (knownNoDispatch) next.checkHolds = next.checkHolds.filter(hold => hold !== check); else { check.state = "recovery_required"; check.revision++; check.recoveryReason = "The checking process has an uncertain outcome."; } }
       }); } catch { /* A failed durable writer closes admission and startup reconciles the saved receipt. */ }
-    }).finally(() => { this.tasks.delete(runId); if (this.lanes.get(group) === promise) this.lanes.delete(group); });
+    })).finally(() => { this.tasks.delete(runId); if (this.lanes.get(group) === promise) this.lanes.delete(group); });
+    // A refused producer leaves its durable operation held for reconciliation.
+    void promise.catch(() => undefined);
     this.tasks.set(runId, { ref, hardwareId: hardwareIdValue, controller, promise });
     this.lanes.set(group, promise);
   }
@@ -1447,7 +1463,10 @@ export class HardwareService {
 
   private scheduling = false;
   private lastRetentionSweep = Date.now();
-  private async checkScheduledStatuses(): Promise<void> {
+  private checkScheduledStatuses(): Promise<void> {
+    return this.runProducer(() => this.checkScheduledStatusesAdmitted());
+  }
+  private async checkScheduledStatusesAdmitted(): Promise<void> {
     if (this.scheduling || this.stopping || !this.ready || this.unavailableReason) return;
     this.scheduling = true;
     try {

@@ -30,6 +30,8 @@ import type { ServiceLogger } from "../logs/ServiceLogger.js";
 import { serializeError } from "../voice/VoiceDebugLog.js";
 import { availablePersistenceStatus, degradedPersistenceStatus, initialPersistenceStatus, isCapacityStateWriteError, persistenceStatusChanged } from "../statePersistence.js";
 import { WorkspacePaneConflictError, WorkspaceWindowConflictError, WorkspaceWindowNotFoundError } from "./WorkspaceErrors.js";
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
+import { ApplicationRequests } from "../lifecycle/ApplicationRequests.js";
 
 interface StoredWorkspace {
   activeWindowId?: string;
@@ -77,6 +79,8 @@ export class WorkspaceLayoutStore {
   private readonly embeddedTabIds = new Set<string>();
   private readonly persistenceListeners = new Set<(status: StatePersistenceStatus) => void>();
   private persistence: StatePersistenceStatus;
+  private lifecycleAdmission?: LifecycleDomainAdmission;
+  private workspaceWorkStarted = false;
 
   constructor(
     dataDir: string,
@@ -90,6 +94,15 @@ export class WorkspaceLayoutStore {
     this.windows = loaded.windows;
     this.templates = loaded.templates;
     this.activeWindowId = loaded.activeWindowId;
+  }
+
+  setLifecycleAdmission(admission: LifecycleDomainAdmission, applications?: ApplicationRequests): void {
+    if (this.lifecycleAdmission || this.workspaceWorkStarted)
+      throw new Error("Workspace lifecycle admission must be bound once before workspace work starts.");
+    if (admission.snapshot().domainId !== "workspace")
+      throw new Error("Workspace lifecycle admission requires the workspace domain.");
+    this.lifecycleAdmission = admission;
+    applications?.bindWorkspace(this, admission);
   }
 
   onChange(listener: () => void): () => void {
@@ -107,11 +120,11 @@ export class WorkspaceLayoutStore {
   }
 
   async persistDurably(): Promise<void> {
-    return this.serializeWorkspaceAccess(() => this.persist(true));
+    return this.mutateWorkspace(() => this.persist(true));
   }
 
   async state(readSessionState: () => Pick<WorkspaceStateResponse, "tabs" | "activeTabId">): Promise<WorkspaceStateResponse> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       const { tabs, activeTabId } = readSessionState();
       const changed = this.reconcileTabs(tabs);
       if (changed) {
@@ -129,10 +142,13 @@ export class WorkspaceLayoutStore {
   }
 
   registerEmbeddedTab(tabId: string): void {
+    this.assertMutationAdmission();
     this.embeddedTabIds.add(tabId);
   }
 
   unregisterEmbeddedTab(tabId: string): void {
+    // Existing session disposal removes derived references after producer admission closes.
+    this.workspaceWorkStarted = true;
     this.embeddedTabIds.delete(tabId);
   }
 
@@ -170,7 +186,7 @@ export class WorkspaceLayoutStore {
   }
 
   async createWindow(input: CreateWorkspaceWindowRequest = {}): Promise<WorkspaceWindow> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       const now = new Date().toISOString();
       const defaultCwd = await this.resolveWindowCwd(input.defaultCwd, input.createDirectory === true);
       const window: WorkspaceWindow = {
@@ -190,7 +206,7 @@ export class WorkspaceLayoutStore {
   }
 
   async updateWindow(windowId: string, input: UpdateWorkspaceWindowRequest): Promise<WorkspaceWindow> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       this.getWindow(windowId);
       const patch: Partial<WorkspaceWindow> = {};
       if (input.name !== undefined) {
@@ -218,7 +234,7 @@ export class WorkspaceLayoutStore {
   }
 
   async selectWindow(windowId: string): Promise<WorkspaceWindow> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       const window = this.getWindow(windowId);
       this.activeWindowId = window.id;
       await this.persistAndEmit();
@@ -227,7 +243,7 @@ export class WorkspaceLayoutStore {
   }
 
   async applyLayoutInstruction(instruction: WorkspaceLayoutInstruction): Promise<void> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       if ("tabId" in instruction) this.assertTopLevelTab(instruction.tabId);
       if (instruction.type === "select_window") {
         const window = instruction.windowId ? this.findWindow(instruction.windowId) : undefined;
@@ -273,7 +289,7 @@ export class WorkspaceLayoutStore {
   }
 
   async placeTabAndPublish<T>(input: WorkspaceTabPlacement, publish: () => T): Promise<{ published: T; window: WorkspaceWindow }> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       this.assertTopLevelTab(input.tabId);
       this.requireTabPlacementTarget(input.windowId, input.paneId);
 
@@ -309,6 +325,7 @@ export class WorkspaceLayoutStore {
   }
 
   notifyChange(): void {
+    this.assertMutationAdmission();
     for (const listener of this.listeners) {
       try {
         listener();
@@ -319,7 +336,7 @@ export class WorkspaceLayoutStore {
   }
 
   async deleteWindow(windowId: string): Promise<WorkspaceWindow> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       const deleted = this.getWindow(windowId);
       this.windows = this.windows.filter((candidate) => candidate.id !== windowId);
       if (this.windows.length === 0) {
@@ -342,7 +359,7 @@ export class WorkspaceLayoutStore {
   }
 
   async createTemplate(input: CreateWorkspaceLayoutTemplateRequest, sources: TemplateTabSource[]): Promise<WorkspaceLayoutTemplate> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       const windowId = input.windowId ?? this.activeWindowId;
       this.getWindow(windowId);
       const name = requireNonEmpty(input.name, "Template name");
@@ -380,7 +397,7 @@ export class WorkspaceLayoutStore {
   }
 
   async updateTemplate(templateId: string, input: UpdateWorkspaceLayoutTemplateRequest): Promise<WorkspaceLayoutTemplate> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       const current = this.getTemplate(templateId);
       const updated: WorkspaceLayoutTemplate = {
         ...current,
@@ -394,7 +411,7 @@ export class WorkspaceLayoutStore {
   }
 
   async deleteTemplate(templateId: string): Promise<WorkspaceLayoutTemplate> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       const deleted = this.getTemplate(templateId);
       this.templates = this.templates.filter((candidate) => candidate.id !== templateId);
       await this.persistAndEmit();
@@ -403,7 +420,7 @@ export class WorkspaceLayoutStore {
   }
 
   async prepareTemplateApplication(templateId: string, input: ApplyWorkspaceLayoutTemplateRequest): Promise<PreparedWorkspaceTemplateApplication> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       const template = this.getTemplate(templateId);
       const projectPath = await this.pathPolicy.ensureDirectory(input.projectPath, false);
       const windowId = cleanName(input.windowId);
@@ -431,7 +448,7 @@ export class WorkspaceLayoutStore {
     name: string | undefined,
     publish: () => T
   ): Promise<{ published: T; window: WorkspaceWindow }> {
-    return this.serializeWorkspaceAccess(async () => {
+    return this.mutateWorkspace(async () => {
       if (!isUsableTabLayoutState(layout)) {
         throw new Error("Invalid workspace template layout.");
       }
@@ -607,6 +624,18 @@ export class WorkspaceLayoutStore {
     this.templates = state.templates;
   }
 
+  private assertMutationAdmission(): void {
+    this.workspaceWorkStarted = true;
+    this.lifecycleAdmission?.assertOpen();
+  }
+
+  private mutateWorkspace<T>(operation: () => Promise<T>): Promise<T> {
+    this.workspaceWorkStarted = true;
+    return this.lifecycleAdmission
+      ? this.lifecycleAdmission.run(() => this.serializeWorkspaceAccess(operation))
+      : this.serializeWorkspaceAccess(operation);
+  }
+
   private serializeWorkspaceAccess<T>(operation: () => Promise<T>): Promise<T> {
     const queueKey = this.workspacePath;
     const previous = WorkspaceLayoutStore.mutationQueues.get(queueKey) ?? Promise.resolve();
@@ -674,6 +703,8 @@ export class WorkspaceLayoutStore {
     if (!persistenceStatusChanged(previous, status)) {
       return;
     }
+    // Notification listeners can enqueue work on independent browser owners.
+    if (this.persistenceListeners.size) ApplicationRequests.retain("browser");
     for (const listener of this.persistenceListeners) {
       listener(this.persistenceStatus());
     }

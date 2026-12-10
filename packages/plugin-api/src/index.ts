@@ -136,12 +136,16 @@ export interface PluginVoiceContext {
 
 export interface PluginSession {
   tab: WorkspaceTab;
+  /** Join termination on shutdown. Keep the exact original session on unresolved cleanup or recovery. */
+  readonly terminateOnShutdown?: true;
   write?(data: string): void;
   resize?(cols: number, rows: number): void;
   stop?(): void;
   terminate?(): Promise<void>;
   detach?(): void;
   hasExited?(): boolean;
+  /** Exact acknowledged original broker connection, when this session has one. */
+  terminalAttachment?(): TerminalBrokerAttachment | undefined;
   restoreInput?(): Record<string, unknown> | undefined;
   nativeWork?(): CodexNativeWork | undefined;
   onNativeWorkChange?(listener: (state: CodexNativeWork | undefined) => void): () => void;
@@ -180,7 +184,7 @@ export type PluginRuleContribution = Omit<CloudxRule, "scope"> & {
 export interface PluginSessionLaunchOptions {
   prepareLaunch?: (tabId: string) => Promise<void>;
   authorizeProjectTrust?: () => Promise<string>;
-  prepareAgentSession?: (launch: PreparedAgentLaunch) => Promise<string>;
+  prepareAgentSession?: (launch: PreparedTabAgentLaunch) => Promise<string>;
   prepareExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
   recordExecutionNotDispatched?: (tabId: string, executionId: string) => Promise<void>;
   prepareTerminalExecution?: (tabId: string) => Promise<TerminalExecutionBinding>;
@@ -188,23 +192,76 @@ export interface PluginSessionLaunchOptions {
   ownerPluginId?: PluginId;
 }
 
+export interface TerminalForgeExecutionOwner {
+  workerId: string;
+  attemptId: string;
+  tabId: string;
+}
+
+export type TerminalServiceExecutionOwner =
+  | {
+      kind: "service";
+      serviceId: "voice-context";
+      lifecycleInstanceId: string;
+      lifecycleGeneration: string;
+      taskId: string;
+      voiceRequestId: string;
+    }
+  | {
+      kind: "service";
+      serviceId: "voice-planner";
+      lifecycleInstanceId: string;
+      lifecycleGeneration: string;
+      taskId: string;
+      voiceRequestId: string;
+      attemptId: string;
+    };
+
+export type TerminalExecutionOwner = TerminalForgeExecutionOwner | TerminalServiceExecutionOwner;
+
 export interface TerminalExecutionBinding {
-  owner?: { workerId: string; attemptId: string; tabId: string };
+  owner?: TerminalExecutionOwner;
   executionId: string;
   directory: string;
   bootId: string;
   pidNamespace: string;
 }
 
-export interface PreparedAgentLaunch {
+/** A broker allocation acknowledged on the exact original client connection. */
+export interface TerminalBrokerAttachment {
+  brokerInstanceId: string;
+  sessionId: string;
+  allocationId: string;
+  attachmentId: string;
+  revision: number;
+  clientId: string;
+  requestId: string;
+  nonce: string;
+  execution: TerminalExecutionBinding | null;
+}
+
+interface PreparedAgentLaunchInput {
   prepareExecution?: () => Promise<TerminalExecutionBinding>;
   recordExecutionNotDispatched?: (executionId: string) => Promise<void>;
-  tabId: string;
   cwd: string;
   command: string;
   configurationArgs: string[];
   env: Record<string, string | undefined>;
 }
+
+export interface PreparedTabAgentLaunch extends PreparedAgentLaunchInput {
+  tabId: string;
+  owner?: never;
+}
+
+export interface PreparedServiceAgentLaunch extends PreparedAgentLaunchInput {
+  owner: Extract<TerminalServiceExecutionOwner, { serviceId: "voice-context" }>;
+  tabId?: never;
+  prepareExecution: () => Promise<TerminalExecutionBinding & { owner: Extract<TerminalServiceExecutionOwner, { serviceId: "voice-context" }> }>;
+  recordExecutionNotDispatched: (executionId: string) => Promise<void>;
+}
+
+export type PreparedAgentLaunch = PreparedTabAgentLaunch | PreparedServiceAgentLaunch;
 
 export class PluginSessionNotStartedError extends Error {
   constructor(cause: unknown) {
@@ -244,6 +301,7 @@ export class PluginSessionLaunchCleanupError extends PluginSessionOwnershipError
 export class PluginSessionMissingError extends Error {}
 
 export interface CreatePluginSessionInput extends PluginSessionLaunchOptions {
+  signal?: AbortSignal;
   tab: WorkspaceTab;
   cwd: string;
   workspaceId?: string;

@@ -7,10 +7,11 @@ import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import WebSocket, { type RawData, WebSocketServer } from "ws";
 
-import { descriptorFromPlugin, pluginActionHookId, type CreatePluginSessionInput, type WorkspacePlugin } from "@cloudx/plugin-api";
+import { descriptorFromPlugin, pluginActionHookId, type CreatePluginSessionInput, type PluginSession, type WorkspacePlugin } from "@cloudx/plugin-api";
 import { RULES_SKILLS_PLUGIN_ID, type TabLayoutState } from "@cloudx/shared";
 
 import { DEFAULT_ASR_TIMEOUT_MS } from "./asrClient.js";
+import { RuntimeBuild } from "./system/RuntimeBuild.js";
 import {
   DEFAULT_DOCUMENTATION_UPLOAD_MAX_BYTES,
   DEFAULT_VOICE_AUDIO_UPLOAD_MAX_BYTES,
@@ -112,7 +113,9 @@ describe("buildServer", () => {
     const handleAction = vi.fn();
     let capabilities = { tabId: "agent-capability", providerId: "claude", executionId: "claude-execution", commandCapture: false };
     const snapshot = vi.fn(() => ({ state: { terminalCapabilities: capabilities } }));
-    vi.spyOn(services.sessions, "getSession").mockReturnValue({ tab: { id: "agent-capability", pluginId: "codex-terminal" }, snapshot, handleAction } as unknown as ReturnType<SessionStore["getSession"]>);
+    const session = { tab: { id: "agent-capability", pluginId: "codex-terminal" }, snapshot, handleAction } as unknown as ReturnType<SessionStore["getSession"]>;
+    vi.spyOn(services.sessions, "getSession").mockReturnValue(session);
+    vi.spyOn(services.sessions, "prepareApplicationSession").mockResolvedValue(session);
     const app = await buildServer(config, services);
     try {
       const read = () => app.inject({ method: "GET", url: "/api/tabs/agent-capability/terminal-capabilities" });
@@ -144,6 +147,7 @@ describe("buildServer", () => {
       handleAction
     };
     vi.spyOn(services.sessions, "getSession").mockReturnValue(session as unknown as ReturnType<SessionStore["getSession"]>);
+    vi.spyOn(services.sessions, "prepareApplicationSession").mockResolvedValue(session as unknown as ReturnType<SessionStore["getSession"]>);
     const execute = vi.spyOn(services.sessions, "executePluginAction");
     const record = vi.spyOn(TabContextService.prototype, "record");
     const app = await buildServer(config, services);
@@ -173,7 +177,8 @@ describe("buildServer", () => {
 
   it("exposes process startup identity without treating an unstamped development server as a verified target", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-runtime-identity-"));
-    const app = await buildServer(testConfig(root));
+    const captured = new RuntimeBuild(path.join(root, "unstamped-build"));
+    const app = await buildServer(testConfig(root), undefined, undefined, () => captured.identity);
     try {
       const response = await app.inject({ method: "GET", url: "/api/runtime" });
       expect(response.statusCode).toBe(200);
@@ -275,14 +280,18 @@ describe("buildServer", () => {
       await catalog.saveSystemSkill(finalSkill);
       await refreshStarted.promise;
       closing = app.close().then(() => { closed = true; });
-      await vi.waitFor(() => expect(disposeSessions).toHaveResolved());
-      expect(services.sessions.listTabs()).toEqual([]);
-      await vi.waitFor(() => expect(disposeAutomation).toHaveResolved());
+      await vi.waitFor(() => expect(disposeSessions).toHaveBeenCalledOnce());
+      expect(disposeSessions).not.toHaveResolved();
+      expect(services.sessions.listTabs()).toHaveLength(1);
+      expect(disposeAutomation).not.toHaveBeenCalled();
       await new Promise((resolve) => setImmediate(resolve));
       expect(closed).toBe(false);
 
       releaseRefresh.resolve(undefined);
       await closing;
+      expect(disposeSessions).toHaveResolved();
+      expect(services.sessions.listTabs()).toEqual([]);
+      expect(disposeAutomation).toHaveResolved();
       if (fails) {
         expect(logger.error).toHaveBeenCalledWith({ err: refreshFailure }, "Failed to refresh rules/skills indicators.");
       } else {
@@ -1440,7 +1449,9 @@ describe("buildServer", () => {
     const window = services.workspace!.getActiveWindow();
     const apply = vi
       .spyOn(services.workspaceCommands!, "applyLayoutTemplate")
-      .mockResolvedValue({ window });
+      .mockResolvedValue({ window, workspace: await services.workspace!.state(() => ({
+        tabs: services.sessions.listTabs(), activeTabId: services.sessions.getActiveTabId()
+      })) });
     const app = await buildServer(config, services);
     try {
       const direct = await app.inject({
@@ -1598,7 +1609,7 @@ describe("buildServer", () => {
     const config = testConfig(root);
     const services = buildServices(config);
     const originalState = services.workspace!.state.bind(services.workspace!);
-    vi.spyOn(services.workspace!, "state")
+    const readState = vi.spyOn(services.workspace!, "state")
       .mockRejectedValueOnce(new Error("workspace state failed"))
       .mockImplementation(originalState);
     const app = await buildServer(config, services);
@@ -1612,7 +1623,10 @@ describe("buildServer", () => {
         client!.once("error", reject);
       });
 
-      const nextMessage = readWebSocketJson(client);
+      await vi.waitFor(() => expect(readState).toHaveBeenCalledOnce());
+      expect(client.readyState).toBe(WebSocket.OPEN);
+
+      const nextMessage = readWebSocketJson(client).then(message => ({ message }), error => ({ error }));
       const created = await app.inject({
         method: "POST",
         url: "/api/windows",
@@ -1620,12 +1634,16 @@ describe("buildServer", () => {
       });
 
       expect(created.statusCode).toBe(201);
-      await expect(nextMessage).resolves.toMatchObject({
+      expect(created.json()).toMatchObject({ windows: expect.arrayContaining([expect.objectContaining({ name: "Recovered" })]) });
+      const received = await nextMessage;
+      expect(client.readyState).toBe(WebSocket.OPEN);
+      expect(readState).toHaveBeenCalledTimes(3);
+      expect(received).toMatchObject({ message: {
         type: "workspace",
         windows: expect.arrayContaining([
           expect.objectContaining({ name: "Recovered" }),
         ]),
-      });
+      } });
     } finally {
       client?.close();
       await app.close();
@@ -2371,6 +2389,10 @@ describe("buildServer", () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-server-voice-close-"));
     const config = testConfig(root);
     const services = buildServices(config);
+    const resolvePlannerSelection = vi.spyOn(services.agentAccounts!, "resolvePlannerSelection").mockResolvedValue({
+      selection: voicePlannerSelection, model: config.voiceModel,
+      account: { id: voicePlannerSelection.plannerAccountId, providerId: "codex", label: "Controlled route account", kind: "subscription", isDefault: false, createdAt: "2026-12-09T00:00:00.000Z" },
+    });
     let plannerSignal: AbortSignal | undefined;
     const planner: VoicePlanner = {
       async plan(input) {
@@ -2383,8 +2405,16 @@ describe("buildServer", () => {
     vi.spyOn(services.asr, "transcribe").mockResolvedValue({ text: "run", language: "en", language_probability: 1 });
     const executeVoiceAction = vi.spyOn(services.sessions, "executeVoiceAction");
     const app = await buildServer(config, services);
-    const response = app.inject(request);
+    onTestFinished(async () => {
+      await app.close();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const response = app.inject(request.url === "/api/voice/transcript"
+      ? { method: "POST", url: request.url, payload: { transcript: "run", ...voicePlannerSelection } }
+      : { ...request, url: `${request.url}?${voicePlannerQuery}` });
     await vi.waitFor(() => expect(plannerSignal).toBeDefined());
+    expect(resolvePlannerSelection).toHaveBeenCalledOnce();
+    expect(resolvePlannerSelection).toHaveBeenCalledWith(voicePlannerSelection, config.voiceModel, expect.any(AbortSignal));
 
     await app.close();
     await fs.rm(root, { recursive: true, force: true });
@@ -3726,19 +3756,36 @@ describe("buildServer", () => {
       "utf8",
     );
     const services = buildServices(config);
+    const handleTranscript = vi.spyOn(services.voice, "handleTranscript")
+      .mockRejectedValue(new Error("Disabled voice work must not start."));
     const app = await buildServer(config, services);
     onTestFinished(async () => {
       await app.close();
       await fs.rm(root, { recursive: true, force: true });
     });
 
+    for (const { selection, missing } of [
+      { selection: {}, missing: "plannerAccountId" },
+      { selection: { plannerAccountId: voicePlannerSelection.plannerAccountId }, missing: "plannerAccountRevision" },
+      { selection: { plannerAccountRevision: voicePlannerSelection.plannerAccountRevision }, missing: "plannerAccountId" },
+    ]) {
+      await expect(
+        services.hooks!.call(
+          "audio-ai.submitTranscript",
+          { ...selection, transcript: "open terminal" },
+          { caller: { kind: "plugin", pluginId: "audio-ai" } },
+        ),
+      ).rejects.toThrow(`missing required input: ${missing}`);
+    }
+
     await expect(
       services.hooks!.call(
         "audio-ai.submitTranscript",
-        { transcript: "open terminal" },
+        { ...voicePlannerSelection, transcript: "open terminal" },
         { caller: { kind: "plugin", pluginId: "audio-ai" } },
       ),
     ).rejects.toThrow("Voice commands are disabled in Cloudx settings.");
+    expect(handleTranscript).not.toHaveBeenCalled();
   });
 
   it("exposes app and plugin hooks through the hook API", async () => {
@@ -6073,7 +6120,7 @@ describe("buildServer", () => {
   ])("queues live output behind an actually buffered %s replay", async (_label, character, payloadBytes) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-ws-corked-replay-"));
     const replay = String(character).repeat(TERMINAL_WS_MAX_BUFFERED_BYTES);
-    const serializedReplay = JSON.stringify({ type: "data", data: replay });
+    let serializedReplay = JSON.stringify({ type: "data", data: replay });
     const dispose = vi.fn();
     const write = vi.fn();
     const stop = vi.fn();
@@ -6092,7 +6139,8 @@ describe("buildServer", () => {
     const replayComplete = vi.fn();
     const originalSend = WebSocket.prototype.send;
     const sendSpy = vi.spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, data: unknown, ...args: unknown[]) {
-      if (data === serializedReplay && !serverSocket) {
+      if (isTerminalDataFrame(data, replay) && !serverSocket) {
+        serializedReplay = data as string;
         serverSocket = this;
         corkedSocket = (this as WebSocket & { _socket: Socket })._socket;
         corkedSocket.cork();
@@ -6112,17 +6160,26 @@ describe("buildServer", () => {
       services,
     );
     let client: WebSocket | undefined;
-    const received: Array<{ type: string; data: string }> = [];
+    const received: TestWebSocketFrame[] = [];
+    let binding: TestTerminalBinding | undefined;
     try {
       await app.listen({ host: "127.0.0.1", port: 0 });
       const address = app.server.address() as { port: number };
       client = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal/tab-1`, {
         headers: { host: "localhost" },
       });
-      client.on("message", (raw) => received.push(JSON.parse(raw.toString())));
+      client.on("message", raw => {
+        const message = JSON.parse(raw.toString());
+        if (!binding) { binding = terminalAttachedBinding(message); return; }
+        received.push({ bytes: Buffer.byteLength(raw.toString()), message });
+      });
       await waitForWebSocketOpen(client);
-      expect(Buffer.byteLength(serializedReplay)).toBe(payloadBytes);
-      expect(serverSocket!.bufferedAmount).toBe(Number(payloadBytes) + 10);
+      await vi.waitFor(() => expect(binding && serverSocket).toBeTruthy());
+      const replayFrame = terminalDataFrame(binding!, replay, 1);
+      expect(replayFrame.bytes - Buffer.byteLength(JSON.stringify({ type: "data", data: replay }))).toBeGreaterThan(0);
+      expect(Buffer.byteLength(JSON.stringify({ type: "data", data: replay }))).toBe(payloadBytes);
+      expect(Buffer.byteLength(serializedReplay)).toBe(replayFrame.bytes);
+      expect(serverSocket!.bufferedAmount).toBe(replayFrame.bytes + 10);
       expect(replayComplete).not.toHaveBeenCalled();
       expect(received).toEqual([]);
       expect(onData).toBeTypeOf("function");
@@ -6132,13 +6189,13 @@ describe("buildServer", () => {
 
       expect({ state: serverSocket!.readyState, closes: close.mock.calls, disposals: dispose.mock.calls.length })
         .toEqual({ state: WebSocket.OPEN, closes: [], disposals: 0 });
-      expect(serverSocket!.bufferedAmount).toBe(Number(payloadBytes) + 10 + 31);
+      expect(serverSocket!.bufferedAmount).toBe(replayFrame.bytes + 10);
       expect(replayComplete).not.toHaveBeenCalled();
       expect(received).toEqual([]);
       corkedSocket!.uncork();
       await vi.waitFor(() => expect(received).toEqual([
-        { type: "data", data: replay },
-        { type: "data", data: "tick" },
+        replayFrame,
+        terminalDataFrame(binding!, "tick", 2),
       ]), { timeout: 5_000 });
       expect(replayComplete).toHaveBeenCalledTimes(1);
       client.send(JSON.stringify({ type: "input", data: "same-session-input" }));
@@ -6179,19 +6236,14 @@ describe("buildServer", () => {
       client = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal/tab-1`, {
         headers: { host: "localhost" },
       });
-      const replayFrame = readWebSocketJsonFrame(client, 5_000);
+      const attached = readTerminalAttached(client);
       await waitForWebSocketOpen(client);
-
-      await expect(replayFrame).resolves.toEqual({
-        bytes: 6_291_481,
-        message: { type: "data", data: recentOutput },
-      });
+      const binding = await attached;
+      const replayFrame = readWebSocketJsonFrame(client, 5_000);
+      await expect(replayFrame).resolves.toEqual(terminalDataFrame(binding, recentOutput, 1));
       const liveFrame = readWebSocketJsonFrame(client);
       onData!("live-after-replay");
-      await expect(liveFrame).resolves.toEqual({
-        bytes: Buffer.byteLength(JSON.stringify({ type: "data", data: "live-after-replay" }), "utf8"),
-        message: { type: "data", data: "live-after-replay" },
-      });
+      await expect(liveFrame).resolves.toEqual(terminalDataFrame(binding, "live-after-replay", 2));
       expect(client.readyState).toBe(WebSocket.OPEN);
     } finally {
       client?.close();
@@ -6200,9 +6252,10 @@ describe("buildServer", () => {
     }
   }, 10_000);
 
-  it("rejects a terminal replay above the configured raw UTF-8 limit before subscription", async () => {
+  it("rejects a terminal replay above the configured raw UTF-8 limit and disposes its subscription", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-ws-replay-raw-limit-"));
-    const onData = vi.fn();
+    const dispose = vi.fn();
+    const onData = vi.fn(() => dispose);
     const session = {
       snapshot: () => ({ recentOutput: "x".repeat(TERMINAL_WS_MAX_BUFFERED_BYTES + 1) }),
       onData,
@@ -6227,7 +6280,8 @@ describe("buildServer", () => {
         reason: "Terminal websocket send failed.",
       });
       expect(received).not.toHaveBeenCalled();
-      expect(onData).not.toHaveBeenCalled();
+      expect(onData).toHaveBeenCalledOnce();
+      expect(dispose).toHaveBeenCalledOnce();
     } finally {
       client?.close();
       await app.close();
@@ -6253,14 +6307,13 @@ describe("buildServer", () => {
       client = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal/tab-1`, {
         headers: { host: "localhost" },
       });
-      const firstFrame = readWebSocketJsonFrame(client);
+      const attached = readTerminalAttached(client);
       await waitForWebSocketOpen(client);
+      const binding = await attached;
+      const firstFrame = readWebSocketJsonFrame(client);
       onData!("first-live-frame");
 
-      await expect(firstFrame).resolves.toEqual({
-        bytes: Buffer.byteLength(JSON.stringify({ type: "data", data: "first-live-frame" }), "utf8"),
-        message: { type: "data", data: "first-live-frame" },
-      });
+      await expect(firstFrame).resolves.toEqual(terminalDataFrame(binding, "first-live-frame", 1));
     } finally {
       client?.close();
       await app.close();
@@ -6298,13 +6351,18 @@ describe("buildServer", () => {
       fixture.uncork(connection.server);
 
       const replacement = await fixture.connect();
+      expect(replacement.binding).toEqual({
+        ...connection.binding, attachmentId: "test-attachment-2", connectionId: expect.any(String),
+      });
+      expect(replacement.binding!.connectionId).not.toBe(connection.binding!.connectionId);
       const replacementPongs: string[] = [];
       replacement.client.on("pong", (data) => replacementPongs.push(data.toString()));
       replacement.client.ping("reconnected");
       await vi.waitFor(() => expect(replacementPongs).toEqual(["reconnected"]));
       replacement.client.send(JSON.stringify({ type: "input", data: "same-session-input" }));
       await vi.waitFor(() => expect(replacement.frames.map((frame) => frame.message.data)).toEqual(["echo:same-session-input"]));
-      fixture.emit("live-after-reconnect");
+      await fixture.drain(replacement.server);
+      await fixture.emit("live-after-reconnect");
       await vi.waitFor(() => expect(replacement.frames.at(-1)?.message.data).toBe("live-after-reconnect"));
       expect(fixture.getSession).toHaveBeenCalledTimes(2);
       expect(fixture.getSession.mock.results.every((result) => result.value === fixture.session)).toBe(true);
@@ -6317,20 +6375,21 @@ describe("buildServer", () => {
 
   describe.each(["pending", "drained", "settled", "empty"] as const)("terminal live reservations with %s replay", (phase) => {
     it.each([
-      [125, 2], [126, 4], [65_535, 4], [65_536, 10],
-    ])("counts the real %i-byte payload header at the exact admission boundary", async (payloadBytes, headerBytes) => {
+      [256, 4], [257, 4], [65_535, 4], [65_536, 10],
+    ])("counts the real %i-byte bound payload header at the exact admission boundary", async (payloadBytes, headerBytes) => {
       for (const excess of [0, 1]) {
         const fixture = await terminalSocketFixture(phase);
         try {
           const connection = fixture.connection;
           const start = fixture.sends.length;
-          const pendingBefore = connection.server.bufferedAmount;
-          fixture.emit("a".repeat(payloadBytes - 25));
-          expect(connection.server.bufferedAmount - pendingBefore).toBe(payloadBytes + headerBytes);
+          const sequence = phase === "empty" ? 1 : 2;
+          const first = terminalDataWithPayloadBytes(connection.binding!, payloadBytes, sequence, "a");
+          await fixture.emit(first);
+          expect(connection.server.readyState).toBe(WebSocket.OPEN);
           const nextPayload = TERMINAL_WS_MAX_BUFFERED_BYTES - payloadBytes - headerBytes + excess;
-          const next = "b".repeat(nextPayload - 25);
-          fixture.emit(next);
-          expect(fixture.sends.length - start).toBe(excess ? 1 : 2);
+          const next = terminalDataWithPayloadBytes(connection.binding!, nextPayload, sequence + 1, "b");
+          await fixture.emit(next);
+          expect(fixture.sends.some(send => send.data === next)).toBe(false);
           if (excess) {
             expect(connection.server.readyState).toBe(WebSocket.CLOSING);
             fixture.uncork(connection.server);
@@ -6339,12 +6398,15 @@ describe("buildServer", () => {
             expect(fixture.disposers[0]).toHaveBeenCalledTimes(1);
           } else {
             expect(connection.server.readyState).toBe(WebSocket.OPEN);
-            expect(connection.server.bufferedAmount - pendingBefore).toBe(TERMINAL_WS_MAX_BUFFERED_BYTES + 10);
-            fixture.uncork(connection.server);
-            await vi.waitFor(() => expect(fixture.sends.every((send) => send.completed)).toBe(true));
-            fixture.sends.forEach((send) => send.callback());
+            await fixture.drain(connection.server);
+            expect(fixture.sends.length - start).toBe(2);
+            await vi.waitFor(() => expect(connection.frames.slice(-2)).toEqual([
+              terminalDataFrame(connection.binding!, first, sequence),
+              terminalDataFrame(connection.binding!, next, sequence + 1),
+            ]));
             const beforeFresh = fixture.sends.length;
-            fixture.emit("after-release");
+            await fixture.emit("after-release");
+            await fixture.drain(connection.server);
             await vi.waitFor(() => expect(connection.frames.at(-1)?.message.data).toBe("after-release"));
             expect(fixture.sends).toHaveLength(beforeFresh + 1);
           }
@@ -6358,14 +6420,14 @@ describe("buildServer", () => {
     it("rejects accumulated individually permitted live output before the next send", async () => {
       const fixture = await terminalSocketFixture(phase);
       try {
-        const start = fixture.sends.length;
-        const pendingBefore = fixture.connection.server.bufferedAmount;
-        fixture.emit("tick");
-        fixture.emit("a".repeat(400_000 - 25));
-        fixture.emit("b".repeat(400_000 - 25));
-        expect(fixture.connection.server.bufferedAmount - pendingBefore).toBe(800_051);
-        fixture.emit("rejected:" + "c".repeat(400_000));
-        expect(fixture.sends.length - start).toBe(3);
+        const sequence = phase === "empty" ? 1 : 2;
+        await fixture.emit("tick");
+        await fixture.emit(terminalDataWithPayloadBytes(fixture.connection.binding!, 400_000, sequence + 1, "a"));
+        await fixture.emit(terminalDataWithPayloadBytes(fixture.connection.binding!, 400_000, sequence + 2, "b"));
+        expect(fixture.connection.server.readyState).toBe(WebSocket.OPEN);
+        await fixture.emit("rejected:" + "c".repeat(400_000));
+        expect(fixture.connection.server.readyState).toBe(WebSocket.CLOSING);
+        expect(fixture.sends.some(send => send.data.startsWith("rejected:"))).toBe(false);
         fixture.uncork(fixture.connection.server);
         await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
         expect(fixture.connection.frames.some((frame) => frame.message.data.startsWith("rejected:"))).toBe(false);
@@ -6379,9 +6441,9 @@ describe("buildServer", () => {
     it("rejects a single oversized live frame even when it equals the replay", async () => {
       const fixture = await terminalSocketFixture(phase);
       try {
-        fixture.emit("tick");
+        await fixture.emit("tick");
         const before = fixture.sends.length;
-        fixture.emit("r".repeat(TERMINAL_WS_MAX_BUFFERED_BYTES));
+        await fixture.emit("r".repeat(TERMINAL_WS_MAX_BUFFERED_BYTES));
         expect(fixture.sends).toHaveLength(before);
         fixture.uncork(fixture.connection.server);
         await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
@@ -6399,9 +6461,10 @@ describe("buildServer", () => {
       const replay = fixture.sends[0]!;
       expect(replay.bufferedAfter).toBe(0);
       expect(replay.completed).toBe(true);
-      fixture.emit("a".repeat(600_000 - 25));
-      fixture.emit("b".repeat(600_000 - 25));
-      expect(fixture.sends).toHaveLength(2);
+      await fixture.emit("a".repeat(600_000 - 25));
+      await fixture.emit("b".repeat(600_000 - 25));
+      expect(fixture.sends).toHaveLength(1);
+      expect(fixture.connection.server.readyState).toBe(WebSocket.CLOSING);
       fixture.uncork(fixture.connection.server);
       await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
     } finally {
@@ -6412,26 +6475,28 @@ describe("buildServer", () => {
   it("settles each live reservation once while a different live frame remains queued", async () => {
     const fixture = await terminalSocketFixture("empty");
     try {
-      fixture.emit("a".repeat(100_000 - 25));
+      await fixture.emit("a".repeat(100_000 - 25));
       fixture.uncork(fixture.connection.server);
       await vi.waitFor(() => expect(fixture.sends[0]?.completed).toBe(true));
       const first = fixture.sends[0]!;
       first.callback();
-      fixture.emit("b".repeat(600_000 - 25));
+      await fixture.emit("b".repeat(600_000 - 25));
       await vi.waitFor(() => expect(fixture.sends[1]?.completed).toBe(true));
       fixture.cork(fixture.connection.server);
-      fixture.emit("c".repeat(100_000 - 25));
-      expect(fixture.connection.server.bufferedAmount).toBe(100_010);
+      await fixture.emit("c".repeat(100_000 - 25));
+      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.connection.server.bufferedAmount).toBe(0);
       first.callback();
       first.callback(new Error("error after successful completion"));
       expect(fixture.connection.server.readyState).toBe(WebSocket.OPEN);
       expect(fixture.disposers[0]).not.toHaveBeenCalled();
-      fixture.emit("d".repeat(400_000 - 25));
-      expect(fixture.sends).toHaveLength(3);
+      await fixture.emit("d".repeat(400_000 - 25));
+      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.connection.server.readyState).toBe(WebSocket.CLOSING);
       fixture.uncork(fixture.connection.server);
       await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
       first.callback(new Error("late error"));
-      fixture.sends[2]!.callback();
+      fixture.sends[1]!.callback();
       expect(fixture.disposers[0]).toHaveBeenCalledTimes(1);
       expect(fixture.stop).not.toHaveBeenCalled();
     } finally {
@@ -6442,16 +6507,18 @@ describe("buildServer", () => {
   it("replay settlement preserves outstanding live reservations and cannot rearm replay", async () => {
     const fixture = await terminalSocketFixture("pending");
     try {
-      fixture.emit("a".repeat(600_000 - 25));
+      await fixture.emit("a".repeat(600_000 - 25));
       fixture.uncork(fixture.connection.server);
       await vi.waitFor(() => expect(fixture.sends.every((send) => send.completed)).toBe(true));
       fixture.sends[0]!.callback();
       fixture.sends[0]!.callback(new Error("duplicate replay error"));
+      await vi.waitFor(() => expect(fixture.sends[1]?.completed).toBe(true));
       fixture.cork(fixture.connection.server);
-      fixture.emit("tick");
+      await fixture.emit("tick");
       expect(fixture.connection.server.readyState).toBe(WebSocket.OPEN);
-      fixture.emit("b".repeat(500_000 - 25));
-      expect(fixture.sends).toHaveLength(3);
+      await fixture.emit("b".repeat(500_000 - 25));
+      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.connection.server.readyState).toBe(WebSocket.CLOSING);
       fixture.uncork(fixture.connection.server);
       await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
       expect(fixture.disposers[0]).toHaveBeenCalledTimes(1);
@@ -6471,7 +6538,7 @@ describe("buildServer", () => {
         expect(fixture.disposers[0]).toHaveBeenCalledTimes(1);
       } else {
         expect(fixture.disposers[0]).not.toHaveBeenCalled();
-        fixture.emit("a".repeat(TERMINAL_WS_MAX_BUFFERED_BYTES - 25));
+        await fixture.emit("a".repeat(TERMINAL_WS_MAX_BUFFERED_BYTES - terminalDataFrame(fixture.connection.binding!, "", 2).bytes));
         expect(fixture.sends).toHaveLength(2);
         expect(fixture.connection.server.readyState).toBe(WebSocket.OPEN);
         fixture.sends[0]!.callback(new Error("duplicate synchronous callback"));
@@ -6489,11 +6556,11 @@ describe("buildServer", () => {
       if (completion === "error") {
         fixture.uncork(fixture.connection.server);
         await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
-        expect(fixture.disposers).toHaveLength(0);
+        expect(fixture.disposers[0]).toHaveBeenCalledOnce();
       } else {
         // Although the callback says success, the deliberately corked wire is
         // still full. Synchronous completion must not install replay credit.
-        fixture.emit("tick");
+        await fixture.emit("tick");
         expect(fixture.sends).toHaveLength(1);
         fixture.uncork(fixture.connection.server);
         await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
@@ -6509,10 +6576,10 @@ describe("buildServer", () => {
   it("invalidates an asynchronous live send error once", async () => {
     const fixture = await terminalSocketFixture("empty");
     try {
-      fixture.emit("pending-live");
+      await fixture.emit("pending-live");
       const callback = fixture.sends[0]!.callback;
       callback(new Error("asynchronous live write failure"));
-      fixture.emit("after-error");
+      await fixture.emit("after-error");
       callback();
       callback(new Error("duplicate error"));
       fixture.connection.server.emit("error", new Error("socket error after failure"));
@@ -6530,7 +6597,7 @@ describe("buildServer", () => {
     const fixture = await terminalSocketFixture("pending");
     try {
       const first = fixture.connection;
-      fixture.emit("old-live");
+      await fixture.emit("old-live");
       const oldCallbacks = fixture.sends.map((send) => send.callback);
       fixture.uncork(first.server);
       await vi.waitFor(() => expect(fixture.sends.every((send) => send.completed)).toBe(true));
@@ -6543,7 +6610,7 @@ describe("buildServer", () => {
       await first.closed;
       await vi.waitFor(() => expect(fixture.disposers[0]).toHaveBeenCalledTimes(1));
       const replacement = await fixture.connect();
-      fixture.emit("a".repeat(600_000 - 25));
+      await fixture.emit("a".repeat(600_000 - 25));
       const count = fixture.sends.length;
       oldCallbacks.forEach((callback) => {
         callback();
@@ -6552,11 +6619,14 @@ describe("buildServer", () => {
       expect(replacement.server.readyState).toBe(WebSocket.OPEN);
       expect(fixture.disposers[1]).not.toHaveBeenCalled();
       expect(fixture.sends).toHaveLength(count);
-      fixture.uncork(replacement.server);
-      await vi.waitFor(() => expect(fixture.sends.every((send) => send.completed)).toBe(true));
-      fixture.sends.filter((send) => send.socket === replacement.server).forEach((send) => send.callback());
+      await fixture.drain(replacement.server);
       replacement.client.send(JSON.stringify({ type: "input", data: "reattached" }));
       replacement.client.send(JSON.stringify({ type: "resize", cols: 120, rows: 32 }));
+      await vi.waitFor(() => {
+        expect(fixture.session.write).toHaveBeenCalledWith("reattached");
+        expect(fixture.session.resize).toHaveBeenCalledWith(120, 32);
+      });
+      await fixture.drain(replacement.server);
       await vi.waitFor(() => {
         expect(replacement.frames.some((frame) => frame.message.data === "echo:reattached")).toBe(true);
         expect(replacement.frames.some((frame) => frame.message.data === "resize:120x32")).toBe(true);
@@ -6567,10 +6637,10 @@ describe("buildServer", () => {
       expect(fixture.stop).not.toHaveBeenCalled();
       fixture.sends.filter((send) => send.socket === replacement.server).forEach((send) => send.callback());
       fixture.cork(replacement.server);
-      fixture.emit("b".repeat(600_000 - 25));
+      await fixture.emit("b".repeat(600_000 - 25));
       const beforeRejected = fixture.sends.length;
       oldCallbacks.forEach((callback) => callback());
-      fixture.emit("c".repeat(500_000 - 25));
+      await fixture.emit("c".repeat(500_000 - 25));
       expect(fixture.sends).toHaveLength(beforeRejected);
       fixture.uncork(replacement.server);
       await expect(replacement.closed).resolves.toMatchObject({ code: 1011 });
@@ -6581,12 +6651,13 @@ describe("buildServer", () => {
     expect(fixture.disposers.every((dispose) => dispose.mock.calls.length === 1)).toBe(true);
   });
 
-  it.each([-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER])("rejects unsafe raw replay limit %s before subscription", async (rawByteLimit) => {
+  it.each([-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER])("rejects unsafe raw replay limit %s and disposes its subscription", async (rawByteLimit) => {
     const fixture = await terminalSocketFixture("empty", { replay: "x", rawByteLimit });
     try {
       await expect(fixture.connection.closed).resolves.toMatchObject({ code: 1011 });
       expect(fixture.sends).toHaveLength(0);
-      expect(fixture.disposers).toHaveLength(0);
+      expect(fixture.disposers).toHaveLength(1);
+      expect(fixture.disposers[0]).toHaveBeenCalledOnce();
     } finally {
       await fixture.dispose();
     }
@@ -6623,29 +6694,28 @@ describe("buildServer", () => {
       client.on("close", () => {
         closeCount += 1;
       });
+      const attached = readTerminalAttached(client);
+      await attached;
       const replayFrame = readWebSocketJsonFrame(client, 5_000);
       const closed = readWebSocketClose(client);
       await waitForWebSocketOpen(client);
-      await expect(replayFrame).resolves.toEqual({
-        bytes: 1_048_601,
-        message: { type: "data", data: replay },
-      });
+      const binding = await attached;
+      await expect(replayFrame).resolves.toEqual(terminalDataFrame(binding, replay, 1));
       expect(heldSend.callback()).toBeTypeOf("function");
 
-      const markerFrame = readWebSocketJsonFrame(client);
       onData!(marker);
+      expect(client.readyState).toBe(WebSocket.OPEN);
+      expect(dispose).not.toHaveBeenCalled();
+      expect(heldSend.sentFrames().some(frame => isTerminalDataFrame(frame, marker))).toBe(false);
       onData!(oversizedLive);
 
-      await expect(markerFrame).resolves.toEqual({
-        bytes: Buffer.byteLength(JSON.stringify({ type: "data", data: marker }), "utf8"),
-        message: { type: "data", data: marker },
-      });
       await expect(closed).resolves.toEqual({
         code: 1011,
         reason: "Terminal websocket send failed.",
       });
       expect(dispose).toHaveBeenCalledTimes(1);
-      expect(heldSend.sentFrames()).not.toContain(JSON.stringify({ type: "data", data: oversizedLive }));
+      expect(heldSend.sentFrames().some(frame => isTerminalDataFrame(frame, marker))).toBe(false);
+      expect(heldSend.sentFrames().some(frame => isTerminalDataFrame(frame, oversizedLive))).toBe(false);
 
       heldSend.callback()!();
       heldSend.callback()!();
@@ -6653,7 +6723,7 @@ describe("buildServer", () => {
       await flushPromises();
       expect(closeCount).toBe(1);
       expect(dispose).toHaveBeenCalledTimes(1);
-      expect(heldSend.sentFrames()).not.toContain(JSON.stringify({ type: "data", data: "late-output" }));
+      expect(heldSend.sentFrames().some(frame => isTerminalDataFrame(frame, "late-output"))).toBe(false);
     } finally {
       heldSend.restore();
       client?.close();
@@ -6683,12 +6753,12 @@ describe("buildServer", () => {
       client = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal/tab-1`, {
         headers: { host: "localhost" },
       });
+      const attached = readTerminalAttached(client);
+      await attached;
       const replayFrame = readWebSocketJsonFrame(client);
       const closed = readWebSocketClose(client);
       await waitForWebSocketOpen(client);
-      await expect(replayFrame).resolves.toMatchObject({
-        message: { type: "data", data: replay },
-      });
+      await expect(replayFrame).resolves.toEqual(terminalDataFrame(await attached, replay, 1));
       await flushPromises();
 
       onData!(oversizedLive);
@@ -6725,6 +6795,8 @@ describe("buildServer", () => {
       client = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal/tab-1`, {
         headers: { host: "localhost" },
       });
+      const attached = readTerminalAttached(client);
+      await attached;
       const replayFrame = readWebSocketJsonFrame(client);
       const closed = readWebSocketClose(client);
       await waitForWebSocketOpen(client);
@@ -6740,7 +6812,7 @@ describe("buildServer", () => {
       heldSend.callback()!(new Error("repeated callback"));
       await flushPromises();
       expect(dispose).toHaveBeenCalledTimes(1);
-      expect(heldSend.sentFrames()).not.toContain(JSON.stringify({ type: "data", data: "after-callback-error" }));
+      expect(heldSend.sentFrames().some(frame => isTerminalDataFrame(frame, "after-callback-error"))).toBe(false);
     } finally {
       heldSend.restore();
       client?.close();
@@ -6760,9 +6832,8 @@ describe("buildServer", () => {
       },
     };
     const originalSend = WebSocket.prototype.send;
-    const serialized = JSON.stringify({ type: "data", data: "synchronous-output" });
     const sendSpy = vi.spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, data: unknown, ...args: unknown[]) {
-      if (data === serialized) {
+      if (isTerminalDataFrame(data, "synchronous-output")) {
         throw new Error("synchronous ws.send failure");
       }
       Reflect.apply(originalSend, this, [data, ...args]);
@@ -6788,18 +6859,18 @@ describe("buildServer", () => {
     }
   });
 
-  it("does not subscribe when the initial replay send throws synchronously", async () => {
+  it("disposes the subscription when the initial replay send throws synchronously", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-ws-sync-replay-"));
     const replay = "replay-that-throws";
-    const onData = vi.fn();
+    const dispose = vi.fn();
+    const onData = vi.fn(() => dispose);
     const session = {
       snapshot: () => ({ recentOutput: replay }),
       onData,
     };
     const originalSend = WebSocket.prototype.send;
-    const serialized = JSON.stringify({ type: "data", data: replay });
     const sendSpy = vi.spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, data: unknown, ...args: unknown[]) {
-      if (data === serialized) {
+      if (isTerminalDataFrame(data, replay)) {
         throw new Error("synchronous replay send failure");
       }
       Reflect.apply(originalSend, this, [data, ...args]);
@@ -6816,7 +6887,8 @@ describe("buildServer", () => {
         code: 1011,
         reason: "Terminal websocket send failed.",
       });
-      expect(onData).not.toHaveBeenCalled();
+      expect(onData).toHaveBeenCalledOnce();
+      expect(dispose).toHaveBeenCalledOnce();
     } finally {
       sendSpy.mockRestore();
       client?.close();
@@ -6833,7 +6905,7 @@ describe("buildServer", () => {
     const services = {
       plugins: { list: () => [] },
       sessions: {
-        getSession: () => {
+        prepareApplicationSession: async () => {
           throw new Error("No active session for tab: missing");
         },
         listTabs: () => [],
@@ -6908,9 +6980,11 @@ describe("buildServer", () => {
       expect((await app.inject({ method: "GET", url: "/api/tabs" })).statusCode).toBe(200);
 
       client = new WebSocket(url, { headers: { host: "localhost" } });
+      const attached = readTerminalAttached(client);
+      await attached;
       const replay = readWebSocketJsonFrame(client);
       await waitForWebSocketOpen(client);
-      expect((await replay).message.data).toBe("Retained terminal output");
+      await expect(replay).resolves.toEqual(terminalDataFrame(await attached, "Retained terminal output", 1));
     } finally {
       client?.close();
       await app.close();
@@ -6939,9 +7013,12 @@ describe("buildServer", () => {
       const address = app.server.address() as { port: number };
       for (let view = 0; view < 2; view += 1) {
         client = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal/tab-1`, { headers: { host: "localhost" } });
-        const replay = readWebSocketJsonFrame(client);
+        const attached = readTerminalAttached(client);
         await waitForWebSocketOpen(client);
-        expect((await replay).message.data).toContain("Retained terminal output");
+        const binding = await attached;
+        const replay = (await readWebSocketJsonFrame(client)).message;
+        expect(replay).toEqual({ type: "screen", data: expect.stringContaining("Retained terminal output"), cols: 100, rows: 30,
+          ...binding, sequence: 1 });
         client.send(JSON.stringify({ type: "resize", cols: 120 + view, rows: 40 }));
         const pong = new Promise<void>((resolve) => client!.once("pong", () => resolve()));
         client.ping();
@@ -6976,18 +7053,7 @@ describe("buildServer", () => {
       resize: (cols: number, rows: number) => resizes.push([cols, rows]),
       onData: () => dispose,
     };
-    const services = {
-      plugins: { list: () => [] },
-      sessions: {
-        getSession: () => session,
-        acceptsInput: () => true,
-        listTabs: () => [],
-        getActiveTabId: () => undefined,
-      },
-      pathPolicy: new PathPolicy([root]),
-      voice: {},
-      asr: {},
-    } as unknown as AppServices;
+    const services = terminalRouteTestServices(root, session);
 
     const app = await buildServer(config, services);
     let client: WebSocket | undefined;
@@ -7075,18 +7141,7 @@ describe("buildServer", () => {
         resize: (cols: number, rows: number) => resizes.push([cols, rows]),
         onData: () => dispose,
       };
-      const services = {
-        plugins: { list: () => [] },
-        sessions: {
-          getSession: () => session,
-          acceptsInput: () => true,
-          listTabs: () => [],
-          getActiveTabId: () => undefined,
-        },
-        pathPolicy: new PathPolicy([root]),
-        voice: {},
-        asr: {},
-      } as unknown as AppServices;
+      const services = terminalRouteTestServices(root, session);
 
       const app = await buildServer(config, services);
       let client: WebSocket | undefined;
@@ -7258,6 +7313,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript(
           transcript: string,
@@ -7280,6 +7336,7 @@ describe("buildServer", () => {
       method: "POST",
       url: "/api/voice/transcript",
       payload: {
+        ...voicePlannerSelection,
         transcript: "open files",
         activeTabId: "tab-1",
         clientContext: { activePaneId: "pane-2" },
@@ -7311,6 +7368,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           voiceCalled = true;
@@ -7358,7 +7416,7 @@ describe("buildServer", () => {
       const malformedClientContext = await app.inject({
         method: "POST",
         url: "/api/voice/transcript",
-        payload: { transcript: "open files", clientContext: [] },
+        payload: { ...voicePlannerSelection, transcript: "open files", clientContext: [] },
       });
       expect(malformedClientContext.statusCode).toBe(400);
       expect(malformedClientContext.json().message).toBe(
@@ -7409,6 +7467,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           throw new Error("voice should not run without speech");
@@ -7425,7 +7484,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: Buffer.from("audio"),
     });
@@ -7467,6 +7526,7 @@ describe("buildServer", () => {
         buildVoiceContext: async () => ({ tabs: [] }),
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript(transcript: string) {
           handledTranscript = transcript;
@@ -7487,7 +7547,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: Buffer.from("audio"),
     });
@@ -7513,6 +7573,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           return {
@@ -7533,7 +7594,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: audio,
     });
@@ -7557,6 +7618,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           throw new Error("voice should not run for oversized audio uploads");
@@ -7573,7 +7635,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: Buffer.alloc(513, 1),
     });
@@ -7602,6 +7664,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           voiceCalled = true;
@@ -7636,7 +7699,7 @@ describe("buildServer", () => {
       await app.listen({ host: "127.0.0.1", port: 0 });
       const address = app.server.address() as { port: number };
       client = new WebSocket(
-        `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm`,
+        `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
         { headers: { host: "localhost" } },
       );
       await new Promise<void>((resolve, reject) => {
@@ -7708,6 +7771,7 @@ describe("buildServer", () => {
           getActiveTabId: () => undefined,
         },
         pathPolicy: new PathPolicy([root]),
+        agentAccounts: voicePlannerAccountsFixture(),
         voice: {
           async handleTranscript() {
             throw new Error(
@@ -7732,7 +7796,7 @@ describe("buildServer", () => {
         await app.listen({ host: "127.0.0.1", port: 0 });
         const address = app.server.address() as { port: number };
         client = new WebSocket(
-          `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm`,
+          `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
           { headers: { host: "localhost" } },
         );
         await new Promise<void>((resolve, reject) => {
@@ -7800,6 +7864,7 @@ describe("buildServer", () => {
         getActiveTabId: () => undefined,
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           voiceCalled = true;
@@ -7835,7 +7900,7 @@ describe("buildServer", () => {
       await app.listen({ host: "127.0.0.1", port: 0 });
       const address = app.server.address() as { port: number };
       client = new WebSocket(
-        `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm`,
+        `ws://127.0.0.1:${address.port}/ws/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
         { headers: { host: "localhost" } },
       );
       await new Promise<void>((resolve, reject) => {
@@ -7906,6 +7971,7 @@ describe("buildServer", () => {
         },
       },
       pathPolicy: new PathPolicy([root]),
+      agentAccounts: voicePlannerAccountsFixture(),
       voice: {
         async handleTranscript() {
           return {
@@ -7926,7 +7992,7 @@ describe("buildServer", () => {
     const app = await buildServer(config, services);
     const response = await app.inject({
       method: "POST",
-      url: "/api/voice/audio?filename=voice.webm",
+      url: `/api/voice/audio?filename=voice.webm&${voicePlannerQuery}`,
       headers: { "content-type": "audio/webm" },
       payload: Buffer.from("audio"),
     });
@@ -7938,6 +8004,15 @@ describe("buildServer", () => {
     expect(asrCalls[0]).toHaveLength(2);
   });
 });
+
+const voicePlannerSelection = { plannerAccountId: "route-account", plannerAccountRevision: "a".repeat(64) };
+const voicePlannerQuery = new URLSearchParams(voicePlannerSelection).toString();
+function voicePlannerAccountsFixture() {
+  return { resolvePlannerSelection: async (selection: typeof voicePlannerSelection) => {
+    expect(selection).toEqual(voicePlannerSelection);
+    return { selection };
+  } };
+}
 
 function testConfig(root: string): AppConfig {
   return {
@@ -7966,13 +8041,30 @@ function terminalRouteTestServices(
   session: {
     snapshot(): { recentOutput?: string };
     onData?(listener: (data: string) => void): () => void;
+    attachTerminal?: PluginSession["attachTerminal"];
   },
 ): AppServices {
+  let attachmentSequence = 0;
   return {
     plugins: { list: () => [] },
     sessions: {
-      getSession: () => session,
+      getSession: (_tabId: string) => session,
+      async prepareApplicationSession(tabId: string) { return this.getSession(tabId); },
+      async attachTerminal(tabId: string, target: typeof session, listener: (data: string) => void) {
+        expect(tabId).toBe("tab-1");
+        expect(target).toBe(session);
+        const attachment = await target.attachTerminal!(listener);
+        return { ...attachment, sessionAllocationId: "test-session", attachmentId: `test-attachment-${++attachmentSequence}`, resumeIdentity: null };
+      },
+      subscribeTerminalOutput: (tabId: string, target: typeof session, listener: (data: string) => void) => {
+        expect(tabId).toBe("tab-1");
+        expect(target).toBe(session);
+        const dispose = target.onData?.(listener);
+        return dispose && Object.assign(dispose, { sessionAllocationId: "test-session", attachmentId: `test-attachment-${++attachmentSequence}`, resumeIdentity: null });
+      },
       acceptsInput: () => true,
+      writeInput: (_tabId: string, data: string, target: { write?(data: string): void }) => target.write?.(data),
+      resizeTerminal: (_tabId: string, cols: number, rows: number, target: { resize?(cols: number, rows: number): void }) => target.resize?.(cols, rows),
       listTabs: () => [],
       getActiveTabId: () => undefined,
     },
@@ -7980,6 +8072,44 @@ function terminalRouteTestServices(
     voice: {},
     asr: {},
   } as unknown as AppServices;
+}
+
+type TestTerminalBinding = {
+  tabId: string;
+  sessionAllocationId: string;
+  attachmentId: string;
+  connectionId: string;
+};
+
+function terminalAttachedBinding(message: Record<string, unknown>): TestTerminalBinding {
+  expect(message).toEqual({
+    type: "attached", tabId: "tab-1", sessionAllocationId: "test-session",
+    attachmentId: expect.stringMatching(/^test-attachment-\d+$/),
+    connectionId: expect.stringMatching(/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/), sequence: 0,
+    resumeIdentity: null,
+  });
+  const { tabId, sessionAllocationId, attachmentId, connectionId } = message as TestTerminalBinding;
+  return { tabId, sessionAllocationId, attachmentId, connectionId };
+}
+
+async function readTerminalAttached(client: WebSocket): Promise<TestTerminalBinding> {
+  return terminalAttachedBinding((await readWebSocketJsonFrame(client)).message);
+}
+
+function terminalDataFrame(binding: TestTerminalBinding, data: string, sequence: number) {
+  const message = { type: "data", data, ...binding, sequence };
+  return { bytes: Buffer.byteLength(JSON.stringify(message), "utf8"), message };
+}
+
+function terminalDataWithPayloadBytes(binding: TestTerminalBinding, payloadBytes: number, sequence: number, fill: string): string {
+  const overhead = terminalDataFrame(binding, "", sequence).bytes;
+  expect(payloadBytes).toBeGreaterThanOrEqual(overhead);
+  expect(Buffer.byteLength(fill, "utf8")).toBe(1);
+  return fill.repeat(payloadBytes - overhead);
+}
+
+function isTerminalDataFrame(serialized: unknown, data: string): boolean {
+  return typeof serialized === "string" && serialized.startsWith('{"type":"data",') && JSON.parse(serialized).data === data;
 }
 
 function waitForWebSocketOpen(client: WebSocket): Promise<void> {
@@ -7992,40 +8122,41 @@ function waitForWebSocketOpen(client: WebSocket): Promise<void> {
   });
 }
 
+type TestWebSocketFrame = { bytes: number; message: Record<string, unknown> };
+const webSocketFrameReaders = new WeakMap<WebSocket, (timeoutMs: number) => Promise<TestWebSocketFrame>>();
+
 function readWebSocketJsonFrame(
   client: WebSocket,
   timeoutMs = 1_000,
-): Promise<{ bytes: number; message: Record<string, unknown> }> {
-  return new Promise((resolve, reject) => {
-    let timeout: ReturnType<typeof setTimeout>;
-    const cleanup = () => {
-      clearTimeout(timeout);
-      client.off("message", onMessage);
-      client.off("error", onError);
-    };
-    const onError = (error: Error) => {
-      cleanup();
-      reject(error);
-    };
-    const onMessage = (raw: RawData) => {
-      cleanup();
-      const serialized = raw.toString();
+): Promise<TestWebSocketFrame> {
+  let read = webSocketFrameReaders.get(client);
+  if (!read) {
+    const frames: TestWebSocketFrame[] = [];
+    let waiting: { resolve(frame: TestWebSocketFrame): void; reject(error: unknown): void } | undefined;
+    client.on("message", (raw: RawData) => {
       try {
-        resolve({
-          bytes: Buffer.byteLength(serialized, "utf8"),
-          message: JSON.parse(serialized) as Record<string, unknown>,
-        });
-      } catch (error) {
-        reject(error);
-      }
+        const serialized = raw.toString();
+        const frame = { bytes: Buffer.byteLength(serialized, "utf8"), message: JSON.parse(serialized) as Record<string, unknown> };
+        if (waiting) waiting.resolve(frame);
+        else frames.push(frame);
+      } catch (error) { waiting?.reject(error); }
+    });
+    client.on("error", error => waiting?.reject(error));
+    read = timeout => {
+      const frame = frames.shift();
+      if (frame) return Promise.resolve(frame);
+      return new Promise((resolve, reject) => {
+        expect(waiting).toBeUndefined();
+        const timer = setTimeout(() => { waiting = undefined; reject(new Error("Timed out waiting for websocket JSON frame.")); }, timeout);
+        waiting = {
+          resolve: value => { clearTimeout(timer); waiting = undefined; resolve(value); },
+          reject: error => { clearTimeout(timer); waiting = undefined; reject(error); },
+        };
+      });
     };
-    client.once("message", onMessage);
-    client.once("error", onError);
-    timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error("Timed out waiting for websocket JSON frame."));
-    }, timeoutMs);
-  });
+    webSocketFrameReaders.set(client, read);
+  }
+  return read(timeoutMs);
 }
 
 function readWebSocketClose(client: WebSocket): Promise<{ code: number; reason: string }> {
@@ -8049,7 +8180,7 @@ function holdWebSocketSendCallback(serializedToHold: string): {
       sentFrames.push(data);
     }
     const callback = args.at(-1);
-    if (data === serializedToHold && !heldCallback && typeof callback === "function") {
+    if (isTerminalDataFrame(data, JSON.parse(serializedToHold).data) && !heldCallback && typeof callback === "function") {
       heldCallback = callback as (error?: Error) => void;
       Reflect.apply(originalSend, this, [data]);
       return;
@@ -8088,7 +8219,10 @@ async function terminalSocketFixture(
   const corked = new Map<WebSocket, Socket>();
   const serverSockets: WebSocket[] = [];
   const clients: WebSocket[] = [];
-  const emit = (data: string) => listeners.forEach((listener) => listener(data));
+  const emit = async (data: string) => {
+    listeners.forEach((listener) => listener(data));
+    await new Promise(resolve => setImmediate(resolve));
+  };
   const stop = vi.fn();
   const session = {
     snapshot: () => ({ recentOutput: replay }),
@@ -8099,8 +8233,8 @@ async function terminalSocketFixture(
       if (options.registrationOutput) listener(options.registrationOutput);
       return dispose;
     },
-    write: vi.fn((data: string) => emit("echo:" + data)),
-    resize: vi.fn((cols: number, rows: number) => emit("resize:" + cols + "x" + rows)),
+    write: vi.fn((data: string) => { void emit("echo:" + data); }),
+    resize: vi.fn((cols: number, rows: number) => { void emit("resize:" + cols + "x" + rows); }),
     stop,
   };
   const services = terminalRouteTestServices(root, session);
@@ -8153,9 +8287,30 @@ async function terminalSocketFixture(
     clients.push(client);
     const frames: Array<{ bytes: number; message: { type: string; data: string } }> = [];
     const closed = readWebSocketClose(client);
-    client.on("message", (raw) => frames.push({ bytes: Buffer.byteLength(raw.toString()), message: JSON.parse(raw.toString()) }));
+    let binding: TestTerminalBinding | undefined;
+    let sequence = 0;
+    client.on("message", raw => {
+      const message = JSON.parse(raw.toString());
+      if (!binding) { binding = terminalAttachedBinding(message); return; }
+      const expected = terminalDataFrame(binding, message.data, ++sequence);
+      expect({ bytes: Buffer.byteLength(raw.toString()), message }).toEqual(expected);
+      frames.push(expected);
+    });
     await waitForWebSocketOpen(client);
-    return { client, server: serverSockets.at(-1)!, frames, closed };
+    await vi.waitFor(() => expect(binding || serverSockets.at(-1)!.readyState !== WebSocket.OPEN).toBeTruthy());
+    return { client, server: serverSockets.at(-1)!, frames, closed, binding };
+  };
+  const drain = async (socket: WebSocket) => {
+    uncork(socket);
+    let completed = 0;
+    for (;;) {
+      await new Promise(resolve => setImmediate(resolve));
+      const pending = sends.filter(send => send.socket === socket);
+      if (completed === pending.length) return;
+      const send = pending[completed++]!;
+      await vi.waitFor(() => expect(send.completed).toBe(true));
+      send.callback();
+    }
   };
   const dispose = async () => {
     for (const socket of corked.keys()) uncork(socket);
@@ -8167,6 +8322,9 @@ async function terminalSocketFixture(
   try {
     await app.listen({ host: "127.0.0.1", port: 0 });
     const connection = await connect();
+    if (replay && connection.server.readyState === WebSocket.OPEN) {
+      await vi.waitFor(() => expect(sends[0]).toBeDefined());
+    }
     if (phase !== "pending" && connection.server.readyState === WebSocket.OPEN) {
       uncork(connection.server);
       if (replay) {
@@ -8177,7 +8335,7 @@ async function terminalSocketFixture(
       // Hold subsequent live frames in the original socket.
       cork(connection.server);
     }
-    return { connection, connect, sends, emit, stop, session, getSession, disposers, cork, uncork, dispose };
+    return { connection, connect, sends, emit, stop, session, getSession, disposers, cork, uncork, drain, dispose };
   } catch (error) {
     await dispose();
     throw error;

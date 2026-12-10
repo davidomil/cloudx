@@ -388,7 +388,7 @@ async function createPreparationFixture(root: string) {
   plugins.register(new CodexTerminalPlugin(factory, undefined, dataDir, sources, env));
   plugins.register(new ForgePlugin(() => { throw new Error("Unexpected Forge hook."); }));
   const sessions = new SessionStore(plugins, paths, new TabContextService(dataDir), undefined, workspace, catalog);
-  const conversations = new ForgeReviewConversation(dataDir);
+  const conversations = new ForgeReviewConversation(dataDir, sessions);
   let nextFailure: Failure | undefined;
   let uncertainFailure: unknown;
   const uncertainPidPath = path.join(root, "uncertain-helper.pid");

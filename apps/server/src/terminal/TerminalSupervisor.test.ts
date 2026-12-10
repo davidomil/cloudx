@@ -1,20 +1,117 @@
 import fs from "node:fs/promises";
+import nativeFs from "node:fs";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import type { IPty } from "node-pty";
+import type { TerminalExecutionBinding } from "@cloudx/plugin-api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TerminalSupervisor } from "./TerminalSupervisor.js";
 
 const directories: string[] = [];
+const serviceOwner = {
+  kind: "service" as const, serviceId: "voice-context" as const,
+  lifecycleInstanceId: "11111111-1111-4111-8111-111111111111", lifecycleGeneration: "lifecycle-7",
+  taskId: "22222222-2222-4222-8222-222222222222", voiceRequestId: "33333333-3333-4333-8333-333333333333"
+};
 
 afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  syncBuiltinESMExports();
   for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
 });
 
 describe("TerminalSupervisor ownership receipts", () => {
+  it.each(["confirmed", "missing", "tampered", "retained-directory", "cleanup-error"])("binds an observation diagnostic to original %s cleanup evidence", async evidence => {
+    const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+    vi.spyOn(nativeFs, "watch").mockReturnValue(watcher as never);
+    syncBuiltinESMExports();
+    const fixture = await supervisorFixture();
+    const observationFailure = new Error("Injected receipt observation failure");
+    if (evidence !== "missing") {
+      await fixture.receipt("complete", { pid: evidence === "tampered" ? 2_147_483_647 : process.pid, exitCode: 23 });
+    }
+    watcher.emit("error", observationFailure);
+    expect(fixture.supervisor.isConfirmedCleanupDiagnostic(observationFailure)).toBe(false);
+    if (evidence !== "missing") await fixture.acknowledged();
+    if (evidence !== "retained-directory") await fs.rm(fixture.directory, { recursive: true });
+    if (evidence === "cleanup-error") vi.spyOn(fs, "rm").mockRejectedValueOnce(new Error("Receipt cleanup failed"));
+    fixture.exit();
+
+    const result = await fixture.supervisor.completion;
+    expect(result.error).toBeInstanceOf(Error);
+    await expect(fixture.supervisor.terminate()).rejects.toBe(result.error);
+    expect(fixture.supervisor.isConfirmedCleanupDiagnostic(result.error)).toBe(evidence === "confirmed");
+    expect(fixture.supervisor.isConfirmedCleanupDiagnostic(new Error(result.error!.message))).toBe(false);
+    expect(fixture.supervisor.isConfirmedCleanupDiagnostic(undefined)).toBe(false);
+    if (evidence === "confirmed") {
+      expect(result.error).toMatchObject({ message: "Terminal receipt observation failed; descendant cleanup was confirmed.", cause: { cause: observationFailure } });
+      const other = await supervisorFixture(true);
+      other.exit();
+      await other.supervisor.completion;
+      expect(other.supervisor.isConfirmedCleanupDiagnostic(result.error)).toBe(false);
+    }
+  });
+
+  it.each([
+    { ...serviceOwner, lifecycleGeneration: "" },
+    { ...serviceOwner, lifecycleGeneration: "a".repeat(129) },
+    { ...serviceOwner, lifecycleGeneration: "not a generation" },
+    { ...serviceOwner, lifecycleInstanceId: "not-a-uuid" },
+    { ...serviceOwner, taskId: "not-a-uuid" },
+    { ...serviceOwner, voiceRequestId: "not-a-uuid" },
+    { ...serviceOwner, serviceId: "other" },
+    { ...serviceOwner, tabId: "fake-tab" }
+  ])("rejects an invalid service binding before observing its process: %j", owner => {
+    const onExit = vi.fn();
+    expect(() => new TerminalSupervisor({ pid: process.pid, onExit, kill: vi.fn() }, "/unopened", {
+      owner, executionId: "execution", bootId: "boot", pidNamespace: "pid:[1]", directory: "/unopened"
+    } as TerminalExecutionBinding)).toThrow("Terminal execution owner is invalid");
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
+  it("accepts original service receipts without a tab or Forge owner", async () => {
+    const fixture = await supervisorFixture(true, serviceOwner);
+    await fixture.receipt("ready", fixture.identity);
+    await fixture.supervisor.ready();
+    await fixture.receipt("complete", { ...fixture.identity, exitCode: 0 });
+    fixture.exit();
+    await expect(fixture.supervisor.terminate()).resolves.toBeUndefined();
+    expect(await fs.readdir(fixture.directory)).toEqual(["complete.json", "ready.json"]);
+  });
+
+  it.each([
+    undefined, { ...serviceOwner, serviceId: "other-service" },
+    { ...serviceOwner, lifecycleGeneration: "lifecycle-6" },
+    { ...serviceOwner, lifecycleInstanceId: "44444444-4444-4444-8444-444444444444" },
+    { ...serviceOwner, taskId: "44444444-4444-4444-8444-444444444444" },
+    { ...serviceOwner, voiceRequestId: "44444444-4444-4444-8444-444444444444" },
+    { ...serviceOwner, tabId: "invented-tab" },
+    { workerId: "worker", attemptId: "attempt", tabId: "tab" }
+  ])("rejects missing, foreign or expired service ownership: %j", async owner => {
+    const fixture = await supervisorFixture(true, serviceOwner);
+    await fixture.receipt("ready", { ...fixture.identity, owner });
+    await expect(fixture.supervisor.ready()).rejects.toThrow("invalid ownership receipt");
+    await fixture.receipt("ready", fixture.identity);
+    await fixture.receipt("complete", { ...fixture.identity, owner, exitCode: 0 });
+    fixture.exit();
+    await expect(fixture.supervisor.terminate()).rejects.toThrow("without confirming its descendants stopped");
+    expect(await fs.readdir(fixture.directory)).toEqual(["complete.json", "ready.json"]);
+  });
+
+  it("pins service ownership independently of a caller mutating its binding", async () => {
+    const owner = { ...serviceOwner };
+    const fixture = await supervisorFixture(true, owner);
+    owner.lifecycleGeneration = "lifecycle-8";
+    await fixture.receipt("ready", { ...fixture.identity, owner });
+    await expect(fixture.supervisor.ready()).rejects.toThrow("invalid ownership receipt");
+    fixture.exit();
+    await fixture.supervisor.completion;
+  });
+
   it("retains execution-bound evidence after a command exits before startup is observed", async () => {
     const fixture = await supervisorFixture(true);
     await fixture.receipt("ready", fixture.identity);
@@ -286,7 +383,7 @@ describe("TerminalSupervisor ownership receipts", () => {
   });
 });
 
-async function supervisorFixture(durable = false) {
+async function supervisorFixture(durable = false, owner: TerminalExecutionBinding["owner"] = { workerId: "worker", attemptId: "attempt", tabId: "tab" }) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-terminal-receipt-test-"));
   directories.push(directory);
   let exit!: () => void;
@@ -295,7 +392,7 @@ async function supervisorFixture(durable = false) {
     onExit: (listener: () => void) => { exit = listener; return { dispose() {} }; },
     kill: vi.fn()
   };
-  const execution = { owner: { workerId: "worker", attemptId: "attempt", tabId: "tab" }, executionId: "test-execution", bootId: "test-boot", pidNamespace: "pid:[test-namespace]", directory };
+  const execution = { owner, executionId: "test-execution", bootId: "test-boot", pidNamespace: "pid:[test-namespace]", directory };
   const stat = await fs.readFile(`/proc/${process.pid}/stat`, "utf8");
   const identity = {
     executionId: execution.executionId, bootId: execution.bootId, pidNamespace: execution.pidNamespace, owner: execution.owner,

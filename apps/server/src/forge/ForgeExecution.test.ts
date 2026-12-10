@@ -12,6 +12,17 @@ const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 
 describe("Forge execution recovery evidence", () => {
+  it("rejects service owners before creating a Forge execution directory", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-forge-owner-"));
+    roots.push(root);
+    const recovery = new ForgeExecutionRecovery(root);
+    await expect(recovery.prepare({
+      kind: "service", serviceId: "voice-context", lifecycleInstanceId: randomUUID(),
+      lifecycleGeneration: "generation-1", taskId: randomUUID(), voiceRequestId: randomUUID()
+    } as never)).rejects.toThrow("Forge execution owner is invalid");
+    expect(await fs.readdir(root)).toEqual([]);
+  });
+
   it("accepts only completion bound to the launched execution and supervisor", async () => {
     const { recovery, execution, receipt } = await fixture();
     await receipt("complete", { exitCode: 0 });

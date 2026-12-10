@@ -1,3 +1,7 @@
+import type { LifecycleDomainAdmission } from "../lifecycle/LifecycleDomainAdmission.js";
+import type { PlannerRequest, PreparedPlannerExecution } from "../agents/PlannerExecution.js";
+import { PluginSessionLaunchCleanupError } from "@cloudx/plugin-api";
+import { AgentAccountStore } from "../agents/AgentAccountStore.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -36,6 +40,7 @@ export interface VoicePlannerInput extends VoiceTrace {
   transcript: string;
   context: Record<string, unknown>;
   signal?: AbortSignal;
+  plannerRequest?: PlannerRequest;
 }
 
 export interface VoicePlanner {
@@ -50,6 +55,9 @@ export interface CodexExecRunOptions {
   taskLabel?: string;
   imagePaths?: string[];
   signal?: AbortSignal;
+  plannerRequest?: PlannerRequest;
+  preparedPlanner?: PreparedPlannerExecution;
+  schemaContent?: string;
 }
 
 type ModelProvider = string | (() => string);
@@ -63,8 +71,12 @@ export class CodexExecVoicePlanner implements VoicePlanner {
   ) {}
 
   async plan(input: VoicePlannerInput): Promise<VoiceActionPlan> {
+    if (!input.plannerRequest)
+      throw new Error("Voice planning requires its original explicitly selected request allocation.");
     const prompt = buildVoicePrompt(input.transcript, input.context);
     const model = typeof this.modelProvider === "function" ? this.modelProvider() : this.modelProvider;
+    if (model !== input.plannerRequest.model)
+      throw new Error("The planner model changed. Confirm a current account choice again.");
     const startedAt = Date.now();
     this.logger?.info(
       {
@@ -84,7 +96,8 @@ export class CodexExecVoicePlanner implements VoicePlanner {
         schemaPath: resolveVoiceSchemaPath(),
         outputPrefix: "cloudx-voice-plan-",
         taskLabel: "voice planner",
-        signal: input.signal
+        signal: input.signal,
+        plannerRequest: input.plannerRequest
       });
       const plan = parseVoiceActionPlan(JSON.parse(output));
       this.logger?.info(
@@ -223,29 +236,68 @@ export function compactVoicePromptContext(context: Record<string, unknown>): Rec
   };
 }
 
-export function runCodexExec(model: string, prompt: string, options: CodexExecRunOptions = {}): Promise<string> {
+export function runCodexExec(model: string, prompt: string, options: CodexExecRunOptions = {}, admission?: LifecycleDomainAdmission): Promise<string> {
+  options = { ...options };
+  const run = async () => {
+    if (options.plannerRequest && !options.preparedPlanner)
+      throw new Error("Voice native execution requires its original reserved account and complete service lease.");
+    if (options.preparedPlanner) {
+      if (options.imagePaths?.length) throw new Error("The reserved voice-plan operation does not authorize image inputs.");
+      if (typeof options.schemaContent !== "string") throw new Error("The original reserved planner schema is required.");
+      AgentAccountStore.assertPreparedPlannerExecution(options.preparedPlanner, { model, prompt, schema: options.schemaContent });
+      options = { ...options, signal: options.preparedPlanner.signal };
+    }
+    return runAdmittedCodexExec(model, prompt, options);
+  };
+  return admission ? admission.run(run) : run();
+}
+
+async function runAdmittedCodexExec(model: string, prompt: string, options: CodexExecRunOptions): Promise<string> {
   if (options.signal?.aborted) {
-    return Promise.reject(codexAbortReason(options.signal));
+    throw codexAbortReason(options.signal);
+  }
+  options.preparedPlanner?.assertCurrent();
+  const taskLabel = options.taskLabel ?? "structured runner";
+  const timeoutMs = options.timeoutMs ?? CODEX_EXEC_TIMEOUT_MS;
+  const maxOutputBytes = options.maxOutputBytes ?? CODEX_EXEC_MAX_OUTPUT_BYTES;
+  if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1)
+    throw new Error("Codex exec requires a positive safe integer output byte limit.");
+  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), options.outputPrefix ?? "cloudx-codex-structured-"));
+  const outputPath = path.join(outputDir, "last-message.json");
+  let retainOutput = false;
+  let child: ReturnType<typeof spawn>;
+  try {
+    let schemaPath = options.schemaPath ?? resolveVoiceSchemaPath();
+    if (options.preparedPlanner) {
+      schemaPath = path.join(outputDir, "schema.json");
+      fs.writeFileSync(schemaPath, options.schemaContent!, { mode: 0o600, flag: "wx" });
+    }
+    const env = options.preparedPlanner?.environment ?? process.env;
+    const launch = options.preparedPlanner
+      ? { command: options.preparedPlanner.command, args: buildCodexExecArgs(model, schemaPath, outputPath) }
+      : buildCodexExecLaunch(model, schemaPath, outputPath, env, options.imagePaths);
+    const launchOptions = {
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
+      env: buildToolEnv(env)
+    };
+    if (options.signal?.aborted) throw codexAbortReason(options.signal);
+    options.preparedPlanner?.assertCurrent();
+    if (options.preparedPlanner) {
+      retainOutput = true;
+      await options.preparedPlanner.dispatch();
+      if (options.signal?.aborted) throw codexAbortReason(options.signal);
+      options.preparedPlanner.assertCurrent();
+    }
+    child = spawn(launch.command, launch.args, launchOptions);
+  } catch (error) {
+    if (!retainOutput) {
+      try { fs.rmSync(outputDir, { recursive: true, force: true }); }
+      catch (cleanup) { throw new PluginSessionLaunchCleanupError(error, cleanup, "Original Codex launch and cleanup remain unresolved."); }
+    }
+    throw error;
   }
   return new Promise((resolve, reject) => {
-    const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), options.outputPrefix ?? "cloudx-codex-structured-"));
-    const outputPath = path.join(outputDir, "last-message.json");
-    const launch = buildCodexExecLaunch(model, options.schemaPath ?? resolveVoiceSchemaPath(), outputPath, process.env, options.imagePaths);
-    const taskLabel = options.taskLabel ?? "structured runner";
-    const timeoutMs = options.timeoutMs ?? CODEX_EXEC_TIMEOUT_MS;
-    const maxOutputBytes = options.maxOutputBytes ?? CODEX_EXEC_MAX_OUTPUT_BYTES;
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(launch.command, launch.args, {
-        detached: process.platform !== "win32",
-        stdio: ["pipe", "pipe", "pipe"],
-        env: buildToolEnv(process.env)
-      });
-    } catch (error) {
-      fs.rmSync(outputDir, { recursive: true, force: true });
-      reject(error);
-      return;
-    }
     const processGroupId = child.pid;
     let stdout = "";
     let stderr = "";
@@ -270,14 +322,14 @@ export function runCodexExec(model: string, prompt: string, options: CodexExecRu
         clearTimeout(processGroupPoll);
       }
       options.signal?.removeEventListener("abort", abort);
-      fs.rmSync(outputDir, { recursive: true, force: true });
+      if (!retainOutput) fs.rmSync(outputDir, { recursive: true, force: true });
     };
     const settleResolve = (value: string) => {
       if (settled) {
         return;
       }
       settled = true;
-      cleanup();
+      try { cleanup(); } catch (error) { reject(error); return; }
       resolve(value);
     };
     const settleReject = (error: unknown) => {
@@ -285,7 +337,8 @@ export function runCodexExec(model: string, prompt: string, options: CodexExecRu
         return;
       }
       settled = true;
-      cleanup();
+      try { cleanup(); }
+      catch (cleanupError) { reject(new PluginSessionLaunchCleanupError(error, cleanupError, "Original Codex execution and cleanup remain unresolved.")); return; }
       reject(error);
     };
     const terminate = (signal: NodeJS.Signals) => {
@@ -365,9 +418,9 @@ export function runCodexExec(model: string, prompt: string, options: CodexExecRu
       }
       if (code === 0) {
         try {
-          settleResolve(fs.readFileSync(outputPath, "utf8").trim());
-        } catch {
-          settleResolve(extractLastJsonObject(stdout));
+          settleResolve(readCodexOutput(outputPath, maxOutputBytes, taskLabel));
+        } catch (error) {
+          settleReject(error);
         }
       } else {
         settleReject(new Error(`codex exec ${taskLabel} failed with code ${code}: ${summarizeCodexError(stderr || stdout, model)}`));
@@ -397,12 +450,43 @@ export function runCodexExec(model: string, prompt: string, options: CodexExecRu
         stopWithError(error);
       }
     });
+    if (options.signal?.aborted) {
+      abort();
+      return;
+    }
     try {
       childStdin.end(prompt);
     } catch (error) {
       stopWithError(error instanceof Error ? error : new Error(String(error)));
     }
   });
+}
+
+function readCodexOutput(outputPath: string, maxOutputBytes: number, taskLabel: string): string {
+  const descriptor = fs.openSync(outputPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  let failure: { error: unknown } | undefined;
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile()) throw new Error(`codex exec ${taskLabel} final message is not a regular file.`);
+    const limitError = new Error(`codex exec ${taskLabel} final message exceeded the ${maxOutputBytes} byte output limit.`);
+    if (stat.size > maxOutputBytes) throw limitError;
+    const output = Buffer.alloc(maxOutputBytes + 1);
+    let outputBytes = 0;
+    while (true) {
+      const bytesRead = fs.readSync(descriptor, output, { offset: outputBytes, length: output.length - outputBytes });
+      if (bytesRead === 0) return output.subarray(0, outputBytes).toString("utf8").trim();
+      outputBytes += bytesRead;
+      if (outputBytes > maxOutputBytes) throw limitError;
+    }
+  } catch (error) {
+    failure = { error };
+    throw error;
+  } finally {
+    try { fs.closeSync(descriptor); }
+    catch (cleanup) {
+      throw failure ? new PluginSessionLaunchCleanupError(failure.error, cleanup, "Original Codex output read and descriptor cleanup remain unresolved.") : cleanup;
+    }
+  }
 }
 
 function stopCodexProcess(child: ReturnType<typeof spawn>, signal: NodeJS.Signals, processGroupId = child.pid): void {
@@ -552,15 +636,6 @@ function resolveVoiceSchemaPath(): string {
     throw new Error("Missing voice-plan.schema.json for Codex voice planner.");
   }
   return found;
-}
-
-function extractLastJsonObject(output: string): string {
-  const trimmed = output.trim();
-  const start = trimmed.lastIndexOf("\n{");
-  if (start !== -1) {
-    return trimmed.slice(start + 1);
-  }
-  return trimmed;
 }
 
 export function summarizeCodexError(output: string, model?: string): string {

@@ -137,6 +137,8 @@ export class CodexNativeWorkObservation {
     if (this.pending.size >= 64) throw new Error("Native work observation exceeded its pending request limit.");
     const request = {
       threadId: this.state.threadId, method: message.method,
+      attachmentRejectionId: message.method === "thread/goal/set" && typeof message.params.objective === "string"
+        ? this.state.attachmentRejection?.id : undefined,
       resumeGoal: message.method === "thread/goal/set" && message.params.status === "active" &&
         message.params.objective == null && !Object.hasOwn(message.params, "tokenBudget")
     };
@@ -163,7 +165,7 @@ export class CodexNativeWorkObservation {
         this.startTurn(message.result?.turn?.id);
       } else if (Object.hasOwn(message.result ?? {}, "goal")) {
         if (request.resumeGoal && message.result.goal?.threadId === this.state.threadId && message.result.goal.status === "active") this.goalResumed = true;
-        this.observeGoal(message.result.goal);
+        this.observeGoal(message.result.goal, request.attachmentRejectionId);
       }
       return;
     }
@@ -187,8 +189,10 @@ export class CodexNativeWorkObservation {
     this.persist();
   }
 
-  observeGoal(goal) {
+  observeGoal(goal, attachmentRejectionId) {
     if (goal !== null && (goal?.threadId !== this.state.threadId || !GOAL_STATUSES.has(goal?.status))) return;
+    if (goal && attachmentRejectionId && this.state.attachmentRejection?.id === attachmentRejectionId)
+      delete this.state.attachmentRejection;
     this.goalObserved = true;
     if (goal === null) delete this.state.goalStatus;
     else this.state.goalStatus = goal.status;

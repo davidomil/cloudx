@@ -9,6 +9,7 @@ import { afterEach, expect, it } from "vitest";
 import type { PreparedAgentLaunch } from "@cloudx/plugin-api";
 import { readCodexVersion } from "../../../../scripts/codex-updater.mjs";
 import { AgentLaunchRecords } from "../agents/AgentLaunchRecords.js";
+import { createAppServerTestClient } from "../appServer/AppServerTestContext.js";
 import { AppServerClient } from "../appServer/AppServerClient.js";
 import { OwnedAppServerTransport } from "../appServer/OwnedAppServerTransport.js";
 import { readDirectoryIdentity } from "../directoryIdentity.js";
@@ -40,10 +41,12 @@ async function fixture(providerUrl = "http://127.0.0.1:9/v1") {
   await new AgentLaunchRecords(data).record({ providerId: "codex", tabId, executionId: randomUUID(), command: binary!, version, cwd: root, args: [], env, enforcedEnvironmentKeys: [], configurationPaths: [] });
   const launch: PreparedAgentLaunch = { tabId, cwd: root, command: binary!, configurationArgs: [], env };
   const connect = async () => {
-    const transport = await OwnedAppServerTransport.create(launch);
-    const client = new AppServerClient(transport);
+    const { client, transport } = await createAppServerTestClient(async (owner) => {
+      const transport = await OwnedAppServerTransport.create(owner, launch);
+      return { client: new AppServerClient(owner, () => transport), transport };
+    });
     let closed = false;
-    const close = async () => { if (closed) return; closed = true; client.close(); await transport.terminate(); };
+    const close = async () => { if (closed) return; closed = true; await client.dispose(); };
     cleanup.push(close);
     await client.request("initialize", { clientInfo: { name: "cloudx_native_storage", version: "1" }, capabilities: { experimentalApi: true } });
     transport.send({ method: "initialized", params: {} });

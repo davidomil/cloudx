@@ -5,12 +5,14 @@ import type { AgentCooperationContext } from "../cooperationAgent/AgentCooperati
 import type { SessionStore } from "../sessionStore.js";
 import { requireCooperation } from "../cooperation/CooperationError.js";
 import { cooperationHostTab } from "./CooperationRoutes.js";
+import { ApplicationRequests } from "../lifecycle/ApplicationRequests.js";
 
 /** Reconcile only after every tab owner restores; teardown is not tab removal. */
 export class CooperationHost {
   private readonly disposers: Array<() => void> = [];
   private pending: Promise<void> = Promise.resolve();
   private stopped = false;
+  private failure?: { reason: unknown };
 
   constructor(private readonly boards: BlackboardService, private readonly contexts: AgentCooperationContext,
     private readonly sessions: SessionStore, private readonly report: (error: unknown) => void,
@@ -40,7 +42,11 @@ export class CooperationHost {
     for (const dispose of this.disposers.splice(0)) dispose();
   }
 
-  async dispose(): Promise<void> { this.beginShutdown(); await this.pending; }
+  async dispose(): Promise<void> {
+    this.beginShutdown();
+    await this.pending;
+    if (this.failure) throw this.failure.reason;
+  }
 
   async beginContinuation(tabId: string): Promise<boolean> {
     if (!this.boards.assignmentForTab(tabId)) return false;
@@ -76,8 +82,15 @@ export class CooperationHost {
     for (const tab of tabs) await this.contexts.prepare(tab.id);
   }
 
-  private enqueue(operation: () => Promise<void>): void {
-    if (this.stopped) return;
-    this.pending = this.pending.then(operation).catch(this.report);
+  private enqueue(operation: () => Promise<void>): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    const previous = this.pending;
+    const work = ApplicationRequests.track(() => previous.then(operation));
+    const reported = work.then(() => undefined, reason => {
+      this.failure ??= { reason };
+      this.report(reason);
+    });
+    this.pending = reported.then(() => undefined, reason => { this.failure ??= { reason }; });
+    return work;
   }
 }

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type RefObject } from "react";
 import { AlertTriangle, Bell, BellRing, Bot, CheckCheck, ChevronDown, Columns2, GitBranch, LayoutTemplate, Maximize2, Mic, MicOff, Minimize2, Monitor, MoreHorizontal, PanelTopOpen, Pencil, Play, Plus, RefreshCw, Rows3, Save, Search, Settings, SquarePlus, Trash2, Wifi, WifiOff, Wrench, X } from "lucide-react";
 
-import { AGENT_ACCOUNT_HOOKS, AGENT_ACCOUNTS_PLUGIN_ID, AGENT_TERMINAL_PLUGIN_ID, AGENT_USAGE_PLUGIN_ID, isAgentProviderId, type AgentAccountsState, type AgentProviderId, type AgentSelection, DEFAULT_WORKSPACE_MAX_PANES, isAgentTab, type AgentUsageReadResult, RULES_SKILLS_PLUGIN_ID, UI_RENDERER_ICON_BUTTON, UI_RENDERER_STATUS_DOT, readWorkspaceUiInstruction, type AutomationRunSummary, type CloudxConfigResponse, type CloudxConfigValues, type CloudxNotification, type CloudxRule, type CodexSessionResumeMode, type ConfigValue, type CreateTabRequest, type PersonalityTemplate, type PluginDescriptor, type PluginId, type RulesSkillsGitState, type RulesSkillsStore, type StatePersistenceStatus, type TabLayoutState, type UiContributionDescriptor, type UiContributionSlot, type VoiceExecutionResult, type WorkspaceLayoutTemplate, type WorkspaceStateResponse, type WorkspaceTab, type WorkspaceTabsUpdate, type WorkspaceUiInstruction, type WorkspaceWindow } from "@cloudx/shared";
+import { AGENT_ACCOUNT_HOOKS, AGENT_ACCOUNTS_PLUGIN_ID, AGENT_TERMINAL_PLUGIN_ID, AGENT_USAGE_PLUGIN_ID, isAgentProviderId, type AgentAccountsState, type AgentProviderId, type AgentSelection, DEFAULT_WORKSPACE_MAX_PANES, isAgentTab, type AgentUsageReadResult, RULES_SKILLS_PLUGIN_ID, UI_RENDERER_ICON_BUTTON, UI_RENDERER_STATUS_DOT, readWorkspaceUiInstruction, type AutomationRunSummary, type CloudxConfigResponse, type CloudxConfigValues, type CloudxNotification, type CloudxRule, type CodexSessionResumeMode, type ConfigValue, type CreateTabRequest, type PersonalityTemplate, type PluginDescriptor, type PluginId, type RulesSkillsGitState, type RulesSkillsStore, type StatePersistenceStatus, type TabLayoutState, type UiContributionDescriptor, type UiContributionSlot, type VoiceExecutionResult, type PlannerAccountSelection, type WorkspaceLayoutTemplate, type WorkspaceStateResponse, type WorkspaceTab, type WorkspaceTabsUpdate, type WorkspaceUiInstruction, type WorkspaceWindow } from "@cloudx/shared";
 
 import {
   applyLayoutTemplate,
@@ -83,6 +83,8 @@ import { noSystemTextAssistProps } from "./inputAssist.js";
 import { attemptPortraitOrientationLock } from "./orientationLock.js";
 import { useOutsidePointerDismiss } from "./outsidePointer.js";
 import { AgentSwitchMenu, useAgentSwitchMenu } from "./AgentSwitchMenu.js";
+import { VoicePlannerAccountChoice } from "./VoicePlannerAccountChoice.js";
+import { startConfirmedVoiceCapture } from "./voiceCapture.js";
 import { openNativeWorkDetails } from "./nativeWorkDetails.js";
 import { useCooperationBoards } from "./cooperation/cooperationBoards.js";
 import { agentSelection, agentTabChoices } from "./agentTabChoice.js";
@@ -229,6 +231,9 @@ export function App() {
   const [voiceMessage, setVoiceMessage] = useState<string | undefined>();
   const [liveTranscript, setLiveTranscript] = useState<string | undefined>();
   const [manualTranscript, setManualTranscript] = useState("");
+  const [voiceChoice, setVoiceChoice] = useState<{ action: "send" | "record"; controller: AbortController; run: (selection: PlannerAccountSelection, signal: AbortSignal) => Promise<void> }>();
+  const voiceChoicePending = useRef(false);
+  const voiceInputController = useRef<AbortController | undefined>(undefined);
   const [notifications, setNotifications] = useState<CloudxNotification[]>([]);
   const [notificationToastIds, setNotificationToastIds] = useState<Set<string>>(() => new Set());
   const [notificationCenterOpen, setNotificationCenterOpen] = useState(false);
@@ -305,6 +310,8 @@ export function App() {
     );
     const interval = window.setInterval(() => void checkConnection(), 5000);
     return () => {
+      voiceChoicePending.current = false;
+      voiceInputController.current?.abort(new Error("Voice input closed."));
       audioSessionRef.current?.cancel();
       closeWorkspaceSocket();
       workspaceWritesRef.current?.dispose();
@@ -959,21 +966,56 @@ export function App() {
       setError("Voice commands are disabled in Cloudx settings.");
       return;
     }
-    setVoiceState("processing");
-    setVoiceMessage("AI is thinking and controlling Cloudx...");
-    setLiveTranscript(undefined);
-    setError(undefined);
-    try {
-      const result = await submitTranscript(manualTranscript, activeTabId, currentVoiceClientContext());
-      setManualTranscript("");
-      await refresh();
-      applyVoiceResult(result);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setVoiceState("idle");
-      setVoiceMessage(undefined);
+    const transcript = manualTranscript;
+    const tabId = activeTabId;
+    const clientContext = currentVoiceClientContext();
+    requestPlannerChoice("send", async (selection, signal) => {
+      setVoiceState("processing");
+      setVoiceMessage("AI is thinking and controlling Cloudx...");
+      setLiveTranscript(undefined);
+      setError(undefined);
+      try {
+        const result = await submitTranscript(transcript, selection, tabId, clientContext, undefined, signal);
+        signal.throwIfAborted();
+        setManualTranscript(current => current === transcript ? "" : current);
+        await refresh();
+        signal.throwIfAborted();
+        applyVoiceResult(result);
+      } catch (err) {
+        if (!signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!signal.aborted) { setVoiceState("idle"); setVoiceMessage(undefined); }
+        if (voiceInputController.current?.signal === signal) voiceInputController.current = undefined;
+      }
+    });
+  }
+
+  function requestPlannerChoice(action: "send" | "record", run: (selection: PlannerAccountSelection, signal: AbortSignal) => Promise<void>) {
+    if (voiceState !== "idle" || voiceChoicePending.current) return;
+    voiceChoicePending.current = true;
+    const controller = new AbortController();
+    voiceInputController.current = controller;
+    setVoiceChoice({ action, controller, run });
+  }
+
+  function cancelPlannerChoice() {
+    voiceChoicePending.current = false;
+    voiceChoice?.controller.abort(new Error("Planner account choice canceled."));
+    if (voiceInputController.current === voiceChoice?.controller) voiceInputController.current = undefined;
+    setVoiceChoice(undefined);
+  }
+
+  function confirmPlannerChoice(selection: PlannerAccountSelection) {
+    const request = voiceChoice;
+    if (!request || !voiceChoicePending.current) return;
+    if (!aiControlEnabled || !voiceCommandsEnabled || request.action === "record" && !microphoneEnabled) {
+      cancelPlannerChoice();
+      setError("Voice input was disabled. Start a new request after enabling it.");
+      return;
     }
+    voiceChoicePending.current = false;
+    setVoiceChoice(undefined);
+    void request.run(selection, request.controller.signal);
   }
 
   async function handleMic() {
@@ -988,20 +1030,24 @@ export function App() {
       return;
     }
     if (voiceState === "recording" && audioSessionRef.current) {
+      const controller = voiceInputController.current;
       setVoiceState("processing");
       setVoiceMessage("Stopping recording and transcribing with local Faster Whisper.");
       try {
         const result = await audioSessionRef.current.stop();
+        controller?.signal.throwIfAborted();
         audioSessionRef.current = undefined;
         await refresh();
+        controller?.signal.throwIfAborted();
         applyVoiceResult(result);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!controller?.signal.aborted) setError(err instanceof Error ? err.message : String(err));
       } finally {
         audioSessionRef.current = undefined;
-        setVoiceState("idle");
-        setVoiceMessage(undefined);
-        setLiveTranscript(undefined);
+        if (!controller?.signal.aborted) {
+          setVoiceState("idle"); setVoiceMessage(undefined); setLiveTranscript(undefined);
+        }
+        if (voiceInputController.current === controller) voiceInputController.current = undefined;
       }
       return;
     }
@@ -1010,33 +1056,50 @@ export function App() {
       setError(microphoneUnavailableReason);
       return;
     }
-    setVoiceState("recording");
-    setVoiceMessage("Listening and streaming microphone audio...");
-    setLiveTranscript(undefined);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: voiceAudioConstraints(selectedAudioInputId) });
-      void refreshAudioInputs();
-      audioSessionRef.current = await startAudioStream(
-        stream,
-        activeTabId,
-        currentVoiceClientContext(),
-        (status) => {
-          setVoiceState(status.status === "recording" || status.status === "receiving" ? "recording" : "processing");
-          setVoiceMessage(status.message);
-        },
-        (transcript) => {
-          setLiveTranscript(transcript.text);
-          if (transcript.final) {
-            setVoiceMessage("AI is thinking and controlling Cloudx...");
-          }
-        }
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setVoiceState("idle");
-      setVoiceMessage(undefined);
+    const tabId = activeTabId;
+    const clientContext = currentVoiceClientContext();
+    const audioInputId = selectedAudioInputId;
+    requestPlannerChoice("record", async (selection, signal) => {
+      setVoiceState("recording");
+      setVoiceMessage("Listening and streaming microphone audio...");
       setLiveTranscript(undefined);
-    }
+      try {
+        const session = await startConfirmedVoiceCapture(signal,
+          () => navigator.mediaDevices.getUserMedia({ audio: voiceAudioConstraints(audioInputId) }),
+          stream => startAudioStream(
+            stream,
+            selection,
+            tabId,
+            clientContext,
+            (status) => {
+              if (signal.aborted) return;
+              setVoiceState(status.status === "recording" || status.status === "receiving" ? "recording" : "processing");
+              setVoiceMessage(status.message);
+            },
+            (transcript) => {
+              if (signal.aborted) return;
+              setLiveTranscript(transcript.text);
+              if (transcript.final) {
+                setVoiceMessage("AI is thinking and controlling Cloudx...");
+              }
+            },
+            undefined,
+            signal
+          )
+        );
+        signal.throwIfAborted();
+        audioSessionRef.current = session;
+        void refreshAudioInputs();
+      } catch (err) {
+        if (!signal.aborted) {
+          setError(err instanceof Error ? err.message : String(err));
+          setVoiceState("idle");
+          setVoiceMessage(undefined);
+          setLiveTranscript(undefined);
+        }
+        if (voiceInputController.current?.signal === signal) voiceInputController.current = undefined;
+      }
+    });
   }
 
   async function refreshAudioInputs() {
@@ -1074,11 +1137,6 @@ export function App() {
     setAudioInputMenuOpen(nextOpen);
     if (nextOpen) {
       setAudioInputError(undefined);
-      try {
-        await requestAudioInputEnumerationAccess();
-      } catch (err) {
-        setAudioInputError(err instanceof Error ? err.message : String(err));
-      }
       await refreshAudioInputs();
     }
   }
@@ -1450,6 +1508,7 @@ export function App() {
 
   return (
     <main className="app-shell">
+      {voiceChoice ? <VoicePlannerAccountChoice action={voiceChoice.action} onCancel={cancelPlannerChoice} onConfirm={confirmPlannerChoice} /> : null}
       <header className="topbar">
         <div className="brand">
           <GitBranch size={18} />

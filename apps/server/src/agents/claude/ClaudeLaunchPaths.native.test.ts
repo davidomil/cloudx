@@ -8,6 +8,9 @@ import type { PluginSession } from "@cloudx/plugin-api";
 import type { ClaudeLaunchMode, WorkspaceTab } from "@cloudx/shared";
 import { expect, it, vi } from "vitest";
 import headless from "@xterm/headless";
+import { ArtifactStore } from "../../../../../scripts/release/artifact-store.mjs";
+import { ReleaseJournal } from "../../../../../scripts/release/journal.mjs";
+import { InstallationOwner } from "../../../../../scripts/release/release-owner.mjs";
 
 import { CodexTerminalPlugin } from "../../plugins/CodexTerminalPlugin.js";
 import { CodexConversationRecovery } from "../../plugins/CodexConversationRecovery.js";
@@ -207,6 +210,10 @@ async function launchFixture(mode: ClaudeLaunchMode, acknowledgedTabs: string[] 
     ANTHROPIC_API_KEY: "fake-inherited-unselected-key", ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" };
   const accounts = new AgentAccountStore(dataDir, env);
+  accounts.bindInstallationOwner(new InstallationOwner({
+    journal: new ReleaseJournal(path.join(root, "installation")),
+    store: new ArtifactStore({ root: path.join(root, "artifacts") }),
+  }));
   await fs.mkdir(accounts.providerHome("claude"), { recursive: true });
   await fs.writeFile(path.join(accounts.providerHome("claude"), "settings.json"), "{}\n");
   const account = await accounts.create({ providerId: "claude", label: "Selected synthetic account", kind: "api-key", apiKey: "fake-selected-local-key" });

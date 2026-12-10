@@ -314,6 +314,10 @@ class FileBrowserSession implements PluginSession {
     private readonly getConfig: () => Record<string, ConfigValue>
   ) {}
 
+  hasExited(): boolean {
+    return true;
+  }
+
   snapshot(): PluginSessionSnapshot {
     return {
       tabId: this.tab.id,
