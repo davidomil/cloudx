@@ -24,6 +24,7 @@ static const char *unit_interface = "org.freedesktop.systemd1.Unit";
 static const char *service_interface = "org.freedesktop.systemd1.Service";
 
 struct service_observation {
+    const char *phase;
     struct managed_host_self self;
     pid_t manager_pid;
     uid_t manager_uid;
@@ -61,14 +62,15 @@ static void dispose_observation(struct service_observation *observed) {
     free(observed->kill_mode);
 }
 
-static int manager_credentials(sd_bus *bus, pid_t *pid, uid_t *uid, char **name) {
+static int manager_credentials(sd_bus *bus, pid_t *pid, uid_t *uid, char **name, const char **phase) {
     sd_bus_creds *credentials = NULL;
     const char *unique = NULL;
+    *phase = "manager-credentials";
     int result = sd_bus_get_name_creds(bus, "org.freedesktop.systemd1",
         SD_BUS_CREDS_PID | SD_BUS_CREDS_UID | SD_BUS_CREDS_UNIQUE_NAME, &credentials);
-    if (result >= 0) result = sd_bus_creds_get_pid(credentials, pid);
-    if (result >= 0) result = sd_bus_creds_get_uid(credentials, uid);
-    if (result >= 0) result = sd_bus_creds_get_unique_name(credentials, &unique);
+    if (result >= 0) { *phase = "manager-pid"; result = sd_bus_creds_get_pid(credentials, pid); }
+    if (result >= 0) { *phase = "manager-uid"; result = sd_bus_creds_get_uid(credentials, uid); }
+    if (result >= 0) { *phase = "manager-unique-name"; result = sd_bus_creds_get_unique_name(credentials, &unique); }
     if (result >= 0) {
         *name = strdup(unique);
         if (!*name) result = -ENOMEM;
@@ -176,25 +178,31 @@ static int observe_service_until(struct service_observation *observed, uint64_t 
     char *current_name = NULL;
     pid_t current_pid = -1;
     uid_t current_uid = (uid_t) -1;
+    observed->phase = "self";
     int result = managed_host_observe_self(&observed->self);
     if (result < 0) return result;
     if (observed->self.uid == 0) return -EPERM;
+    observed->phase = "private-bus";
     result = open_private_bus_until(&observed->self, &bus, deadline);
     if (result < 0) goto finish;
     if ((result = service_budget(bus, deadline)) < 0) goto finish;
-    result = manager_credentials(bus, &observed->manager_pid, &observed->manager_uid, &observed->manager_name);
+    result = manager_credentials(bus, &observed->manager_pid, &observed->manager_uid, &observed->manager_name, &observed->phase);
     if (result < 0) goto finish;
     if (observed->manager_pid <= 1 || observed->manager_uid != observed->self.uid) { result = -EPERM; goto finish; }
+    observed->phase = "manager-process";
     if ((result = observe_manager_process(observed)) < 0) goto finish;
     if ((result = service_budget(bus, deadline)) < 0) goto finish;
+    observed->phase = "manager-version";
     result = sd_bus_get_property_string(bus, observed->manager_name, manager_path, manager_interface, "Version", NULL, &observed->version);
     if (result < 0) goto finish;
     char *version_end = NULL;
     unsigned long version = strtoul(observed->version, &version_end, 10);
     if (version_end == observed->version || version < 259) { result = -EPROTONOSUPPORT; goto finish; }
+    observed->phase = "self-pidfd";
     descriptor = managed_host_self_pidfd();
     if (descriptor < 0) { result = descriptor; goto finish; }
     if ((result = service_budget(bus, deadline)) < 0) goto finish;
+    observed->phase = "GetUnitByPIDFD";
     result = sd_bus_call_method(bus, observed->manager_name, manager_path, manager_interface,
                                "GetUnitByPIDFD", NULL, &reply, "h", descriptor);
     if (result < 0) goto finish;
@@ -217,17 +225,21 @@ static int observe_service_until(struct service_observation *observed, uint64_t 
         { service_interface, "KillMode", &observed->kill_mode },
     };
     for (size_t index = 0; index < sizeof(properties) / sizeof(properties[0]); index++) {
+        observed->phase = properties[index].name;
         if ((result = service_budget(bus, deadline)) < 0) goto finish;
         result = string_property(bus, observed, properties[index].interface, properties[index].name, properties[index].output);
         if (result < 0) goto finish;
     }
     if ((result = service_budget(bus, deadline)) < 0) goto finish;
+    observed->phase = "MainPID";
     result = sd_bus_get_property_trivial(bus, observed->manager_name, observed->unit_path, service_interface, "MainPID", NULL, 'u', &observed->main_pid);
     if (result < 0) goto finish;
     if ((result = service_budget(bus, deadline)) < 0) goto finish;
+    observed->phase = "SendSIGKILL";
     result = sd_bus_get_property_trivial(bus, observed->manager_name, observed->unit_path, service_interface, "SendSIGKILL", NULL, 'b', &observed->send_sigkill);
     if (result < 0) goto finish;
     if ((result = service_budget(bus, deadline)) < 0) goto finish;
+    observed->phase = "InvocationID";
     result = sd_bus_get_property(bus, observed->manager_name, observed->unit_path, unit_interface, "InvocationID", NULL, &reply, "ay");
     if (result < 0) goto finish;
     const void *invocation = NULL;
@@ -238,7 +250,8 @@ static int observe_service_until(struct service_observation *observed, uint64_t 
         snprintf(observed->invocation + index * 2, 3, "%02x", ((const unsigned char *) invocation)[index]);
     if (strcmp(observed->invocation, "00000000000000000000000000000000") == 0) { result = -ESTALE; goto finish; }
     if ((result = service_budget(bus, deadline)) < 0) goto finish;
-    result = manager_credentials(bus, &current_pid, &current_uid, &current_name);
+    observed->phase = "manager-recheck";
+    result = manager_credentials(bus, &current_pid, &current_uid, &current_name, &observed->phase);
     if (result < 0) goto finish;
     if (current_pid != observed->manager_pid || current_uid != observed->manager_uid || strcmp(current_name, observed->manager_name) != 0 ||
         observed->main_pid == 0 || strcmp(observed->self.control_group, observed->control_group) != 0 ||
@@ -645,8 +658,10 @@ finish:
             if (failure) napi_throw(environment, failure);
             return NULL;
         }
-        char message[160];
-        snprintf(message, sizeof(message), "Managed host native operation failed closed: %s", strerror(result < 0 ? -result : ENOMEM));
+        char message[256];
+        const char *phase = after.phase ? after.phase : before.phase;
+        snprintf(message, sizeof(message), "Managed host native operation failed closed at %s: %s",
+            phase ? phase : "operation", strerror(result < 0 ? -result : ENOMEM));
         napi_throw_error(environment, NULL, message);
         return NULL;
     }

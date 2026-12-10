@@ -22,6 +22,15 @@ const file = path.join(temporary, "modeled-not-loaded.node");
 await fs.writeFile(file, bytes, { mode: 0o444 });
 const observed = { self: { pid: 120, parentPID: 42 }, manager: { pid: 42 }, unit: { mainPID: 120 } };
 
+it("retains the failed original service-observation phase instead of reporting only an ambiguous errno", async () => {
+  const source = await fs.readFile(new URL("./native/managed-host-bridge.c", import.meta.url), "utf8");
+  for (const phase of ["private-bus", "manager-credentials", "manager-pid", "manager-uid", "manager-unique-name",
+    "manager-process", "manager-version", "self-pidfd", "GetUnitByPIDFD", "MainPID", "InvocationID", "manager-recheck"])
+    expect(source).toContain(`"${phase}"`);
+  expect(source).toContain("Managed host native operation failed closed at %s: %s");
+  expect(source).toContain("after.phase ? after.phase : before.phase");
+});
+
 async function fixture() {
   const { ManagedHostNativeBridge } = await import("./managed-host-bridge.mjs");
   modeled.native = { contract: "cloudx-managed-host-bridge-v2" };
