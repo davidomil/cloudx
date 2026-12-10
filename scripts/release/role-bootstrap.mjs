@@ -1,4 +1,5 @@
 import { pathToFileURL } from "node:url";
+import originalProcess from "node:process";
 import { processIdentity } from "./process-identity.mjs";
 import { assert, canonicalJson } from "./manifest.mjs";
 import { installRoleImportBoundary } from "./role-imports.mjs";
@@ -6,6 +7,7 @@ import { ReleaseJournal } from "./journal.mjs";
 import { assertRoleSelection, assertRoleOwnership } from "./role-launches.mjs";
 import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
 import { OriginalApplicationDependencyClient } from "./application-dependency-channel.mjs";
+import { ManagedRoleStartup } from "./managed-role-startup.mjs";
 
 function custodyCheckpoint(state) {
   const transfer = state.handoffs["original-bootstrap"];
@@ -21,7 +23,18 @@ function assertCustodyCheckpoint(state, checkpoint) {
 }
 
 /** Called only by the exact interpreter/bootstrap command accepted by the original parent. */
-export async function runRoleBootstrap(parent = process) {
+export async function runRoleBootstrap(startup) {
+  assert(arguments.length === 1 && Object.getPrototypeOf(startup) === ManagedRoleStartup.prototype,
+    "Role startup requires the actual privately captured managed source, not a supplied parent.");
+  ManagedRoleStartup.prototype.assertOriginal.call(startup);
+  return startRoleBootstrap(originalProcess, startup);
+}
+
+export function runPublisherRoleBootstrap(parent = originalProcess) {
+  return startRoleBootstrap(parent);
+}
+
+async function startRoleBootstrap(parent, managedStartup) {
   assert(
     typeof parent.send === "function" && parent.connected,
     "Role startup requires its original parent IPC channel.",
@@ -39,14 +52,16 @@ export async function runRoleBootstrap(parent = process) {
       new Error("Original parent disconnected before role admission."),
     );
   };
-  const assertOriginalChannel = () =>
+  const assertOriginalChannel = () => {
+    if (managedStartup) ManagedRoleStartup.prototype.assertOriginal.call(managedStartup);
     assert(
       !originalChannelLost && parent.connected,
       "Original parent disconnected during role startup; retain ownership.",
     );
+  };
   parent.once("disconnect", disconnected);
   try {
-    const message = await new Promise((resolve, reject) => {
+    const message = managedStartup ? { type: "cloudx-role-start", ...await ManagedRoleStartup.prototype.receive.call(managedStartup) } : await new Promise((resolve, reject) => {
       rejectAdmission = reject;
       receiveMessage = resolve;
       parent.once("message", receiveMessage);
@@ -73,6 +88,10 @@ export async function runRoleBootstrap(parent = process) {
         typeof allocation.allocationDigest === "string",
       "Unsupported original role allocation.",
     );
+    const brokerCredentialPrograms = allocation.role === "broker" && managedStartup
+      ? ManagedRoleStartup.prototype.originalBrokerPrograms.call(managedStartup) : undefined;
+    assert(allocation.role !== "broker" || brokerCredentialPrograms,
+      "Broker startup requires its captured original imported-process source, not a supplied parent.");
     const journal = allocation.installationRoot
       ? new ReleaseJournal(allocation.installationRoot)
       : null;
@@ -86,9 +105,11 @@ export async function runRoleBootstrap(parent = process) {
       );
       assertOriginalChannel();
     }
+    if (managedStartup) await ManagedRoleStartup.prototype.assertCurrent.call(managedStartup);
     installRoleImportBoundary(allocation.componentDirectories);
     assertOriginalChannel();
     const entry = await import(pathToFileURL(allocation.entry).href);
+    if (managedStartup) await ManagedRoleStartup.prototype.assertCurrent.call(managedStartup);
     assertOriginalChannel();
     assert(
       typeof entry.startReleaseRole === "function",
@@ -96,10 +117,11 @@ export async function runRoleBootstrap(parent = process) {
     );
     const services = allocation.role === "lifecycle"
       ? { applicationDependencies: OriginalApplicationDependencyClient.receive(allocation) }
-      : undefined;
+      : allocation.role === "broker" ? { brokerCredentialPrograms } : undefined;
     runtime = await entry.startReleaseRole(
       Object.freeze(structuredClone(allocation)), services,
     );
+    if (managedStartup) await ManagedRoleStartup.prototype.assertCurrent.call(managedStartup);
     assertOriginalChannel();
     const identity = runtime.identity();
     assert(
@@ -155,6 +177,7 @@ export async function runRoleBootstrap(parent = process) {
       Promise.resolve()
         .then(async () => {
           assertOriginalChannel();
+          if (managedStartup) await ManagedRoleStartup.prototype.assertCurrent.call(managedStartup);
           assert(
             control.allocationDigest === allocation.allocationDigest,
             "Foreign original role control allocation.",
@@ -177,6 +200,7 @@ export async function runRoleBootstrap(parent = process) {
               identity: originalIdentity(),
             });
           } else if (control.type === "cloudx-role-custody-offer") {
+            assert(!managedStartup, "Managed role custody adoption requires a separately sealed restart, not an old scope transfer.");
             assert(
               journal && !custody,
               "Original retained role custody cannot be replayed.",
@@ -268,6 +292,7 @@ export async function runRoleBootstrap(parent = process) {
     };
     parent.on("message", controlMessage);
     assertOriginalChannel();
+    if (managedStartup) await ManagedRoleStartup.prototype.assertCurrent.call(managedStartup);
     await new Promise((resolve, reject) =>
       parent.send(
         {
@@ -281,10 +306,12 @@ export async function runRoleBootstrap(parent = process) {
         (error) => (error == null ? resolve() : reject(error)),
       ),
     );
+    if (managedStartup) await ManagedRoleStartup.prototype.assertCurrent.call(managedStartup);
     assertOriginalChannel();
     return runtime;
   } finally {
     if (!runtime) {
+      managedStartup?.close();
       parent.removeListener("disconnect", disconnected);
       if (controlMessage) parent.removeListener("message", controlMessage);
     }
@@ -297,7 +324,8 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    await runRoleBootstrap();
+    const startup = ManagedRoleStartup.capture();
+    await runRoleBootstrap(startup);
   } catch (error) {
     console.error("Original release role startup failed.", error);
     process.exitCode = 1;

@@ -21,6 +21,11 @@ Derived profile fields refuse even when they are non-enumerable.
   original digest-named tar files. The existing CI artifact verifier checks their
   package identities, runtime protocols and fixed native requirement. A private
   local transport view supports relocation; original JSON and bytes stay intact.
+  Host and bootstrap must both name the packed executable
+  `scripts/release/managed-bootstrap-entry.mjs`; installer must name
+  `scripts/release/managed-install-entry.mjs`. Old publisher entry metadata,
+  omitted installer entries and missing/non-executable files refuse before
+  output creation. Composition never changes entry strings to repair old bytes.
 - `bridge` supplies an already acquired regular file and explicit digest, size,
   HTTPS **product artifact** URL and provenance. The existing
   `NativeArtifactProducer` verifies the copied raw bytes. A matching pin does not
@@ -66,6 +71,12 @@ HostABI and policy dependencies without changing the core content receipt.
 Provider/rootfs descriptors and provenance remain unchanged. Product URLs replace
 only the original six local transport URLs and name the two new metadata tars;
 the product bridge pin and direct provider sources remain explicit.
+
+This is an unshipped breaking default contract without a compatibility adapter.
+The initial managed seed closure includes the installer and its dependencies.
+The control CLI and role-bootstrap entry keep their existing purposes. The
+current managed host/bootstrap entry handles the original first-bootstrap
+transfer only; these packaging defaults do not establish cold-restart support.
 
 `runtime.python` names `managed-python-rootfs/runtime.json`.
 `runtime.hostAbi` names `managed-host-abi/host-abi.json`.

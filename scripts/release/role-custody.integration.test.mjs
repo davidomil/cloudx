@@ -85,7 +85,7 @@ async function retainedLifecycle() {
   const roleChild = actors.child(role);
   old.dispatches.push(roleChild);
   const bootstrap = await role.source("role-bootstrap.mjs");
-  const starting = bootstrap.runRoleBootstrap(role.parent);
+  const starting = bootstrap.runPublisherRoleBootstrap(role.parent);
   void starting.catch(error => roleChild.emit("error", error));
   const { OriginalRoleLaunches } = await old.source("role-launches.mjs");
   const launches = new OriginalRoleLaunches({ journal, store, parent: old.parent,

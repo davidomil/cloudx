@@ -57,10 +57,19 @@ export function retainedRoleActors({
     "release-owner.mjs", "installation-host.mjs", "candidate-supervisor.mjs",
     "validation.mjs", "completion-proof.mjs", "provider-state.mjs",
     "systemd-candidate-manager.mjs", "artifact-store.mjs", "artifact-file.mjs", "runtime-compatibility.mjs",
+    "attachment-custody.mjs", "catalog.mjs", "credential-login-publication.mjs",
+    "managed-distribution-trust.mjs", "managed-host-bridge.mjs", "managed-host-installer.mjs",
+    "managed-host-kernel-io.mjs", "managed-host-runtime.mjs", "managed-installation-directories.mjs",
+    "managed-installation-host.mjs", "managed-program-environment.mjs", "managed-role-placement.mjs",
+    "managed-role-startup-exchange.mjs", "managed-role-startup.mjs", "managed-startup-config.mjs", "managed-startup-seed.mjs",
+    "native-self-scope.mjs", "original-broker-credential-programs.mjs", "original-placement-io.mjs",
+    "systemd-managed-host-placement.mjs", "systemd-manager-io.mjs", "systemd-original-placement.mjs",
+    "terminal-broker-observation.mjs",
+    "managed-candidate-storage.mjs", "managed-candidate-profile.mjs", "managed-storage-observation.mjs",
   ]);
   const builtins = new Set([
     "node:crypto", "node:fs", "node:path", "node:sqlite", "node:url", "node:os",
-    "node:util", "node:http", "node:https", "node:stream", "node:stream/promises", "node:async_hooks",
+    "node:util", "node:http", "node:https", "node:stream", "node:stream/promises", "node:async_hooks", "node:tls",
   ]);
   function actor(pid, ppid) {
     const parent = Object.assign(new EventEmitter(), {
@@ -81,6 +90,9 @@ export function retainedRoleActors({
         if (identifier === "node:process") values = { default: parent };
         else if (identifier === "node:net") values = { default: net, ...net };
         else if (identifier === "node:fs/promises") values = { default: sourceFs, ...sourceFs };
+        else if (identifier === "node:module") values = {
+          createRequire: () => () => { throw Error("Native and executable module loads are forbidden in this source fixture."); },
+        };
         else if (identifier === "node:child_process") values = {
           spawn: (...args) => {
             const child = dispatches.shift();

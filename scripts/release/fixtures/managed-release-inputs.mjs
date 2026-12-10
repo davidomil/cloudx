@@ -89,8 +89,8 @@ export async function managedReleaseInputs(root, { includeSupervisor = true } = 
   await write(repository, "scripts/release/managed-host-bridge.mjs", 'import {createRequire} from "node:module"; const require=createRequire(import.meta.url); export const load=file=>require(file);');
   const runner = await fs.readFile(new URL("../candidate-runner.py", import.meta.url));
   await write(repository, "scripts/release/candidate-runner.py", runner);
-  for (const name of ["host-entry", "bootstrap-entry", "role-bootstrap"])
-    await write(repository, `scripts/release/${name}.mjs`, 'export {OriginalProtocol} from "./protocol.mjs";' + (name === "host-entry"
+  for (const name of ["host-entry", "bootstrap-entry", "managed-bootstrap-entry", "managed-install-entry", "role-bootstrap"])
+    await write(repository, `scripts/release/${name}.mjs`, 'export {OriginalProtocol} from "./protocol.mjs";' + (name === "host-entry" || name === "managed-bootstrap-entry"
       ? 'export {load} from "./managed-host-bridge.mjs"; export const runner=new URL("./candidate-runner.py",import.meta.url);' : ""));
   await write(repository, "scripts/cloudx-release.mjs", 'export {OriginalProtocol} from "./release/protocol.mjs";');
   const helper = await fs.readFile(new URL("../../../apps/server/helpers/terminal-supervisor.py", import.meta.url));

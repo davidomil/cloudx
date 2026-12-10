@@ -124,6 +124,8 @@ export class InstallationOwner {
     command: import("./credential-mutations.mjs").CredentialMutationCommand,
     launches: import("./role-launches.mjs").OriginalRoleLaunches,
   ): Promise<import("./credential-mutations.mjs").CredentialMutationResult>;
+
+
   reserveFirstBootstrap(input: { operationId: string; expectedGeneration: 0 }): Promise<BootstrapReference>;
   bindInstallationHost(host: import("./installation-host.mjs").OriginalInstallationHost): void;
   constructor(options: {
@@ -281,6 +283,10 @@ export class InstallationOwner {
     onAdmitted?: (operation: ReleaseOperation) => unknown | Promise<unknown>;
   }): Promise<ReleaseOperation>;
   prepareUpdate(request: Parameters<InstallationOwner["prepare"]>[0]): Promise<ReleaseOperation>;
+  prepareManagedFirstInstall(input: {
+    startup: import("./managed-startup-config.mjs").ManagedStartupConfig;
+    seed: import("./managed-startup-seed.mjs").ManagedStartupSeed;
+  }): Promise<ReleaseOperation>;
   promote(request: {
     operationId: string;
     expectedGeneration: number;

@@ -59,7 +59,17 @@ vi.mock("./managed-startup-config.mjs", () => ({ ManagedStartupConfig: class {
   get bootTargetDigest() { return "sha256:" + "e".repeat(64); }
   async assertCurrent() { if (control.current.changedStartup) throw Error("Retained startup changed."); }
 } }));
-vi.mock("./managed-host-kernel-io.mjs", () => ({ managedHostKernelIO: {
+vi.mock("./managed-host-kernel-io.mjs", async importOriginal => ({ ...await importOriginal(), managedHostKernelIO: {
+  machineId: async () => {
+    const value = control.current;
+    value.machineReads = (value.machineReads ?? 0) + 1;
+    await value.duringMachine?.(value.machineReads);
+    return value.machineId ?? "1".repeat(32);
+  },
+  assertLocalRoot: async root => {
+    if (root !== control.current.custody.root || control.current.remoteRoot) throw Error("Local original root required.");
+    await control.current.duringLocalRoot?.();
+  },
   observeProcess: async pid => {
     const value = control.current;
     value.kernelReads++;
@@ -69,15 +79,38 @@ vi.mock("./managed-host-kernel-io.mjs", () => ({ managedHostKernelIO: {
     throw Error("Unknown modeled process; no native observation is permitted.");
   },
 } }));
-vi.mock("./role-launches.mjs", () => ({ observeOriginalEndpoint: async () => {
-  if (control.current.duringEndpoint) control.current.duringEndpoint();
-  return { device: 1, inode: 2, uid: 1002, socketInode: "3" };
-} }));
+vi.mock("./role-launches.mjs", () => ({
+  OriginalRoleLaunches: class {
+    #proofs = new WeakMap();
+    constructor() {
+      this.journal = control.current.journal;
+      this.store = control.current.store;
+      this.hostInstanceId = control.current.custody.identity.hostInstanceId;
+    }
+    async observeManagedLocalTrees(active) {
+      if (JSON.stringify(active) !== JSON.stringify(control.current.active)) throw Error("Selected roles required.");
+      const proof = Object.freeze({});
+      this.#proofs.set(proof, JSON.stringify(control.current.state));
+      await control.current.duringTrees?.();
+      return proof;
+    }
+    assertManagedLocalTrees(state, proof) {
+      if (this.#proofs.get(proof) !== JSON.stringify(state) || control.current.changedTrees)
+        throw Error("Original live tree proof changed.");
+      return structuredClone(control.current.localTrees);
+    }
+  },
+  observeOriginalEndpoint: async () => {
+    if (control.current.duringEndpoint) control.current.duringEndpoint();
+    return { device: 1, inode: 2, uid: 1002, socketInode: "3" };
+  },
+}));
 
 import { ArtifactStore } from "./artifact-store.mjs";
 import { ManagedHostRuntime } from "./managed-host-runtime.mjs";
 import { ManagedStartupConfig } from "./managed-startup-config.mjs";
 import { manifestDigest as digestManifest } from "./manifest.mjs";
+import { OriginalRoleLaunches } from "./role-launches.mjs";
 
 beforeEach(async () => {
   control.parents = new WeakMap();
@@ -105,7 +138,7 @@ beforeEach(async () => {
       command: "/modeled/node/node", entry: "/modeled/core/bootstrap.mjs", configurationFile: "/modeled/startup.json" } };
   const state = { active, handoffs: { "original-bootstrap": transfer }, operations: { update: { manifest } } };
   const custody = { identity, root: "/modeled/installation", assertHeld: vi.fn(), assertCurrent: vi.fn(async () => {}) };
-  const journal = { root: custody.root, readExisting: read => read(state) };
+  const journal = { root: custody.root, file: path.join(custody.root, "registry.sqlite"), readExisting: read => read(state) };
   control.current = { active, state, custody, journal, service: { self, manager, unit }, kernel: structuredClone(self),
     directories: { [digest]: path.dirname(fileURLToPath(import.meta.url)), [nodeDigest]: "/modeled/node" }, parentReads: 0, kernelReads: 0 };
   control.current.store = new ArtifactStore();
@@ -367,4 +400,127 @@ it("rechecks the actual journal rather than consuming a matching stale state cop
   const staleState = structuredClone(value.state);
   value.state.operations.update.manifest.release = "changed-only-in-journal";
   expect(() => value.host.assertPreparedObservation(staleState, proof)).toThrow();
+});
+
+async function checkpointFixture() {
+  const value = await fixture();
+  const transfer = value.state.handoffs["original-bootstrap"];
+  transfer.schema = 1;
+  transfer.previous = null;
+  transfer.transferId = "22222222-2222-4222-8222-222222222222";
+  control.current.localTrees = ["broker", "lifecycle", "web"].map((role, index) => ({
+    controlGroup: `/user.slice/cloudx-${role}.scope`, device: "9", inode: String(index + 10),
+  }));
+  const launches = new OriginalRoleLaunches();
+  const observation = await value.host.observe(value.active);
+  return { ...value, launches, observation };
+}
+
+it("retains a modeled live unsealed checkpoint from the final original C and three original scopes", async () => {
+  const value = await checkpointFixture();
+  const proof = await value.host.observeCheckpoint(value.observation, value.launches);
+  expect(Object.isFrozen(proof)).toBe(true);
+  expect(Reflect.ownKeys(proof)).toEqual([]);
+  const checkpoint = value.host.assertCheckpoint(value.state, value.observation, proof);
+  expect(checkpoint).toEqual({ schema: 1, installationId: value.state.handoffs["original-bootstrap"].transferId,
+    machineId: "1".repeat(32), bootId: value.service.self.bootId, bootTargetDigest: value.startup.bootTargetDigest,
+    epoch: 4, host: value.custody.identity,
+    unit: { id: value.service.unit.id, invocationId: value.service.unit.invocationId, controlGroup: value.service.unit.controlGroup },
+    localTrees: control.current.localTrees, seal: null });
+  checkpoint.localTrees[0].inode = "999";
+  checkpoint.seal = { arbitrary: "not a settlement" };
+  expect(value.host.assertCheckpoint(value.state, value.observation, proof).seal).toBeNull();
+  expect(value.host.assertCheckpoint(value.state, value.observation, proof).localTrees[0].inode).toBe("10");
+  expect(control.current.machineReads).toBe(2);
+});
+
+it.each(["copied observation", "copied proof", "mutated observation", "foreign observer", "changed epoch", "changed role proof"])(
+  "refuses %s as an original checkpoint source", async condition => {
+    const value = await checkpointFixture();
+    const proof = await value.host.observeCheckpoint(value.observation, value.launches);
+    let host = value.host, observation = value.observation, checkpointProof = proof;
+    if (condition === "copied observation") observation = structuredClone(observation);
+    if (condition === "copied proof") checkpointProof = structuredClone(proof);
+    if (condition === "mutated observation") observation.endpointIdentity.inode++;
+    if (condition === "foreign observer") host = (await fixture()).host;
+    if (condition === "changed epoch") value.state.handoffs["original-bootstrap"].mutator.epoch++;
+    if (condition === "changed role proof") control.current.changedTrees = true;
+    expect(() => host.assertCheckpoint(value.state, observation, checkpointProof)).toThrow();
+  },
+);
+
+it.each([
+  ["remote installation", value => { value.remoteRoot = true; }],
+  ["empty machine ID", value => { value.machineId = "0".repeat(32); }],
+  ["malformed machine ID", value => { value.machineId = "not-a-machine-id"; }],
+  ["non-first transfer", value => { value.state.handoffs["original-bootstrap"].previous = {}; }],
+  ["completed transfer", value => { value.state.handoffs["original-bootstrap"].stage = "complete"; }],
+  ["non-UUID original transfer", value => { value.state.handoffs["original-bootstrap"].transferId = "not-a-uuid"; }],
+  ["foreign launch registry", value => { value.launches.journal = { ...value.journal }; }],
+  ["foreign artifact store", value => { value.launches.store = {}; }],
+  ["foreign role owner", value => { value.launches.hostInstanceId = "other-host"; }],
+  ["missing independent scopes", value => { value.localTrees = []; }],
+  ["duplicate scope", value => { value.localTrees[1] = value.localTrees[0]; }],
+  ["host service scope", value => { value.localTrees[0].controlGroup = value.service.unit.controlGroup; }],
+  ["host service ancestor", value => { value.localTrees[0].controlGroup = "/user.slice"; }],
+])("refuses %s before recording a live checkpoint", async (_name, change) => {
+  const value = await checkpointFixture();
+  control.current.launches = value.launches;
+  change(control.current);
+  await expect(value.host.observeCheckpoint(value.observation, value.launches)).rejects.toThrow();
+});
+
+it.each([
+  ["machine replacement", value => { value.duringMachine = reads => { if (reads === 2) value.machineId = "2".repeat(32); }; }],
+  ["service replacement", value => { value.duringTrees = () => { value.service.unit.invocationId = "f".repeat(32); }; }],
+  ["epoch drift", value => { value.duringTrees = () => { value.state.handoffs["original-bootstrap"].mutator.epoch++; }; }],
+  ["store substitution", value => { value.duringTrees = () => { value.launches.store = {}; }; }],
+  ["descriptor change", value => { value.duringLocalRoot = () => { value.changedStartup = true; }; }],
+])("refuses %s during checkpoint observation", async (_name, configure) => {
+  const value = await checkpointFixture();
+  control.current.launches = value.launches;
+  configure(control.current);
+  await expect(value.host.observeCheckpoint(value.observation, value.launches)).rejects.toThrow();
+  await expect(value.host.observeCheckpoint(value.observation, value.launches)).rejects.toThrow();
+});
+
+it("refuses a stale caller state when the actual checkpoint source has changed", async () => {
+  const value = await checkpointFixture();
+  const proof = await value.host.observeCheckpoint(value.observation, value.launches);
+  const stale = structuredClone(value.state);
+  value.state.handoffs["original-bootstrap"].mutator.epoch++;
+  expect(() => value.host.assertCheckpoint(stale, value.observation, proof)).toThrow();
+});
+
+it.each(["root", "file"])("does not read an alternate journal after its %s changes during a checkpoint await", async property => {
+  const value = await checkpointFixture();
+  const read = vi.spyOn(value.journal, "readExisting");
+  let beforeChange;
+  control.current.duringMachine = reads => {
+    if (reads !== 1) return;
+    beforeChange = read.mock.calls.length;
+    value.journal[property] = "/foreign/registry.sqlite";
+  };
+  await expect(value.host.observeCheckpoint(value.observation, value.launches)).rejects.toThrow(/registry|root/);
+  expect(read).toHaveBeenCalledTimes(beforeChange);
+});
+
+it.each(["root", "file", "store root"])("refuses a foreign %s at original host construction before reading", async changed => {
+  const value = await fixture();
+  const read = vi.spyOn(value.journal, "readExisting");
+  if (changed === "root") value.journal.root = "/foreign";
+  if (changed === "file") value.journal.file = "/foreign/registry.sqlite";
+  if (changed === "store root") value.store.root = "/foreign/artifacts";
+  const { ManagedInstallationHost } = await import("./managed-installation-host.mjs");
+  expect(() => new ManagedInstallationHost({ custody: value.custody, journal: value.journal,
+    store: value.store, runtime: value.runtime, startup: value.startup })).toThrow();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it.each(["observe", "observePrepared"])("refuses a foreign registry before %s reads the original host state", async method => {
+  const value = await fixture();
+  const read = vi.spyOn(value.journal, "readExisting");
+  value.journal.file = "/foreign/registry.sqlite";
+  await expect(value.host[method](value.active)).rejects.toThrow();
+  expect(read).not.toHaveBeenCalled();
 });

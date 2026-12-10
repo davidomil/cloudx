@@ -93,11 +93,11 @@ export async function managedSeedFixture(root, change = () => {}, changes = {}) 
   const policy = await pack("managed-startup-policy", [["candidate-profile.json",
     canonicalJson({ schema: 1, kind: "managed-candidate-profile", profile })]]);
   const core = await pack("core", [["host.mjs", "throw Error('inert');", 0o555],
-    ["bootstrap.mjs", "throw Error('inert bootstrap');", 0o555]], [node.id, bridge.id, policy.id]);
+    ["bootstrap.mjs", "throw Error('inert bootstrap');", 0o555], ["installer.mjs", "throw Error('inert installer; never executed');", 0o555]], [node.id, bridge.id, policy.id]);
   const manifest = { schema: 3, release: "inert-seed-fixture", platform: `linux-${process.arch}`,
     components: [rootfs, node, bridge, abi, policy, core],
     runtime: { python: reference("rootfs", "python.json"), hostAbi: reference("abi", "host.json") },
-    entrypoints: { node: reference("node", "bin/node"), host: reference("core", "host.mjs"), bootstrap: reference("core", "bootstrap.mjs"),
+    entrypoints: { node: reference("node", "bin/node"), host: reference("core", "host.mjs"), bootstrap: reference("core", "bootstrap.mjs"), installer: reference("core", "installer.mjs"),
       "managed-host-bridge": { ...reference("bridge", "bridge.node"), contract: "cloudx-managed-host-bridge-v2" } },
     contracts: { lifecycle: 1, broker: 1, state: "fixture-only" }, capabilities: { models: [], settings: [] },
     budgets: { fixtureBytes: 4096, fixtureInodes: 8, headroomBytes: 0, headroomInodes: 0 }, checks: [] };

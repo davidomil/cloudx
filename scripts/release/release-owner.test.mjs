@@ -11,7 +11,7 @@ import {
   validateManifest,
   resolveComponentClosure,
 } from "./manifest.mjs";
-import { ReleaseJournal } from "./journal.mjs";
+import { ReleaseJournal, dependencyRoots } from "./journal.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
 import { processIdentity } from "./process-identity.mjs";
@@ -249,6 +249,23 @@ async function fixture() {
     sourceRoleObservation,
   };
 }
+
+it.each(["prepare", "prepareUpdate"])("%s preserves an occupied new preparation ID before installing or validating", async action => {
+  const source = await fixture();
+  const manifest = await source.release("held-lease");
+  const lease = { id: "prepared:held-operation", kind: "unknown-hold", components: ["sha256:" + "e".repeat(64)],
+    consumer: { retain: "unrecognized original work" } };
+  await source.journal.withTransaction(state => { state.leases[lease.id] = lease; });
+  expect(dependencyRoots(await source.journal.read()).has(lease.components[0])).toBe(true);
+  await expect(source.owner[action]({ operationId: "held-operation", manifest, approvedDigest: manifestDigest(manifest), expectedGeneration: 0 }))
+    .rejects.toThrow(/existing.*lease|occupied|replac/i);
+  const state = await source.journal.read();
+  expect(state.leases[lease.id]).toEqual(lease);
+  expect(state.operations["held-operation"]).toBeUndefined();
+  expect(dependencyRoots(state).has(lease.components[0])).toBe(true);
+  expect(source.validateCandidate).not.toHaveBeenCalled();
+  await expect(fs.lstat(source.store.root)).rejects.toMatchObject({ code: "ENOENT" });
+});
 
 it("requires the exact approved manifest and runtime platform before installation", async () => {
   const f = await fixture(),

@@ -2,13 +2,14 @@ import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ManagedHostRuntime, ManagedReleaseSelection } from "./managed-host-runtime.mjs";
+import { ManagedHostRuntime, ManagedReleaseSelection, managedBootstrapComponents } from "./managed-host-runtime.mjs";
 import { ManagedHostNativeBridge } from "./managed-host-bridge.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { ManagedStartupSeed } from "./managed-startup-seed.mjs";
 import { manifestDigest, validateManifest } from "./manifest.mjs";
 import { OriginalInstallationLock } from "./installation-lock.mjs";
 import { ReleaseJournal } from "./journal.mjs";
+import { packComponent } from "./pack.mjs";
 import { managedSeedFixture, removeManagedSeedFixture } from "./fixtures/managed-startup-seed.mjs";
 
 const roots = [];
@@ -26,6 +27,34 @@ async function fixture(change) {
     seedDirectory: source.destinationDirectory, selection: source.selection });
   return { source, seed };
 }
+
+it.each(["missing", "arguments"])("refuses %s installer metadata in the initial managed bootstrap closure", async kind => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-managed-installer-closure-"));
+  roots.push(root);
+  const source = await managedSeedFixture(root);
+  if (kind === "missing") delete source.manifest.entrypoints.installer;
+  else source.manifest.entrypoints.installer.args = [];
+  expect(() => managedBootstrapComponents(source.manifest)).toThrow(/installer/i);
+});
+
+it("retains a separately packed installer and its complete dependency closure without executing its bytes", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-managed-installer-closure-"));
+  roots.push(root);
+  const source = await managedSeedFixture(root);
+  const pack = async (id, file, bytes, dependencies = []) => {
+    const directory = path.join(root, id);
+    await fs.mkdir(directory, { mode: 0o700 });
+    await fs.writeFile(path.join(directory, file), bytes, { mode: file.endsWith(".mjs") ? 0o555 : 0o444 });
+    return packComponent({ id, version: "inert", directory, outputDirectory: source.distributionDirectory,
+      sourceBaseUrl: "https://fixture.invalid/", provenance: "Inert closure parser only; never executed", dependencies });
+  };
+  const data = await pack("installer-data", "data.json", "{}");
+  const installer = await pack("initial-installer", "install.mjs", "throw Error('inert installer');", [data.id]);
+  source.manifest.components.push(data, installer);
+  source.manifest.entrypoints.installer = { componentId: installer.id, path: "install.mjs" };
+  expect(managedBootstrapComponents(source.manifest).map(component => component.digest))
+    .toEqual(expect.arrayContaining([installer.digest, data.digest]));
+});
 
 it("composes the real bridge with private ABI authority without compiling, loading or executing inert bytes", async () => {
   const { source, seed } = await fixture();

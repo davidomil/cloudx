@@ -25,6 +25,10 @@ import { assert } from "./manifest.mjs";
 import { BootstrapTransfer } from "./bootstrap-transfer.mjs";
 import { OriginalInstallationHost } from "./installation-host.mjs";
 import { ManagedInstallationHost } from "./managed-installation-host.mjs";
+import { ManagedStartupConfig } from "./managed-startup-config.mjs";
+import { ManagedDistributionTrust } from "./managed-distribution-trust.mjs";
+import { ManagedHostRuntime } from "./managed-host-runtime.mjs";
+import { ManagedRolePlacement } from "./managed-role-placement.mjs";
 import { assertOriginalAttachmentJoins } from "./attachment-custody.mjs";
 import {
   OriginalInstaller,
@@ -217,12 +221,83 @@ export async function createFreshReleaseHost(options, { domains }) {
   return createReleaseHost({ ...options, originalAllocation });
 }
 
+export async function createManagedReleaseHost(source) {
+  const closed = (value, fields) => value && Object.getPrototypeOf(value) === Object.prototype &&
+    Reflect.ownKeys(value).length === fields.length && fields.every(name =>
+      Object.hasOwn(value, name) && Object.hasOwn(Object.getOwnPropertyDescriptor(value, name), "value"));
+  assert(arguments.length === 1 && closed(source, ["startup", "originalAllocation"]),
+    "Managed host composition requires only the closed original startup and received allocation.");
+  const { startup, originalAllocation } = source;
+  assert(startup instanceof ManagedStartupConfig && Object.getPrototypeOf(startup) === ManagedStartupConfig.prototype &&
+    Object.isFrozen(startup) && Reflect.ownKeys(startup).length === 0 &&
+    closed(originalAllocation, ["custody", "journal", "reference"]),
+  "Managed host composition requires its original private startup and received source.");
+  const { custody, journal } = originalAllocation;
+  const reference = structuredClone(originalAllocation.reference);
+  const site = startup.configuration.host;
+  const read = () => {
+    assertReceivedInstallationJournal(custody, journal);
+    return journal.readExisting(state => {
+      ReleaseJournal.prototype.assertOriginalMutator.call(journal, state);
+      const transfer = state.handoffs["original-bootstrap"];
+      assert(site.root === custody.root && journal.root === custody.root &&
+        transfer?.bootstrap?.topology === "managed-service-child" &&
+        transfer.bootstrap.configurationFile === startup.file && transfer.bootstrap.bootTargetDigest === startup.bootTargetDigest &&
+        startup.configuration.firstInstall.selection.digest === transfer.bootstrap.manifestDigest &&
+        /^sha256:[a-f0-9]{64}$/.test(transfer.bootstrap.manifestDigest) &&
+        canonicalJson({ operationId: transfer.operationId, attempt: transfer.attempt, transferId: transfer.transferId }) === canonicalJson(reference) &&
+        canonicalJson(transfer.helper?.identity) === canonicalJson(custody.identity),
+      "Managed host composition belongs to another original transfer or installation.");
+      return { digest: transfer.bootstrap.manifestDigest, checkpoint: canonicalJson(transfer) };
+    });
+  };
+  const original = read();
+  const current = () => assert(canonicalJson(read()) === canonicalJson(original),
+    "The original managed host composition changed before startup.");
+  await ManagedStartupConfig.prototype.assertCurrent.call(startup);
+  current();
+  await OriginalInstallationLock.prototype.assertCurrent.call(custody);
+  current();
+  const trust = await ManagedDistributionTrust.read();
+  current();
+  const store = new ArtifactStore({ root: path.join(site.root, "artifacts") });
+  const catalog = trust.catalogAt(site.approvalDirectory);
+  const runtime = await ManagedHostRuntime.fromCatalog(catalog, store, { digest: original.digest });
+  current();
+  const profile = await runtime.executionProfileForHost({ custody, journal });
+  current();
+  await startup.assertCurrent();
+  current();
+  await trust.assertCurrent();
+  current();
+  const hostInstanceId = custody.identity.hostInstanceId;
+  const manager = new SystemdCandidateManager();
+  const supervisor = new CandidateSupervisor({ root: path.join(site.root, "preparations"), hostInstanceId, manager });
+  const validator = new ContainedCandidateValidator({ supervisor, profile });
+  let host;
+  const owner = new InstallationOwner({ journal, store, bootstrapConfigurationFile: startup.file,
+    preparationAuthority: supervisor, settlementAuthority: supervisor,
+    validateCandidate: (manifest, context) => validator.validate(manifest, context),
+    observeCandidate: active => host.observeRuntimeSelection(active) });
+  const placement = new ManagedRolePlacement({ bridge: runtime.bridge() });
+  const launches = new OriginalRoleLaunches({ journal, store, hostInstanceId, placement, startup,
+    configurations: site.roleConfigurations });
+  owner.bindRoleLaunches(launches);
+  const ingress = new StableIngress({ ...startup.ingress, journal, hostInstanceId, launches });
+  const installationHost = new ManagedInstallationHost({ custody, journal, store, runtime, startup });
+  host = new ReleaseHost({ root: site.root, socketPath: site.socketPath, journal, owner, catalog, hostInstanceId,
+    launches, ingress, originalAllocation: { custody, journal, reference }, placement, store, installationHost });
+  current();
+  return Object.freeze({ host, runtime });
+}
+
 /** This operation owner survives web generations; clients submit fixed protocol actions. */
 export class ReleaseHost {
   #installationStarted = false;
   #installing = false;
   #controlActions = 0;
   #managedBootstrap;
+  #managedStartupHost;
 
   #assertControlAvailable() {
     if (this.#installing)
@@ -251,6 +326,7 @@ export class ReleaseHost {
     originalAllocation,
     placement,
     store,
+    installationHost,
   }) {
     if (
       !path.isAbsolute(root) ||
@@ -271,6 +347,17 @@ export class ReleaseHost {
     this.originalAllocation = originalAllocation;
     this.placement = placement;
     this.store = store;
+    if (installationHost !== undefined) {
+      assert(installationHost instanceof ManagedInstallationHost &&
+        Object.getPrototypeOf(installationHost) === ManagedInstallationHost.prototype &&
+        originalAllocation && !originalAllocation.grant && originalAllocation.journal === journal,
+      "Managed startup requires its concrete original installation host and received journal at construction.");
+      installationHost.assertOwner(originalAllocation.custody, journal);
+      this.custody = originalAllocation.custody;
+      this.installationHost = installationHost;
+      this.#managedStartupHost = installationHost;
+      this.#installing = true;
+    }
   }
 
   async listen() {
@@ -314,14 +401,20 @@ export class ReleaseHost {
             ) === canonicalJson(this.custody.identity),
           "Received bootstrap custody requires its exact durable sole-mutator delegation.",
         );
-      this.bootstrap = new BootstrapTransfer({
-        journal: this.journal,
-        owner: this.owner,
-        store: this.store,
-        placement: this.placement,
-        custody: this.custody,
-        launches: this.launches,
-      });
+      if (this.#managedStartupHost) {
+        assert(this.installationHost === this.#managedStartupHost && this.#installing,
+          "The original managed host or exclusive startup admission changed before listening.");
+        this.owner.bindManagedInstallationHost(this.#managedStartupHost);
+      } else {
+        this.bootstrap = new BootstrapTransfer({
+          journal: this.journal,
+          owner: this.owner,
+          store: this.store,
+          placement: this.placement,
+          custody: this.custody,
+          launches: this.launches,
+        });
+      }
       await this.reconcileEndpoint();
       this.server = http.createServer((request, response) => {
         void this.handle(request, response);
@@ -340,7 +433,7 @@ export class ReleaseHost {
         uid: info.uid,
       });
       if (this.ingress) await this.ingress.listen();
-      if (!this.originalAllocation.grant) {
+      if (!this.originalAllocation.grant && !this.#managedStartupHost) {
         this.installationHost = new OriginalInstallationHost({
           custody: this.custody,
           journal: this.journal,
@@ -781,9 +874,9 @@ export class ReleaseHost {
 
   async prepareManagedBootstrap(reference) {
     reference = structuredClone(reference);
-    assert(this.installationHost instanceof ManagedInstallationHost && !this.#managedBootstrap,
+    assert(this.installationHost instanceof ManagedInstallationHost && this.installationHost === this.#managedStartupHost && !this.#managedBootstrap,
       "Prepare the actual received managed installation host exactly once.");
-    assert(!this.#installationStarted && !this.#installing && !this.job && this.#controlActions === 0,
+    assert(!this.#installationStarted && this.#installing && !this.job && this.#controlActions === 0,
       "Managed first startup requires exclusive admission without a competing installation operation.");
     this.installationHost.assertOwner(this.custody, this.journal);
     const continuation = { reference, host: this.installationHost, custody: this.custody,

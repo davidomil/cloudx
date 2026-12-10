@@ -1,11 +1,23 @@
-import type { ReleaseJournal } from "./journal.mjs";
+import type { ActiveGeneration, InstallationState, ReleaseJournal } from "./journal.mjs";
 import type { ArtifactStore } from "./artifact-store.mjs";
 import type { Entrypoint } from "./manifest.mjs";
 import type { OriginalManagerScope, SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
+import type { ManagedRolePlacement, ManagedRoleScopeRecord } from "./managed-role-placement.mjs";
+import type { ManagedStartupConfig } from "./managed-startup-config.mjs";
+export type { ManagedRoleScopeRecord } from "./managed-role-placement.mjs";
 export interface RoleLaunchReference {
   operationId: string;
   role: string;
   allocationId: string;
+}
+declare const managedLocalTreesBrand: unique symbol;
+export interface ManagedLocalTreesProof {
+  readonly [managedLocalTreesBrand]: true;
+}
+export interface ManagedLocalTree {
+  controlGroup: string;
+  device: string;
+  inode: string;
 }
 export function observeOriginalEndpoint(endpoint: string, pid: number): Promise<NonNullable<RoleObservation["endpointIdentity"]>>;
 export interface RoleAllocation {
@@ -33,7 +45,7 @@ export interface RoleAllocation {
   assetsDirectory?: string;
   observationHost: string;
   configurationDigest: string;
-  placement?: OriginalManagerScope;
+  placement?: OriginalManagerScope | ManagedRoleScopeRecord;
   stage: "accepted" | "dispatched" | "live" | "unknown";
 }
 export interface RoleObservation {
@@ -76,12 +88,13 @@ export class OriginalRoleLaunches {
   accountCredentialContext(state: import("./journal.mjs").InstallationState, allocation: RoleAllocation,
     owner: import("./release-owner.mjs").InstallationOwner): { instanceId: string; dataDir: string;
       execution: import("./completion-proof.mjs").SettlementExecution & { pid: number; identity: string } };
+
+
   constructor(options: {
     journal: ReleaseJournal;
     store: ArtifactStore;
     hostInstanceId: string;
     parent?: NodeJS.Process;
-    placement: SystemdOriginalPlacement;
     configurations?: Record<
       string,
       {
@@ -90,7 +103,8 @@ export class OriginalRoleLaunches {
         assets?: { componentId: string; path: string };
       }
     >;
-  });
+  } & ({ placement: SystemdOriginalPlacement; startup?: never }
+    | { placement: ManagedRolePlacement; startup: ManagedStartupConfig }));
   admit(reference: RoleLaunchReference): Promise<RoleObservation>;
   reserveCustody(
     reference: RoleLaunchReference,
@@ -145,6 +159,8 @@ export class OriginalRoleLaunches {
   >;
   assertCustodyAccepted(receipt: object): Promise<boolean>;
   observeForOwnership(reference: RoleLaunchReference): Promise<RoleObservation>;
+  observeManagedLocalTrees(active: ActiveGeneration): Promise<ManagedLocalTreesProof>;
+  assertManagedLocalTrees(state: InstallationState, proof: ManagedLocalTreesProof): ManagedLocalTree[];
   commitCustody(
     state: import("./journal.mjs").InstallationState,
     reference: RoleLaunchReference,

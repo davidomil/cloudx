@@ -12,6 +12,57 @@ const uuid = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4})
 const invocation = value => typeof value === "string" && /^[a-f0-9]{32}$/.test(value) && !/^0+$/.test(value);
 const birthFields = ["pid", "uid", "bootId", "startTime", "controlGroup", "executable", "pidNamespace", "mountNamespace", "networkNamespace"];
 const independent = (left, right) => left !== right && !left.startsWith(right + "/") && !right.startsWith(left + "/");
+const selfFields = ["pid", "parentPID", "uid", "bootId", "startTime", "controlGroup", "executable", "pidNamespace", "mountNamespace", "networkNamespace"];
+const closed = (value, fields) => value && Object.getPrototypeOf(value) === Object.prototype &&
+  Reflect.ownKeys(value).length === fields.length && fields.every(field =>
+    Object.hasOwn(value, field) && Object.hasOwn(Object.getOwnPropertyDescriptor(value, field), "value"));
+const processID = value => Number.isSafeInteger(value) && value > 1 && value <= 2147483647;
+const userID = value => Number.isSafeInteger(value) && value > 0 && value < 4294967295;
+const decimal = value => typeof value === "string" && /^(?:0|[1-9]\d{0,19})$/.test(value);
+const positiveDecimal = value => decimal(value) && value !== "0";
+const executable = value => typeof value === "string" && value.length <= 4096 && !/[\0\r\n]/.test(value) &&
+  path.isAbsolute(value) && path.normalize(value) === value;
+const group = value => managedControlGroup(value) && value !== "/";
+
+function assertProcessMetadata(value) {
+  assert(closed(value, selfFields) && processID(value.pid) && processID(value.parentPID) && userID(value.uid) &&
+    uuid(value.bootId) && positiveDecimal(value.startTime) && group(value.controlGroup) && executable(value.executable) &&
+    ["pid", "mnt", "net"].every((kind, index) => {
+      const namespace = value[["pidNamespace", "mountNamespace", "networkNamespace"][index]];
+      return typeof namespace === "string" && namespace.length <= 64 && new RegExp(`^${kind}:\\[[1-9]\\d*\\]$`).test(namespace);
+    }), "Managed role process metadata must contain complete bounded original kernel facts.");
+}
+
+export function readManagedRoleScope(value) {
+  assert(closed(value, ["kind", "observation"]) && value.kind === "managed-role-scope" &&
+    closed(value.observation, ["host", "execution", "scope"]), "A closed managed role scope metadata record is required.");
+  const { host, execution, scope } = value.observation;
+  assert(closed(host, ["self", "manager", "unit"]), "Managed role metadata requires its full C service observation.");
+  assertProcessMetadata(host.self);
+  assertProcessMetadata(execution);
+  const { self, manager, unit } = host;
+  assert(closed(manager, ["pid", "uid", "uniqueName", "version", "startTime", "executable"]) &&
+    processID(manager.pid) && manager.pid !== self.pid && manager.uid === self.uid &&
+    typeof manager.uniqueName === "string" && /^:\d+\.\d+$/.test(manager.uniqueName) && manager.uniqueName.length <= 128 &&
+    typeof manager.version === "string" && manager.version.length <= 128 && !/[\x00-\x1f\x7f]/.test(manager.version) &&
+    Number.parseInt(manager.version, 10) >= 259 && positiveDecimal(manager.startTime) && executable(manager.executable),
+  "Managed role metadata requires the original complete manager identity.");
+  assert(closed(unit, ["id", "invocationId", "controlGroup", "activeState", "subState", "notifyAccess", "mainPID"]) &&
+    typeof unit.id === "string" && unit.id.length <= 255 && /^[A-Za-z0-9_.@:-]+\.service$/.test(unit.id) &&
+    invocation(unit.invocationId) && unit.controlGroup === self.controlGroup && unit.mainPID === self.pid && unit.notifyAccess === "main" &&
+    ((unit.activeState === "activating" && unit.subState === "start") || (unit.activeState === "active" && unit.subState === "running")),
+  "Managed role metadata requires its original C MainPID and supported service phase.");
+  assert(closed(scope, ["unit", "invocationId", "controlGroup", "activeState", "subState", "killMode", "sendSIGKILL", "device", "inode"]) &&
+    typeof scope.unit === "string" && /^cloudx-role-(?:web|lifecycle|broker)-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.scope$/.test(scope.unit) &&
+    invocation(scope.invocationId) && group(scope.controlGroup) && independent(scope.controlGroup, unit.controlGroup) &&
+    scope.activeState === "active" && scope.subState === "running" && scope.killMode === "control-group" && scope.sendSIGKILL === true &&
+    decimal(scope.device) && positiveDecimal(scope.inode), "Managed role metadata requires the complete independent original scope.");
+  assert(execution.pid !== self.pid && execution.pid !== manager.pid && execution.parentPID === self.pid &&
+    execution.uid === self.uid && execution.bootId === self.bootId && execution.controlGroup === scope.controlGroup &&
+    ["pidNamespace", "mountNamespace", "networkNamespace"].every(field => execution[field] === self[field]) &&
+    Buffer.byteLength(canonicalJson(value)) <= 65536, "Managed role metadata does not bind the original C and child kernel identities.");
+  return structuredClone(value);
+}
 
 class RetainedRoleDirectory {
   #filesystem;
@@ -160,6 +211,22 @@ export class ManagedRolePlacement {
       this.#candidates.set(candidate, record);
       return candidate;
     } catch (reason) { failed(reason); throw record.failure.reason; }
+  }
+
+  async assertRetained(candidate) {
+    const record = this.#candidates.get(candidate);
+    assert(record, "An opaque original retained managed role candidate is required.");
+    if (record.failure) throw record.failure.reason;
+    assert(!record.started, "Only the pending original role can be checked before its placement attempt.");
+    try {
+      const before = await this.#child(record);
+      const observed = await this.#observeHost(async () => ({ host: await this.#bridge.observeService() }));
+      this.#sameHost(record, observed.host);
+      const after = await this.#child(record);
+      assert(same(before, after) && before.controlGroup === observed.host.unit.controlGroup,
+        "The original pending role left its retained service or changed before placement.");
+      this.#live(record);
+    } catch (reason) { record.failure ??= { reason }; throw record.failure.reason; }
   }
 
   #scope(record, observed) {

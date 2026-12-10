@@ -9,8 +9,9 @@ import { RuntimeCompatibilityProducer } from "./runtime-compatibility-producer.m
 import { canonicalJson, runtimeCompatibilityPath } from "./manifest.mjs";
 
 const coreEntrypoints = {
-  host: "scripts/release/host-entry.mjs",
-  bootstrap: "scripts/release/bootstrap-entry.mjs",
+  host: "scripts/release/managed-bootstrap-entry.mjs",
+  bootstrap: "scripts/release/managed-bootstrap-entry.mjs",
+  installer: "scripts/release/managed-install-entry.mjs",
   "role-bootstrap": "scripts/release/role-bootstrap.mjs",
   cli: "scripts/cloudx-release.mjs",
 };
@@ -206,7 +207,7 @@ export class ReleaseAssembler {
     });
     const closures = {
       core: await graph.inspect({
-        entrypoints: Object.values(coreEntrypoints).map((entry) =>
+        entrypoints: [...new Set(Object.values(coreEntrypoints))].map((entry) =>
           path.join(this.#root, entry),
         ),
         includeCore: true,

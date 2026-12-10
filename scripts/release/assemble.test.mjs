@@ -67,10 +67,10 @@ async function fixture() {
     "scripts/release/protocol.mjs",
     "export class OriginalProtocol {}\n",
   );
-  for (const name of ["host-entry", "bootstrap-entry", "role-bootstrap"])
+  for (const name of ["host-entry", "bootstrap-entry", "managed-bootstrap-entry", "managed-install-entry", "role-bootstrap"])
     await write(
       `scripts/release/${name}.mjs`,
-      'export {OriginalProtocol} from "./protocol.mjs";\n',
+      `export {OriginalProtocol} from "./protocol.mjs"; export const entryKind=${JSON.stringify(name)};\n`,
     );
   await write(
     "scripts/cloudx-release.mjs",
@@ -166,7 +166,7 @@ it("packs separate verified components with a single relocated protocol identity
       path.join(store.componentPath(component.digest), entry.path),
     ).href;
   };
-  const script = `const urls=${JSON.stringify([installed("host"), installed("lifecycle"), installed("broker"), installed("web"), installed("role-bootstrap")])};const modules=await Promise.all(urls.map(url=>import(url)));console.log(JSON.stringify({oneIdentity:modules.every(module=>module.OriginalProtocol===modules[0].OriginalProtocol)}));`;
+  const script = `const urls=${JSON.stringify([installed("host"), installed("bootstrap"), installed("installer"), installed("cli"), installed("lifecycle"), installed("broker"), installed("web"), installed("role-bootstrap")])};const modules=await Promise.all(urls.map(url=>import(url)));console.log(JSON.stringify({oneIdentity:modules.every(module=>module.OriginalProtocol===modules[0].OriginalProtocol)}));`;
   const { stdout } = await execute(
     process.execPath,
     ["--max-old-space-size=1536", "--input-type=module", "-e", script],
@@ -181,11 +181,36 @@ it("packs separate verified components with a single relocated protocol identity
   expect(await fs.readdir(fixtureState.options.workDirectory)).toEqual([]);
 });
 
+it("packs the fixed managed first-install defaults as real executable files while retaining the role and control entries", async () => {
+  const source = await fixture();
+  const assembly = await source.assemble();
+  const expected = { host: "scripts/release/managed-bootstrap-entry.mjs", bootstrap: "scripts/release/managed-bootstrap-entry.mjs",
+    installer: "scripts/release/managed-install-entry.mjs", "role-bootstrap": "scripts/release/role-bootstrap.mjs", cli: "scripts/cloudx-release.mjs" };
+  const core = assembly.components.find(component => component.id === "cloudx-core");
+  const store = new ArtifactStore({ root: path.join(source.root, "fixed-entry-store"), allowLocalSources: true });
+  const directory = await store.install(core, { attempt: randomUUID() });
+  expect(await store.verify(directory, core)).toBe(true);
+  for (const [name, relative] of Object.entries(expected)) {
+    expect(assembly.entrypoints[name]).toEqual({ componentId: "cloudx-core", path: relative });
+    expect(core.files.find(file => file.path === relative)?.mode).toBe(0o555);
+    expect((await fs.stat(path.join(directory, relative))).mode & 0o777).toBe(0o555);
+    expect(await fs.readFile(path.join(directory, relative))).toEqual(await fs.readFile(path.join(source.repository, relative)));
+  }
+  expect(core.files.some(file => ["scripts/release/host-entry.mjs", "scripts/release/bootstrap-entry.mjs"].includes(file.path))).toBe(false);
+});
+
+it.each(["managed-bootstrap-entry", "managed-install-entry"])("refuses missing %s source instead of selecting old entries", async name => {
+  const source = await fixture();
+  await fs.unlink(path.join(source.repository, `scripts/release/${name}.mjs`));
+  await expect(source.assemble()).rejects.toThrow(/ENOENT|entry|resolve/i);
+  expect(await fs.readdir(source.options.outputDirectory)).toEqual([]);
+});
+
 it("retains the selected native input as an unqualified requirement instead of loading or acquiring it", async () => {
   const value = await fixture();
   await value.write("scripts/release/managed-host-bridge.mjs",
     'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); export const load = file => require(file);');
-  await value.write("scripts/release/host-entry.mjs", 'export { load } from "./managed-host-bridge.mjs";');
+  await value.write("scripts/release/managed-bootstrap-entry.mjs", 'export { load } from "./managed-host-bridge.mjs";');
   const assembly = await value.assemble();
   expect(assembly.nativeRequirements).toEqual([{ module: "scripts/release/managed-host-bridge.mjs", expression: "file",
     entrypoint: "managed-host-bridge", contract: "cloudx-managed-host-bridge-v2" }]);
@@ -313,7 +338,7 @@ it("emits every declared artifact through the actual standalone assembly command
     "node", "cloudx-core", "cloudx-broker", "cloudx-lifecycle", "cloudx-web", "cloudx-web-assets",
   ]);
   expect(Object.keys(assembled.entrypoints).sort()).toEqual([
-    "bootstrap", "broker", "cli", "host", "lifecycle", "node", "role-bootstrap", "web",
+    "bootstrap", "broker", "cli", "host", "installer", "lifecycle", "node", "role-bootstrap", "web",
   ]);
   expect(assembled.assets).toEqual({ componentId: "cloudx-web-assets", path: "web" });
   expect((await fs.readdir(options.outputDirectory)).sort()).toEqual(

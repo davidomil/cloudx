@@ -10,14 +10,20 @@ import {
   resolveComponentClosure,
   relativePath,
 } from "./manifest.mjs";
-import { findOperationByDigest } from "./journal.mjs";
+import { ReleaseJournal, findOperationByDigest } from "./journal.mjs";
 import { processIdentity } from "./process-identity.mjs";
 import { RoleCustodyChannel, assertCustodyOffer } from "./role-custody.mjs";
 import { OriginalConnectedChannel } from "./original-channel.mjs";
 import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
+import { ManagedRolePlacement, readManagedRoleScope } from "./managed-role-placement.mjs";
+import { ManagedRoleStartupExchange } from "./managed-role-startup-exchange.mjs";
+import { ManagedStartupConfig } from "./managed-startup-config.mjs";
 import { ApplicationDependencies, readApplicationDependencyCommand } from "./application-dependencies.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
 import { credentialMutationKinds } from "./credential-mutations.mjs";
+
+
+
 import { plannerCommandKinds } from "./planner-executions.mjs";
 
 const roles = ["web", "lifecycle", "broker", "host"];
@@ -62,6 +68,11 @@ const transferReference = ({ operationId, attempt, transferId }) => ({
   operationId, attempt, transferId,
 });
 const custodyKey = (ref, transferId) => `${transferId}:${ref.allocationId}`;
+function managedPlacementBinding({ host, execution, scope }) {
+  const { parentPID: _parent, ...self } = host.self;
+  const { activeState: _active, subState: _substate, ...unit } = host.unit;
+  return { host: { ...host, self, unit }, execution, scope };
+}
 function transferBinding({ stage: _stage, mutator: _mutator, roleCustody: _offers, ...binding }) {
   return binding;
 }
@@ -104,6 +115,9 @@ export class OriginalRoleLaunches {
   #custodyReservations = new Map();
   #recipientParentFailure;
   #placement;
+  #managedStartup;
+  #managedLocalTreeSource;
+  #managedLocalTrees = new WeakMap();
   #credentialMutationOwner;
   #credentialDataDir;
   constructor({
@@ -113,13 +127,23 @@ export class OriginalRoleLaunches {
     configurations = {},
     parent = process,
     placement,
+    startup,
   }) {
+    const managed = placement instanceof ManagedRolePlacement &&
+      Object.getPrototypeOf(placement) === ManagedRolePlacement.prototype;
     assert(
-      placement instanceof SystemdOriginalPlacement &&
-        Object.getPrototypeOf(placement) === SystemdOriginalPlacement.prototype,
+      managed || (placement instanceof SystemdOriginalPlacement &&
+        Object.getPrototypeOf(placement) === SystemdOriginalPlacement.prototype),
       "Original role launches require the concrete original placement authority.",
     );
+    assert(managed ? startup instanceof ManagedStartupConfig &&
+      Object.getPrototypeOf(startup) === ManagedStartupConfig.prototype && Object.isFrozen(startup) &&
+      Reflect.ownKeys(startup).length === 0 : startup === undefined,
+    "Only managed role placement requires the original retained startup descriptor.");
     this.#placement = placement;
+    this.#managedStartup = startup;
+    if (managed) this.#managedLocalTreeSource = Object.freeze({ journal, store, hostInstanceId,
+      root: journal.root, file: journal.file, storeRoot: store?.root });
     this.journal = journal;
     this.store = store;
     this.hostInstanceId = hostInstanceId;
@@ -167,7 +191,8 @@ export class OriginalRoleLaunches {
     parent.on("disconnect", () => failed(new Error("Original recipient parent disconnected before custody commit.")));
   }
 
-  #readSnapshot(ref) {
+  #readSnapshot(ref, assertSource) {
+    assertSource?.();
     return this.journal.readExisting((state) => {
       const active = structuredClone(state.active);
       const transfer = structuredClone(state.handoffs["original-bootstrap"]);
@@ -212,6 +237,7 @@ export class OriginalRoleLaunches {
   }
 
   async #launch(operationId, role) {
+    if (this.#managedStartup) await this.#assertManagedStartup();
     const allocation = await this.journal.withTransaction((state) => {
       const selected = state.active?.runtimes?.[role];
       assert(
@@ -363,7 +389,7 @@ export class OriginalRoleLaunches {
         interpreter: structuredClone(node),
         bootstrap: structuredClone(bootstrap),
         command: file(node),
-        args: [...(node.args ?? []), file(bootstrap)],
+        args: [...(node.args ?? []), file(bootstrap), ...(this.#managedStartup ? [this.#managedStartup.file] : [])],
         entry: file(entry),
         endpoint: config.endpoint,
         ...(role === "web"
@@ -436,7 +462,7 @@ export class OriginalRoleLaunches {
         stdio: ["ignore", "ignore", "ignore", "ipc"],
         shell: false,
       });
-      const live = { child, allocation, fault: null, receipt: null };
+      const live = { child, allocation, fault: null, receipt: null, executionId: randomUUID() };
       this.#live.set(allocation.allocationId, live);
       if (role === "lifecycle") this.#serveApplicationDependencies(allocation, live);
       const failed = (reason) => {
@@ -450,7 +476,10 @@ export class OriginalRoleLaunches {
         )),
       );
       child.on("error", failed);
-      const ready = new Promise((resolve, reject) => {
+      if (this.#managedStartup)
+        live.exchange = new ManagedRoleStartupExchange({ child, reference: reference(allocation),
+          allocationDigest: allocation.allocationDigest, executionId: live.executionId });
+      const ready = this.#managedStartup ? undefined : new Promise((resolve, reject) => {
         const deadline = setTimeout(
           () =>
             reject(
@@ -470,7 +499,7 @@ export class OriginalRoleLaunches {
         });
       });
       // Attach rejection handling before spawn/PID inspection awaits; failure never releases this allocation.
-      ready.catch(() => undefined);
+      ready?.catch(() => undefined);
       await new Promise((resolve, reject) => {
         child.once("spawn", resolve);
         child.once("error", reject);
@@ -486,7 +515,7 @@ export class OriginalRoleLaunches {
         "Original role PID namespace is unavailable.",
       );
       live.execution = {
-        executionId: randomUUID(),
+        executionId: live.executionId,
         pid: child.pid,
         identity,
         bootId: identity.split(":")[0],
@@ -498,18 +527,40 @@ export class OriginalRoleLaunches {
           attemptId: allocation.attempt,
         },
       };
-      live.invocation = await this.#placement.placeRole(child, {
-        allocationId: allocation.allocationId,
-        role,
-      });
-      assert(
-        live.invocation.child === child &&
-          live.invocation.scope?.execution.pid === live.execution.pid &&
-          live.invocation.scope.execution.processIdentity === live.execution.identity &&
-          live.invocation.scope.execution.pidNamespace === live.execution.pidNamespace,
-        "Original role placement does not match the actual launched execution.",
-      );
-      allocation.placement = structuredClone(live.invocation.scope);
+      if (this.#managedStartup) {
+        live.candidate = await this.#placement.retainChild({ child, allocationId: allocation.allocationId,
+          role, allocationDigest: allocation.allocationDigest, command: allocation.command, args: allocation.args });
+        await live.exchange.waitListening();
+        await this.#assertManagedStartup();
+        await this.#placement.assertRetained(live.candidate);
+        live.exchange.assertCurrent();
+        await this.#record(allocation, stored => {
+          assert(stored.stage === "accepted" && !stored.execution && !stored.placement,
+            "Only the original pending role can record its first retained execution.");
+          stored.execution = structuredClone(live.execution);
+        });
+        await this.#assertManagedStartup();
+        await this.#placement.assertRetained(live.candidate);
+        this.journal.readExisting(state => this.#assertPendingManagedDispatch(state, allocation, live));
+        live.exchange.assertCurrent();
+        await live.exchange.place();
+        live.managedScope = await this.#placement.acceptScope(live.candidate);
+        allocation.placement = readManagedRoleScope({ kind: "managed-role-scope",
+          observation: await this.#placement.assertCurrent(live.managedScope) });
+      } else {
+        live.invocation = await this.#placement.placeRole(child, {
+          allocationId: allocation.allocationId,
+          role,
+        });
+        assert(
+          live.invocation.child === child &&
+            live.invocation.scope?.execution.pid === live.execution.pid &&
+            live.invocation.scope.execution.processIdentity === live.execution.identity &&
+            live.invocation.scope.execution.pidNamespace === live.execution.pidNamespace,
+          "Original role placement does not match the actual launched execution.",
+        );
+        allocation.placement = structuredClone(live.invocation.scope);
+      }
       await this.#rolePlacementCurrent(allocation, live);
       await this.#record(allocation, (stored) => {
         stored.stage = "dispatched";
@@ -518,13 +569,20 @@ export class OriginalRoleLaunches {
       });
       await this.#current(allocation);
       assert(!live.fault, "Original role invocation changed before bootstrap.");
-      child.send(
-        { type: "cloudx-role-start", allocation, execution: live.execution },
-        (error) => {
-          if (error) live.fault ??= error;
-        },
-      );
-      const receipt = await ready;
+      let receipt;
+      if (this.#managedStartup) {
+        live.exchange.assertCurrent();
+        receipt = await live.exchange.start(allocation, live.execution);
+        live.exchange.assertCurrent();
+      } else {
+        child.send(
+          { type: "cloudx-role-start", allocation, execution: live.execution },
+          (error) => {
+            if (error) live.fault ??= error;
+          },
+        );
+        receipt = await ready;
+      }
       assert(
         receipt?.type === "cloudx-role-ready" &&
           Object.keys(receipt).sort().join() ===
@@ -546,8 +604,19 @@ export class OriginalRoleLaunches {
         stored.endpointIdentity = live.endpointIdentity ?? null;
         stored.admission = live.admission;
       });
-      return this.observe(allocation);
+      const observed = await this.observe(allocation);
+      if (live.exchange) {
+        live.exchangeClosed = true;
+        live.exchange.close();
+      }
+      return observed;
     } catch (error) {
+      const live = this.#live.get(allocation.allocationId);
+      if (live?.exchange && !live.exchangeClosed) {
+        live.exchangeClosed = true;
+        try { live.exchange.close(); }
+        catch (cleanup) { error = new AggregateError([error, cleanup], "Original managed startup and its IPC cleanup failed.", { cause: error }); }
+      }
       try {
         await this.#record(allocation, (stored) => {
           stored.stage = "unknown";
@@ -593,6 +662,12 @@ export class OriginalRoleLaunches {
     return { instanceId, dataDir: this.#credentialDataDir,
       execution: structuredClone(state.operations[allocation.operationId].roleLaunches.lifecycle.execution) };
   }
+
+
+
+
+
+
 
   #serveApplicationDependencies(allocation, live) {
     const channel = { sequence: 0, pending: 0, tail: Promise.resolve() };
@@ -705,6 +780,9 @@ export class OriginalRoleLaunches {
       endpoint: allocation.endpoint,
       env: {
         ...this.configurations[allocation.role].env,
+        ...(this.#managedStartup ? { XDG_RUNTIME_DIR: `/run/user/${process.getuid()}`,
+          DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${process.getuid()}/bus`,
+          ...(allocation.role === "lifecycle" ? { CLOUDX_RELEASE_CONTROL_SOCKET: this.#managedStartup.configuration.host.socketPath } : {}) } : {}),
         CLOUDX_RELEASE_ROOT: this.journal.root,
         CLOUDX_RELEASE_GENERATION: String(allocation.generation),
         CLOUDX_RELEASE_MANIFEST_DIGEST: allocation.manifestDigest,
@@ -722,6 +800,45 @@ export class OriginalRoleLaunches {
     };
   }
 
+  async #assertManagedStartup(assertSource) {
+    assertSource?.();
+    await ManagedStartupConfig.prototype.assertCurrent.call(this.#managedStartup);
+    assertSource?.();
+    this.journal.readExisting(state => this.#assertManagedStartupState(state));
+  }
+
+  #assertManagedStartupState(state) {
+    const configuration = this.#managedStartup.configuration.host;
+    assert(configuration.root === this.journal.root && same(configuration.roleConfigurations, this.configurations),
+      "The original managed role configuration or installation root changed.");
+    ReleaseJournal.prototype.assertOriginalMutator.call(this.journal, state);
+    const transfer = state.handoffs["original-bootstrap"];
+    assert(transfer?.bootstrap?.topology === "managed-service-child" &&
+      transfer.bootstrap.configurationFile === this.#managedStartup.file &&
+      transfer.bootstrap.bootTargetDigest === this.#managedStartup.bootTargetDigest &&
+      transfer.mutator?.identity?.hostInstanceId === this.hostInstanceId &&
+      transfer.mutator.identity.pid === process.pid,
+    "Managed role startup requires the original C mutator and retained service descriptor.");
+  }
+
+  #assertPendingManagedDispatch(state, allocation, live) {
+    this.#assertManagedStartupState(state);
+    const selected = state.active?.runtimes?.[allocation.role];
+    const operation = state.operations[allocation.operationId];
+    const stored = operation?.roleLaunches?.[allocation.role];
+    const leaseId = `role:${allocation.allocationId}`;
+    assert(!live.failure && !live.fault && live.candidate && !live.managedScope &&
+      live.child.connected && live.child.exitCode === null && live.child.signalCode === null &&
+      operation?.stage === "committed" && operation.attempt === allocation.attempt &&
+      selected && same(selected.launchRef, reference(allocation)) && selected.generation === allocation.generation &&
+      selected.manifestDigest === allocation.manifestDigest && selected.componentDigest === allocation.componentDigest &&
+      same(stored, { ...allocation, execution: live.execution }) &&
+      same(state.leases[leaseId], { id: leaseId, kind: "role-launch", components: allocation.components,
+        consumer: reference(allocation), hostInstanceId: this.hostInstanceId }),
+    "The original pending role selection, complete execution or roots changed before placement dispatch.");
+    if (allocation.role !== "web") assertRoleSelection(state, allocation, this.hostInstanceId);
+  }
+
   #requireOriginal(state, ref) {
     const allocation =
       state.operations[ref.operationId]?.roleLaunches?.[ref.role];
@@ -736,6 +853,18 @@ export class OriginalRoleLaunches {
     return structuredClone(allocation);
   }
   async #rolePlacementCurrent(allocation, live) {
+    if (this.#managedStartup) {
+      const placed = allocation.placement;
+      assert(!live.custody && placed?.kind === "managed-role-scope" && live.managedScope,
+        "Managed role placement requires its original independently accepted scope, never adopted JSON.");
+      const observed = await this.#placement.assertCurrent(live.managedScope);
+      assert(same(managedPlacementBinding(observed), managedPlacementBinding(placed.observation)) &&
+        observed.execution.pid === live.execution.pid &&
+        `${observed.execution.bootId}:${observed.execution.startTime}` === live.execution.identity &&
+        observed.execution.pidNamespace === live.execution.pidNamespace,
+      "The original managed role scope, C identity or actual child changed.");
+      return observed;
+    }
     const scope = allocation.placement;
     assert(
       scope?.execution.pid === live.execution.pid &&
@@ -759,12 +888,13 @@ export class OriginalRoleLaunches {
       );
     }
   }
-  async #current(allocation) {
+  async #current(allocation, assertSource) {
+    if (this.#managedStartup) await this.#assertManagedStartup(assertSource);
     const live = this.#live.get(allocation.allocationId);
     const failure = live?.failure;
     if (failure) throw failure.reason;
     if (live?.execution) await this.#rolePlacementCurrent(allocation, live);
-    const state = this.#readSnapshot(allocation);
+    const state = this.#readSnapshot(allocation, assertSource);
     const selected = state.active?.runtimes?.[allocation.role];
     assert(
       selected &&
@@ -869,6 +999,7 @@ export class OriginalRoleLaunches {
 
   /** Reserve under the old writer before delegation. This allocates no transport. */
   async reserveCustody(ref, options) {
+    assert(!this.#managedStartup, "Managed roles require sealed maintenance and fresh executions, not custody adoption.");
     assert(
       arguments.length === 2 && options &&
         Object.keys(options).sort().join() === "invocation,placement,signal,transferId" &&
@@ -1075,6 +1206,7 @@ export class OriginalRoleLaunches {
 
   /** Delivery preserves the original pair. Only the recipient's peer ACK can accept custody. */
   async offerCustody(ref, transferId) {
+    assert(!this.#managedStartup, "Managed roles cannot offer retained custody to another host.");
     assert(arguments.length === 2, "Original custody delivery takes exactly two arguments and no caller Socket.");
     ref = structuredClone(ref);
     const reservation = this.#custodyReservations.get(custodyKey(ref, transferId));
@@ -1187,6 +1319,7 @@ export class OriginalRoleLaunches {
   }
 
   async acceptCustody(ref, transferId) {
+    assert(!this.#managedStartup, "Managed roles cannot adopt another host's retained execution.");
     ref = structuredClone(ref);
     const state = this.#readSnapshot(ref);
     const allocation =
@@ -1404,6 +1537,121 @@ export class OriginalRoleLaunches {
   observeForOwnership(ref) {
     return this.#observe(ref, true);
   }
+
+  #assertManagedLocalTreeSource() {
+    const source = this.#managedLocalTreeSource;
+    assert(source && this.journal === source.journal && this.store === source.store &&
+      this.hostInstanceId === source.hostInstanceId && this.journal.root === source.root &&
+      this.journal.file === source.file && source.file === path.join(source.root, "registry.sqlite") &&
+      this.store.root === source.storeRoot && source.storeRoot === path.join(source.root, "artifacts") &&
+      this.#managedStartup.configuration.host.root === source.root,
+    "Managed local trees require the original retained journal, registry path, store and host.");
+  }
+
+  #managedLocalTreeSnapshot(state) {
+    this.#assertManagedLocalTreeSource();
+    this.#assertManagedStartupState(state);
+    const transfer = state.handoffs["original-bootstrap"];
+    assert(transfer?.schema === 1 && transfer.kind === "original-bootstrap" &&
+      ["ownership-committed", "complete"].includes(transfer.stage) &&
+      transfer.ownerHostInstanceId === this.hostInstanceId &&
+      Number.isSafeInteger(transfer.mutator.epoch) && transfer.mutator.epoch > 0 &&
+      transfer.mutator.transferId === transfer.transferId && same(transfer.helper?.identity, transfer.mutator.identity),
+    "Live managed trees require the exact original C ownership transfer and delegated epoch.");
+    const allocations = ["broker", "lifecycle", "web"].map(role => {
+      const ref = state.active?.runtimes?.[role]?.launchRef;
+      assert(ref?.role === role, "Every live managed role requires its exact selected original reference.");
+      const allocation = this.#requireOriginal(state, ref);
+      const live = this.#live.get(ref.allocationId);
+      if (live.failure) throw live.failure.reason;
+      assert(!allocation.custody && !live.custody && !live.fault && live.child && live.managedScope &&
+        allocation.stage === "live" && allocation.admission === "active" && live.admission === "active" &&
+        allocation.hostInstanceId === this.hostInstanceId && same(allocation.execution, live.execution) &&
+        same(allocation.receipt, live.receipt) && live.child.connected && live.child.pid === live.execution.pid &&
+        live.child.exitCode === null && live.child.signalCode === null,
+      "Managed local trees require three original admitted live children, never adopted role labels.");
+      assertRoleOwnership(state, allocation, this.hostInstanceId);
+      const leaseId = `role:${ref.allocationId}`;
+      const lease = state.leases[leaseId];
+      assert(same(lease, { id: leaseId, kind: "role-launch", components: allocation.components,
+        consumer: ref, hostInstanceId: this.hostInstanceId }),
+      "The complete original role roots must remain held during live tree observation.");
+      return { allocation, lease };
+    });
+    return structuredClone({ ...custodyCheckpoint(state), allocations });
+  }
+
+  #assertManagedLocalTreeRecord(state, record) {
+    assert(same(this.#managedLocalTreeSnapshot(state), record.snapshot),
+      "The original managed active selection, transfer, execution or complete role lease changed.");
+    for (const entry of record.entries) {
+      const live = this.#live.get(entry.ref.allocationId);
+      assert(live === entry.live && live.child === entry.child && live.managedScope === entry.scope &&
+        same(live.allocation, entry.allocation) && same(live.execution, entry.execution) && same(live.receipt, entry.receipt),
+      "The original private managed role invocation or accepted scope changed.");
+    }
+  }
+
+  async observeManagedLocalTrees(active) {
+    assert(arguments.length === 1, "Observe only the original selected managed roles, without caller tree facts.");
+    active = structuredClone(active);
+    this.#assertManagedLocalTreeSource();
+    const snapshot = this.journal.readExisting(state => this.#managedLocalTreeSnapshot(state));
+    assert(same(active, snapshot.active), "The exact current managed active selection is required.");
+    const record = { snapshot, entries: snapshot.allocations.map(({ allocation }) => {
+      const ref = reference(allocation);
+      const live = this.#live.get(ref.allocationId);
+      return { ref, live, child: live.child, scope: live.managedScope, allocation: structuredClone(live.allocation),
+        execution: structuredClone(live.execution), receipt: structuredClone(live.receipt) };
+    }), observations: [] };
+    const assertSource = () => this.#assertManagedLocalTreeSource();
+    const current = () => {
+      assertSource();
+      this.journal.readExisting(state => this.#assertManagedLocalTreeRecord(state, record));
+    };
+    await ManagedStartupConfig.prototype.assertCurrent.call(this.#managedStartup);
+    current();
+    for (const entry of record.entries) {
+      const before = await this.#observe(entry.ref, false, undefined, undefined, assertSource);
+      current();
+      const observed = await this.#rolePlacementCurrent(entry.live.allocation, entry.live);
+      current();
+      const after = await this.#observe(entry.ref, false, undefined, undefined, assertSource);
+      current();
+      const { self, unit } = observed.host;
+      const identity = snapshot.transfer.mutator.identity;
+      assert(same(before, after) && after.admission === "active" && after.endpointIdentity &&
+        self.pid === identity.pid && `${self.bootId}:${self.startTime}` === identity.processIdentity &&
+        self.pidNamespace === identity.pidNamespace && unit.mainPID === self.pid &&
+        unit.activeState === "active" && unit.subState === "running" &&
+        same({ unit: unit.id, invocationId: unit.invocationId, controlGroup: unit.controlGroup }, snapshot.transfer.bootstrap.service) &&
+        (!record.observations.length || same(record.observations[0].host, observed.host)),
+      "Live managed roots require unchanged original endpoints, C kernel identity and active service invocation.");
+      record.observations.push(structuredClone(observed));
+    }
+    record.trees = record.observations.map(({ scope: { controlGroup, device, inode } }) => ({ controlGroup, device, inode }));
+    assert(new Set(record.trees.map(tree => tree.controlGroup)).size === 3 &&
+      new Set(record.trees.map(tree => `${tree.device}:${tree.inode}`)).size === 3,
+    "The three original live managed roots must have distinct directory identities.");
+    current();
+    const proof = Object.freeze({});
+    this.#managedLocalTrees.set(proof, record);
+    return proof;
+  }
+
+  assertManagedLocalTrees(state, proof) {
+    assert(arguments.length === 2, "Assert only the original managed state and opaque local-tree proof.");
+    const record = this.#managedLocalTrees.get(proof);
+    assert(record, "The exact original private managed local-tree proof is required.");
+    if (record.failure) throw record.failure.reason;
+    try {
+      this.#assertManagedLocalTreeRecord(state, record);
+      this.#assertManagedLocalTreeSource();
+      this.journal.readExisting(current => this.#assertManagedLocalTreeRecord(current, record));
+      return structuredClone(record.trees);
+    } catch (reason) { record.failure = { reason }; throw reason; }
+  }
+
   commitCustody(state, ref, observation) {
     const original = this.#custodyObservations.get(observation);
     assert(
@@ -1468,8 +1716,8 @@ export class OriginalRoleLaunches {
     lease.hostInstanceId = this.hostInstanceId;
     offer.stage = "committed";
   }
-  async #observe(allocationOrReference, forOwnership, reservation, custodyStage) {
-    const state = this.#readSnapshot(allocationOrReference);
+  async #observe(allocationOrReference, forOwnership, reservation, custodyStage, assertSource) {
+    const state = this.#readSnapshot(allocationOrReference, assertSource);
     const ref = allocationOrReference.allocationDigest
       ? reference(allocationOrReference)
       : allocationOrReference;
@@ -1564,7 +1812,7 @@ export class OriginalRoleLaunches {
         assertRoleSelection(current, allocation, this.hostInstanceId);
     } else if (reservation)
       this.#assertCustodyState(reservation, this.#readSnapshot(ref), custodyStage ?? "reserved");
-    else await this.#current(allocation);
+    else await this.#current(allocation, assertSource);
     assert(
       !live.fault &&
         (await processIdentity(live.execution.pid)) ===
@@ -1718,7 +1966,7 @@ async function originalSocketInode(endpoint, pid) {
   const sockets = (await fs.readFile(`/proc/${pid}/net/unix`, "utf8"))
     .split("\n")
     .map((line) => line.trim().split(/\s+/))
-    .filter((fields) => fields[7] === endpoint);
+    .filter((fields) => fields[7] === endpoint && /^0*10000$/i.test(fields[3]) && /^0*1$/.test(fields[4]) && /^0*1$/.test(fields[5]));
   assert(
     sockets.length === 1 && /^\d+$/.test(sockets[0][6]),
     "The original role endpoint has no unique kernel socket identity.",

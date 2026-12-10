@@ -168,6 +168,7 @@ export class ManagedStartupSeed {
   get approvedDigest() { return this.#selected.approvedDigest; }
   get catalog() { return this.#catalog; }
   get store() { return this.#store; }
+  get runtime() { return this.#runtime; }
 
   async #verify() {
     await this.#selected.assertCurrent();

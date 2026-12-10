@@ -64,6 +64,9 @@ it("composes the actual six-component producer into twelve verified unsigned pay
   for (const provider of ["codex", "claude"])
     expect(result.manifest.entrypoints[`credential-${provider}`]).toEqual(source.input.providers[provider].entrypoint);
   expect(result.manifest.entrypoints["credential-supervisor"]).toEqual(source.input.credentialSupervisor);
+  expect(result.manifest.entrypoints.host).toEqual({ componentId: "cloudx-core", path: "scripts/release/managed-bootstrap-entry.mjs" });
+  expect(result.manifest.entrypoints.bootstrap).toEqual(result.manifest.entrypoints.host);
+  expect(result.manifest.entrypoints.installer).toEqual({ componentId: "cloudx-core", path: "scripts/release/managed-install-entry.mjs" });
   expect(result.manifest.components.find(component => component.id === "provider-claude").source).toEqual(source.input.providers.claude.component.source);
   expect(result.manifest.components.find(component => component.id === "managed-host-bridge").source.url).toBe(source.input.bridge.pin.url);
   const policy = result.manifest.components.find(component => component.id === "managed-startup-policy");
@@ -90,6 +93,31 @@ it("verifies relocated CI input while preserving original core and digest-relati
   const role = result.manifest.components.find(component => component.id === "cloudx-lifecycle");
   const directory = await store.install({ ...role, source: { ...role.source, url: pathToFileURL(path.join(result.directory, artifactFilename(role))).href } }, { attempt: randomUUID() });
   expect(await fs.readFile(path.join(directory, "apps/server/dist/lifecycle-generation.js"), "utf8")).toContain(core.digest.slice(7));
+});
+
+it.each(["missing-installer", "old-host", "old-bootstrap", "installer-path", "installer-component", "installer-arguments", "missing-file", "nonexecutable-file"])("refuses acquired fixed-entry mismatch before any output: %s", async change => {
+  const source = await fixture();
+  const core = source.assembly.components.find(component => component.id === "cloudx-core");
+  if (change === "missing-installer") delete source.assembly.entrypoints.installer;
+  if (change === "old-host") source.assembly.entrypoints.host = { componentId: core.id, path: "scripts/release/host-entry.mjs" };
+  if (change === "old-bootstrap") source.assembly.entrypoints.bootstrap = { componentId: core.id, path: "scripts/release/bootstrap-entry.mjs" };
+  if (change === "installer-path") source.assembly.entrypoints.installer = { componentId: core.id, path: "scripts/release/bootstrap-entry.mjs" };
+  if (change === "installer-component") source.assembly.entrypoints.installer = { componentId: "cloudx-broker", path: "apps/server/dist/terminal/broker.js" };
+  if (change === "installer-arguments") source.assembly.entrypoints.installer = { componentId: core.id, path: "scripts/release/managed-install-entry.mjs", args: [] };
+  if (change === "missing-file") {
+    expect(core.files.some(file => file.path === "scripts/release/managed-install-entry.mjs")).toBe(true);
+    core.files = core.files.filter(file => file.path !== "scripts/release/managed-install-entry.mjs");
+  }
+  if (change === "nonexecutable-file") {
+    const file = core.files.find(file => file.path === "scripts/release/managed-install-entry.mjs");
+    expect(file).toBeDefined();
+    file.mode = 0o444;
+  }
+  const bytes = await fs.readFile(path.join(source.input.assemblyDirectory, artifactFilename(core)));
+  await fs.writeFile(path.join(source.input.assemblyDirectory, "assembly.json"), canonicalJson(source.assembly));
+  await expect(assemble(source)).rejects.toThrow(/entry|installer|bootstrap/i);
+  await expect(fs.lstat(source.input.outputDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await fs.readFile(path.join(source.input.assemblyDirectory, artifactFilename(core)))).toEqual(bytes);
 });
 
 it.each([

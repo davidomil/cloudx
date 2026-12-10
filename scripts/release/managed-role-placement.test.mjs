@@ -81,6 +81,57 @@ it("independently accepts the actual original child and scope, not its receipt o
   await expect(fixture.owner.acceptScope(candidate)).rejects.toThrow(/once|attempt/);
 });
 
+it("rechecks the original pending child before the parent offers self placement", async () => {
+  const fixture = await fixtureForTest();
+  const candidate = await fixture.candidate();
+  await expect(fixture.owner.assertRetained(candidate)).resolves.toBeUndefined();
+  expect(fixture.bridge.observeRoleScope).not.toHaveBeenCalled();
+  fixture.state.placed = true;
+  const scope = await fixture.owner.acceptScope(candidate);
+  await expect(fixture.owner.assertCurrent(scope)).resolves.toMatchObject({ execution: { pid: fixture.launch.child.pid } });
+});
+
+it("does not turn a copied candidate into pre-placement custody", async () => {
+  const fixture = await fixtureForTest();
+  const candidate = await fixture.candidate();
+  const reads = fixture.bridge.observeService.mock.calls.length;
+  await expect(fixture.owner.assertRetained({ ...candidate })).rejects.toThrow(/opaque|original/);
+  expect(fixture.bridge.observeService).toHaveBeenCalledTimes(reads);
+  await expect(fixture.owner.assertRetained(candidate)).resolves.toBeUndefined();
+});
+
+it.each(["manager", "service", "child scope", "child command"])(
+  "retains pre-placement failure after %s facts are restored", async changed => {
+    const fixture = await fixtureForTest();
+    const candidate = await fixture.candidate();
+    const manager = fixture.host.manager.uniqueName;
+    const invocation = fixture.host.unit.invocationId;
+    const commandLine = fixture.io.commandLine;
+    if (changed === "manager") fixture.host.manager.uniqueName = ":1.999";
+    if (changed === "service") fixture.host.unit.invocationId = "c".repeat(32);
+    if (changed === "child scope") fixture.state.placed = true;
+    if (changed === "child command") fixture.io.commandLine = async () => "/foreign/node\0";
+    let failure;
+    try { await fixture.owner.assertRetained(candidate); }
+    catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(Error);
+    fixture.host.manager.uniqueName = manager;
+    fixture.host.unit.invocationId = invocation;
+    fixture.state.placed = false;
+    fixture.io.commandLine = commandLine;
+    await expect(fixture.owner.assertRetained(candidate)).rejects.toBe(failure);
+    await expect(fixture.owner.acceptScope(candidate)).rejects.toBe(failure);
+    expect(fixture.bridge.observeRoleScope).not.toHaveBeenCalled();
+  },
+);
+
+it("does not reuse the pending phase after independent acceptance or poison the accepted scope", async () => {
+  const fixture = await fixtureForTest();
+  const { retained, grant } = await fixture.accept();
+  await expect(fixture.owner.assertRetained(retained)).rejects.toThrow(/pending|attempt|started/);
+  await expect(fixture.owner.assertCurrent(grant)).resolves.toMatchObject({ execution: { pid: fixture.launch.child.pid } });
+});
+
 for (const change of [
   request => ({ ...request, child: { ...request.child } }),
   request => ({ ...request, pid: 0 }),

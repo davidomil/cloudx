@@ -28,6 +28,7 @@ export class ManagedStartupSeed {
   readonly approvedDigest: string;
   readonly catalog: ApprovedReleaseCatalog;
   readonly store: ArtifactStore;
+  readonly runtime: import("./managed-host-runtime.mjs").ManagedHostRuntime;
   assertCurrent(): Promise<void>;
   profileTemplate(): Promise<ManagedCandidateProfileTemplate>;
   executionProfile(allocation: ManagedInstallationAllocation): Promise<CandidateExecutionProfile>;

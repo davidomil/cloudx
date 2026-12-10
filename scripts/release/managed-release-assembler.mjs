@@ -325,6 +325,12 @@ export class ManagedReleaseAssembler {
     const assembly = parseJson(assemblyEvidence.bytes), source = parseJson(sourceEvidence.bytes);
     sourceShape(source);
     assert(Array.isArray(assembly.components) && assembly.components.length === 6 && isDeepStrictEqual(assembly.nativeRequirements, [nativeRequirement]), "Managed assembly requires the actual six-component producer and its exact native requirement.");
+    const sourceCore = assembly.components.find(component => component.id === "cloudx-core");
+    for (const [name, file] of Object.entries({ host: "scripts/release/managed-bootstrap-entry.mjs",
+      bootstrap: "scripts/release/managed-bootstrap-entry.mjs", installer: "scripts/release/managed-install-entry.mjs" }))
+      assert(isDeepStrictEqual(assembly.entrypoints?.[name], { componentId: "cloudx-core", path: file }) &&
+        Array.isArray(sourceCore?.files) && sourceCore.files.some(entry => entry.path === file && entry.mode === 0o555),
+      `Managed assembly requires its fixed executable ${name} entry from the original core payload.`);
     for (const component of assembly.components) {
       componentShape(component);
       await inputs.file(path.join(selected.assemblyDirectory, artifactFilename(component)), component);

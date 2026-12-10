@@ -18,6 +18,11 @@ export interface ManagedRolePlacementObservation {
   execution: ManagedHostSelf;
   scope: ManagedSelfScopeObservation["scope"];
 }
+export interface ManagedRoleScopeRecord {
+  readonly kind: "managed-role-scope";
+  readonly observation: ManagedRolePlacementObservation;
+}
+export function readManagedRoleScope(value: unknown): ManagedRoleScopeRecord;
 export class ManagedRolePlacement {
   #private;
   constructor(options?: {
@@ -31,6 +36,7 @@ export class ManagedRolePlacement {
     command: string;
     args: string[];
   }): Promise<ManagedRoleCandidate>;
+  assertRetained(candidate: ManagedRoleCandidate): Promise<void>;
   acceptScope(candidate: ManagedRoleCandidate): Promise<OriginalManagedRoleScope>;
   assertCurrent(scope: OriginalManagedRoleScope): Promise<ManagedRolePlacementObservation>;
 }

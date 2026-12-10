@@ -13,8 +13,9 @@ import { OriginalInstallationHost } from "./installation-host.mjs";
 import { ManagedInstallationHost } from "./managed-installation-host.mjs";
 import { assertManagedInstallerGrant, assertManagedInstallerCustody } from "./managed-host-installer.mjs";
 import { ManagedStartupConfig } from "./managed-startup-config.mjs";
+import { ManagedStartupSeed } from "./managed-startup-seed.mjs";
 import { SystemdManagedHostPlacement } from "./systemd-managed-host-placement.mjs";
-import { managedBootstrapComponents } from "./managed-host-runtime.mjs";
+import { assertOriginalArtifactStore, ManagedReleaseSelection, managedBootstrapComponents } from "./managed-host-runtime.mjs";
 import {
   assert,
   canonicalJson,
@@ -23,6 +24,7 @@ import {
   validateManifest,
 } from "./manifest.mjs";
 import {
+  ReleaseJournal,
   dependencyRoots,
   findPreparedManifest,
   findOperationByDigest,
@@ -42,6 +44,9 @@ import { assertSelectedRuntimeCompatibility } from "./runtime-compatibility.mjs"
 import { isProcessIdentity, processIdentity } from "./process-identity.mjs";
 import { readApplicationDependencyCommand } from "./application-dependencies.mjs";
 import { credentialMutationKinds } from "./credential-mutations.mjs";
+
+
+
 import { OriginalCredentialProgram, readCredentialEvidence } from "./original-credential-program.mjs";
 import { OriginalCredentialExecution } from "./original-credential-execution.mjs";
 import { credentialFileEffect } from "./credential-file-effect.mjs";
@@ -266,6 +271,7 @@ function bootstrapSelection(state, operation) {
 export class InstallationOwner {
   #bootstrapCustody;
   #installerGrant;
+  #managedPreparation;
   #roleLaunches;
   #credentialMutations = new Map();
   #plannerEnrollments;
@@ -526,6 +532,10 @@ export class InstallationOwner {
     original.stage = "effect-settled";
     return { mutationId: mutation.mutationId, stage: "settled" };
   }
+
+
+
+
 
   bindInstallationHost(host) {
     assert(!this.#installationHost && host instanceof OriginalInstallationHost,
@@ -1043,10 +1053,16 @@ export class InstallationOwner {
   async #completeBootstrapTransfer(reference, { newHostIdentity }) {
     reference = structuredClone(reference);
     newHostIdentity = structuredClone(newHostIdentity);
-    await this.#bootstrapCustody.assertCurrent();
-    const before = await this.journal.read(),
-      transfer = bootstrapFor(before, reference);
     const managed = this.#installationHost instanceof ManagedInstallationHost;
+    const assertManagedOwner = () => {
+      if (managed) this.#installationHost.assertOwner(this.#bootstrapCustody, this.journal);
+    };
+    assertManagedOwner();
+    await this.#bootstrapCustody.assertCurrent();
+    assertManagedOwner();
+    const before = await this.journal.read();
+    assertManagedOwner();
+    const transfer = bootstrapFor(before, reference);
     assert(
       transfer.stage === "ownership-committed" && transfer.previous === null &&
         transfer.bootstrap.topology === (managed ? "managed-service-child" : "original-host-child") &&
@@ -1066,7 +1082,11 @@ export class InstallationOwner {
     );
     assert(this.#installationHost, "The live original installation host is required.");
     const observed = await this.#installationHost.observe(before.active);
+    assertManagedOwner();
+    const checkpointProof = managed ? await this.#installationHost.observeCheckpoint(observed, this.#roleLaunches) : undefined;
+    assertManagedOwner();
     await this.#bootstrapCustody.assertCurrent();
+    assertManagedOwner();
     return this.journal.withTransaction((state) => {
       const current = bootstrapFor(state, reference);
       assert(
@@ -1074,6 +1094,13 @@ export class InstallationOwner {
         "Original installation host changed before first startup completion.",
       );
       this.#installationHost.assertObservation(state, observed);
+      let checkpoint;
+      if (managed) {
+        this.#installationHost.assertOwner(this.#bootstrapCustody, this.journal);
+        assert(!Object.hasOwn(state.handoffs, "managed-host"),
+          "First managed completion cannot overwrite an existing checkpoint or unknown evidence.");
+        checkpoint = this.#installationHost.assertCheckpoint(state, observed, checkpointProof);
+      }
       const leaseId = `installation-host:${newHostIdentity.hostInstanceId}`;
       const pending = state.leases[`bootstrap:${reference.transferId}`];
       assert(pending?.kind === "pending" &&
@@ -1089,7 +1116,10 @@ export class InstallationOwner {
         consumer: { type: "installation-host", ...reference, identity: newHostIdentity },
         execution: observed.owner.execution,
       };
-      if (managed) current.ownership.roles.host = structuredClone(observed);
+      if (managed) {
+        current.ownership.roles.host = structuredClone(observed);
+        state.handoffs["managed-host"] = checkpoint;
+      }
       current.stage = "complete";
       current.hostLeaseId = leaseId;
       delete state.leases[`bootstrap:${reference.transferId}`];
@@ -1102,6 +1132,81 @@ export class InstallationOwner {
   prepareUpdate(request) {
     return this.#prepare(request, "update");
   }
+  async prepareManagedFirstInstall(input) {
+    assert(arguments.length === 1 && input && Object.getPrototypeOf(input) === Object.prototype &&
+      Reflect.ownKeys(input).sort().join() === "seed,startup" &&
+      Object.values(Object.getOwnPropertyDescriptors(input)).every(descriptor => Object.hasOwn(descriptor, "value")),
+    "Managed first preparation accepts only its original startup and seed.");
+    const { startup, seed } = input;
+    assert(startup && Object.getPrototypeOf(startup) === ManagedStartupConfig.prototype && Object.isFrozen(startup) &&
+      Reflect.ownKeys(startup).length === 0 && seed && Object.getPrototypeOf(seed) === ManagedStartupSeed.prototype &&
+      Object.isFrozen(seed) && Reflect.ownKeys(seed).length === 0,
+    "Managed first preparation requires the original retained descriptor and immutable seed.");
+    assert(!this.#managedPreparation && this.#installerGrant && this.#bootstrapCustody,
+      "Managed first preparation requires the initialized original installer exactly once; replay is refused.");
+    const journal = this.journal, store = this.store, custody = this.#bootstrapCustody, grant = this.#installerGrant;
+    const managed = this.#managedPreparation = { journal };
+    assert(Object.getPrototypeOf(journal) === ReleaseJournal.prototype &&
+      !["read", "withTransaction", "assertOriginalMutator"].some(name => Object.hasOwn(journal, name)),
+    "Managed first preparation requires the original concrete private journal.");
+    assertOriginalArtifactStore(store);
+    const configuration = startup.configuration;
+    const { operationId, domains, selection } = configuration.firstInstall;
+    assert(startup.file === this.#bootstrapConfigurationFile && configuration.host.root === journal.root &&
+      store.root === path.join(custody.root, "artifacts") && journal.root === custody.root &&
+      journal.file === path.join(custody.root, "registry.sqlite") &&
+      same(domains, grant.domains) && configuration.seedDirectory === seed.directory && selection.digest === seed.approvedDigest,
+    "The original managed descriptor, seed, domains and installation selection must match.");
+    const assertOwner = managed.assertOwner = () => assert(this.journal === journal && this.store === store &&
+      this.#bootstrapCustody === custody && this.#installerGrant === grant &&
+      journal.root === custody.root && journal.file === path.join(custody.root, "registry.sqlite") &&
+      startup.file === this.#bootstrapConfigurationFile && store.root === path.join(custody.root, "artifacts"),
+    "The original managed preparation owner or artifact store changed.");
+    assertOwner();
+    await ManagedStartupConfig.prototype.assertCurrent.call(startup);
+    assertOwner();
+    await ManagedStartupSeed.prototype.assertCurrent.call(seed);
+    assertOwner();
+    await assertManagedInstallerCustody(grant, { root: journal.root, custody });
+    assertOwner();
+    const before = await journal.read();
+    assertOwner();
+    ReleaseJournal.prototype.assertOriginalMutator.call(journal, before);
+    const bootstrap = before.handoffs["original-bootstrap"];
+    assert(!before.active && bootstrap?.schema === 1 && bootstrap.kind === "original-bootstrap" &&
+      bootstrap.stage === "installer-custody" && bootstrap.installer?.allocationId === grant.allocationId &&
+      same(bootstrap.installer.domains, domains) && same(bootstrap.mutator.identity, custody.identity),
+    "Managed first preparation requires the fresh original installer checkpoint.");
+    const checkpoint = canonicalJson(bootstrap);
+    managed.assertCurrent = async state => {
+      assertOwner();
+      assertOriginalArtifactStore(store);
+      await ManagedStartupConfig.prototype.assertCurrent.call(startup);
+      await ManagedStartupSeed.prototype.assertCurrent.call(seed);
+      await assertManagedInstallerCustody(grant, { root: journal.root, custody });
+      assertOwner();
+      const current = state ?? await journal.read();
+      assertOwner();
+      ReleaseJournal.prototype.assertOriginalMutator.call(journal, current);
+      assert(!current.active && canonicalJson(current.handoffs["original-bootstrap"]) === checkpoint,
+        "The original managed installer checkpoint changed during preparation.");
+      if (managed.operation) {
+        const operation = current.operations[operationId];
+        assert(operation?.attempt === managed.operation.attempt && operation.id === operationId &&
+          operation.intent === "prepare" && operation.expectedGeneration === 0 && operation.previous === null &&
+          ["preparing", "verifying"].includes(operation.stage) && operation.manifestDigest === selection.digest &&
+          same(operation.manifest, managed.operation.manifest) && same(operation.requestSelection, selection) &&
+          same(current.leases[`prepared:${operationId}`], { id: `prepared:${operationId}`, kind: "prepared",
+            components: managed.operation.manifest.components.map(component => component.digest), consumer: { operationId } }),
+        "The original managed preparation manifest or complete lease changed.");
+      }
+    };
+    const selected = await ManagedReleaseSelection.fromCatalog(seed.catalog, selection);
+    await managed.assertCurrent();
+    managed.seed = seed;
+    return this.#prepare({ operationId, manifest: selected.manifest, approvedDigest: selected.approvedDigest,
+      expectedGeneration: 0, requestSelection: selection }, "prepare", managed);
+  }
   async #prepare({
     operationId,
     manifest,
@@ -1109,7 +1214,7 @@ export class InstallationOwner {
     expectedGeneration,
     requestSelection = null,
     onAdmitted,
-  }, intent) {
+  }, intent, managed) {
     assert(validId(operationId), "Invalid release operation ID.");
     assert(
       requestSelection === null ||
@@ -1129,8 +1234,11 @@ export class InstallationOwner {
       pid: process.pid,
       identity: await processIdentity(process.pid),
     };
-    const admission = await this.journal.withTransaction((state) => {
+    if (managed) managed.assertOwner();
+    const admission = await this.journal.withTransaction(async (state) => {
+      if (managed) await managed.assertCurrent(state);
       const existing = state.operations[operationId];
+      if (managed) assert(!existing, "Managed first preparation cannot replay an existing operation.");
       if (existing) {
         assert(
           existing.intent === intent &&
@@ -1150,6 +1258,9 @@ export class InstallationOwner {
         !unfinishedOperation(state),
         "Another release operation is unfinished.",
       );
+      const leaseId = `prepared:${operationId}`;
+      assert(!Object.hasOwn(state.leases, leaseId),
+        `The existing dependency lease ${leaseId} cannot be replaced.`);
       const operation = {
         id: operationId,
         attempt,
@@ -1169,8 +1280,8 @@ export class InstallationOwner {
         receipt: null,
       };
       state.operations[operationId] = operation;
-      state.leases[`prepared:${operationId}`] = {
-        id: `prepared:${operationId}`,
+      state.leases[leaseId] = {
+        id: leaseId,
         kind: "prepared",
         components: approved.components.map((component) => component.digest),
         consumer: { operationId },
@@ -1181,6 +1292,7 @@ export class InstallationOwner {
       if (onAdmitted) await onAdmitted(admission.operation);
       return admission.operation;
     }
+    if (managed) managed.operation = structuredClone(admission.operation);
     let validationStarted = false;
     try {
       if (this.preparationAuthority) {
@@ -1204,13 +1316,21 @@ export class InstallationOwner {
         });
       }
       if (onAdmitted) await onAdmitted(admission.operation);
+      if (managed) await managed.assertCurrent();
       const budget = await this.store.admit(
         approved.components,
         approved.budgets,
       );
-      for (const component of budget.missing)
-        await this.store.install(component, { attempt });
-      await this.journal.withTransaction((state) => {
+      if (managed) await managed.assertCurrent();
+      for (const component of budget.missing) {
+        if (managed) {
+          await managed.assertCurrent();
+          await managed.seed.install(component, { target: this.store, custody: this.#bootstrapCustody, attempt });
+          await managed.assertCurrent();
+        } else await this.store.install(component, { attempt });
+      }
+      await this.journal.withTransaction(async (state) => {
+        if (managed) await managed.assertCurrent(state);
         const operation = operationFor(state, operationId);
         assert(
           operation.attempt === attempt && operation.stage === "preparing",
@@ -1219,6 +1339,7 @@ export class InstallationOwner {
         operation.stage = "verifying";
         operation.capacity = budget.filesystems;
       });
+      if (managed) await managed.assertCurrent();
       validationStarted = true;
       const receipt = await this.validateCandidate(approved, {
         store: this.store,
@@ -1227,6 +1348,7 @@ export class InstallationOwner {
         preparationExecution: admission.operation.preparationExecution,
         operation: admission.operation,
       });
+      if (managed) await managed.assertCurrent();
       assert(
         receipt &&
           typeof receipt === "object" &&
@@ -1249,7 +1371,8 @@ export class InstallationOwner {
         proof.outcome === "completed",
         "Candidate checks require completed descendant validation.",
       );
-      return await this.journal.withTransaction((state) => {
+      return await this.journal.withTransaction(async (state) => {
+        if (managed) await managed.assertCurrent(state);
         const operation = operationFor(state, operationId);
         assert(
           operation.stage === "verifying" &&
@@ -1264,7 +1387,8 @@ export class InstallationOwner {
         return structuredClone(operation);
       });
     } catch (error) {
-      await this.journal.withTransaction((state) => {
+      if (managed) managed.assertOwner();
+      await (managed?.journal ?? this.journal).withTransaction((state) => {
         const operation = operationFor(state, operationId);
         if (
           operation.attempt === attempt &&
@@ -1272,7 +1396,7 @@ export class InstallationOwner {
         ) {
           operation.diagnostic = diagnostic(error);
           if (
-            !this.preparationAuthority &&
+            !managed && !this.preparationAuthority &&
             !operation.preparationExecution &&
             (!validationStarted || candidateWasNotDispatched(error))
           ) {
@@ -1283,7 +1407,8 @@ export class InstallationOwner {
       });
       throw error;
     } finally {
-      await this.journal.withTransaction((state) => {
+      if (managed) managed.assertOwner();
+      await (managed?.journal ?? this.journal).withTransaction((state) => {
         const operation = operationFor(state, operationId);
         if (operation.attempt === attempt)
           operation.preparationProducerClosed = true;

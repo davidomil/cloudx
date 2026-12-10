@@ -46,7 +46,7 @@ vi.mock("node:net", async () => {
 });
 import net from "node:net";
 import { RoleCustodyChannel } from "./role-custody.mjs";
-import { runRoleBootstrap } from "./role-bootstrap.mjs";
+import { runPublisherRoleBootstrap as runRoleBootstrap } from "./role-bootstrap.mjs";
 
 function fixture() {
   const parent = new EventEmitter();

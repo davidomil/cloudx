@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ManagedStartupSeed } from "./managed-startup-seed.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
+import { ManagedHostRuntime } from "./managed-host-runtime.mjs";
 import { OriginalInstallationLock } from "./installation-lock.mjs";
 import { artifactFilename } from "./manifest.mjs";
 import { managedSeedFixture, removeManagedSeedFixture } from "./fixtures/managed-startup-seed.mjs";
@@ -23,6 +24,18 @@ const publish = fixture => ManagedStartupSeed.publish({ catalog: fixture.catalog
   destinationDirectory: fixture.destinationDirectory, selection: fixture.selection });
 const open = fixture => ManagedStartupSeed.open({ catalog: fixture.catalogAt(path.join(fixture.destinationDirectory, "approvals")),
   seedDirectory: fixture.destinationDirectory, selection: fixture.selection });
+
+it("retains one verified runtime and lazy bridge for the original installer instead of constructing a second runtime", async () => {
+  const source = await fixture();
+  await publish(source);
+  const seed = await open(source);
+  expect(seed.runtime).toBeInstanceOf(ManagedHostRuntime);
+  expect(seed.runtime).toBe(seed.runtime);
+  expect(seed.runtime.bridge()).toBe(seed.runtime.bridge());
+  expect(Object.getOwnPropertyDescriptor(ManagedStartupSeed.prototype, "runtime").set).toBeUndefined();
+  await seed.runtime.assertSelection(seed.store, source.selection);
+  await seed.assertCurrent();
+});
 
 it("publishes the original signed offline payloads and reopens without writable initialization", async () => {
   const source = await fixture();

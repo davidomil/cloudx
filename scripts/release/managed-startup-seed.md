@@ -33,6 +33,11 @@ uses an exact local payload URL for the existing extractor.
 an independently trusted catalog at that seed's exact `approvals` directory.
 It returns retained byte custody, not installation, execution or settlement
 permission. Its `catalog` and `store` can be supplied to the runtime factory.
+Its readonly `runtime` returns the single concrete runtime already retained by
+`open`. The original installer reuses that runtime and its lazy bridge instead
+of constructing a second runtime over the same seed. Reading the getter does
+not load the native addon. Received C startup uses its installed artifact store;
+it does not reopen the offline seed.
 
 ## Concrete runtime factory
 

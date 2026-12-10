@@ -22,11 +22,12 @@ const componentDependencies = {
 };
 const entrypoints = {
   node: { componentId: "node", path: "bin/node" },
-  host: { componentId: "cloudx-core", path: "scripts/release/host-entry.mjs" },
+  host: { componentId: "cloudx-core", path: "scripts/release/managed-bootstrap-entry.mjs" },
   bootstrap: {
     componentId: "cloudx-core",
-    path: "scripts/release/bootstrap-entry.mjs",
+    path: "scripts/release/managed-bootstrap-entry.mjs",
   },
+  installer: { componentId: "cloudx-core", path: "scripts/release/managed-install-entry.mjs" },
   "role-bootstrap": {
     componentId: "cloudx-core",
     path: "scripts/release/role-bootstrap.mjs",

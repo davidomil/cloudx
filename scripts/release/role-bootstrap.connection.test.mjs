@@ -5,7 +5,7 @@ const boundary = vi.hoisted(() => ({ identity: vi.fn(), install: vi.fn(), start:
 vi.mock("./process-identity.mjs", () => ({ processIdentity: boundary.identity }));
 vi.mock("./role-imports.mjs", () => ({ installRoleImportBoundary: boundary.install }));
 vi.mock("./fixtures/source-role-entry.mjs", () => ({ startReleaseRole: boundary.start }));
-import { runRoleBootstrap } from "./role-bootstrap.mjs";
+import { runPublisherRoleBootstrap as runRoleBootstrap } from "./role-bootstrap.mjs";
 
 const originalIdentity = "11111111-1111-1111-1111-111111111111:10";
 beforeEach(() => {

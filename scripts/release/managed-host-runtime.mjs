@@ -33,9 +33,9 @@ function catalogTrust(catalog) {
 }
 
 export function managedBootstrapComponents(manifest) {
-  const entries = ["node", "host", "bootstrap", "managed-host-bridge"].map(name => {
+  const entries = ["node", "host", "bootstrap", "installer", "managed-host-bridge"].map(name => {
     const entry = manifest.entrypoints?.[name];
-    assert(entry && entry.args === undefined, "Managed startup requires exact Node, host, bootstrap and bridge entries.");
+    assert(entry && entry.args === undefined, "Managed startup requires exact Node, host, bootstrap, installer and bridge entries.");
     return entry.componentId;
   });
   assert(manifest.runtime && manifest.entrypoints["managed-host-bridge"].contract === "cloudx-managed-host-bridge-v2" &&

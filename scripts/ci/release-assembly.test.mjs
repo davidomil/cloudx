@@ -35,7 +35,13 @@ async function temporaryRoot(directory = os.tmpdir()) {
   return root;
 }
 
-async function assemblyFixture() {
+async function assemblyFixture(coreEntries = {
+  host: "scripts/release/managed-bootstrap-entry.mjs",
+  bootstrap: "scripts/release/managed-bootstrap-entry.mjs",
+  installer: "scripts/release/managed-install-entry.mjs",
+  "role-bootstrap": "scripts/release/role-bootstrap.mjs",
+  cli: "scripts/cloudx-release.mjs",
+}) {
   const root = await temporaryRoot();
   const artifactDirectory = path.join(root, "output");
   await fs.mkdir(artifactDirectory);
@@ -67,12 +73,7 @@ async function assemblyFixture() {
   };
   const layout = {
     node: { node: "bin/node" },
-    "cloudx-core": {
-      host: "scripts/release/host-entry.mjs",
-      bootstrap: "scripts/release/bootstrap-entry.mjs",
-      "role-bootstrap": "scripts/release/role-bootstrap.mjs",
-      cli: "scripts/cloudx-release.mjs",
-    },
+    "cloudx-core": coreEntries,
     "cloudx-broker": { broker: "apps/server/dist/terminal/broker.js" },
     "cloudx-lifecycle": {
       lifecycle: "apps/server/dist/lifecycle-generation.js",
@@ -199,6 +200,61 @@ it("verifies six complete inert archives, dependency package identities and actu
   await expect(verifyAssemblyArtifacts(fixture)).resolves.toBeUndefined();
   expect(await fs.readdir(fixture.artifactDirectory)).toEqual(before);
   expect(fixture.assembly).not.toHaveProperty("signature");
+});
+
+it("verifies the exact nine managed producer entries without changing original metadata or payload bytes", async () => {
+  const fixture = await assemblyFixture();
+  const metadata = canonicalJson(fixture.assembly);
+  const archives = new Map();
+  for (const component of fixture.assembly.components) {
+    const file = path.join(fixture.artifactDirectory, `${component.digest.slice(7)}.tgz`);
+    archives.set(file, await fs.readFile(file));
+  }
+  expect(Object.keys(fixture.assembly.entrypoints).sort()).toEqual([
+    "bootstrap", "broker", "cli", "host", "installer", "lifecycle", "node", "role-bootstrap", "web",
+  ]);
+  expect(fixture.assembly.entrypoints.host).toEqual({ componentId: "cloudx-core", path: "scripts/release/managed-bootstrap-entry.mjs" });
+  expect(fixture.assembly.entrypoints.bootstrap).toEqual(fixture.assembly.entrypoints.host);
+  expect(fixture.assembly.entrypoints.installer).toEqual({ componentId: "cloudx-core", path: "scripts/release/managed-install-entry.mjs" });
+  await verifyAssemblyArtifacts(fixture);
+  expect(canonicalJson(fixture.assembly)).toBe(metadata);
+  for (const [file, bytes] of archives) expect(await fs.readFile(file)).toEqual(bytes);
+});
+
+it("refuses an actual packed old publisher entry layout instead of normalizing it", async () => {
+  const fixture = await assemblyFixture({ host: "scripts/release/host-entry.mjs", bootstrap: "scripts/release/bootstrap-entry.mjs",
+    "role-bootstrap": "scripts/release/role-bootstrap.mjs", cli: "scripts/cloudx-release.mjs" });
+  await expect(verifyAssemblyArtifacts(fixture)).rejects.toThrow(/layout/i);
+});
+
+it.each(["missing-installer", "old-host", "old-bootstrap", "wrong-installer", "foreign-installer", "installer-arguments", "extra-entry"])("refuses managed producer entry metadata drift: %s", async kind => {
+  const fixture = await assemblyFixture();
+  const entries = fixture.assembly.entrypoints;
+  if (kind === "missing-installer") delete entries.installer;
+  if (kind === "old-host") entries.host.path = "scripts/release/host-entry.mjs";
+  if (kind === "old-bootstrap") entries.bootstrap.path = "scripts/release/bootstrap-entry.mjs";
+  if (kind === "wrong-installer") entries.installer.path = entries.bootstrap.path;
+  if (kind === "foreign-installer") entries.installer = structuredClone(entries.broker);
+  if (kind === "installer-arguments") entries.installer.args = [];
+  if (kind === "extra-entry") entries.other = structuredClone(entries.installer);
+  await expect(verifyAssemblyArtifacts(fixture)).rejects.toThrow(/layout/i);
+});
+
+it.each(["host", "bootstrap", "installer"])("retains the executable file guard for managed %s", async role => {
+  const fixture = await assemblyFixture();
+  const core = fixture.assembly.components.find(component => component.id === "cloudx-core");
+  const file = core.files.find(file => file.path === fixture.assembly.entrypoints[role].path);
+  expect(file).toBeDefined();
+  file.mode = 0o444;
+  await expect(verifyAssemblyArtifacts(fixture)).rejects.toThrow(/entrypoint.*executable/i);
+});
+
+it("requires an inventoried installer file independently of its entry pointer", async () => {
+  const fixture = await assemblyFixture();
+  const core = fixture.assembly.components.find(component => component.id === "cloudx-core");
+  core.files = core.files.filter(file => file.path !== fixture.assembly.entrypoints.installer.path);
+  core.installedBytes = core.files.reduce((bytes, file) => bytes + file.size, 0);
+  await expect(verifyAssemblyArtifacts(fixture)).rejects.toThrow(/entrypoint.*missing/i);
 });
 
 it.each([2, 3])("refuses old receipt schema or invented native acquisition with schema %s", async schema => {

@@ -56,9 +56,13 @@ export function createFreshReleaseHost(
   options: Parameters<typeof createReleaseHost>[0],
   input: { domains: string[] },
 ): Promise<ReleaseHost>;
+export function createManagedReleaseHost(source: {
+  startup: import("./managed-startup-config.mjs").ManagedStartupConfig;
+  originalAllocation: Awaited<ReturnType<typeof import("./bootstrap-entry.mjs").runBootstrapHelper>>;
+}): Promise<Readonly<{ host: ReleaseHost; runtime: import("./managed-host-runtime.mjs").ManagedHostRuntime }>>;
 export class ReleaseHost {
   owner: InstallationOwner;
-  placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
+  placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement | import("./managed-role-placement.mjs").ManagedRolePlacement;
   constructor(options: {
     root: string;
     socketPath: string;
@@ -68,12 +72,14 @@ export class ReleaseHost {
     hostInstanceId?: string;
     launches?: import("./role-launches.mjs").OriginalRoleLaunches;
     ingress?: import("./stable-ingress.mjs").StableIngress;
-    placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
+    placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement | import("./managed-role-placement.mjs").ManagedRolePlacement;
     store?: import("./artifact-store.mjs").ArtifactStore;
+    installationHost?: import("./managed-installation-host.mjs").ManagedInstallationHost;
     originalAllocation?: {
       grant?: import("./original-installer.mjs").OriginalInstallerGrant;
       placement?: import("./systemd-original-placement.mjs").SystemdOriginalPlacement;
       custody: import("./installation-lock.mjs").OriginalInstallationLock;
+      journal?: ReleaseJournal;
     };
   });
   listen(): Promise<this>;

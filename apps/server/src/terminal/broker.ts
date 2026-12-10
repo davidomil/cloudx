@@ -7,9 +7,15 @@ import { ProcessShutdownController } from "../lifecycle/ProcessShutdownControlle
 import { ReleaseJournal } from "../../../../scripts/release/journal.mjs";
 import { assertRoleOwnership, assertRoleSelection } from "../../../../scripts/release/role-launches.mjs";
 import type { RoleAllocation } from "../../../../scripts/release/role-launches.mjs";
+import { OriginalBrokerCredentialPrograms } from "../../../../scripts/release/original-broker-credential-programs.mjs";
+import type { OriginalBrokerServices } from "../../../../scripts/release/role-bootstrap.mjs";
 
 /** No standalone start or saved labels can adopt a broker as an installation writer. */
-export async function startReleaseRole(allocation: RoleAllocation) {
+export async function startReleaseRole(allocation: RoleAllocation, services: OriginalBrokerServices) {
+  const programs = services?.brokerCredentialPrograms;
+  if (!programs || Object.getPrototypeOf(programs) !== OriginalBrokerCredentialPrograms.prototype)
+    throw new Error("Broker startup requires its original captured credential program source.");
+  OriginalBrokerCredentialPrograms.prototype.assertAllocation.call(programs, allocation);
   const root = process.env.CLOUDX_RELEASE_ROOT;
   if (allocation.role !== "broker" || !root || root !== allocation.installationRoot ||
     process.env.CLOUDX_BROKER_SOCKET !== allocation.endpoint)
@@ -32,7 +38,7 @@ export async function startReleaseRole(allocation: RoleAllocation) {
   if (terminalSocketPath(config.dataDir) !== allocation.endpoint)
     throw new Error("The broker endpoint must be its exact selected data socket.");
   // Construction allocates its original identity and an unbound server; start and producer admission stay closed.
-  const broker = new TerminalBroker(allocation.endpoint, new NodePtyTerminalProcessFactory(), config.terminalReplayBytes,
+  const broker = new TerminalBroker(allocation.endpoint, NodePtyTerminalProcessFactory.managed(programs), config.terminalReplayBytes,
     { passive: true });
   let admitting: Promise<void> | undefined;
   return {

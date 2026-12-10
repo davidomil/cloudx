@@ -21,8 +21,11 @@ function fixture(failAt) {
   const trace = [];
   const failure = Error("Managed startup became unknown.");
   const step = name => { trace.push(name); if (name === failAt) throw failure; };
+  const journal = { read: async () => structuredClone(state), readExisting: change => change(state) };
+  const custody = { identity, assertCurrent: vi.fn(async () => step("custody")) };
+  const installationHost = new ManagedInstallationHost();
   const host = new ReleaseHost({ root: "/source/managed-host", socketPath: "/source/managed-host/control.sock",
-    catalog: {}, journal: { read: async () => structuredClone(state), readExisting: change => change(state) },
+    catalog: {}, journal, hostInstanceId: identity.hostInstanceId, installationHost, originalAllocation: { custody, journal },
     owner: {
       commitBootstrapSelection: vi.fn(async () => step("select")),
       commitManagedBootstrapOwnership: vi.fn(async () => {
@@ -35,8 +38,8 @@ function fixture(failAt) {
       admit: vi.fn(async ({ role }) => step(`admit:${role}`)),
       observe: vi.fn(async ({ role }) => { step(`observe:${role}`); return { role }; }),
     }, ingress: { select: vi.fn(async () => step("select ingress")) } });
-  host.custody = { identity, assertCurrent: vi.fn(async () => step("custody")) };
-  host.installationHost = new ManagedInstallationHost();
+  host.custody = custody;
+  host.installationHost = installationHost;
   host.installationHost.observePrepared.mockImplementation(async () => { step("original preparation"); return Object.freeze({}); });
   host.installationHost.assertPreparedObservation.mockImplementation(() => step("assert preparation"));
   host.activate = vi.fn(async () => step("final activation"));
@@ -175,18 +178,11 @@ it("refuses an existing background job before taking managed startup admission",
   expect(context.trace).toEqual([]);
 });
 
-it("refuses managed startup while an admitted HTTP control action is still running", async () => {
+it("excludes HTTP control from construction before managed preparation can start", async () => {
   const context = fixture();
-  let collecting, proceed;
-  const arrived = new Promise(resolve => { collecting = resolve; });
-  const gate = new Promise(resolve => { proceed = resolve; });
-  context.host.owner.collect = vi.fn(async () => { collecting(); await gate; return {}; });
-  const collectingRequest = controlRequest(context.host);
-  await arrived;
-  const refused = expect(context.host.prepareManagedBootstrap(context.reference)).rejects.toThrow(/competing|operation/);
-  proceed();
-  await refused;
-  expect((await collectingRequest).code).toBe(200);
+  context.host.owner.collect = vi.fn(async () => ({}));
+  expect((await controlRequest(context.host)).code).toBe(409);
+  expect(context.host.owner.collect).not.toHaveBeenCalled();
   expect(context.trace).toEqual([]);
 });
 
