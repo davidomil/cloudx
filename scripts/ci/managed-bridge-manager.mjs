@@ -55,6 +55,34 @@ export async function createEmptyManagerSkeleton(directory) {
   return skeleton;
 }
 
+export function managerEnvironmentProfile(uid) {
+  assert(Number.isSafeInteger(uid) && uid > 1000, "The original fresh manager UID is required.");
+  const directory = `/run/systemd/system/user@${uid}.service.d`;
+  const generators = `/run/cloudx-manager-ci-${uid}-environment-generators`;
+  const environment = { HOME: home, USER: username, LOGNAME: username, SHELL: "/bin/bash", PATH: "/usr/bin:/bin",
+    XDG_RUNTIME_DIR: `/run/user/${uid}`, DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${uid}/bus`,
+    SYSTEMD_ENVIRONMENT_GENERATOR_PATH: generators };
+  const protocol = ["NOTIFY_SOCKET", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "JOURNAL_STREAM"]
+    .map(key => `${key}=\${${key}}`);
+  const args = ["/usr/bin/env", "-i", ...Object.entries(environment).map(([key, value]) => `${key}=${value}`),
+    ...protocol, "/usr/lib/systemd/systemd", "--user"];
+  return { directory, file: `${directory}/90-cloudx-disposable-environment.conf`, generators, environment,
+    content: `[Service]\nExecStart=\nExecStart=${args.join(" ")}\n` };
+}
+
+export function assertManagerEnvironment(observed, uid) {
+  const expected = managerEnvironmentProfile(uid).environment;
+  for (const key of ["HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"])
+    assert(observed[key] === expected[key], "The actual fresh manager inherited a foreign identity environment.");
+}
+
+export function assertOriginalManagerProfilePath(current, original, directory) {
+  assert(current.dev === original.dev && current.ino === original.ino && current.uid === original.uid &&
+    current.mode === original.mode && current.uid === 0n &&
+    (directory ? current.isDirectory() && (current.mode & 0o777n) === 0o755n : current.isFile() && (current.mode & 0o777n) === 0o444n),
+  "The original root-owned disposable manager profile changed; do not remove a replacement.");
+}
+
 async function absent(file) {
   try { await fs.lstat(file); }
   catch (error) { if (error.code === "ENOENT") return; throw error; }
@@ -137,7 +165,7 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
   const failures = [];
   const allocationId = randomUUID();
   const names = managerFixtureNames(allocationId);
-  let created = false, uid, originalHome;
+  let created = false, uid, originalHome, environmentProfile, managerStopped = false;
   const root = (file, args, timeout) => command("/usr/bin/sudo", ["--non-interactive", file, ...args], timeout);
   const asUser = (file, args, timeout) => command("/usr/bin/sudo", ["--non-interactive", "--user", username, "/usr/bin/env", "-i",
     `HOME=${home}`, `USER=${username}`, "PATH=/usr/bin:/bin", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
@@ -162,6 +190,31 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
     assert(entry[0] === username && entry[5] === home && Number.isSafeInteger(uid) && uid > 1000, "The exact newly created non-root CI user is required.");
     originalHome = await fs.lstat(home, { bigint: true });
     assert(originalHome.isDirectory() && originalHome.uid === BigInt(uid), "The original CI home is not owned by the new user.");
+    const template = properties((await root("/usr/bin/systemctl", ["show", `user@${uid}.service`,
+      "--property=ActiveState,SubState,MainPID,User,PAMName,Type,ExecStart"])).stdout);
+    assert(template.ActiveState === "inactive" && template.SubState === "dead" && template.MainPID === "0" &&
+      template.User === String(uid) && template.PAMName === "systemd-user" && template.Type === "notify-reload" &&
+      template.ExecStart.includes("path=/usr/lib/systemd/systemd ; argv[]=/usr/lib/systemd/systemd --user ;"),
+    "Only the original inactive standard user manager may receive the disposable environment profile.");
+    report.managerTemplate = template;
+    environmentProfile = { ...managerEnvironmentProfile(uid), directories: [], files: [] };
+    for (const directory of [environmentProfile.generators, environmentProfile.directory]) {
+      await absent(directory);
+      await root("/usr/bin/mkdir", ["--mode=755", directory]);
+      const original = await fs.lstat(directory, { bigint: true });
+      assertOriginalManagerProfilePath(original, original, true);
+      assert(await fs.realpath(directory) === directory, "The original runtime profile path must remain canonical.");
+      environmentProfile.directories.push({ path: directory, original });
+    }
+    const profileInput = path.join(outputDirectory, "manager-environment.conf");
+    await fs.writeFile(profileInput, environmentProfile.content, { flag: "wx", mode: 0o600 });
+    await absent(environmentProfile.file);
+    await root("/usr/bin/install", ["--owner=root", "--group=root", "--mode=444", profileInput, environmentProfile.file]);
+    const profileFile = await fs.lstat(environmentProfile.file, { bigint: true });
+    assertOriginalManagerProfilePath(profileFile, profileFile, false);
+    assert(await fs.readFile(environmentProfile.file, "utf8") === environmentProfile.content, "The installed disposable profile bytes changed.");
+    environmentProfile.files.push({ path: environmentProfile.file, original: profileFile });
+    await root("/usr/bin/systemctl", ["daemon-reload"]);
     assert((await asUser("/usr/bin/ls", ["-A", "--", home])).stdout === "",
       "The fresh fixture home must be empty; ambient hosted tools must not be copied.");
     await asUser("/usr/bin/mkdir", ["--mode=700", fixtureDirectory]);
@@ -174,6 +227,10 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
     await root("/usr/bin/loginctl", ["enable-linger", username]);
     await root("/usr/bin/systemctl", ["start", `user@${uid}.service`]);
     await root("/usr/bin/systemctl", ["set-property", "--runtime", `user-${uid}.slice`, "MemoryMax=512M", "TasksMax=64", "CPUQuota=200%"]);
+    const observedEnvironment = properties((await asUser("/usr/bin/systemctl", ["--user", "show-environment"])).stdout);
+    report.managerEnvironment = Object.fromEntries(["HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+      .map(key => [key, observedEnvironment[key]]));
+    assertManagerEnvironment(report.managerEnvironment, uid);
     report.phase = "actual-manager-handoff";
     const executable = await fs.realpath(process.execPath);
     const fixture = path.join(fixtureDirectory, "fixture.mjs");
@@ -199,7 +256,21 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
     for (const cleanup of [
       () => asUser("/usr/bin/systemctl", ["--user", "stop", names.scope, names.service]),
       () => root("/usr/bin/loginctl", ["disable-linger", username]),
-      () => root("/usr/bin/systemctl", ["stop", `user@${uid}.service`]),
+      async () => { await root("/usr/bin/systemctl", ["stop", `user@${uid}.service`]); managerStopped = true; },
+      async () => {
+        if (!environmentProfile) return;
+        assert(managerStopped, "Retain the original manager profile until its manager has stopped.");
+        for (const file of environmentProfile.files) {
+          assertOriginalManagerProfilePath(await fs.lstat(file.path, { bigint: true }), file.original, false);
+          assert(await fs.readFile(file.path, "utf8") === environmentProfile.content, "The original disposable manager profile bytes changed; retain them.");
+          await root("/usr/bin/rm", ["--", file.path]);
+        }
+        for (const directory of environmentProfile.directories.reverse()) {
+          assertOriginalManagerProfilePath(await fs.lstat(directory.path, { bigint: true }), directory.original, true);
+          await root("/usr/bin/rmdir", ["--", directory.path]);
+        }
+        await root("/usr/bin/systemctl", ["daemon-reload"]);
+      },
       async () => {
         try {
           const remaining = await command("/usr/bin/ps", ["-u", String(uid), "-o", "pid="]);

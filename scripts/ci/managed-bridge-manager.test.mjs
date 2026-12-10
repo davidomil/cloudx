@@ -71,6 +71,47 @@ it("refuses a preexisting skeleton containing unowned test input instead of adop
   } finally { await fs.rm(directory, { recursive: true }); }
 });
 
+it("starts the original fresh user manager with UID-correct environment after PAM without replacing its manager protocol", async () => {
+  const { managerEnvironmentProfile } = await runner();
+  const value = managerEnvironmentProfile(1002);
+  expect(value.directory).toBe("/run/systemd/system/user@1002.service.d");
+  expect(value.file).toBe(`${value.directory}/90-cloudx-disposable-environment.conf`);
+  expect(value.generators).toBe("/run/cloudx-manager-ci-1002-environment-generators");
+  expect(value.content).toBe("[Service]\nExecStart=\nExecStart=/usr/bin/env -i " +
+    "HOME=/home/cloudx-manager-ci USER=cloudx-manager-ci LOGNAME=cloudx-manager-ci SHELL=/bin/bash PATH=/usr/bin:/bin " +
+    "XDG_RUNTIME_DIR=/run/user/1002 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1002/bus " +
+    `SYSTEMD_ENVIRONMENT_GENERATOR_PATH=${value.generators} ` +
+    "NOTIFY_SOCKET=${NOTIFY_SOCKET} INVOCATION_ID=${INVOCATION_ID} SYSTEMD_EXEC_PID=${SYSTEMD_EXEC_PID} JOURNAL_STREAM=${JOURNAL_STREAM} " +
+    "/usr/lib/systemd/systemd --user\n");
+  expect(value.content).not.toMatch(/PAMName=|User=|Type=|NotifyAccess=|KillMode=|--no-block|\/home\/runner|\/run\/user\/1001/);
+});
+
+it.each([0, -1, 1000, 1001.5, "1002", Number.MAX_SAFE_INTEGER + 1])("refuses an invalid fresh manager UID %j", async uid => {
+  const { managerEnvironmentProfile } = await runner();
+  expect(() => managerEnvironmentProfile(uid)).toThrow(/UID/);
+});
+
+it("checks actual manager environment independently rather than claiming native acceptance from supplied flags", async () => {
+  const { assertManagerEnvironment } = await runner();
+  const selected = { HOME: "/home/cloudx-manager-ci", USER: "cloudx-manager-ci", LOGNAME: "cloudx-manager-ci",
+    XDG_RUNTIME_DIR: "/run/user/1002", DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1002/bus" };
+  expect(assertManagerEnvironment(selected, 1002)).toBeUndefined();
+  expect(() => assertManagerEnvironment({ ...selected, HOME: "/home/runner" }, 1002)).toThrow();
+  expect(() => assertManagerEnvironment({ ...selected, XDG_RUNTIME_DIR: "/run/user/1001" }, 1002)).toThrow();
+  expect(() => assertManagerEnvironment({ ...selected, DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1001/bus" }, 1002)).toThrow();
+  expect(() => assertManagerEnvironment({ ...selected, USER: "runner" }, 1002)).toThrow();
+});
+
+it.each([true, false])("requires the original root-owned runtime profile identity before cleanup, directory=%s", async directory => {
+  const { assertOriginalManagerProfilePath } = await runner();
+  const original = { dev: 2n, ino: 3n, uid: 0n, mode: directory ? 0o40755n : 0o100444n,
+    isDirectory: () => directory, isFile: () => !directory };
+  expect(assertOriginalManagerProfilePath(original, original, directory)).toBeUndefined();
+  for (const change of [{ dev: 4n }, { ino: 4n }, { uid: 1002n }, { mode: original.mode | 0o022n },
+    { isDirectory: () => false, isFile: () => false }])
+    expect(() => assertOriginalManagerProfilePath({ ...original, ...change }, original, directory)).toThrow(/original/);
+});
+
 it.each(["", "../other", "a.scope", "0", allocationId + "\n"])("refuses caller unit or malformed allocation %j", async value => {
   const { managerFixtureNames } = await runner();
   expect(() => managerFixtureNames(value)).toThrow(/allocation/);
