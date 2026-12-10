@@ -73,6 +73,9 @@ export interface RoleObservation {
 export class OriginalRoleLaunches {
   bindCredentialMutationOwner(owner: import("./release-owner.mjs").InstallationOwner): void;
   assertAccountCredentialWriter(state: import("./journal.mjs").InstallationState, allocation: RoleAllocation): string;
+  accountCredentialContext(state: import("./journal.mjs").InstallationState, allocation: RoleAllocation,
+    owner: import("./release-owner.mjs").InstallationOwner): { instanceId: string; dataDir: string;
+      execution: import("./completion-proof.mjs").SettlementExecution & { pid: number; identity: string } };
   constructor(options: {
     journal: ReleaseJournal;
     store: ArtifactStore;

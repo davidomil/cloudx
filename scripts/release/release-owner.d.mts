@@ -105,12 +105,11 @@ export interface BootstrapReservation extends BootstrapReference {
   deadlineMs: number;
 }
 export class InstallationOwner {
-  applyAccountCredentialMutation(
-    state: import("./journal.mjs").InstallationState,
+  dispatchAccountCredentialMutation(
     allocation: import("./role-launches.mjs").RoleAllocation,
-    command: import("./application-dependencies.mjs").AccountDeletionCommand,
+    command: import("./credential-mutations.mjs").CredentialMutationCommand,
     launches: import("./role-launches.mjs").OriginalRoleLaunches,
-  ): import("./application-dependencies.mjs").AccountDeletionResult;
+  ): Promise<import("./credential-mutations.mjs").CredentialMutationResult>;
   reserveFirstBootstrap(input: { operationId: string; expectedGeneration: 0 }): Promise<BootstrapReference>;
   bindInstallationHost(host: import("./installation-host.mjs").OriginalInstallationHost): void;
   constructor(options: {

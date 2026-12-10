@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import type { TerminalExecutionBinding } from "@cloudx/plugin-api";
-import { isConfirmedAgentCliFailure, runSupervisedAgentCli, type AgentCliRunner } from "./agentCli.js";
+import { isConfirmedAgentCliFailure, runSupervisedAgentCli, type AgentCliRunner, type SupervisedAgentCliRuntime } from "./agentCli.js";
 
 export class AccountCredentialWriter {
   #accepting = true;
@@ -10,9 +10,10 @@ export class AccountCredentialWriter {
   #joined?: Promise<void>;
 
   constructor(
-    private readonly reserveExecution: () => Promise<{ execution: TerminalExecutionBinding; cleanup: () => Promise<void> }>,
+    private readonly reserveExecution: () => Promise<{ execution: TerminalExecutionBinding; cleanup: () => Promise<void>; complete?: () => Promise<void> }>,
     private readonly assertOwnerCurrent: () => void,
     private readonly signal?: AbortSignal,
+    private readonly supervision?: SupervisedAgentCliRuntime & { helper: string },
   ) {}
 
   assertCurrent(): void {
@@ -37,17 +38,19 @@ export class AccountCredentialWriter {
     const operation = (async () => {
       this.assertCurrent();
       options.signal?.throwIfAborted();
-      const { execution, cleanup } = await this.reserveExecution();
+      const { execution, cleanup, complete } = await this.reserveExecution();
       this.#cleanup.push(cleanup);
       this.assertOwnerCurrent();
-      const helper = fileURLToPath(new URL("../../helpers/terminal-supervisor.py", import.meta.url));
+      const helper = this.supervision?.helper ?? fileURLToPath(new URL("../../helpers/terminal-supervisor.py", import.meta.url));
       try {
-        const result = await runSupervisedAgentCli(command, args, options, helper, execution);
+        const result = await runSupervisedAgentCli(command, args, options, helper, execution, undefined, this.supervision);
+        await complete?.();
         this.assertOwnerCurrent();
         return { result };
       } catch (error) {
         this.assertOwnerCurrent();
         if (!isConfirmedAgentCliFailure(error, execution)) throw error;
+        await complete?.();
         return { error };
       }
     })();

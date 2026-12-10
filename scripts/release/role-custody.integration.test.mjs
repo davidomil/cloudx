@@ -51,12 +51,12 @@ async function retainedLifecycle() {
     const archive = path.join(parent, `${id}.tar`);
     await create({ file: archive, cwd: directory, portable: true, noMtime: true }, [file.path]);
     const bytes = await fs.readFile(archive);
-    const component = { id, digest: hash(bytes), size: bytes.length,
+    const component = { id, digest: hash(bytes), size: bytes.length, source: { format: "tar" },
       dependencies: index ? [] : ["node", "bootstrap"], files: [file] };
     const installed = store.componentPath(component.digest);
     await fs.rename(directory, installed);
     await fs.writeFile(path.join(installed, ".receipt.json"), canonicalJson({
-      schema: 1, digest: component.digest, size: component.size, files: component.files,
+      schema: 1, format: "tar", digest: component.digest, size: component.size, files: component.files,
     }), { mode: 0o600 });
     components.push(component);
   }

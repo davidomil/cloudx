@@ -50,12 +50,14 @@ export function retainedRoleActors({
     "role-launches.mjs", "role-custody.mjs", "role-bootstrap.mjs",
     "application-dependencies.mjs", "application-request.mjs",
     "application-dependency-channel.mjs",
+    "credential-mutations.mjs", "original-credential-program.mjs", "original-credential-execution.mjs",
+    "runtime-inventory.mjs", "credential-file-effect.mjs",
     "release-owner.mjs", "installation-host.mjs", "candidate-supervisor.mjs",
     "validation.mjs", "completion-proof.mjs", "provider-state.mjs",
     "systemd-candidate-manager.mjs", "artifact-store.mjs", "artifact-file.mjs", "runtime-compatibility.mjs",
   ]);
   const builtins = new Set([
-    "node:crypto", "node:fs", "node:path", "node:sqlite", "node:url",
+    "node:crypto", "node:fs", "node:path", "node:sqlite", "node:url", "node:os",
     "node:util", "node:http", "node:https", "node:stream", "node:stream/promises", "node:async_hooks",
   ]);
   function actor(pid, ppid) {

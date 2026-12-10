@@ -5,6 +5,7 @@ import { SourceTextModule, SyntheticModule } from "node:vm";
 import * as manifest from "./manifest.mjs";
 import * as roles from "./role-launches.mjs";
 import * as dependencies from "./application-dependencies.mjs";
+import * as credentialMutations from "./credential-mutations.mjs";
 import { afterEach, expect, it, vi } from "vitest";
 
 const digest = value => `sha256:${value.toString(16).padStart(64, "0")}`;
@@ -65,6 +66,7 @@ async function fixture() {
     "./manifest.mjs": manifest,
     "./role-launches.mjs": roles,
     "./application-dependencies.mjs": dependencies,
+    "./credential-mutations.mjs": credentialMutations,
     "./journal.mjs": { ReleaseJournal: ReadonlyJournal },
   };
   await module.link(specifier => {

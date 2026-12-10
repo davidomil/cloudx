@@ -42,10 +42,10 @@ it("settles fresh never-launched deletion using native child IPC, actual runtime
   expect(report.result.homeExists).toBe(false);
   expect(report.result.document).toMatchObject({ accounts: [], credentialWriters: [] });
   expect(report.result.checkpointSucceeded).toBe(true);
-  expect(report.commands.map(command => command.kind)).toEqual(["begin-account-deletion", "settle-account-deletion"]);
+  expect(report.commands.map(command => command.kind)).toEqual(["begin-credential-mutation", "settle-credential-mutation"]);
   expect(report.handoff).not.toHaveProperty("credentialWriter");
   expect(report.leases.some(lease => lease.startsWith("account-credential:"))).toBe(false);
-  expect(report.consumed).toEqual([expect.objectContaining({ purpose: "owned-unlaunched-deletion" })]);
+  expect(report.consumed).toEqual([expect.objectContaining({ purpose: "owned-credential-mutation" })]);
 }, 30000);
 
 it.each(["exposed", "contents", "replacement", "legacy", "old-hold", "capacity", "checkpoint", "effect-checkpoint", "dropped-reply"])("retains %s uncertainty across the real native IPC path", async mode => {
@@ -54,12 +54,12 @@ it.each(["exposed", "contents", "replacement", "legacy", "old-hold", "capacity",
   expect(report.result.checkpointSucceeded).toBe(false);
   if (["exposed", "checkpoint", "legacy"].includes(mode)) expect(report.commands).toEqual([]);
   if (["contents", "replacement", "old-hold", "capacity"].includes(mode)) {
-    expect(report.commands.map(command => command.kind)).toEqual(["begin-account-deletion"]);
+    expect(report.commands.map(command => command.kind)).toEqual(["begin-credential-mutation"]);
     if (mode !== "capacity") expect(report.handoff).toHaveProperty("credentialWriter");
     expect(report.result.homeExists).toBe(true);
   }
   if (mode === "effect-checkpoint") {
-    expect(report.commands.map(command => command.kind)).toEqual(["begin-account-deletion"]);
+    expect(report.commands.map(command => command.kind)).toEqual(["begin-credential-mutation"]);
     expect(report.result.homeExists).toBe(false);
     expect(report.handoff).toHaveProperty("credentialWriter");
   }

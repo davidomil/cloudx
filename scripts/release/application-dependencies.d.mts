@@ -1,5 +1,6 @@
 import type { DependencyLease, InstallationState, ReleaseJournal } from "./journal.mjs";
 import type { ApplicationConsumerReference, ApplicationRequestBinding } from "./application-request.mjs";
+import type { CredentialMutationCommand } from "./credential-mutations.mjs";
 
 export interface ApplicationDependencyRequest {
   binding: Readonly<ApplicationRequestBinding>;
@@ -9,19 +10,6 @@ export type ApplicationSessionConsumer = Extract<ApplicationConsumerReference, {
 export interface ApplicationSessionDependency {
   consumer: ApplicationSessionConsumer;
   components: readonly string[];
-}
-export interface AccountDeletionMutation {
-  mutationId: string;
-  accountId: string;
-  storeId: string;
-  lifecycleInstanceId: string;
-}
-export type AccountDeletionCommand =
-  | { kind: "begin-account-deletion"; mutation: AccountDeletionMutation; before: string }
-  | { kind: "settle-account-deletion"; mutation: AccountDeletionMutation; before: string; checkpoint: { documentDigest: string; effectDigest: string } };
-export interface AccountDeletionResult {
-  mutationId: string;
-  stage: "begun" | "settled";
 }
 export type ApplicationDependencyCommand =
   | { kind: "reserve-session"; request: ApplicationDependencyRequest; receiver: ApplicationSessionConsumer }
@@ -33,7 +21,7 @@ export interface ApplicationDependencyReservation {
   leaseId: string;
   components: string[];
 }
-export type OriginalApplicationDependencyCommand = ApplicationDependencyCommand | AccountDeletionCommand;
+export type OriginalApplicationDependencyCommand = ApplicationDependencyCommand | CredentialMutationCommand;
 export type ApplicationDependencyResult = ApplicationDependencyReservation | undefined;
 export function readApplicationDependencyCommand(value: unknown): OriginalApplicationDependencyCommand;
 export function assertApplicationDependencyRequest(state: InstallationState, validatedRequest: ApplicationDependencyRequest): DependencyLease;

@@ -17,6 +17,7 @@ import { OriginalConnectedChannel } from "./original-channel.mjs";
 import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 import { ApplicationDependencies, readApplicationDependencyCommand } from "./application-dependencies.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
+import { credentialMutationKinds } from "./credential-mutations.mjs";
 
 const roles = ["web", "lifecycle", "broker", "host"];
 const processEnvironment = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -103,6 +104,7 @@ export class OriginalRoleLaunches {
   #recipientParentFailure;
   #placement;
   #credentialMutationOwner;
+  #credentialDataDir;
   constructor({
     journal,
     store,
@@ -121,6 +123,7 @@ export class OriginalRoleLaunches {
     this.store = store;
     this.hostInstanceId = hostInstanceId;
     this.configurations = structuredClone(configurations);
+    this.#credentialDataDir = configurations.lifecycle?.env?.CLOUDX_DATA_DIR;
     // Only public sendHandle delivery on this host's original parent channel can populate custody.
     parent.on("message", (message, handle) => {
       if (message?.type !== "cloudx-role-custody-receive") return;
@@ -581,6 +584,15 @@ export class OriginalRoleLaunches {
     return live.receipt.instanceId;
   }
 
+  accountCredentialContext(state, allocation, owner) {
+    assert(owner === this.#credentialMutationOwner, "The bound original credential owner is required.");
+    const instanceId = this.assertAccountCredentialWriter(state, allocation);
+    assert(typeof this.#credentialDataDir === "string" && path.isAbsolute(this.#credentialDataDir),
+      "The original lifecycle credential data configuration is unavailable.");
+    return { instanceId, dataDir: this.#credentialDataDir,
+      execution: structuredClone(state.operations[allocation.operationId].roleLaunches.lifecycle.execution) };
+  }
+
   #serveApplicationDependencies(allocation, live) {
     const channel = { sequence: 0, pending: 0, tail: Promise.resolve() };
     live.applicationDependencies = channel;
@@ -659,12 +671,8 @@ export class OriginalRoleLaunches {
           if (invalid) throw invalid.reason;
           if (live.failure) throw live.failure.reason;
           await this.#current(allocation);
-          const result = command.kind.endsWith("account-deletion")
-            ? await this.journal.withTransaction(state => {
-              assertWriter(state);
-              assert(this.#credentialMutationOwner, "The original installation credential owner is unavailable.");
-              return this.#credentialMutationOwner.applyAccountCredentialMutation(state, allocation, command, this);
-            })
+          const result = credentialMutationKinds.includes(command.kind)
+            ? await this.#credentialMutationOwner.dispatchAccountCredentialMutation(allocation, command, this)
             : await writer.apply(command);
           await this.#current(allocation);
           this.journal.readExisting(assertWriter);

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import path from "node:path";
 import { PluginSessionLaunchCleanupError, PluginSessionOwnershipError, type CreatePluginSessionInput, type TerminalExecutionBinding } from "@cloudx/plugin-api";
 
 import { TerminalSupervisor } from "../terminal/TerminalSupervisor.js";
@@ -39,6 +40,11 @@ export interface AgentCliOptions {
 
 export type AgentCliRunner = (command: string, args: string[], options?: AgentCliOptions) => Promise<AgentCliResult>;
 
+export interface SupervisedAgentCliRuntime {
+  command: string;
+  args: readonly ["-I", "-S", "-B"];
+}
+
 const confirmedCliFailures = new WeakMap<Error, TerminalExecutionBinding>();
 
 export function isConfirmedAgentCliFailure(error: unknown, execution: TerminalExecutionBinding): boolean {
@@ -58,7 +64,7 @@ export function preparationAgentCli(input: Pick<CreatePluginSessionInput, "prepa
   } : runAgentCli;
 }
 
-export async function runSupervisedAgentCli(command: string, args: string[], options: AgentCliOptions, helper: string, execution: TerminalExecutionBinding, recordNotDispatched?: () => Promise<void>): Promise<AgentCliResult> {
+export async function runSupervisedAgentCli(command: string, args: string[], options: AgentCliOptions, helper: string, execution: TerminalExecutionBinding, recordNotDispatched?: () => Promise<void>, runtime?: SupervisedAgentCliRuntime): Promise<AgentCliResult> {
   let supervisor: TerminalSupervisor | undefined;
   let readiness: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -74,9 +80,12 @@ export async function runSupervisedAgentCli(command: string, args: string[], opt
   let notDispatched = true;
   try {
     options.signal?.throwIfAborted();
+    if (runtime && (!path.isAbsolute(runtime.command) || !path.isAbsolute(helper) || runtime.args.join(" ") !== "-I -S -B" ||
+      !options.env || Object.keys(options.env).some(key => /^(?:LD_|DYLD_|PYTHON|MALLOC_|NODE_OPTIONS$|NODE_PATH$|BUN_OPTIONS$|GCONV_PATH$|GLIBC_TUNABLES$|LOCPATH$)/u.test(key))))
+      throw new PluginSessionOwnershipError("Managed supervision requires the exact absolute Python/helper invocation and an isolated loader/import environment.");
     notDispatched = false;
-    const child = spawn("python3", ["-I", "-S", helper, execution.directory, String(process.pid), JSON.stringify(execution), command, ...args], {
-      cwd: options.cwd, env: buildToolEnv(options.env ?? process.env), stdio: ["pipe", "pipe", "pipe"]
+    const child = spawn(runtime ? runtime.command : "python3", [...(runtime ? runtime.args : ["-I", "-S"]), helper, execution.directory, String(process.pid), JSON.stringify(execution), command, ...args], {
+      cwd: options.cwd, env: runtime ? options.env : buildToolEnv(options.env ?? process.env), stdio: ["pipe", "pipe", "pipe"]
     });
     child.on("error", error => { failure ??= error; });
     if (!child.pid) {

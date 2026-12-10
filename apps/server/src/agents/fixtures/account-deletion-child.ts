@@ -17,7 +17,8 @@ process.once("message", async (message: { allocation: RoleAllocation; execution:
       settle: async () => { throw new Error("No lifecycle handoff is provided by this source fixture."); },
       assertOwnership: () => client.assertCurrent(), applicationDependencies: client });
     const dataDir = process.env.CLOUDX_DATA_DIR!;
-    const accounts = new AgentAccountStore(dataDir, { HOME: dataDir }, { credentialWriterRuntime: runtime });
+    const accountEnvironment: NodeJS.ProcessEnv = { HOME: dataDir };
+    const accounts = new AgentAccountStore(dataDir, accountEnvironment, { credentialWriterRuntime: runtime });
     let forgedClientRefused = false;
     try { new LifecycleAccountCredentialMutations(accounts, runtime, Object.create(OriginalApplicationDependencyClient.prototype)); }
     catch { forgedClientRefused = true; }
@@ -25,6 +26,18 @@ process.once("message", async (message: { allocation: RoleAllocation; execution:
     let forgedOwnerRefused = false;
     try { accounts.bindCredentialMutations(Object.create(LifecycleAccountCredentialMutations.prototype)); } catch { forgedOwnerRefused = true; }
     runtime.ownAccountCredentialMutations(accounts);
+    let hiddenUntilRetirement = false;
+    let pendingHomeRefused = false;
+    process.on("message", (message: { type: string }) => {
+      if (message.type !== "fixture-check-hidden") return;
+      void accounts.list().then(async visible => {
+        hiddenUntilRetirement = visible.length === 0;
+        const document = JSON.parse(await fs.readFile(path.join(dataDir, "agent-accounts.json"), "utf8"));
+        try { accounts.home(document.credentialWriters[0].pendingAccount); }
+        catch { pendingHomeRefused = true; }
+        process.send!({ type: "fixture-hidden-checked" });
+      });
+    });
     let repeatedBindingRefused = false;
     try { runtime.ownAccountCredentialMutations(accounts); } catch { repeatedBindingRefused = true; }
     const server = http.createServer(async (request, response) => {
@@ -40,9 +53,44 @@ process.once("message", async (message: { allocation: RoleAllocation; execution:
       if (!request.url?.startsWith("/fixture-run")) { response.writeHead(404).end(); return; }
       try {
         await runtime.openAdmission();
+        const mode = new URL(request.url, "http://fixture").searchParams.get("mode");
+        if (mode?.startsWith("create-")) {
+          let account: Awaited<ReturnType<AgentAccountStore["create"]>> | undefined;
+          let failure: string | undefined;
+          const originalCheckpoint = JsonStateFile.prototype.readAndSync;
+          if (mode === "create-checkpoint") JsonStateFile.prototype.readAndSync = async () => { throw new Error("Original pending checkpoint failed."); };
+          if (mode === "create-effect-checkpoint") JsonStateFile.prototype.readAndSync = async function<T>(maximum: number, parse: (value: unknown) => T): Promise<T> {
+            const readOriginalCheckpoint = originalCheckpoint.bind(this);
+            const value = await readOriginalCheckpoint<T>(maximum, parse);
+            if (value && typeof value === "object" && "credentialWriters" in value && Array.isArray(value.credentialWriters) &&
+                value.credentialWriters.some(writer => writer?.pendingAccount?.loggedIn))
+              throw new Error("Original post-effect credential checkpoint failed.");
+            return value;
+          };
+          if (mode === "create-policy-conflict") accountEnvironment.ANTHROPIC_CUSTOM_HEADERS = "Authorization: synthetic-source-conflict";
+          try { account = await accounts.create({ providerId: "claude", kind: "api-key", label: "Original Claude key", apiKey: "fixture-private-api-key" }); }
+          catch (error) { failure = error instanceof Error ? error.message : "Original creation failed."; }
+          JsonStateFile.prototype.readAndSync = originalCheckpoint;
+          const document = JSON.parse(await fs.readFile(path.join(dataDir, "agent-accounts.json"), "utf8"));
+          let nextWriterJoined = false;
+          let checkpointSucceeded = false;
+          let secretInPolicy = false;
+          const visible = await accounts.list();
+          if (account && mode === "create-success") {
+            secretInPolicy = (await fs.readFile(path.join(dataDir, "agent-accounts", "claude", account.id, ".cloudx-account-policy", "settings.json"), "utf8")).includes("fixture-private-api-key");
+            await accounts.withCredentialWriter(account.id, undefined, async () => { nextWriterJoined = true; });
+            const checkpoint = await accounts.closeAccountPersistence();
+            checkpointSucceeded = accounts.readAccountDocumentCheckpoint(checkpoint).credentialWriters?.length === 0;
+          }
+          const accountId = account?.id ?? document.credentialWriters[0]?.accountId;
+          const homeExists = await fs.stat(path.join(dataDir, "agent-accounts", "claude", accountId)).then(() => true, error => { if (error.code !== "ENOENT") throw error; return false; });
+          response.end(JSON.stringify({ accountId, account, failure, document, homeExists,
+            hiddenUntilRetirement, pendingHomeRefused, nextWriterJoined, checkpointSucceeded, secretInPolicy, visible,
+            pid: process.pid, parentPid: process.ppid, nativeIpc: process.connected === true }));
+          return;
+        }
         const account = await accounts.create({ providerId: "codex", kind: "subscription", label: "Original unlaunched account" });
         const home = path.join(dataDir, "agent-accounts", "codex", account.id);
-        const mode = new URL(request.url, "http://fixture").searchParams.get("mode");
         if (mode === "exposed") accounts.home(account);
         if (mode === "contents") await fs.writeFile(path.join(home, "untracked"), "untracked");
         if (mode === "replacement") { await fs.rename(home, `${home}.original`); await fs.mkdir(home, { mode: 0o700 }); }

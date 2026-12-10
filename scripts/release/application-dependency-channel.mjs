@@ -5,6 +5,7 @@ import { assert, digestPattern } from "./manifest.mjs";
 import { ReleaseJournal } from "./journal.mjs";
 import { assertRoleOwnership, assertRoleSelection } from "./role-launches.mjs";
 import { readApplicationDependencyCommand } from "./application-dependencies.mjs";
+import { credentialMutationKinds, readCredentialMutationResult } from "./credential-mutations.mjs";
 
 const original = Symbol("original application dependency channel");
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -108,7 +109,7 @@ export class OriginalApplicationDependencyClient {
 
   async apply(value) {
     const command = readApplicationDependencyCommand(value);
-    assert(!command.kind.endsWith("account-deletion"), "Use the original one-use account credential channel, not generic command data.");
+    assert(!credentialMutationKinds.includes(command.kind), "Use the original one-use account credential channel, not generic command data.");
     return this.#apply(command);
   }
 
@@ -121,17 +122,16 @@ export class OriginalApplicationDependencyClient {
   #claimAccountCredentialMutations() {
     this.assertCurrent();
     assert(!this.#credentialChannel, "The original account credential channel is already claimed.");
+    const apply = (kind, command) => {
+      const originalCommand = readApplicationDependencyCommand(command);
+      assert(originalCommand.kind === kind, "Use the exact original credential mutation stage.");
+      return this.#apply(originalCommand);
+    };
     this.#credentialChannel = Object.freeze({
-      begin: command => {
-        const originalCommand = readApplicationDependencyCommand(command);
-        assert(originalCommand.kind === "begin-account-deletion", "Begin only an original owned-account deletion.");
-        return this.#apply(originalCommand);
-      },
-      settle: command => {
-        const originalCommand = readApplicationDependencyCommand(command);
-        assert(originalCommand.kind === "settle-account-deletion", "Settle only an original owned-account deletion.");
-        return this.#apply(originalCommand);
-      },
+      begin: command => apply("begin-credential-mutation", command),
+      reserveExecution: command => apply("reserve-credential-execution", command),
+      completeExecution: command => apply("complete-credential-execution", command),
+      settle: command => apply("settle-credential-mutation", command),
     });
     return this.#credentialChannel;
   }
@@ -188,10 +188,10 @@ export class OriginalApplicationDependencyClient {
         "Wrong, late or duplicate original application dependency reply.");
       if (message.ok) {
         if (pending.message.command.kind === "reserve-session") reservationResult(message.result, pending.message.command);
-        else if (pending.message.command.kind.endsWith("account-deletion")) {
-          assert(closed(message.result, ["mutationId", "stage"]) && message.result.mutationId === pending.message.command.mutation.mutationId &&
-            message.result.stage === (pending.message.command.kind === "begin-account-deletion" ? "begun" : "settled"),
-          "The exact committed account deletion reply is required.");
+        else if (credentialMutationKinds.includes(pending.message.command.kind)) {
+          const result = readCredentialMutationResult(message.result, pending.message.command);
+          assert(result.stage !== "begun" || result.program === null || result.program.manifestDigest === this.#allocation.manifestDigest,
+            "The original credential program must belong to this exact received allocation manifest.");
         }
         else assert(message.result === null, "Original socket dependency result must encode undefined as null.");
       } else {

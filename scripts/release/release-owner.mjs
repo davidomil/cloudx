@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import {
   originalMutatorBinding,
@@ -36,6 +36,10 @@ import { preparationScope } from "./candidate-supervisor.mjs";
 import { assertSelectedRuntimeCompatibility } from "./runtime-compatibility.mjs";
 import { isProcessIdentity, processIdentity } from "./process-identity.mjs";
 import { readApplicationDependencyCommand } from "./application-dependencies.mjs";
+import { credentialMutationKinds } from "./credential-mutations.mjs";
+import { OriginalCredentialProgram, readCredentialEvidence } from "./original-credential-program.mjs";
+import { OriginalCredentialExecution } from "./original-credential-execution.mjs";
+import { credentialFileEffect } from "./credential-file-effect.mjs";
 import {
   admitServiceQuery,
   resolveServiceQueryTarget,
@@ -255,6 +259,7 @@ export class InstallationOwner {
   #bootstrapCustody;
   #installerGrant;
   #roleLaunches;
+  #credentialMutations = new Map();
   #installationHost;
   #accountAuthorities = new Map();
   #bootstrapConfigurationFile;
@@ -313,64 +318,143 @@ export class InstallationOwner {
     launches.bindCredentialMutationOwner(this);
   }
 
-  applyAccountCredentialMutation(state, allocation, value, launches) {
+  async dispatchAccountCredentialMutation(allocation, value, launches) {
     assert(launches === this.#roleLaunches && launches instanceof OriginalRoleLaunches,
       "Only the original role dispatcher can settle account credentials.");
-    const lifecycleInstanceId = launches.assertAccountCredentialWriter(state, allocation);
     const command = readApplicationDependencyCommand(value);
-    assert(command.kind.endsWith("account-deletion"), "An original account deletion command is required.");
+    assert(credentialMutationKinds.includes(command.kind), "An original credential mutation command is required.");
     const { mutation, before } = command;
-    assert(mutation.lifecycleInstanceId === lifecycleInstanceId, "The original lifecycle instance must own the account deletion.");
     const key = accountAuthorityKey(mutation.accountId);
     const leaseId = `account-credential:${mutation.mutationId}`;
-    const capacityKey = "account-credential-deletions";
-    const capacity = state.handoffs[capacityKey] ?? { schema: 1, kind: "account-credential-deletions", allocations: [] };
-    assert(exactKeys(capacity, ["schema", "kind", "allocations"]) && capacity.schema === 1 && capacity.kind === "account-credential-deletions" &&
+    const state = await this.journal.read();
+    const context = launches.accountCredentialContext(state, allocation, this);
+    assert(mutation.lifecycleInstanceId === context.instanceId, "The original lifecycle instance must own the credential mutation.");
+    const capacity = this.#credentialCapacity(state);
+    const writer = {
+      kind: "owned-credential-mutation", mutation, before,
+      allocationDigest: allocation.allocationDigest,
+      role: { operationId: allocation.operationId, role: allocation.role, allocationId: allocation.allocationId },
+      execution: context.execution,
+    };
+    assert(!Object.values(state.leases).some(lease => lease.consumer?.accountId === mutation.accountId),
+      "Original account service writers must settle before credential mutation.");
+    if (command.kind === "begin-credential-mutation") {
+      assert(capacity.allocations.length < 1024, "Original account credential evidence capacity is exhausted; no effect is permitted.");
+      const prior = state.handoffs[key];
+      assert(!prior?.credentialWriter && !prior?.mutation && !state.leases[leaseId] && !state.consumedSettlements[mutation.mutationId],
+        "The original account credential writer or mutation remains unresolved; adoption and replay are refused.");
+      const origin = findOperationByDigest(state, allocation.manifestDigest);
+      const program = mutation.purpose === "create-api-key"
+        ? await OriginalCredentialProgram.fromSelection(this.store, origin.manifest, allocation.manifestDigest, "claude") : null;
+      const components = [...new Set([...allocation.components, ...(program?.describe().components ?? [])])].sort();
+      assert(components.length <= 256, "Credential mutation dependency closure exceeds its budget.");
+      await this.journal.withTransaction(current => {
+        launches.accountCredentialContext(current, allocation, this);
+        const currentCapacity = this.#credentialCapacity(current);
+        assert(same(currentCapacity, capacity) && (prior === undefined ? current.handoffs[key] === undefined : same(current.handoffs[key], prior)) && !current.leases[leaseId] && !current.consumedSettlements[mutation.mutationId],
+          "Original credential admission changed while verifying its program closure.");
+        current.handoffs[key] = { ...(prior ?? { kind: "conversation-context-authority" }), status: "blocked", credentialWriter: writer };
+        currentCapacity.allocations.push({ mutationId: mutation.mutationId, accountId: mutation.accountId });
+        current.handoffs["account-credential-mutations"] = currentCapacity;
+        current.leases[leaseId] = { kind: "account-credential", components, consumer: writer, executions: [] };
+      });
+      this.#credentialMutations.set(mutation.mutationId, { writer, program, components, executions: [] });
+      const reference = this.#accountAuthorities.get(mutation.accountId);
+      if (reference) this.#mutatedAuthorities.add(reference);
+      return { mutationId: mutation.mutationId, stage: "begun", program: program?.describe() ?? null };
+    }
+    const original = this.#credentialMutations.get(mutation.mutationId);
+    const assertOriginal = current => {
+      launches.accountCredentialContext(current, allocation, this);
+      this.#credentialCapacity(current);
+      assert(original && same(original.writer, writer) && same(current.handoffs[key]?.credentialWriter, writer) &&
+        current.leases[leaseId]?.kind === "account-credential" && same(current.leases[leaseId].consumer, writer) &&
+        same(current.leases[leaseId].components, original.components) && !current.consumedSettlements[mutation.mutationId],
+      "The exact original credential writer, execution custody and retained roots are required; replay is forbidden.");
+    };
+    assertOriginal(state);
+    await original.program?.assertCurrent();
+    if (command.kind === "reserve-credential-execution") {
+      const steps = ["policy-version", "authentication-status"];
+      assert(original.program && original.executions.length < 128 && command.step === steps[original.executions.length] &&
+        original.executions.every(execution => execution.proof), "Credential inspection enrollment is out of order or incomplete.");
+      const execution = await OriginalCredentialExecution.reserve(context.dataDir, context.execution);
+      const entry = { step: command.step, binding: execution.binding(), execution };
+      await this.journal.withTransaction(current => {
+        assertOriginal(current);
+        assert(current.leases[leaseId].executions.length === original.executions.length, "Original credential execution enrollment changed.");
+        current.leases[leaseId].executions.push({ step: entry.step, binding: entry.binding, stage: "reserved" });
+      });
+      original.executions.push(entry);
+      return { mutationId: mutation.mutationId, stage: "execution-reserved", execution: entry.binding };
+    }
+    if (command.kind === "complete-credential-execution") {
+      const entry = original.executions.find(entry => entry.binding.executionId === command.executionId);
+      assert(entry && !entry.proof, "Only the exact original outstanding credential child can complete.");
+      const proof = await entry.execution.observe();
+      await this.journal.withTransaction(current => {
+        assertOriginal(current);
+        const enrolled = current.leases[leaseId].executions.find(enrolled => enrolled.binding.executionId === command.executionId);
+        assert(enrolled?.stage === "reserved" && same(enrolled.binding, entry.binding), "The durable credential child allocation changed.");
+        Object.assign(enrolled, { stage: "completed", proof });
+      });
+      entry.proof = proof;
+      return { mutationId: mutation.mutationId, stage: "execution-completed", executionId: command.executionId };
+    }
+    const expectedChildren = mutation.purpose === "create-api-key" ? 2 : 0;
+    assert(original.executions.length === expectedChildren && original.executions.every(entry => entry.proof?.complete.exitCode === 0 && entry.proof.complete.signal === undefined),
+      "Original credential children have not all completed successfully.");
+    const documentEvidence = await readCredentialEvidence(path.join(context.dataDir, "agent-accounts.json"), 1024 * 1024);
+    let document;
+    try { document = JSON.parse(documentEvidence.bytes.toString("utf8")); }
+    catch { throw new Error("The original credential account-document checkpoint is invalid."); }
+    const documentWriter = document.credentialWriters?.find(entry => entry.id === mutation.mutationId);
+    assert(`sha256:${createHash("sha256").update(JSON.stringify(document)).digest("hex")}` === command.checkpoint.documentDigest &&
+      same(document.credentialWriterOwner, { storeId: mutation.storeId, lifecycleInstanceId: mutation.lifecycleInstanceId, lifecycleGeneration: String(allocation.generation) }) &&
+      documentWriter?.storeId === mutation.storeId && documentWriter.lifecycleInstanceId === mutation.lifecycleInstanceId &&
+      documentWriter.lifecycleGeneration === String(allocation.generation) &&
+      documentWriter.accountId === mutation.accountId && documentWriter.status === "active" &&
+      (mutation.purpose === "create-api-key" ? documentWriter.pendingAccount?.id === mutation.accountId &&
+        documentWriter.pendingAccount.providerId === "claude" && documentWriter.pendingAccount.kind === "api-key" &&
+        documentWriter.pendingAccount.loggedIn === true && documentWriter.pendingAccount.authMethod === "api_key" &&
+        !document.accounts.some(account => account.id === mutation.accountId) &&
+        same(documentWriter.executions, original.executions.map(entry => entry.binding))
+        : !document.accounts.some(account => account.id === mutation.accountId)), "Original credential account-document checkpoint is unavailable or changed.");
+    if (mutation.purpose === "create-api-key") assert(await credentialFileEffect(path.join(context.dataDir, "agent-accounts", "claude", mutation.accountId)) === command.checkpoint.effectDigest,
+      "The original credential file effect checkpoint changed; retain its roots.");
+    await this.journal.withTransaction(current => {
+      assertOriginal(current);
+      const executions = current.leases[leaseId].executions;
+      assert(executions.length === expectedChildren && executions.every((entry, index) => entry.stage === "completed" &&
+        same(entry.binding, original.executions[index].binding) && same(entry.proof, original.executions[index].proof)),
+      "The complete durable credential child set changed before settlement.");
+      current.consumedSettlements[mutation.mutationId] = { purpose: "owned-credential-mutation", writer, checkpoint: command.checkpoint, executions };
+      delete current.handoffs[key].credentialWriter;
+      delete current.leases[leaseId];
+    });
+    this.#credentialMutations.delete(mutation.mutationId);
+    return { mutationId: mutation.mutationId, stage: "settled" };
+  }
+
+  #credentialCapacity(state) {
+    assert(!state.handoffs["account-credential-deletions"], "Unrecognized previous credential evidence requires explicit adoption.");
+    const capacity = state.handoffs["account-credential-mutations"] ?? { schema: 1, kind: "account-credential-mutations", allocations: [] };
+    assert(exactKeys(capacity, ["schema", "kind", "allocations"]) && capacity.schema === 1 && capacity.kind === "account-credential-mutations" &&
       Array.isArray(capacity.allocations) && capacity.allocations.length <= 1024 &&
       capacity.allocations.every(entry => exactKeys(entry, ["mutationId", "accountId"]) &&
         typeof entry.mutationId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(entry.mutationId) &&
         typeof entry.accountId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(entry.accountId)) &&
       new Set(capacity.allocations.map(entry => entry.mutationId)).size === capacity.allocations.length,
-    "Original account credential capacity evidence is invalid; adoption is required.");
+    "Original credential mutation capacity evidence is invalid.");
     for (const entry of capacity.allocations) {
       const consumed = state.consumedSettlements[entry.mutationId];
       const active = state.handoffs[accountAuthorityKey(entry.accountId)]?.credentialWriter;
-      assert(consumed?.purpose === "owned-unlaunched-deletion" && consumed.writer?.mutation?.accountId === entry.accountId &&
-        consumed.writer.mutation.mutationId === entry.mutationId ||
-        active?.kind === "owned-unlaunched-deletion" && active.mutation?.mutationId === entry.mutationId &&
-          state.leases[`account-credential:${entry.mutationId}`]?.kind === "account-credential",
-      "Original account credential capacity references missing or torn writer evidence.");
+      assert(consumed?.purpose === "owned-credential-mutation" && consumed.writer?.mutation?.accountId === entry.accountId &&
+        consumed.writer.mutation.mutationId === entry.mutationId || active?.kind === "owned-credential-mutation" &&
+        active.mutation?.mutationId === entry.mutationId && state.leases[`account-credential:${entry.mutationId}`]?.kind === "account-credential",
+      "Credential capacity references missing or torn original evidence.");
     }
-    const writer = {
-      kind: "owned-unlaunched-deletion", mutation, before,
-      allocationDigest: allocation.allocationDigest,
-      role: { operationId: allocation.operationId, role: allocation.role, allocationId: allocation.allocationId },
-      execution: structuredClone(state.operations[allocation.operationId].roleLaunches.lifecycle.execution),
-    };
-    assert(!Object.values(state.leases).some(lease => lease.consumer?.accountId === mutation.accountId),
-      "Original account service writers must settle before credential mutation.");
-    if (command.kind === "begin-account-deletion") {
-      assert(capacity.allocations.length < 1024, "Original account credential evidence capacity is exhausted; no deletion effect is permitted.");
-      const prior = state.handoffs[key];
-      assert(!prior?.credentialWriter && !prior?.mutation && !state.leases[leaseId] && !state.consumedSettlements[mutation.mutationId],
-        "The original account credential writer or mutation remains unresolved; adoption and replay are refused.");
-      state.handoffs[key] = { ...(prior ?? { kind: "conversation-context-authority" }), status: "blocked", credentialWriter: writer };
-      capacity.allocations.push({ mutationId: mutation.mutationId, accountId: mutation.accountId });
-      state.handoffs[capacityKey] = capacity;
-      state.leases[leaseId] = { kind: "account-credential", components: [...allocation.components], consumer: writer };
-      const reference = this.#accountAuthorities.get(mutation.accountId);
-      if (reference) this.#mutatedAuthorities.add(reference);
-      return { mutationId: mutation.mutationId, stage: "begun" };
-    }
-    assert(same(state.handoffs[key]?.credentialWriter, writer) && state.leases[leaseId]?.kind === "account-credential" &&
-      same(state.leases[leaseId].consumer, writer) && same(state.leases[leaseId].components, allocation.components) &&
-      capacity.allocations.some(entry => entry.mutationId === mutation.mutationId && entry.accountId === mutation.accountId) &&
-      !state.consumedSettlements[mutation.mutationId],
-    "The exact original account deletion writer and retained roots are required; replay is forbidden.");
-    state.consumedSettlements[mutation.mutationId] = { purpose: "owned-unlaunched-deletion", writer, checkpoint: command.checkpoint };
-    delete state.handoffs[key].credentialWriter;
-    delete state.leases[leaseId];
-    return { mutationId: mutation.mutationId, stage: "settled" };
+    return capacity;
   }
   bindInstallationHost(host) {
     assert(!this.#installationHost && host instanceof OriginalInstallationHost,

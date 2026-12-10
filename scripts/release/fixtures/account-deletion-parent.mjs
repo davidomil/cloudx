@@ -1,10 +1,11 @@
 import fs, { constants } from "node:fs/promises";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { ReleaseJournal } from "../journal.mjs";
 import { ArtifactStore } from "../artifact-store.mjs";
@@ -12,6 +13,8 @@ import { InstallationOwner } from "../release-owner.mjs";
 import { OriginalRoleLaunches } from "../role-launches.mjs";
 import { SystemdOriginalPlacement } from "../systemd-original-placement.mjs";
 import { originalRolePlacementSource } from "./original-role-placement-source.mjs";
+import { credentialRuntimeFixture } from "./credential-runtime.mjs";
+import { manifestDigest } from "../manifest.mjs";
 
 const [root, mode] = process.argv.slice(2);
 const checkout = new URL("../../../", import.meta.url).pathname;
@@ -30,10 +33,48 @@ childProcess.spawn = (...args) => {
   for (const stream of [child.stdout, child.stderr]) stream.on("data", bytes => { childOutput = (childOutput + bytes).slice(-65536); });
   const send = child.send.bind(child);
   child.send = (message, done) => {
-    if (message.type === "cloudx-application-dependency-result" && mode === "dropped-reply" && message.result?.stage === "settled") { done(null); return true; }
+    if (message.type === "cloudx-application-dependency-result" && ["dropped-reply", "create-dropped-reply"].includes(mode) && message.result?.stage === "settled") { done(null); return true; }
+    if (message.type === "cloudx-application-dependency-result" && mode.startsWith("create-") && message.result?.stage === "begun") {
+      void (async () => {
+        if (mode === "create-foreign-program-reply") message.result.program.manifestDigest = digest("f");
+        if (mode === "create-foreign-document-owner") {
+          const file = path.join(root, "data", "agent-accounts.json");
+          const document = JSON.parse(await fs.readFile(file, "utf8"));
+          document.credentialWriterOwner.storeId = randomUUID();
+          await fs.writeFile(file, JSON.stringify(document));
+        }
+        if (mode === "create-tampered-program") {
+          const file = message.result.program.command;
+          await fs.chmod(file, 0o755);
+          await fs.appendFile(file, "changed");
+          await fs.chmod(file, 0o555);
+        }
+        const proceed = message => {
+          if (message.type !== "fixture-hidden-checked") return;
+          child.off("message", proceed);
+          send(messageReply, done);
+        };
+        const messageReply = message;
+        child.on("message", proceed);
+        send({ type: "fixture-check-hidden" }, () => {});
+      })().catch(error => { process.stderr.write(error.message); child.disconnect(); });
+      return true;
+    }
     return send(message, done);
   };
   child.on("message", message => {
+    if (mode === "create-foreign-settlement-owner" && message.type === "cloudx-application-dependencies" && message.command.kind === "settle-credential-mutation") {
+      const file = path.join(root, "data", "agent-accounts.json");
+      const document = JSON.parse(readFileSync(file, "utf8"));
+      document.credentialWriterOwner.storeId = randomUUID();
+      writeFileSync(file, JSON.stringify(document));
+      message.command.checkpoint.documentDigest = `sha256:${createHash("sha256").update(JSON.stringify(document)).digest("hex")}`;
+    }
+    if (mode === "create-foreign-receipt" && message.type === "cloudx-application-dependencies" && message.command.kind === "complete-credential-execution") {
+      const file = path.join(root, "data", "account-credential-executions", message.command.executionId, "complete.json");
+      const receipt = JSON.parse(readFileSync(file, "utf8"));
+      writeFileSync(file, JSON.stringify({ ...receipt, executionId: randomUUID() }));
+    }
     if (message.type === "cloudx-application-dependencies") commands.push(structuredClone(message.command));
     if (message.type === "fixture-old-hold") void owner.fenceAccountCredentialMutation(message.accountId, "login").then(() => child.send({ type: "fixture-continue" }));
   });
@@ -55,7 +96,8 @@ async function request(endpoint, target) {
 
 try {
   const journal = new ReleaseJournal(path.join(root, "installation"));
-  const store = new ArtifactStore({ root: path.join(root, "artifacts") });
+  const runtimeFixture = mode.startsWith("create-") ? await credentialRuntimeFixture(root) : undefined;
+  const store = runtimeFixture?.store ?? new ArtifactStore({ root: path.join(root, "artifacts") });
   const components = ["lifecycle", "node", "bootstrap"].map((id, index) => ({ id, digest: digest("abc"[index]),
     dependencies: id === "lifecycle" ? ["node", "bootstrap"] : [], files: [] }));
   for (const component of components) await fs.mkdir(store.componentPath(component.digest), { recursive: true });
@@ -65,20 +107,22 @@ try {
     `const unregister = register({ tsconfig: ${JSON.stringify(path.join(checkout, "tsconfig.base.json"))} });\n` +
     `process.once("disconnect", () => { void unregister(); });\n` +
     `await import(${JSON.stringify(pathToFileURL(path.join(checkout, "apps/server/src/agents/fixtures/account-deletion-child.ts")).href)});\n`);
-  const manifest = { components, entrypoints: { lifecycle: { componentId: "lifecycle", path: "entry.mjs" }, node: { componentId: "node", path: "node" },
+  const manifest = { ...(runtimeFixture?.manifest ?? {}), components: [...components, ...(runtimeFixture?.manifest.components ?? [])],
+    entrypoints: { ...(runtimeFixture?.manifest.entrypoints ?? {}), lifecycle: { componentId: "lifecycle", path: "entry.mjs" }, node: { componentId: "node", path: "node" },
     "role-bootstrap": { componentId: "bootstrap", path: "bootstrap.mjs" } } };
+  const selectedDigest = runtimeFixture ? manifestDigest(manifest) : digest("d");
   const endpoint = path.join(root, "lifecycle.sock");
   await journal.withTransaction(state => {
-    state.active = { operationId: "update", generation: 2, manifestDigest: digest("d"), components: components.map(component => component.digest),
-      runtimes: { lifecycle: { generation: 2, manifestDigest: digest("d"), componentDigest: digest("a") } } };
-    state.operations.update = { id: "update", attempt: "original-attempt", stage: "committed", manifestDigest: digest("d"), manifest };
+    state.active = { operationId: "update", generation: 2, manifestDigest: selectedDigest, components: manifest.components.map(component => component.digest),
+      runtimes: { lifecycle: { generation: 2, manifestDigest: selectedDigest, componentDigest: digest("a") } } };
+    state.operations.update = { id: "update", attempt: "original-attempt", stage: "committed", manifestDigest: selectedDigest, manifest };
     state.handoffs["original-bootstrap"] = { schema: 1, kind: "original-bootstrap", stage: "selection-committed", operationId: "update",
       attempt: "original-attempt", ownerHostInstanceId: "original-host", selected: structuredClone(state.active) };
   });
   if (mode === "capacity") await journal.withTransaction(state => {
     const allocations = Array.from({ length: 1024 }, (_value, index) => ({ mutationId: randomUUID(), accountId: `codex-capacity-${index}` }));
-    state.handoffs["account-credential-deletions"] = { schema: 1, kind: "account-credential-deletions", allocations };
-    for (const mutation of allocations) state.consumedSettlements[mutation.mutationId] = { purpose: "owned-unlaunched-deletion", writer: { mutation } };
+    state.handoffs["account-credential-mutations"] = { schema: 1, kind: "account-credential-mutations", allocations };
+    for (const mutation of allocations) state.consumedSettlements[mutation.mutationId] = { purpose: "owned-credential-mutation", writer: { mutation } };
   });
   const bootId = (await fs.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
   const started = (await fs.readFile(`/proc/${process.pid}/stat`, "utf8")).split(") ").at(-1).split(" ")[19];

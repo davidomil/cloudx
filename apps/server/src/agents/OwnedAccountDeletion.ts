@@ -63,6 +63,21 @@ export class OwnedAccountDeletion {
       this.directory.birthtimeNs, this.directory.ctimeNs, this.directory.mtimeNs].map(String));
   }
 
+  async openCreatedDirectory(): Promise<FileHandle> {
+    if (this.#removed) throw new Error("The original account directory has already been removed.");
+    const parent = await privateDirectory(path.dirname(this.home));
+    try {
+      if (!sameDirectory(this.parent, await parent.stat({ bigint: true }))) throw new Error("The original account parent changed.");
+      const directory = await fs.open(`/proc/self/fd/${parent.fd}/${path.basename(this.home)}`, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      try {
+        const current = await directory.stat({ bigint: true });
+        if (!sameDirectory(this.directory, current) || current.ctimeNs !== this.directory.ctimeNs || current.mtimeNs !== this.directory.mtimeNs)
+          throw new Error("The original newly created account directory changed.");
+        return directory;
+      } catch (error) { await directory.close(); throw error; }
+    } finally { await parent.close(); }
+  }
+
   async remove(): Promise<string> {
     if (this.#removed) throw new Error("The original account deletion effect cannot be replayed.");
     this.#removed = true;

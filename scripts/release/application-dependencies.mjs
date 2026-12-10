@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { assert, digestPattern } from "./manifest.mjs";
 import { applicationRequestHeader, assertApplicationConsumers, readApplicationRequest } from "./application-request.mjs";
+import { credentialMutationKinds, readCredentialMutationCommand } from "./credential-mutations.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const bounded = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value);
@@ -53,18 +54,8 @@ export function readApplicationDependencyCommand(value) {
     "A bounded serializable original application dependency command is required.");
   const command = JSON.parse(encoded);
   assert(isDeepStrictEqual(command, value), "Only serializable original application dependency command data is accepted.");
-  if (["begin-account-deletion", "settle-account-deletion"].includes(command?.kind)) {
-    assert(closed(command, ["kind", "mutation", "before", ...(command.kind === "settle-account-deletion" ? ["checkpoint"] : [])]) &&
-      closed(command.mutation, ["mutationId", "accountId", "storeId", "lifecycleInstanceId"]) &&
-      [command.mutation.mutationId, command.mutation.storeId, command.mutation.lifecycleInstanceId].every(value => typeof value === "string" && uuid.test(value)) &&
-      typeof command.mutation.accountId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(command.mutation.accountId) &&
-      typeof command.before === "string" && digestPattern.test(command.before),
-    "A closed original owned-account deletion scope is required.");
-    if (command.kind === "settle-account-deletion")
-      assert(closed(command.checkpoint, ["documentDigest", "effectDigest"]) &&
-        Object.values(command.checkpoint).every(value => typeof value === "string" && digestPattern.test(value)),
-      "The original deletion effect and account document checkpoints are required.");
-  } else if (command?.kind === "reserve-session") {
+  if (credentialMutationKinds.includes(command?.kind)) return readCredentialMutationCommand(command);
+  if (command?.kind === "reserve-session") {
     assert(closed(command, ["kind", "request", "receiver"]), "A closed reserve-session command is required.");
     assertRequest(command.request);
     assertConsumer(command.receiver, "session");
