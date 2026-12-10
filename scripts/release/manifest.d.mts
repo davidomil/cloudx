@@ -20,7 +20,10 @@ export interface Entrypoint {
   path: string;
   args?: string[];
   runtimeMetadata?: string;
-  contract?: "credential-provider-cli-v1" | "execution-json-v3";
+  contract?:
+    | "credential-provider-cli-v1"
+    | "execution-json-v3"
+    | "cloudx-managed-host-bridge-v2";
 }
 export interface RuntimeFileReference {
   componentId: string;

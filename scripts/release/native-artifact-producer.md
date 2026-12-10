@@ -27,9 +27,14 @@ those authorities. Claude public mirroring is not authorized.
 
 Production release manifests use schema3 and require each `source.format` to be
 `tar` or `single-file`. The existing core assembler and seven-argument CLI remain
-the schema2 **unqualified assembly** producer; `packComponent()` emits explicit
+the schema3 **unqualified assembly** producer; `packComponent()` emits explicit
 `tar` sources. Shared runtime references and fixed credential contracts do not
 by themselves approve their runtime contents or native behavior.
+
+The unqualified receipt records `nativeRequirements` for its fixed selected
+managed bridge loader. This declares an input that a managed producer must
+acquire and qualify. It does not include an ambient addon or mark that input
+approved. Runtime graph inspection still rejects other computed native imports.
 
 When present, `runtime` has exactly `python` and `hostAbi` references, each
 `{componentId, path}` naming an inventoried mode0444 JSON file. Their managed

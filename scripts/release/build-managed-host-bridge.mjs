@@ -27,7 +27,7 @@ export async function buildManagedHostBridge(input) {
   } catch (cause) {
     throw new Error("Managed host addon requires actual libsystemd development headers and pkg-config metadata (254+); no download or substitute declarations are used.", { cause });
   }
-  const sources = ["managed-host-bridge.c", "managed-host-kernel.c"].map(file => path.join(directory, file));
+  const sources = ["managed-host-bridge.c", "managed-host-kernel.c", "managed-host-parent.c"].map(file => path.join(directory, file));
   const dependencies = await execute(compiler, ["-std=c11", "-DNAPI_VERSION=8", `-I${nodeIncludeDirectory}`,
     ...flags.filter(flag => flag.startsWith("-I")), "-M", "-MT", "cloudx-managed-host", ...sources]);
   const dependencyFiles = dependencies.replace(/\\\n/g, " ").split("\n").flatMap(line => {
@@ -49,7 +49,9 @@ export async function buildManagedHostBridge(input) {
   for (const [file, expected] of Object.entries(inputs))
     assert(digest(await fs.readFile(file)) === expected, "Native source, compiler or header inputs changed during the build.");
   await fs.chmod(output, 0o555);
-  return { file: output, digest: digest(await fs.readFile(output)), nodeApi: 8,
+  return { file: output, digest: digest(await fs.readFile(output)), nodeApi: 8, nativeContract: "cloudx-managed-host-bridge-v2",
+    nativeExports: ["observeSelf", "observeService", "claimMain", "restrictNotifications", "waitParentRetirement", "ready", "runtimeDependencies",
+      "placeSelfScope", "observeSelfScope", "observeRoleScope"],
     platform: process.platform, architecture: process.arch, systemdVersion, compilerVersion, inputs,
     arguments: arguments_, runtimeDependencies: ["libsystemd.so.0", "libc.so.6"] };
 }

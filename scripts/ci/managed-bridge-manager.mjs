@@ -1,0 +1,195 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { runManagedBridgeSmoke, readUbuntuRelease } from "./managed-bridge-smoke.mjs";
+import { managerFixtureNames } from "./fixtures/managed-bridge-manager.mjs";
+
+export { managerFixtureNames };
+const execute = promisify(execFile);
+const username = "cloudx-manager-ci";
+const home = `/home/${username}`;
+const fixtureDirectory = path.join(home, "smoke");
+const absolute = value => typeof value === "string" && path.isAbsolute(value) && path.normalize(value) === value && !/[\0\n]/.test(value);
+
+export function managerServiceArgs({ allocationId, executable, fixture, directory, uid }) {
+  const names = managerFixtureNames(allocationId);
+  assert([executable, fixture, directory].every(absolute) && Number.isSafeInteger(uid) && uid > 0, "The exact non-root fixture interpreter, paths and UID are required.");
+  return ["--user", `--unit=${names.service}`, "--expand-environment=no",
+    ...["Type=notify", "ExitType=main", "NotifyAccess=all", "Restart=no", "KillMode=control-group", "SendSIGKILL=yes",
+      "TimeoutStartSec=45", "TimeoutStopSec=10", "RuntimeMaxSec=90", "MemoryMax=256M", "TasksMax=32", "CPUQuota=100%"].map(value => `--property=${value}`),
+    "--setenv=GITHUB_ACTIONS=true", "--setenv=RUNNER_ENVIRONMENT=github-hosted",
+    `--setenv=XDG_RUNTIME_DIR=/run/user/${uid}`, `--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus`,
+    executable, fixture, "coordinator", directory, allocationId];
+}
+
+async function command(file, args, timeout = 20000) {
+  return execute(file, args, { encoding: "utf8", timeout, maxBuffer: 256 * 1024, env: { ...process.env, SYSTEMD_PAGER: "cat", SYSTEMD_COLORS: "0" } });
+}
+
+async function absent(file) {
+  try { await fs.lstat(file); }
+  catch (error) { if (error.code === "ENOENT") return; throw error; }
+  throw Error("The disposable fixture path already exists; do not adopt it.");
+}
+
+function properties(stdout) {
+  return Object.fromEntries(stdout.trim().split("\n").map(line => {
+    const delimiter = line.indexOf("=");
+    assert(delimiter > 0, "Malformed actual manager property output.");
+    return [line.slice(0, delimiter), line.slice(delimiter + 1)];
+  }));
+}
+
+export function assertManagerObservations(result, allocationId, uid, service, scope, directory) {
+  const names = managerFixtureNames(allocationId);
+  assert(result.schema === 1 && result.kind === "native-manager-fixture-not-production-authority" && result.allocationId === allocationId, "The exact original fixture observations are required.");
+  const { initial, afterClaim } = result.coordinator;
+  const { restricted, retired, ready } = result.host;
+  const role = result.role;
+  assert(initial.manager.uid === uid && restricted.self.uid === uid && retired.self.uid === uid && ready.self.uid === uid,
+    "The actual manager and every host phase must belong to the original fresh user.");
+  for (const key of ["bootId", "pidNamespace", "mountNamespace", "networkNamespace", "executable"])
+    assert(restricted.self[key] === initial.self[key] && retired.self[key] === initial.self[key] &&
+      ready.self[key] === initial.self[key] && role.before.self[key] === initial.self[key],
+      "Original A/C/role boot, namespace or executable identity differs.");
+  assert.deepEqual(initial.self, afterClaim.self, "The original coordinator identity changed before retirement.");
+  assert.deepEqual({ ...restricted.self, parentPID: ready.self.parentPID }, ready.self,
+    "The original host changed beyond its one expected parent transition.");
+  assert.deepEqual(retired.self, ready.self, "The joined original child changed before readiness.");
+  assert(initial.self.uid === uid && initial.self.pid === initial.unit.mainPID && initial.unit.id === names.service &&
+    initial.unit.activeState === "activating" && initial.unit.notifyAccess === "all" &&
+    restricted.self.pid !== initial.self.pid && restricted.self.parentPID === initial.self.pid && restricted.self.pid === restricted.unit.mainPID &&
+    afterClaim.unit.mainPID === restricted.self.pid && afterClaim.unit.notifyAccess === "main" &&
+    retired.self.parentPID === retired.manager.pid && retired.unit.mainPID === retired.self.pid &&
+    retired.unit.notifyAccess === "main" && retired.unit.activeState === "activating" && retired.unit.subState === "start" &&
+    ready.self.pid === restricted.self.pid && ready.self.startTime === restricted.self.startTime &&
+    ready.self.parentPID === ready.manager.pid && ready.unit.mainPID === ready.self.pid &&
+    ready.unit.notifyAccess === "main" && ready.unit.activeState === "active" && ready.unit.subState === "running",
+  "Original A/C retirement, notification restriction or final activation was not observed.");
+  for (const value of [afterClaim, restricted, retired, ready])
+    assert.deepEqual(value.manager, initial.manager, "The actual manager changed across startup.");
+  for (const value of [afterClaim, restricted, retired, ready])
+    assert(value.unit.id === initial.unit.id && value.unit.invocationId === initial.unit.invocationId &&
+      value.unit.controlGroup === initial.unit.controlGroup, "The original service invocation changed.");
+  assert.deepEqual(role.after, role.before, "The original role scope changed after coordinator retirement.");
+  assert.deepEqual(role.before.manager, ready.manager, "The role scope belongs to another actual manager.");
+  assert(role.before.self.pid !== ready.self.pid && role.before.self.parentPID === ready.self.pid && role.before.self.uid === uid &&
+    role.before.origin.unit === ready.unit.id && role.before.origin.invocationId === ready.unit.invocationId &&
+    role.before.origin.controlGroup === ready.unit.controlGroup && role.before.origin.parentPID === ready.self.pid &&
+    role.before.origin.parentStartTime === ready.self.startTime &&
+    role.before.self.controlGroup === role.before.scope.controlGroup &&
+    role.before.scope.unit === names.scope && role.before.scope.controlGroup !== ready.unit.controlGroup &&
+    role.before.scope.killMode === "control-group" && role.before.scope.sendSIGKILL === true,
+  "The role did not retain its original C parent and independent scope.");
+  assert(service.Id === names.service && service.ActiveState === "active" && service.SubState === "running" &&
+    service.Type === "notify" && service.ExitType === "main" && service.NotifyAccess === "main" &&
+    service.MainPID === String(ready.self.pid) && service.InvocationID === ready.unit.invocationId &&
+    service.ControlGroup === ready.unit.controlGroup && service.Restart === "no" && service.KillMode === "control-group" && service.SendSIGKILL === "yes",
+  "Independent actual service-manager observations disagree with the native fixture.");
+  assert(scope.Id === names.scope && scope.ActiveState === "active" && scope.SubState === "running" &&
+    scope.InvocationID === role.before.scope.invocationId && scope.ControlGroup === role.before.scope.controlGroup &&
+    scope.KillMode === "control-group" && scope.SendSIGKILL === "yes" &&
+    String(directory.dev) === role.before.scope.device && String(directory.ino) === role.before.scope.inode,
+  "Independent actual scope-manager and directory observations disagree with the native fixture.");
+}
+
+export async function runManagedBridgeManagerSmoke(outputDirectory) {
+  assert(process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted",
+    "This manager smoke runs only on a disposable GitHub-hosted CI runner.");
+  assert(process.versions.node === "22.23.1" && process.getuid() > 0 && process.getuid() === process.geteuid(), "The pinned unprivileged Node22 CI process is required.");
+  await readUbuntuRelease("/etc/os-release");
+  const temporary = await fs.realpath(process.env.RUNNER_TEMP);
+  assert(outputDirectory === path.join(temporary, "managed-bridge-manager") && await fs.realpath(outputDirectory) === outputDirectory,
+    "Use the exact dedicated manager evidence directory.");
+  const output = await fs.lstat(outputDirectory);
+  assert(output.isDirectory() && output.uid === process.getuid() && (output.mode & 0o777) === 0o700, "Manager evidence must remain private and owned.");
+  await absent(home);
+  const report = { kind: "native-managed-manager-smoke", result: "failed", phase: "compile", limitations: ["No installed updater, provider, production HostABI, cold-boot or migration qualification."] };
+  const failures = [];
+  const allocationId = randomUUID();
+  const names = managerFixtureNames(allocationId);
+  let created = false, uid, originalHome;
+  const root = (file, args, timeout) => command("/usr/bin/sudo", ["--non-interactive", file, ...args], timeout);
+  const asUser = (file, args, timeout) => command("/usr/bin/sudo", ["--non-interactive", "--user", username, "/usr/bin/env", "-i",
+    `HOME=${home}`, `USER=${username}`, "PATH=/usr/bin:/bin", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
+    `XDG_RUNTIME_DIR=/run/user/${uid}`, `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus`, file, ...args], timeout);
+  try {
+    const smokeDirectory = path.join(temporary, "managed-bridge-smoke");
+    await fs.mkdir(smokeDirectory, { mode: 0o700 });
+    report.selfSmoke = await runManagedBridgeSmoke(smokeDirectory);
+    report.phase = "fresh-user";
+    await root("/usr/sbin/useradd", ["--create-home", "--shell", "/bin/bash", username]);
+    created = true;
+    const entry = (await command("/usr/bin/getent", ["passwd", username])).stdout.trim().split(":");
+    uid = Number(entry[2]);
+    assert(entry[0] === username && entry[5] === home && Number.isSafeInteger(uid) && uid > 1000, "The exact newly created non-root CI user is required.");
+    originalHome = await fs.lstat(home, { bigint: true });
+    assert(originalHome.isDirectory() && originalHome.uid === BigInt(uid), "The original CI home is not owned by the new user.");
+    await asUser("/usr/bin/mkdir", ["--mode=700", fixtureDirectory]);
+    await root("/usr/bin/install", ["--owner", username, "--group", username, "--mode=444",
+      fileURLToPath(new URL("./fixtures/managed-bridge-manager.mjs", import.meta.url)), path.join(fixtureDirectory, "fixture.mjs")]);
+    await root("/usr/bin/install", ["--owner", username, "--group", username, "--mode=555", report.selfSmoke.build.file, path.join(fixtureDirectory, "managed-host-bridge.node")]);
+    const copiedDigest = (await asUser("/usr/bin/sha256sum", [path.join(fixtureDirectory, "managed-host-bridge.node")])).stdout.split(" ")[0];
+    assert(`sha256:${copiedDigest}` === report.selfSmoke.build.digest, "The exact built addon changed during fixture transport.");
+    report.copiedAddonDigest = `sha256:${copiedDigest}`;
+    await root("/usr/bin/loginctl", ["enable-linger", username]);
+    await root("/usr/bin/systemctl", ["start", `user@${uid}.service`]);
+    await root("/usr/bin/systemctl", ["set-property", "--runtime", `user-${uid}.slice`, "MemoryMax=512M", "TasksMax=64", "CPUQuota=200%"]);
+    report.phase = "actual-manager-handoff";
+    const executable = await fs.realpath(process.execPath);
+    const fixture = path.join(fixtureDirectory, "fixture.mjs");
+    await asUser("/usr/bin/test", ["-x", executable]);
+    await asUser("/usr/bin/systemd-run", managerServiceArgs({ allocationId, executable, fixture, directory: fixtureDirectory, uid }), 60000);
+    const result = await asUser(executable, [fixture, "read-result", fixtureDirectory, allocationId]);
+    report.fixture = JSON.parse(result.stdout);
+    const service = properties((await asUser("/usr/bin/systemctl", ["--user", "show", names.service,
+      "--property=Id,ActiveState,SubState,Type,ExitType,NotifyAccess,MainPID,InvocationID,ControlGroup,Restart,KillMode,SendSIGKILL"])).stdout);
+    const scope = properties((await asUser("/usr/bin/systemctl", ["--user", "show", names.scope,
+      "--property=Id,ActiveState,SubState,InvocationID,ControlGroup,KillMode,SendSIGKILL"])).stdout);
+    assert(scope.ControlGroup.startsWith(`/user.slice/user-${uid}.slice/`) && !scope.ControlGroup.includes(".."), "The actual scope must belong to the fresh CI user slice.");
+    const group = path.join("/sys/fs/cgroup", scope.ControlGroup);
+    const directory = await fs.lstat(group, { bigint: true });
+    assertManagerObservations(report.fixture, allocationId, uid, service, scope, directory);
+    report.service = service;
+    report.scope = scope;
+    report.phase = "owned-cleanup";
+  } catch (error) { failures.push(error); }
+  if (created && uid) {
+    try { report.journal = (await root("/usr/bin/journalctl", ["--no-pager", "--output=short-monotonic", "-n", "80", `_UID=${uid}`])).stdout.slice(-32768); }
+    catch (error) { failures.push(error); }
+    for (const cleanup of [
+      () => asUser("/usr/bin/systemctl", ["--user", "stop", names.scope, names.service]),
+      () => root("/usr/bin/loginctl", ["disable-linger", username]),
+      () => root("/usr/bin/systemctl", ["stop", `user@${uid}.service`]),
+      async () => {
+        try {
+          const remaining = await command("/usr/bin/ps", ["-u", String(uid), "-o", "pid="]);
+          assert(remaining.stdout.trim() === "", "Disposable fixture processes remain after manager shutdown.");
+        } catch (error) {
+          if (!(error.code === 1 && error.stdout === "")) throw error;
+        }
+        const current = await fs.lstat(home, { bigint: true });
+        assert(originalHome && current.dev === originalHome.dev && current.ino === originalHome.ino && current.uid === originalHome.uid,
+          "The original disposable home identity changed; do not remove it.");
+        await root("/usr/sbin/userdel", ["--remove", username]);
+        await absent(home);
+      },
+    ]) {
+      try { await cleanup(); } catch (error) { failures.push(error); }
+    }
+  }
+  if (!failures.length) { report.phase = "complete"; report.result = "passed"; }
+  else report.errors = failures.map(error => String(error.message).slice(0, 4096));
+  await fs.writeFile(path.join(outputDirectory, "report.json"), JSON.stringify(report, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  if (failures.length) throw new AggregateError(failures, "Actual manager smoke or exact owned cleanup failed.");
+  return report;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { await runManagedBridgeManagerSmoke(process.argv[2]); console.log("Actual native manager handoff/scope smoke passed; not production updater qualification."); }
+  catch (error) { console.error(String(error.message).slice(0, 4096)); process.exitCode = 1; }
+}

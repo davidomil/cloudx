@@ -26,8 +26,17 @@ it("refuses a native artifact without its verified runtime ABI before loading it
 it("rejects caller PID and notification arguments before any native operation", async () => {
   const { ManagedHostNativeBridge } = await import("./managed-host-bridge.mjs");
   const bridge = new ManagedHostNativeBridge();
-  for (const method of ["observeSelf", "observeService", "claimMain", "restrictNotifications", "ready"])
+  for (const method of ["observeSelf", "observeService", "claimMain", "restrictNotifications", "waitParentRetirement", "ready"])
     await expect(bridge[method]({ pid: 0, state: "READY=1" })).rejects.toThrow(/arguments|self-only/);
+});
+
+it("exposes the closed read-only parent observer without caller PID or property authority", async () => {
+  const { ManagedHostNativeBridge } = await import("./managed-host-bridge.mjs");
+  const bridge = new ManagedHostNativeBridge();
+  for (const input of [undefined, {}, { allocationId: "latest", role: "broker" },
+    { allocationId: "11111111-1111-4111-8111-111111111111", role: "broker", pid: 0 }])
+    await expect(bridge.observeRoleScope(input)).rejects.toThrow(/scope|allocation|caller/i);
+  await expect(bridge.observeRoleScope({ allocationId: "11111111-1111-4111-8111-111111111111", role: "broker" })).rejects.toThrow(/ABI|runtime/);
 });
 
 it("fails the full build clearly when the explicit libsystemd prerequisite is missing", async () => {
@@ -98,7 +107,7 @@ it("refuses a runtime verification boolean instead of retained ABI authority", a
 it("does not expose caller-selected process or notification APIs", async () => {
   const { ManagedHostNativeBridge } = await import("./managed-host-bridge.mjs");
   expect(Object.getOwnPropertyNames(ManagedHostNativeBridge.prototype).sort()).toEqual([
-    "constructor", "observeSelf", "observeService", "claimMain", "restrictNotifications", "ready",
+    "constructor", "observeSelf", "observeService", "claimMain", "restrictNotifications", "waitParentRetirement", "ready", "placeSelfScope", "observeSelfScope", "observeRoleScope",
   ].sort());
 });
 
@@ -115,4 +124,13 @@ it("retains ABI rejection and never retries native admission", async () => {
   await expect(bridge.observeSelf()).rejects.toBe(failure);
   await expect(bridge.observeSelf()).rejects.toBe(failure);
   expect(verifications).toBe(1);
+});
+
+it("rejects caller-selected scope PIDs and properties before native loading", async () => {
+  const { ManagedHostNativeBridge } = await import("./managed-host-bridge.mjs");
+  const bridge = new ManagedHostNativeBridge();
+  for (const input of [undefined, { allocationId: "bad", role: "web" }, {
+    allocationId: "11111111-1111-4111-8111-111111111111", role: "web", pid: 0,
+  }]) await expect(bridge.placeSelfScope(input)).rejects.toThrow(/scope|allocation|closed/);
+  await expect(bridge.observeSelfScope({ pid: 0 })).rejects.toThrow(/arguments|self-only/);
 });

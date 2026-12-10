@@ -35,7 +35,7 @@ function inertAddon() {
     throw new Error("Manager operations must not run in this smoke.");
   };
   return {
-    contract: "cloudx-managed-host-bridge-v1",
+    contract: "cloudx-managed-host-bridge-v2",
     observeSelf: vi.fn(() => ({ ...expectedSelf })),
     runtimeDependencies: vi.fn(() => ({
       "libsystemd.so.0": "/usr/lib/libsystemd.so.0",
@@ -44,7 +44,11 @@ function inertAddon() {
     observeService: vi.fn(forbidden),
     claimMain: vi.fn(forbidden),
     restrictNotifications: vi.fn(forbidden),
+    waitParentRetirement: vi.fn(forbidden),
     ready: vi.fn(forbidden),
+    placeSelfScope: vi.fn(forbidden),
+    observeSelfScope: vi.fn(forbidden),
+    observeRoleScope: vi.fn(forbidden),
   };
 }
 
@@ -81,9 +85,24 @@ it("validates inert self/dladdr-shaped results without invoking any manager meth
     "observeService",
     "claimMain",
     "restrictNotifications",
+    "waitParentRetirement",
     "ready",
+    "placeSelfScope",
+    "observeSelfScope",
+    "observeRoleScope",
   ])
     expect(addon[name]).not.toHaveBeenCalled();
+});
+
+it("accepts only the coordinated v2 scope export inventory without invoking scope operations", async () => {
+  const { verifyAddonSelf } = await probe();
+  const addon = inertAddon();
+  addon.contract = "cloudx-managed-host-bridge-v2";
+  addon.placeSelfScope = vi.fn(() => { throw Error("Scope creation must not run in self smoke."); });
+  addon.observeSelfScope = vi.fn(() => { throw Error("Scope observation must not run in self smoke."); });
+  expect(verifyAddonSelf(addon, expectedSelf).self).toEqual(expectedSelf);
+  expect(addon.placeSelfScope).not.toHaveBeenCalled();
+  expect(addon.observeSelfScope).not.toHaveBeenCalled();
 });
 
 it.each(Object.keys(expectedSelf))(
@@ -96,13 +115,18 @@ it.each(Object.keys(expectedSelf))(
   },
 );
 
-it.each(["contract", "missing", "extra", "symbol", "nonfunction"])(
+it.each(["contract", "v1", "missing", "missing scope placement", "missing scope observation", "missing parent observer", "missing retirement join", "extra", "symbol", "nonfunction"])(
   "rejects a %s native export contract",
   async (change) => {
     const { verifyAddonSelf } = await probe();
     const addon = inertAddon();
     if (change === "contract") addon.contract = "another-contract";
+    if (change === "v1") addon.contract = "cloudx-managed-host-bridge-v1";
     if (change === "missing") delete addon.ready;
+    if (change === "missing scope placement") delete addon.placeSelfScope;
+    if (change === "missing scope observation") delete addon.observeSelfScope;
+    if (change === "missing parent observer") delete addon.observeRoleScope;
+    if (change === "missing retirement join") delete addon.waitParentRetirement;
     if (change === "extra") addon.StartTransientUnit = () => {};
     if (change === "symbol") addon[Symbol("extra")] = true;
     if (change === "nonfunction") addon.observeService = true;
@@ -369,7 +393,10 @@ it("adds an unconditional Ubuntu26 smoke without changing existing Ubuntu24 life
   expect(job.permissions ?? workflow.permissions).toEqual({ contents: "read" });
   expect(job).not.toHaveProperty("if");
   expect(job).not.toHaveProperty("continue-on-error");
-  expect(jobs.typescript.needs).toEqual(["managed-bridge-smoke"]);
+  expect(jobs.typescript.needs).toEqual([
+    "managed-bridge-smoke",
+    "managed-bridge-manager",
+  ]);
   for (const name of [
     "typescript",
     "clean-install",
@@ -454,7 +481,10 @@ it("the actual aggregate rejects the skipped TypeScript result caused by a faile
   const { jobs } = parseDocument(
     await fs.readFile(".github/workflows/ci.yml", "utf8"),
   ).toJS();
-  expect(jobs.typescript.needs).toEqual(["managed-bridge-smoke"]);
+  expect(jobs.typescript.needs).toEqual([
+    "managed-bridge-smoke",
+    "managed-bridge-manager",
+  ]);
   expect(jobs.typescript).not.toHaveProperty("if");
   const gate = jobs.aggregate.steps.find(
     (step) => step.name === "Require every merge gate",

@@ -82,6 +82,22 @@ it("follows production imports without executing them or copying adjacent state"
   expect(Object.isFrozen(result.files[0])).toBe(true);
 });
 
+it("records only an explicitly declared selected managed native input without loading it", async () => {
+  const value = await fixture();
+  const file = await value.write("scripts/release/managed-host-bridge.mjs",
+    'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); export const load = file => require(file);');
+  await expect(value.inspect("scripts/release/managed-host-bridge.mjs", { includeCore: true })).rejects.toThrow(/computed runtime import/);
+  const boundary = { file, expression: "file", entrypoint: "managed-host-bridge", contract: "cloudx-managed-host-bridge-v2" };
+  const result = await value.inspect("scripts/release/managed-host-bridge.mjs", { includeCore: true, nativeImports: [boundary] });
+  expect(result.nativeImports).toEqual([boundary]);
+  expect(result.dynamicImports).toEqual([]);
+  expect(result.files.map(entry => entry.file)).toEqual([file]);
+  for (const change of [{ expression: "other" }, { entrypoint: "caller-addon" }, { contract: "cloudx-managed-host-bridge-v1" }, { file: file.replace("managed-host-bridge", "foreign") }])
+    await expect(value.inspect("scripts/release/managed-host-bridge.mjs", { includeCore: true, nativeImports: [{ ...boundary, ...change }] })).rejects.toThrow();
+  await value.write("scripts/release/managed-host-bridge.mjs", "export const load = file => import(file);");
+  await expect(value.inspect("scripts/release/managed-host-bridge.mjs", { includeCore: true, nativeImports: [boundary] })).rejects.toThrow(/computed runtime import/);
+});
+
 it("selects the pinned Node module-sync package branch instead of its default implementation", async () => {
   const fixtureState = await fixture();
   await fixtureState.write(

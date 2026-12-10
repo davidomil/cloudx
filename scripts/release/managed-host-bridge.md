@@ -8,14 +8,70 @@ retire A and join C's actual final readiness.
 
 ## Native contract
 
-`ManagedHostNativeBridge` exposes only five argument-free operations:
+`ManagedHostNativeBridge` requires the closed native v2 export inventory. Its
+six argument-free process/manager operations are:
 
 - `observeSelf()` reads bounded actual Linux self facts.
 - `observeService()` queries the real user manager for the self pidfd's unit.
-- `claimMain()` sends this process's real pidfd as the sole `MAINPIDFD=1` fd.
+- `claimMain()` captures the actual original parent A ordinary pidfd before
+  sending this process's real pidfd as the sole `MAINPIDFD=1` fd. It binds
+  A's birth, C's birth and the actual manager/service identity.
 - `restrictNotifications()` sends the fixed `NOTIFYACCESS=main` message.
-- `ready()` sends the fixed READY message only when this process is MainPID and
-  its actual parent is the observed manager.
+- `waitParentRetirement()` returns a native Promise of the actual service
+  observation. One async worker polls only the retained original A pidfd,
+  then requires actual C reparenting to the same manager and unchanged
+  C birth/namespaces/service invocation. The original deadline is fixed at
+  first claim entry plus60seconds; no later call extends it.
+- `ready()` requires that same process/environment's successful original
+  parent join. It sends the fixed READY message once, with fresh actual
+  MainPID, parent, manager and service checks. The old state-only READY route
+  is removed, not retained as an optional alternative.
+
+The caller installs its original bounded IPC-disconnect listener before
+claiming. It sends the original prepared message first, awaits that original
+channel's closure, then awaits `waitParentRetirement()` before calling READY
+once. IPC disconnect alone is not process retirement. Waiting does not block
+the Node event loop and does not reopen a numeric PID, reap A, signal a
+process, retry READY or settle remote/Hardware effects. Poll, identity,
+deadline, descriptor-close and async-work disposal errors prevent success.
+
+The native inventory also includes argument-free `runtimeDependencies()` and
+two role-only scope operations. `placeSelfScope({allocationId,role})` accepts
+only a UUID and web/lifecycle/broker role. It captures this process's actual
+positive self pidfd and requires the actual parent to be the original managed
+service's MainPID, with NotifyAccess=main. It submits that one pidfd through
+the fixed PIDFDs property, not a numeric PID list. It subscribes before the
+start request and joins the exact returned job within a finite budget.
+`observeSelfScope()` rechecks the retained original manager, parent birth,
+service invocation, scope invocation and cgroup inode. It cannot reconstruct
+a placement from a unit label. A failed or uncertain attempt stays failed.
+
+The native contract also requires read-only
+`observeRoleScope({allocationId,role})`. It runs in C, requires C itself to be
+the actual service MainPID with NotifyAccess=main, and queries only the
+derived transient scope. It returns `{host,scope}`: the actual C/service
+observation and independently observed scope invocation, kill policy and
+cgroup2 device/inode. It accepts neither a child PID nor child JSON. C can
+observe in activating/start before A retires and active/running afterwards.
+The operation does not grant custody or prove retirement/readiness.
+
+`ManagedRolePlacement` retains the exact original child and launch intent
+before dispatch. After the original placement receipt it independently joins
+the native observer to the original child's actual kernel birth, parent,
+namespaces, executable, command line and scope membership. It retains the
+original cgroup directory. Initial acceptance requires the sole original
+child and no descendant cgroups; later checks permit descendants but never
+replace an exited child with one. Pending candidates and accepted scopes have
+different opaque brands. A failure remains held; no label reconstruction or
+retry exists. Test-only modeled IO is not production placement authority.
+
+`NativeSelfScope` requires the actual connected Node IPC channel. It retains
+an opaque in-process grant after the native placement. The parent must
+independently verify the retained original child and scope before sending
+the existing role-start frame. No role imports or provider admission may run
+before that gate. The parent/role channel wiring is a separate prerequisite.
+Scopes have no MainPID; the parent retains both the actual child identity and
+the complete original cgroup. The native scope methods do not move A or C.
 
 The native layer requires systemd 259+, the same actual manager UID and
 PID/mount/network namespaces, a real positive MainPID, an exact self cgroup and
@@ -27,9 +83,9 @@ positive sender PID, a bounded barrier, and before/after manager observations.
 READY additionally observes an active service afterwards. These checks do not
 substitute for the original IPC custody or expected parent-retirement receipt.
 
-The bridge does not launch, signal, wait on, adopt or supervise a provider tree.
+The bridge does not launch, signal, adopt or supervise a provider tree.
 It does not accept a caller PID, raw fd, notification string, manager address,
-unit name or authorization boolean. It does not move A/C into transient scopes.
+unit name or authorization boolean. Only a role process can place itself.
 It has no PIDFile, oneshot or direct broker fallback. The existing original
 placement and custody source is unchanged.
 
@@ -78,7 +134,23 @@ file identity and retained ABI authority are rechecked before each operation.
 Local source tests compile the real kernel implementation and run only a
 controlled self-query fixture. They cover the genuine self pidfd, kernel facts,
 caller-input refusal, artifact/ABI rejection and sticky admission failure.
-They do not call a manager or send notifications.
+They do not call a manager, create a scope or send notifications. Modeled
+manager/bridge tests exercise the JavaScript gate and refusal paths, not
+actual manager acceptance.
+
+Parent reported a hosted Ubuntu26.04 full compile/load/self smoke for the
+published v1 source at 3e9690232bd20a8264020dd00fae70cd9aeb12a1. That receipt
+does not validate these v2 additions. The coordinated v2 CI probe requires
+every new export but invokes none of them. It still executes only actual
+self observation and loaded-library inspection.
+
+The unpublished v2 inventory is now exactly ten functions plus contract,
+including observeRoleScope and waitParentRetirement. The builder records
+nativeExports, the facade requires every export and the self-only probe
+rejects a missing observer or retirement wait. There is no optional older
+inventory admission. Parent's separate
+real-manager CI fixture must verify both C observer phases; no local native
+manager execution or full v2 compile/load is claimed here.
 
 The full addon needs a real libsystemd development package. Its compilation,
 loaded ABI and manager behavior must be tested on the separately authorized

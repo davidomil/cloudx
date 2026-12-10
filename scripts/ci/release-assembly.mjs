@@ -162,14 +162,21 @@ function validateAssembly(assembly, source, artifactDirectory) {
       "dependencies",
       "entrypoints",
       "kind",
+      "nativeRequirements",
       "platform",
       "schema",
     ]) &&
-      assembly.schema === 2 &&
+      assembly.schema === 3 &&
       assembly.kind === "unqualified-assembly" &&
       assembly.platform === "linux-x64",
     "Only an unqualified Linux x64 assembly can be uploaded.",
   );
+  const managedModule = "scripts/release/managed-host-bridge.mjs";
+  const needsManagedBridge = assembly.components.find(component => component.id === "cloudx-core")?.files
+    .some(file => file.path === managedModule);
+  assert(same(assembly.nativeRequirements, needsManagedBridge ? [{ module: managedModule, expression: "file",
+    entrypoint: "managed-host-bridge", contract: "cloudx-managed-host-bridge-v2" }] : []),
+  "Unqualified assembly must retain its exact selected native input requirement without claiming an acquired artifact.");
   assert(
     same(
       assembly.components.map(({ id }) => id),

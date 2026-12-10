@@ -131,6 +131,7 @@ export class RuntimeClosure {
   #directories;
   #dependencies;
   #dynamicImports;
+  #nativeImports;
 
   constructor({
     repositoryRoot,
@@ -138,9 +139,10 @@ export class RuntimeClosure {
     moduleDirectories,
     dependencyDirectory,
     dynamicImports = [],
+    nativeImports = [],
   }) {
     assert(
-      Array.isArray(moduleDirectories) && Array.isArray(dynamicImports),
+      Array.isArray(moduleDirectories) && Array.isArray(dynamicImports) && Array.isArray(nativeImports),
       "Runtime code roots and computed-import boundaries must be explicit arrays.",
     );
     this.#root = repositoryRoot;
@@ -161,6 +163,15 @@ export class RuntimeClosure {
         "Computed-import boundaries require an exact file and expression.",
       );
       return Object.freeze({ file, expression });
+    });
+    assert(nativeImports.length <= 1, "Only the fixed selected managed native boundary is supported.");
+    this.#nativeImports = nativeImports.map(boundary => {
+      assert(boundary && Object.getPrototypeOf(boundary) === Object.prototype &&
+        Object.keys(boundary).sort().join() === "contract,entrypoint,expression,file" &&
+        boundary.file === path.join(this.#core, "managed-host-bridge.mjs") && boundary.expression === "file" &&
+        boundary.entrypoint === "managed-host-bridge" && boundary.contract === "cloudx-managed-host-bridge-v2",
+      "The selected native import requires its exact core module, expression, entrypoint and contract.");
+      return Object.freeze({ ...boundary });
     });
   }
 
@@ -189,6 +200,7 @@ export class RuntimeClosure {
     const packages = new Map();
     const edges = new Map();
     const dynamicImports = new Map();
+    const nativeImports = new Map();
     const resources = new Map();
     let totalBytes = 0;
     const mapping = (file) => {
@@ -387,6 +399,12 @@ export class RuntimeClosure {
                   source: record.source,
                 });
                 for (const unresolved of module.unresolvedImports) {
+                  const native = this.#nativeImports.find(candidate => candidate.file === file &&
+                    candidate.expression === unresolved.expression && unresolved.kind === "require-call");
+                  if (native) {
+                    nativeImports.set(`${file}:${unresolved.start}`, native);
+                    continue;
+                  }
                   const boundary = this.#dynamicImports.find(
                     (candidate) =>
                       candidate.file === file &&
@@ -478,6 +496,7 @@ export class RuntimeClosure {
         dynamicImports.values(),
         (record) => `${record.file}:${record.expression}`,
       ),
+      nativeImports: sorted(nativeImports.values(), record => `${record.file}:${record.expression}`),
       totalBytes,
     });
   }

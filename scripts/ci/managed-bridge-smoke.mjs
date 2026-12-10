@@ -17,8 +17,12 @@ const operations = [
   "observeService",
   "claimMain",
   "restrictNotifications",
+  "waitParentRetirement",
   "ready",
   "runtimeDependencies",
+  "placeSelfScope",
+  "observeSelfScope",
+  "observeRoleScope",
 ];
 const libraryNames = ["libc.so.6", "libsystemd.so.0"];
 
@@ -177,7 +181,7 @@ export function verifyAddonSelf(native, expectedSelf) {
   assert(
     keys.every((key) => typeof key === "string") &&
       keys.sort().join() === ["contract", ...operations].sort().join() &&
-      native.contract === "cloudx-managed-host-bridge-v1" &&
+      native.contract === "cloudx-managed-host-bridge-v2" &&
       operations.every((name) => typeof native[name] === "function"),
     "The native export contract differs from the fixed bridge contract.",
   );
@@ -402,6 +406,9 @@ export async function runManagedBridgeSmoke(outputDirectory) {
     });
     assert(
       report.build.nodeApi === 8 &&
+        report.build.nativeContract === "cloudx-managed-host-bridge-v2" &&
+        Array.isArray(report.build.nativeExports) &&
+        [...report.build.nativeExports].sort().join() === [...operations].sort().join() &&
         report.build.arguments.includes("-DNAPI_VERSION=8") &&
         /^\d/.test(report.build.systemdVersion) &&
         Number.parseInt(report.build.systemdVersion, 10) >= 259,

@@ -38,6 +38,14 @@ export interface RuntimeClosureResult {
     readonly expression: string;
   }[];
   readonly totalBytes: number;
+  readonly nativeImports: readonly SelectedNativeImport[];
+}
+
+export interface SelectedNativeImport {
+  readonly file: string;
+  readonly expression: "file";
+  readonly entrypoint: "managed-host-bridge";
+  readonly contract: "cloudx-managed-host-bridge-v2";
 }
 
 export class RuntimeClosure {
@@ -50,6 +58,7 @@ export class RuntimeClosure {
       readonly file: string;
       readonly expression: string;
     }[];
+    nativeImports?: readonly SelectedNativeImport[];
   });
   inspect(options: {
     entrypoints: readonly string[];

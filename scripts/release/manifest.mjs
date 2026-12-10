@@ -267,6 +267,13 @@ export function validateManifest(
   for (const [name, entry] of Object.entries(manifest.entrypoints ?? {})) {
     const credential = name.startsWith("credential-");
     const supervisor = name === "credential-supervisor";
+    if (name === "managed-host-bridge")
+      assert(
+        closed(entry, ["componentId", "path", "contract"]) &&
+          entry.contract === "cloudx-managed-host-bridge-v2" &&
+          manifest.runtime !== undefined,
+        "The managed host bridge requires its exact v2 contract and shared managed runtime.",
+      );
     if (credential)
       assert(
         [

@@ -195,6 +195,8 @@ export class ReleaseAssembler {
       coreDirectory: path.join(this.#root, "scripts/release"),
       moduleDirectories: layouts,
       dependencyDirectory: path.join(this.#root, "node_modules"),
+      nativeImports: [{ file: path.join(this.#root, "scripts/release/managed-host-bridge.mjs"),
+        expression: "file", entrypoint: "managed-host-bridge", contract: "cloudx-managed-host-bridge-v2" }],
       dynamicImports: [
         {
           file: path.join(this.#root, coreEntrypoints["role-bootstrap"]),
@@ -456,13 +458,16 @@ export class ReleaseAssembler {
         ),
       };
       return {
-        schema: 2,
+        schema: 3,
         kind: "unqualified-assembly",
         platform: "linux-x64",
         components,
         entrypoints,
         assets: { componentId: "cloudx-web-assets", path: "web" },
         dependencies,
+        nativeRequirements: closures.core.nativeImports.map(({ file, ...requirement }) => ({
+          module: path.relative(this.#root, file).split(path.sep).join("/"), ...requirement,
+        })),
       };
     } finally {
       await removeStage(stage);

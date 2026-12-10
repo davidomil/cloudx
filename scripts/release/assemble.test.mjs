@@ -181,6 +181,21 @@ it("packs separate verified components with a single relocated protocol identity
   expect(await fs.readdir(fixtureState.options.workDirectory)).toEqual([]);
 });
 
+it("retains the selected native input as an unqualified requirement instead of loading or acquiring it", async () => {
+  const value = await fixture();
+  await value.write("scripts/release/managed-host-bridge.mjs",
+    'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); export const load = file => require(file);');
+  await value.write("scripts/release/host-entry.mjs", 'export { load } from "./managed-host-bridge.mjs";');
+  const assembly = await value.assemble();
+  expect(assembly.nativeRequirements).toEqual([{ module: "scripts/release/managed-host-bridge.mjs", expression: "file",
+    entrypoint: "managed-host-bridge", contract: "cloudx-managed-host-bridge-v2" }]);
+  expect(assembly.components).toHaveLength(6);
+  expect(assembly.components.find(component => component.id === "cloudx-core").files)
+    .toContainEqual(expect.objectContaining({ path: "scripts/release/managed-host-bridge.mjs" }));
+  expect(assembly.entrypoints).not.toHaveProperty("managed-host-bridge");
+  expect(assembly).not.toHaveProperty("signature");
+});
+
 it("does not invalidate runtime code when only web assets change", async () => {
   const fixtureState = await fixture();
   const before = await fixtureState.assemble();
@@ -272,7 +287,7 @@ it("uses the real build command without marking its outputs approved", async () 
     options.sourceBaseUrl,
   ]);
   expect(result).toMatchObject({
-    schema: 2,
+    schema: 3,
     kind: "unqualified-assembly",
     platform: "linux-x64",
     assets: { componentId: "cloudx-web-assets", path: "web" },
@@ -293,7 +308,7 @@ it("emits every declared artifact through the actual standalone assembly command
     options.version, options.provenance, options.sourceBaseUrl,
   ], { cwd: fixtureState.root, timeout: 15000, maxBuffer: 1024 * 1024 });
   const assembled = JSON.parse(stdout);
-  expect(assembled).toMatchObject({ schema: 2, kind: "unqualified-assembly", platform: "linux-x64" });
+  expect(assembled).toMatchObject({ schema: 3, kind: "unqualified-assembly", platform: "linux-x64", nativeRequirements: [] });
   expect(assembled.components.map(({ id }) => id)).toEqual([
     "node", "cloudx-core", "cloudx-broker", "cloudx-lifecycle", "cloudx-web", "cloudx-web-assets",
   ]);

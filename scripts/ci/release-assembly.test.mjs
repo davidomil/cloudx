@@ -56,13 +56,14 @@ async function assemblyFixture() {
     workflow,
   };
   const assembly = {
-    schema: 2,
+    schema: 3,
     kind: "unqualified-assembly",
     platform: "linux-x64",
     components: [],
     entrypoints: {},
     assets: { componentId: "cloudx-web-assets", path: "web" },
     dependencies: {},
+    nativeRequirements: [],
   };
   const layout = {
     node: { node: "bin/node" },
@@ -198,6 +199,14 @@ it("verifies six complete inert archives, dependency package identities and actu
   await expect(verifyAssemblyArtifacts(fixture)).resolves.toBeUndefined();
   expect(await fs.readdir(fixture.artifactDirectory)).toEqual(before);
   expect(fixture.assembly).not.toHaveProperty("signature");
+});
+
+it.each([2, 3])("refuses old receipt schema or invented native acquisition with schema %s", async schema => {
+  const value = await assemblyFixture();
+  value.assembly.schema = schema;
+  if (schema === 3) value.assembly.nativeRequirements = [{ module: "scripts/release/foreign.mjs", expression: "file",
+    entrypoint: "managed-host-bridge", contract: "cloudx-managed-host-bridge-v2" }];
+  await expect(verifyAssemblyArtifacts(value)).rejects.toThrow(/unqualified|native/);
 });
 
 it("rejects a false artifact verification result", async () => {

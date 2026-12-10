@@ -34,9 +34,41 @@ export interface ManagedHostABIRequest {
   dependencies: string[];
 }
 
+export interface SelfScopeRequest {
+  allocationId: string;
+  role: "web" | "lifecycle" | "broker";
+}
+export interface ManagedSelfScopeObservation {
+  self: ManagedHostSelf;
+  manager: ManagedHostService["manager"];
+  origin: {
+    unit: string;
+    invocationId: string;
+    controlGroup: string;
+    parentPID: number;
+    parentStartTime: string;
+  };
+  scope: {
+    unit: string;
+    invocationId: string;
+    controlGroup: string;
+    activeState: "active";
+    subState: "running";
+    killMode: "control-group";
+    sendSIGKILL: true;
+    device: string;
+    inode: string;
+  };
+}
+
 export interface ManagedHostABIAuthority {
   verifyLoaded(dependencies: Record<string, string>): Promise<void>;
   assertCurrent(): Promise<void>;
+}
+
+export interface ManagedRoleScopeObservation {
+  host: ManagedHostService;
+  scope: ManagedSelfScopeObservation["scope"];
 }
 
 export class ManagedHostNativeBridge {
@@ -50,5 +82,9 @@ export class ManagedHostNativeBridge {
   observeService(): Promise<ManagedHostService>;
   claimMain(): Promise<ManagedHostService>;
   restrictNotifications(): Promise<ManagedHostService>;
+  waitParentRetirement(): Promise<ManagedHostService>;
   ready(): Promise<ManagedHostService>;
+  placeSelfScope(request: SelfScopeRequest): Promise<ManagedSelfScopeObservation>;
+  observeSelfScope(): Promise<ManagedSelfScopeObservation>;
+  observeRoleScope(request: SelfScopeRequest): Promise<ManagedRoleScopeObservation>;
 }
