@@ -40,6 +40,13 @@ it("preserves the original spawn failure when there is no child input handle", a
     .rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it("restricts temporary CI setup tracing to the original command without decoding read buffers", async () => {
+  const { managerUserCreationArgs } = await runner();
+  expect(managerUserCreationArgs()).toEqual(["--kill-on-exit", "--interruptible=1", "--follow-forks", "-tt", "-y", "-s", "80",
+    "-e", "trace=%process,flock,fcntl,futex,poll,ppoll,connect,read", "-e", "raw=read",
+    "/usr/sbin/useradd", "--create-home", "--shell", "/bin/bash", "cloudx-manager-ci"]);
+});
+
 it.each(["", "../other", "a.scope", "0", allocationId + "\n"])("refuses caller unit or malformed allocation %j", async value => {
   const { managerFixtureNames } = await runner();
   expect(() => managerFixtureNames(value)).toThrow(/allocation/);

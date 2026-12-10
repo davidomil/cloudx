@@ -38,6 +38,12 @@ export function managerCommandFailure(error) {
     stderr: typeof error.stderr === "string" ? error.stderr.slice(-8192) : null };
 }
 
+export function managerUserCreationArgs() {
+  return ["--kill-on-exit", "--interruptible=1", "--follow-forks", "-tt", "-y", "-s", "80",
+    "-e", "trace=%process,flock,fcntl,futex,poll,ppoll,connect,read", "-e", "raw=read",
+    "/usr/sbin/useradd", "--create-home", "--shell", "/bin/bash", username];
+}
+
 async function absent(file) {
   try { await fs.lstat(file); }
   catch (error) { if (error.code === "ENOENT") return; throw error; }
@@ -130,7 +136,7 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
     await fs.mkdir(smokeDirectory, { mode: 0o700 });
     report.selfSmoke = await runManagedBridgeSmoke(smokeDirectory);
     report.phase = "fresh-user";
-    await root("/usr/sbin/useradd", ["--create-home", "--shell", "/bin/bash", username]);
+    await root("/usr/bin/strace", managerUserCreationArgs());
     created = true;
     const entry = (await command("/usr/bin/getent", ["passwd", username])).stdout.trim().split(":");
     uid = Number(entry[2]);
