@@ -27,6 +27,19 @@ it("retains the bounded original command exit, signal and output instead of hidi
     signal: null, killed: false, stdout: null, stderr: null });
 });
 
+it("closes the original noninteractive command input instead of waiting for an unused open pipe", async () => {
+  const { command } = await runner();
+  const result = await command(process.execPath, ["-e",
+    'process.stdin.resume(); process.stdin.once("end", () => process.stdout.write("input-closed"));'], 5000);
+  expect(result.stdout).toBe("input-closed");
+}, 10000);
+
+it("preserves the original spawn failure when there is no child input handle", async () => {
+  const { command } = await runner();
+  await expect(command(path.join(os.tmpdir(), "cloudx-absent-command", "not-installed"), [], 1000))
+    .rejects.toMatchObject({ code: "ENOENT" });
+});
+
 it.each(["", "../other", "a.scope", "0", allocationId + "\n"])("refuses caller unit or malformed allocation %j", async value => {
   const { managerFixtureNames } = await runner();
   expect(() => managerFixtureNames(value)).toThrow(/allocation/);

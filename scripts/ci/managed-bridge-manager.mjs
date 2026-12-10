@@ -26,8 +26,10 @@ export function managerServiceArgs({ allocationId, executable, fixture, director
     executable, fixture, "coordinator", directory, allocationId];
 }
 
-async function command(file, args, timeout = 20000) {
-  return execute(file, args, { encoding: "utf8", timeout, maxBuffer: 256 * 1024, env: { ...process.env, SYSTEMD_PAGER: "cat", SYSTEMD_COLORS: "0" } });
+export async function command(file, args, timeout = 20000) {
+  const pending = execute(file, args, { encoding: "utf8", timeout, maxBuffer: 256 * 1024, env: { ...process.env, SYSTEMD_PAGER: "cat", SYSTEMD_COLORS: "0" } });
+  pending.child.stdin?.end();
+  return pending;
 }
 
 export function managerCommandFailure(error) {
