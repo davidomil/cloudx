@@ -395,7 +395,7 @@ it("collects only fixed bounded supporting reads and keeps every diagnostic comm
     expect(call[1].join(" ")).not.toMatch(/environ|cmdline|\bmem\b|--set|set-property|daemon-reload|restart|ptrace_scope|PR_SET_|CAP_SYS_PTRACE/);
   }
   const journal = root.mock.calls.find(call => call[0] === "/usr/bin/journalctl");
-  expect(journal[1]).toContain("--kernel");
+  expect(journal[1]).toEqual(["--dmesg", "--no-pager", "--output=short-monotonic", "--since=-2min", "-n", "80", "--grep=apparmor=|avc:|SECCOMP"]);
   expect(journal[1]).not.toContain("_UID=1002");
 });
 

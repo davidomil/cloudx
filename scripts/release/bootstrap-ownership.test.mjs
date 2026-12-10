@@ -10,6 +10,34 @@ const source = vi.hoisted(() => ({
   receipt: null,
   wait: null,
   identity: null,
+  managedGrants: new WeakSet(),
+  managedService: null,
+  startup: null,
+}));
+vi.mock("./managed-host-installer.mjs", () => ({
+  async assertManagedInstallerGrant(grant, { consume }) {
+    if (!source.managedGrants.has(grant) || grant.used) throw Error("Original unused managed grant required.");
+    if (consume) grant.used = true;
+  },
+  async assertManagedInstallerCustody(grant) {
+    if (!source.managedGrants.has(grant) || !grant.used) throw Error("Original managed custody required.");
+  },
+}));
+vi.mock("./managed-startup-config.mjs", () => ({ ManagedStartupConfig: class {
+  get file() { return "/source/private-host.json"; }
+  get configuration() { return source.startup; }
+  get bootTargetDigest() { return `sha256:${"f".repeat(64)}`; }
+  async assertCurrent() { if (!source.startup) throw Error("Original managed descriptor changed."); }
+} }));
+vi.mock("./systemd-managed-host-placement.mjs", () => ({ SystemdManagedHostPlacement: class {
+  invocation = Object.freeze({});
+  async assertCoordinator(invocation) {
+    if (invocation !== this.invocation || !source.managedService) throw Error("Original managed coordinator required.");
+    return structuredClone(source.managedService);
+  }
+} }));
+vi.mock("./managed-host-runtime.mjs", async original => ({
+  ...(await original()), managedBootstrapComponents: manifest => manifest.components,
 }));
 vi.mock("./installation-lock.mjs", () => ({
   originalMutatorBinding(custody) {
@@ -47,6 +75,8 @@ vi.mock("./process-identity.mjs", async (original) => ({
     source.identity ? source.identity(pid) : null,
 }));
 import { InstallationOwner } from "./release-owner.mjs";
+import { ManagedStartupConfig } from "./managed-startup-config.mjs";
+import { SystemdManagedHostPlacement } from "./systemd-managed-host-placement.mjs";
 import { manifestDigest } from "./manifest.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { packComponent } from "./pack.mjs";
@@ -269,6 +299,94 @@ beforeEach(() => {
   source.receipt = null;
   source.wait = null;
   source.identity = null;
+  source.managedService = null;
+  source.startup = null;
+});
+
+function managedFixture() {
+  const context = fixture();
+  source.grants.delete(context.grant);
+  source.managedGrants.add(context.grant);
+  source.startup = { host: { root: context.custody.root }, firstInstall: {
+    operationId: context.input.operationId, selection: { digest: context.input.selected.manifestDigest },
+  } };
+  source.managedService = { self: { pid: context.identity.pid,
+    bootId: context.identity.processIdentity.split(":")[0], startTime: "12", pidNamespace: context.identity.pidNamespace },
+    manager: { pid: 42, uid: 1002, uniqueName: ":1.0", version: "259.9", startTime: "1", executable: "/usr/lib/systemd/systemd" },
+    unit: { id: "cloudx.service", invocationId: "a".repeat(32), controlGroup: "/user.slice/cloudx.service" },
+  };
+  const placement = new SystemdManagedHostPlacement();
+  return { ...context, placement, startup: Object.freeze(new ManagedStartupConfig()), invocation: placement.invocation };
+}
+
+it("reserves the managed service topology only from the original managed grant, retained descriptor and coordinator", async () => {
+  const context = managedFixture();
+  await context.owner.initializeManagedBootstrapInstaller(context.grant);
+  const reference = await context.owner.reserveFirstManagedBootstrap({ operationId: context.input.operationId, expectedGeneration: 0 }, {
+    startup: context.startup, placement: context.placement, invocation: context.invocation,
+  });
+  const transfer = context.state.handoffs["original-bootstrap"];
+  expect(transfer.bootstrap.topology).toBe("managed-service-child");
+  expect(transfer.bootstrap.bootTargetDigest).toBe(context.startup.bootTargetDigest);
+  expect(transfer.bootstrap.service).toEqual({ unit: source.managedService.unit.id,
+    invocationId: source.managedService.unit.invocationId, controlGroup: source.managedService.unit.controlGroup });
+  expect(transfer.bootstrap.configurationFile).toBe(context.startup.file);
+  expect(transfer.stage).toBe("reserved");
+  expect(context.state.active).toBeNull();
+  expect(context.state.leases[`bootstrap:${reference.transferId}`].components).toEqual(context.input.selected.components);
+});
+
+it.each(["ordinary grant", "copied grant", "copied descriptor", "foreign invocation", "wrong selection", "wrong installation", "changed descriptor"])(
+  "refuses %s before managed reservation", async condition => {
+    const context = managedFixture();
+    if (condition === "ordinary grant") {
+      source.managedGrants.delete(context.grant);
+      await expect(context.owner.initializeManagedBootstrapInstaller(context.grant)).rejects.toThrow(/managed grant/);
+      expect(context.state.handoffs).toEqual({});
+      return;
+    }
+    if (condition === "copied grant") {
+      await expect(context.owner.initializeManagedBootstrapInstaller({ ...context.grant })).rejects.toThrow(/managed grant/);
+      expect(context.state.handoffs).toEqual({});
+      return;
+    }
+    await context.owner.initializeManagedBootstrapInstaller(context.grant);
+    if (condition === "copied descriptor") context.startup = {};
+    if (condition === "foreign invocation") context.invocation = {};
+    if (condition === "wrong selection") source.startup.firstInstall.selection.digest = `sha256:${"f".repeat(64)}`;
+    if (condition === "wrong installation") source.startup.host.root = "/foreign/installation";
+    if (condition === "changed descriptor") source.startup = null;
+    const before = structuredClone(context.state);
+    await expect(context.owner.reserveFirstManagedBootstrap({ operationId: context.input.operationId, expectedGeneration: 0 }, {
+      startup: context.startup, placement: context.placement, invocation: context.invocation,
+    })).rejects.toThrow(/managed|Managed|descriptor/);
+    expect(context.state).toEqual(before);
+  },
+);
+
+it("retains the original managed reservation request before coordinator awaits", async () => {
+  const context = managedFixture();
+  await context.owner.initializeManagedBootstrapInstaller(context.grant);
+  context.state.operations["other-operation"] = { ...structuredClone(context.state.operations[context.input.operationId]), id: "other-operation" };
+  let observing, proceed;
+  const arrived = new Promise(resolve => { observing = resolve; });
+  const gate = new Promise(resolve => { proceed = resolve; });
+  const observe = context.placement.assertCoordinator.bind(context.placement);
+  vi.spyOn(context.placement, "assertCoordinator").mockImplementationOnce(async invocation => {
+    const observed = await observe(invocation);
+    observing();
+    await gate;
+    return observed;
+  });
+  const input = { operationId: context.input.operationId, expectedGeneration: 0 };
+  const reserving = context.owner.reserveFirstManagedBootstrap(input, {
+    startup: context.startup, placement: context.placement, invocation: context.invocation,
+  });
+  await arrived;
+  input.operationId = "other-operation";
+  proceed();
+  expect((await reserving).operationId).toBe(context.input.operationId);
+  expect(context.state.handoffs["original-bootstrap"].operationId).toBe(context.input.operationId);
 });
 
 it.each(["reserveFirstBootstrap", "reserveBootstrapTransfer"])(

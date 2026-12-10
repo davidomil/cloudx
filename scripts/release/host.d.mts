@@ -102,6 +102,8 @@ export class ReleaseHost {
   status(): Promise<object>;
   activate(operationId: string): Promise<void>;
   continueBootstrap(reference: import("./installation-lock.mjs").BootstrapReference): Promise<unknown>;
+  prepareManagedBootstrap(reference: import("./installation-lock.mjs").BootstrapReference): Promise<Readonly<import("./installation-lock.mjs").BootstrapReference>>;
+  completeManagedBootstrap(reference: import("./installation-lock.mjs").BootstrapReference): Promise<unknown>;
   observeRuntimeSelection(
     active: import("./journal.mjs").ActiveGeneration,
   ): Promise<import("./release-owner.mjs").RuntimeObservation>;

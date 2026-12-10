@@ -5,6 +5,11 @@ import type { ManagedHostRuntime } from "./managed-host-runtime.mjs";
 import type { ManagedStartupConfig } from "./managed-startup-config.mjs";
 import type { InstallationHostObservation } from "./installation-host.mjs";
 
+declare const managedHostPreparedObservation: unique symbol;
+export interface ManagedHostPreparedObservation {
+  readonly [managedHostPreparedObservation]: true;
+}
+
 export class ManagedInstallationHost {
   #private;
   constructor(options: { custody: OriginalInstallationLock; journal: ReleaseJournal; store: ArtifactStore;
@@ -12,4 +17,6 @@ export class ManagedInstallationHost {
   assertOwner(custody: OriginalInstallationLock, journal: ReleaseJournal): void;
   observe(active: ActiveGeneration): Promise<InstallationHostObservation>;
   assertObservation(state: InstallationState, observation: InstallationHostObservation): void;
+  observePrepared(active: ActiveGeneration): Promise<ManagedHostPreparedObservation>;
+  assertPreparedObservation(state: InstallationState, proof: ManagedHostPreparedObservation): void;
 }

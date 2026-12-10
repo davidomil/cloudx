@@ -228,9 +228,17 @@ export class InstallationOwner {
   bindRoleLaunches(
     launches: import("./role-launches.mjs").OriginalRoleLaunches,
   ): void;
+  bindManagedInstallationHost(host: import("./managed-installation-host.mjs").ManagedInstallationHost): void;
   initializeBootstrapInstaller(
     grant: import("./original-installer.mjs").OriginalInstallerGrant,
   ): Promise<void>;
+  initializeManagedBootstrapInstaller(grant: import("./managed-host-installer.mjs").ManagedInstallerGrant): Promise<void>;
+  reserveFirstManagedBootstrap(
+    input: { operationId: string; expectedGeneration: 0 },
+    source: { startup: import("./managed-startup-config.mjs").ManagedStartupConfig;
+      placement: import("./systemd-managed-host-placement.mjs").SystemdManagedHostPlacement;
+      invocation: import("./systemd-managed-host-placement.mjs").ManagedCoordinatorInvocation },
+  ): Promise<BootstrapReference>;
   reserveBootstrapTransfer(
     input: BootstrapReservation,
   ): Promise<BootstrapReference>;
@@ -250,11 +258,19 @@ export class InstallationOwner {
     reference: BootstrapReference,
     input: { helperIdentity: import("./journal.mjs").OriginalLockIdentity },
   ): Promise<unknown>;
+  commitManagedBootstrapOwnership(
+    reference: BootstrapReference,
+    input: { helperIdentity: import("./journal.mjs").OriginalLockIdentity },
+  ): Promise<unknown>;
   completeBootstrapTransfer(
     reference: BootstrapReference,
     input: {
       newHostIdentity: import("./journal.mjs").OriginalLockIdentity;
     },
+  ): Promise<unknown>;
+  completeManagedBootstrapTransfer(
+    reference: BootstrapReference,
+    input: { newHostIdentity: import("./journal.mjs").OriginalLockIdentity },
   ): Promise<unknown>;
   prepare(request: {
     operationId: string;

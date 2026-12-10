@@ -135,7 +135,9 @@ it("passes the genuine held Server over original child IPC, commits delegation a
     state.handoffs["original-bootstrap"].mutator = next;
   });
   child.send({ type: "fixture-delegated", mutator: next });
-  expect((await confirmed).epoch).toBe(4);
+  const delegated = await confirmed;
+  expect(delegated.epoch).toBe(4);
+  expect(delegated.parent).toEqual(custody.identity);
   await custody.closeDelegatedCopy();
   retained.custody = undefined;
   await expect(

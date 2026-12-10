@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { assert, canonicalJson, manifestDigest, resolveComponentClosure } from "./manifest.mjs";
-import { assertReceivedInstallationJournal } from "./installation-lock.mjs";
+import { assertReceivedInstallationJournal, readOriginalManagedParent, assertOriginalManagedParent } from "./installation-lock.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { ManagedHostRuntime, managedBootstrapComponents } from "./managed-host-runtime.mjs";
 import { ManagedStartupConfig } from "./managed-startup-config.mjs";
@@ -17,6 +17,15 @@ const checkpoint = state => {
 };
 const serviceBinding = ({ manager, unit }) => ({ unit: unit.id, invocationId: unit.invocationId,
   controlGroup: unit.controlGroup, ...manager });
+const samePreparation = (left, right) => same(left.observed, right.observed) && same(left.source, right.source) &&
+  same(left.parent, right.parent);
+
+function assertManagedBinding(transfer, identity, observed) {
+  assert(identity.processIdentity === `${observed.self.bootId}:${observed.self.startTime}` &&
+    identity.pidNamespace === observed.self.pidNamespace && same(transfer.helper.manager, serviceBinding(observed)) &&
+    same(transfer.bootstrap.service, { unit: observed.unit.id, invocationId: observed.unit.invocationId, controlGroup: observed.unit.controlGroup }),
+  "The delegated managed host, manager birth or service invocation changed.");
+}
 
 export class ManagedInstallationHost {
   #custody;
@@ -27,6 +36,7 @@ export class ManagedInstallationHost {
   #bridge;
   #endpoint;
   #observations = new WeakMap();
+  #preparations = new WeakMap();
   #failure;
 
   constructor({ custody, journal, store, runtime, startup }) {
@@ -70,50 +80,52 @@ export class ManagedInstallationHost {
     return observed;
   }
 
+  #selection(active) {
+    active = structuredClone(active);
+    const before = this.#journal.readExisting(state => structuredClone(checkpoint(state)));
+    const transfer = before.transfer;
+    const selected = active?.runtimes?.host;
+    const identity = this.#custody.identity;
+    assert(same(before.active, active) && selected && !selected.launchRef &&
+      transfer?.bootstrap.topology === "managed-service-child" &&
+      ["selection-committed", "ownership-committed", "complete"].includes(transfer.stage) &&
+      Number.isSafeInteger(transfer.mutator?.epoch) && transfer.mutator.epoch > 0 &&
+      same(transfer.mutator.identity, identity) && same(transfer.helper.identity, identity) &&
+      same(transfer.selected.runtimes.host, selected) && identity.pid === process.pid &&
+      transfer.bootstrap.bootTargetDigest === this.#startup.bootTargetDigest,
+    "The selected managed host must own the exact delegated epoch, bootstrap topology and retained boot target.");
+    const manifest = before.manifest;
+    assert(manifest && manifestDigest(manifest) === selected.manifestDigest,
+      "The original operation manifest must match the exact runtime-bound selected digest.");
+    const host = manifest?.entrypoints?.host;
+    const bootstrap = manifest?.entrypoints?.bootstrap;
+    const node = manifest?.entrypoints?.node;
+    assert(host && bootstrap && node, "The original managed host closure is unavailable.");
+    const closure = managedBootstrapComponents(manifest);
+    const components = closure.map(component => component.digest);
+    const hostClosure = resolveComponentClosure(manifest, [host.componentId]);
+    const componentPath = entry => {
+      const component = closure.find(component => component.id === entry.componentId);
+      assert(component, "The running managed entry must belong to the retained bootstrap closure.");
+      return path.join(this.#store.componentPath(component.digest), entry.path);
+    };
+    assert(selected.manifestDigest === transfer.selected.manifestDigest &&
+      closure.find(component => component.id === host.componentId)?.digest === selected.componentDigest &&
+      closure.some(component => hostClosure.includes(component.digest) && component.files.some(file =>
+        path.join(this.#store.componentPath(component.digest), file.path) === fileURLToPath(import.meta.url))) &&
+      process.execPath === componentPath(node) && process.execPath === transfer.bootstrap.command &&
+      process.argv[1] === componentPath(bootstrap) && process.argv[1] === transfer.bootstrap.entry &&
+      process.argv[2] === this.#startup.file && process.argv[2] === transfer.bootstrap.configurationFile && process.argv.length === 3,
+    "The running managed module, interpreter, bootstrap and descriptor must match the exact selected invocation.");
+    return { before, transfer, selected, identity, closure, components };
+  }
+
   async observe(active) {
     if (this.#failure) throw this.#failure.reason;
     try {
-      active = structuredClone(active);
-      const before = this.#journal.readExisting(state => structuredClone(checkpoint(state)));
-      const transfer = before.transfer;
-      const selected = active?.runtimes?.host;
-      const identity = this.#custody.identity;
-      assert(same(before.active, active) && selected && !selected.launchRef &&
-        transfer?.bootstrap.topology === "managed-service-child" &&
-        ["selection-committed", "ownership-committed", "complete"].includes(transfer.stage) &&
-        Number.isSafeInteger(transfer.mutator?.epoch) && transfer.mutator.epoch > 0 &&
-        same(transfer.mutator.identity, identity) && same(transfer.helper.identity, identity) &&
-        same(transfer.selected.runtimes.host, selected) && identity.pid === process.pid &&
-        transfer.bootstrap.bootTargetDigest === this.#startup.bootTargetDigest,
-      "The selected managed host must own the exact delegated epoch, bootstrap topology and retained boot target.");
-      const manifest = before.manifest;
-      assert(manifest && manifestDigest(manifest) === selected.manifestDigest,
-        "The original operation manifest must match the exact runtime-bound selected digest.");
-      const host = manifest?.entrypoints?.host;
-      const bootstrap = manifest?.entrypoints?.bootstrap;
-      const node = manifest?.entrypoints?.node;
-      assert(host && bootstrap && node, "The original managed host closure is unavailable.");
-      const closure = managedBootstrapComponents(manifest);
-      const components = closure.map(component => component.digest);
-      const hostClosure = resolveComponentClosure(manifest, [host.componentId]);
-      const componentPath = entry => {
-        const component = closure.find(component => component.id === entry.componentId);
-        assert(component, "The running managed entry must belong to the retained bootstrap closure.");
-        return path.join(this.#store.componentPath(component.digest), entry.path);
-      };
-      assert(selected.manifestDigest === transfer.selected.manifestDigest &&
-        closure.find(component => component.id === host.componentId)?.digest === selected.componentDigest &&
-        closure.some(component => hostClosure.includes(component.digest) && component.files.some(file =>
-          path.join(this.#store.componentPath(component.digest), file.path) === fileURLToPath(import.meta.url))) &&
-        process.execPath === componentPath(node) && process.execPath === transfer.bootstrap.command &&
-        process.argv[1] === componentPath(bootstrap) && process.argv[1] === transfer.bootstrap.entry &&
-        process.argv[2] === this.#startup.file && process.argv[2] === transfer.bootstrap.configurationFile && process.argv.length === 3,
-      "The running managed module, interpreter, bootstrap and descriptor must match the exact selected invocation.");
+      const { before, transfer, selected, identity, closure, components } = this.#selection(active);
       const observed = await this.#current(selected.manifestDigest);
-      assert(identity.processIdentity === `${observed.self.bootId}:${observed.self.startTime}` &&
-        identity.pidNamespace === observed.self.pidNamespace && same(transfer.helper.manager, serviceBinding(observed)) &&
-        same(transfer.bootstrap.service, { unit: observed.unit.id, invocationId: observed.unit.invocationId, controlGroup: observed.unit.controlGroup }),
-      "The delegated managed host, manager birth or service invocation changed.");
+      assertManagedBinding(transfer, identity, observed);
       for (const component of closure)
         assert(await this.#store.verify(this.#store.componentPath(component.digest), component) === true,
           "The selected managed bootstrap artifact changed.");
@@ -134,6 +146,73 @@ export class ManagedInstallationHost {
         } };
       this.#observations.set(observation, { before, value: structuredClone(observation) });
       return observation;
+    } catch (reason) { this.#failure = { reason }; throw reason; }
+  }
+
+  async #currentPrepared(digest) {
+    this.assertOwner(this.#custody, this.#journal);
+    const source = await readOriginalManagedParent(this.#custody, this.#journal);
+    assertOriginalManagedParent(this.#custody, this.#journal, source);
+    await this.#startup.assertCurrent();
+    await this.#runtime.assertSelection(this.#store, { digest });
+    const before = await managedHostKernelIO.observeProcess(process.pid);
+    const parent = await managedHostKernelIO.observeProcess(source.pid);
+    const observed = await this.#bridge.observeService();
+    const parentAfter = await managedHostKernelIO.observeProcess(source.pid);
+    const after = await managedHostKernelIO.observeProcess(process.pid);
+    const { self, manager, unit } = observed;
+    assert(same(before, after) && same(self, after) && same(parent, parentAfter) &&
+      self.pid === process.pid && self.parentPID === process.ppid && self.parentPID === source.pid &&
+      self.uid === process.getuid() && self.uid === process.geteuid() && manager.uid === self.uid &&
+      self.executable === process.execPath && unit.controlGroup === self.controlGroup &&
+      parent.pid === source.pid && `${parent.bootId}:${parent.startTime}` === source.processIdentity &&
+      parent.pidNamespace === source.pidNamespace && parent.parentPID === manager.pid &&
+      parent.uid === self.uid && parent.bootId === self.bootId && parent.controlGroup === self.controlGroup &&
+      ["pidNamespace", "mountNamespace", "networkNamespace"].every(namespace => parent[namespace] === self[namespace]) &&
+      unit.mainPID === process.pid && unit.notifyAccess === "main" && unit.activeState === "activating" && unit.subState === "start",
+    "Managed preparation requires the exact live original parent, child namespaces and accepted activating MainPID.");
+    const currentSource = await readOriginalManagedParent(this.#custody, this.#journal);
+    assertOriginalManagedParent(this.#custody, this.#journal, source);
+    assertOriginalManagedParent(this.#custody, this.#journal, currentSource);
+    assert(same(source, currentSource), "The original managed parent changed during preparation.");
+    this.#custody.assertHeld();
+    return { source: currentSource, parent, observed };
+  }
+
+  async observePrepared(active) {
+    if (this.#failure) throw this.#failure.reason;
+    try {
+      const { before, transfer, selected, identity, closure } = this.#selection(active);
+      assert(["selection-committed", "ownership-committed"].includes(transfer.stage),
+        "Only the original unfinished managed selection can produce a preparation proof.");
+      const prepared = await this.#currentPrepared(selected.manifestDigest);
+      assertManagedBinding(transfer, identity, prepared.observed);
+      for (const component of closure)
+        assert(await this.#store.verify(this.#store.componentPath(component.digest), component) === true,
+          "The selected managed bootstrap artifact changed.");
+      await observeOriginalEndpoint(this.#endpoint, process.pid);
+      const current = await this.#currentPrepared(selected.manifestDigest);
+      assertOriginalManagedParent(this.#custody, this.#journal, prepared.source);
+      assert(samePreparation(prepared, current) &&
+        this.#journal.readExisting(state => same(checkpoint(state), before)),
+      "The original managed preparation or selection changed during observation.");
+      const proof = Object.freeze({});
+      this.#preparations.set(proof, { before, prepared: current });
+      return proof;
+    } catch (reason) { this.#failure = { reason }; throw reason; }
+  }
+
+  assertPreparedObservation(state, proof) {
+    if (this.#failure) throw this.#failure.reason;
+    try {
+      this.assertOwner(this.#custody, this.#journal);
+      const original = this.#preparations.get(proof);
+      assert(original && same(checkpoint(state), original.before),
+        "The original unchanged managed preparation proof is required before ownership commit.");
+      assertOriginalManagedParent(this.#custody, this.#journal, original.prepared.source);
+      assert(this.#journal.readExisting(current => same(checkpoint(current), original.before)),
+        "The original managed selection changed before ownership commit.");
+      this.#custody.assertHeld();
     } catch (reason) { this.#failure = { reason }; throw reason; }
   }
 

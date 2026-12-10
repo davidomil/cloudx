@@ -24,6 +24,7 @@ import { StableIngress } from "./stable-ingress.mjs";
 import { assert } from "./manifest.mjs";
 import { BootstrapTransfer } from "./bootstrap-transfer.mjs";
 import { OriginalInstallationHost } from "./installation-host.mjs";
+import { ManagedInstallationHost } from "./managed-installation-host.mjs";
 import { assertOriginalAttachmentJoins } from "./attachment-custody.mjs";
 import {
   OriginalInstaller,
@@ -221,6 +222,7 @@ export class ReleaseHost {
   #installationStarted = false;
   #installing = false;
   #controlActions = 0;
+  #managedBootstrap;
 
   #assertControlAvailable() {
     if (this.#installing)
@@ -501,6 +503,7 @@ export class ReleaseHost {
   }
 
   async install(value) {
+    this.#assertControlAvailable();
     value = input(structuredClone(value), ["operationId", "selection"]);
     assert(!this.#installationStarted, "First installation cannot be replayed.");
     assert(
@@ -774,6 +777,87 @@ export class ReleaseHost {
     await this.activate(reference.operationId);
     await this.owner.observe({ operationId: reference.operationId });
     return this.owner.completeBootstrapTransfer(reference, { newHostIdentity: helperIdentity });
+  }
+
+  async prepareManagedBootstrap(reference) {
+    reference = structuredClone(reference);
+    assert(this.installationHost instanceof ManagedInstallationHost && !this.#managedBootstrap,
+      "Prepare the actual received managed installation host exactly once.");
+    assert(!this.#installationStarted && !this.#installing && !this.job && this.#controlActions === 0,
+      "Managed first startup requires exclusive admission without a competing installation operation.");
+    this.installationHost.assertOwner(this.custody, this.journal);
+    const continuation = { reference, host: this.installationHost, custody: this.custody,
+      journal: this.journal, owner: this.owner, launches: this.launches, ingress: this.ingress, phase: "preparing" };
+    this.#managedBootstrap = continuation;
+    this.#installationStarted = true;
+    this.#installing = true;
+    try {
+      await this.custody.assertCurrent();
+      const before = await this.journal.read();
+      const transfer = before.handoffs["original-bootstrap"];
+      assert(transfer?.stage === "helper-custody" && transfer.previous === null &&
+        transfer.bootstrap?.topology === "managed-service-child" &&
+        ["operationId", "attempt", "transferId"].every(key => transfer[key] === reference[key]) &&
+        canonicalJson(transfer.mutator.identity) === canonicalJson(this.custody.identity),
+      "Managed preparation requires original received first-startup custody; existing ownership needs sealed maintenance.");
+      const helperIdentity = this.custody.identity;
+      await this.owner.commitBootstrapSelection(reference, { helperIdentity });
+      for (const role of ["broker", "lifecycle", "web"])
+        await this.launches.launch(reference.operationId, role);
+      await this.owner.commitManagedBootstrapOwnership(reference, { helperIdentity });
+      const selected = (await this.journal.read()).active;
+      for (const role of ["broker", "lifecycle"])
+        await this.launches.admit(selected.runtimes[role].launchRef);
+      const web = await this.launches.observe(selected.runtimes.web.launchRef);
+      const lifecycle = await this.launches.observe(selected.runtimes.lifecycle.launchRef);
+      await this.ingress.select(selected, web, lifecycle);
+      const proof = await this.installationHost.observePrepared(selected);
+      this.journal.readExisting(state => {
+        this.installationHost.assertPreparedObservation(state, proof);
+        continuation.selection = canonicalJson({ active: state.active, transfer: state.handoffs["original-bootstrap"] });
+      });
+      this.#assertManagedContinuation(continuation, reference);
+      continuation.phase = "prepared";
+      return Object.freeze({ ...reference });
+    } catch (reason) {
+      continuation.failure = { reason };
+      throw reason;
+    }
+  }
+
+  #assertManagedContinuation(continuation, reference) {
+    assert(continuation === this.#managedBootstrap && !continuation.failure &&
+      canonicalJson(continuation.reference) === canonicalJson(reference) &&
+      continuation.host === this.installationHost && continuation.custody === this.custody &&
+      continuation.journal === this.journal && continuation.owner === this.owner &&
+      continuation.launches === this.launches && continuation.ingress === this.ingress,
+    "The original managed bootstrap continuation changed; retain its pending roots.");
+  }
+
+  async completeManagedBootstrap(reference) {
+    reference = structuredClone(reference);
+    const continuation = this.#managedBootstrap;
+    assert(continuation?.phase === "prepared", "Complete the original prepared managed bootstrap exactly once.");
+    this.#assertManagedContinuation(continuation, reference);
+    continuation.phase = "completing";
+    try {
+      await this.custody.assertCurrent();
+      this.#assertManagedContinuation(continuation, reference);
+      const state = await this.journal.read();
+      assert(canonicalJson({ active: state.active, transfer: state.handoffs["original-bootstrap"] }) === continuation.selection,
+        "The original managed preparation changed before final activation.");
+      await this.activate(reference.operationId);
+      await this.owner.observe({ operationId: reference.operationId });
+      const completed = await this.owner.completeManagedBootstrapTransfer(reference, { newHostIdentity: this.custody.identity });
+      this.#assertManagedContinuation(continuation, reference);
+      assert(completed?.stage === "complete", "Managed startup retains admission until its actual completed ownership checkpoint.");
+      continuation.phase = "complete";
+      this.#installing = false;
+      return completed;
+    } catch (reason) {
+      continuation.failure = { reason };
+      throw reason;
+    }
   }
 
   async status() {

@@ -155,8 +155,9 @@ async function createFixture() {
     child.emit("message", message);
     done?.();
   };
-  const receive = (message = offer) => {
+  const receive = (message = offer, beforeDelivery = () => {}) => {
     const promise = ReceivingLock.receive({ timeoutMs: 1000 });
+    beforeDelivery();
     receiver.actor.emit("message", message, handle);
     return promise;
   };
@@ -182,6 +183,106 @@ async function createFixture() {
     ReceivingJournal,
   };
 }
+
+async function delegatedManagedFixture(beforeDelivery = () => {}) {
+  const fixture = await createFixture();
+  const received = await fixture.receive(fixture.offer, () => beforeDelivery(fixture));
+  await received.custody.acknowledge();
+  const mutator = { epoch: 4, identity: fixture.target, transferId: fixture.transfer.transferId };
+  await fixture.journal.delegateOriginalMutator(mutator, state => {
+    state.handoffs["original-bootstrap"].stage = "helper-custody";
+    state.handoffs["original-bootstrap"].mutator = mutator;
+  });
+  const journal = new fixture.ReceivingJournal(fixture.root);
+  await received.custody.confirmDelegation(journal, mutator);
+  journal.bindOriginalMutator(received.custody, { epoch: mutator.epoch });
+  const source = await fixture.receiver.source("installation-lock.mjs");
+  const claimed = source.takeReceivedInstallationJournal(received.custody);
+  return { ...fixture, received, claimed, source };
+}
+
+it("reads only its original live managed parent after actual delegated journal claim", async () => {
+  const fixture = await delegatedManagedFixture();
+  const parent = await fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed);
+  expect(parent).toEqual(fixture.offer.source);
+  expect(Object.isFrozen(parent)).toBe(true);
+  expect(() => fixture.source.assertOriginalManagedParent(fixture.received.custody, fixture.claimed, parent)).not.toThrow();
+  for (const copied of [{ ...parent }, Object.create(parent)])
+    expect(() => fixture.source.assertOriginalManagedParent(fixture.received.custody, fixture.claimed, copied)).toThrow(/original/);
+  await expect(fixture.source.readOriginalManagedParent(fixture.received.custody, new fixture.ReceivingJournal(fixture.root))).rejects.toThrow();
+});
+
+it("refuses acquired or copied custody and caller parent facts before reading preparation authority", async () => {
+  const fixture = await delegatedManagedFixture();
+  for (const custody of [fixture.custody, Object.create(fixture.received.custody), {}])
+    await expect(fixture.source.readOriginalManagedParent(custody, fixture.claimed)).rejects.toThrow();
+  await expect(fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed, fixture.offer.source)).rejects.toThrow();
+});
+
+it.each([
+  ["channel loss", fixture => { fixture.receiver.actor.connected = false; }],
+  ["channel replacement", fixture => { fixture.receiver.actor.channel = {}; }],
+  ["send replacement", fixture => { fixture.receiver.actor.send = () => {}; }],
+  ["parent replacement", fixture => { fixture.receiver.actor.ppid = fixture.service.pid; }],
+  ["parent birth drift", fixture => { fixture.facts.get(fixture.offer.source.pid).startTime = "999"; }],
+  ["parent namespace drift", fixture => { fixture.facts.get(fixture.offer.source.pid).mountNamespace = "mnt:[999]"; }],
+])("refuses original preparation after %s without weakening delegated final custody", async (_name, change) => {
+  const fixture = await delegatedManagedFixture();
+  const parent = await fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed);
+  change(fixture);
+  if (_name !== "parent birth drift" && _name !== "parent namespace drift")
+    expect(() => fixture.source.assertOriginalManagedParent(fixture.received.custody, fixture.claimed, parent)).toThrow();
+  await expect(fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed)).rejects.toThrow();
+});
+
+it("refuses a preparation proof after the original managed checkpoint changes", async () => {
+  const fixture = await delegatedManagedFixture();
+  const parent = await fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed);
+  await fixture.claimed.withTransaction(state => { state.handoffs["original-bootstrap"].diagnostic = "changed"; });
+  expect(() => fixture.source.assertOriginalManagedParent(fixture.received.custody, fixture.claimed, parent)).toThrow();
+});
+
+it("refuses original parent drift during its independently repeated kernel read", async () => {
+  const fixture = await delegatedManagedFixture();
+  const originalGet = fixture.facts.get.bind(fixture.facts);
+  let reads = 0;
+  fixture.facts.get = processId => {
+    const value = originalGet(processId);
+    return processId === fixture.offer.source.pid && ++reads === 2 ? { ...value, startTime: "999" } : value;
+  };
+  await expect(fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed)).rejects.toThrow(/changed/);
+  await expect(fixture.received.custody.assertCurrent()).resolves.toBeUndefined();
+});
+
+it("does not extend the original parent preparation deadline after delegation", async () => {
+  const fixture = await delegatedManagedFixture();
+  const parent = await fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed);
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  expect(() => fixture.source.assertOriginalManagedParent(fixture.received.custody, fixture.claimed, parent)).toThrow(/deadline/);
+  await expect(fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed)).rejects.toThrow();
+});
+
+it("retains the imported channel at receive entry instead of adopting one supplied before delivery", async () => {
+  const fixture = await delegatedManagedFixture(current => { current.receiver.actor.channel = {}; });
+  await expect(fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed)).rejects.toThrow(/channel/);
+});
+
+it("retires only preparation authority when A ends while preserving C's genuine delegated custody", async () => {
+  const fixture = await delegatedManagedFixture();
+  const parent = await fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed);
+  const originalChannel = fixture.receiver.actor.channel;
+  fixture.receiver.actor.connected = false;
+  fixture.receiver.actor.channel = undefined;
+  fixture.receiver.actor.ppid = fixture.service.pid;
+  fixture.facts.get(fixture.target.pid).parentPID = fixture.service.pid;
+  expect(() => fixture.source.assertOriginalManagedParent(fixture.received.custody, fixture.claimed, parent)).toThrow(/channel/);
+  await expect(fixture.received.custody.assertCurrent()).resolves.toBeUndefined();
+  fixture.receiver.actor.connected = true;
+  fixture.receiver.actor.channel = originalChannel;
+  fixture.receiver.actor.ppid = fixture.offer.source.pid;
+  fixture.facts.get(fixture.target.pid).parentPID = fixture.offer.source.pid;
+  await expect(fixture.source.readOriginalManagedParent(fixture.received.custody, fixture.claimed)).rejects.toThrow(/channel/);
+});
 
 it("receives, ACKs and confirms only the exact managed reservation and e+1 commit", async () => {
   const fixture = await createFixture();

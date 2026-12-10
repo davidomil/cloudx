@@ -50,7 +50,7 @@ export async function collectManagerSupportingDiagnostics(root, asUser, uid, all
     ["serviceUnit", asUser, "/usr/bin/systemctl", ["--user", "show", names.service, `--property=${selected}`]],
     ["lsm", root, "/usr/bin/cat", ["/sys/kernel/security/lsm"]],
     ["apparmorAudit", root, "/usr/bin/cat", ["/sys/module/apparmor/parameters/audit"]],
-    ["kernelAudit", root, "/usr/bin/journalctl", ["--kernel", "--no-pager", "--output=short-monotonic", "--since=-2min", "-n", "80", "--grep=apparmor=|avc:|SECCOMP"]],
+    ["kernelAudit", root, "/usr/bin/journalctl", ["--dmesg", "--no-pager", "--output=short-monotonic", "--since=-2min", "-n", "80", "--grep=apparmor=|avc:|SECCOMP"]],
   ]) {
     try { reads[name] = { value: (await run(file, args, 5000, 16384)).stdout }; }
     catch (error) { reads[name] = { error: managerCommandFailure(error) }; errors.push(error); }

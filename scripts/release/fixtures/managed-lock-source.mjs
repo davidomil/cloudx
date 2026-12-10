@@ -11,6 +11,7 @@ export async function managedLockActor(facts, child) {
     pid: self.pid,
     ppid: self.parentPID,
     connected: true,
+    channel: Object.freeze({ kind: "modeled-original-ipc" }),
     platform: "linux",
     getuid: () => process.getuid(),
     send: (_message, done) => done?.(),

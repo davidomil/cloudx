@@ -76,6 +76,15 @@ export function assertReceivedInstallationJournal(
   custody: OriginalInstallationLock,
   journal: import("./journal.mjs").ReleaseJournal,
 ): void;
+export function readOriginalManagedParent(
+  custody: OriginalInstallationLock,
+  journal: import("./journal.mjs").ReleaseJournal,
+): Promise<Readonly<OriginalLockIdentity>>;
+export function assertOriginalManagedParent(
+  custody: OriginalInstallationLock,
+  journal: import("./journal.mjs").ReleaseJournal,
+  parent: Readonly<OriginalLockIdentity>,
+): void;
 export class OriginalInstallationLock {
   private constructor();
   static acquire(input: {

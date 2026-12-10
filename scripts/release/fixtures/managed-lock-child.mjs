@@ -1,7 +1,10 @@
+import assert from "node:assert/strict";
 import {
   OriginalInstallationLock,
   takeReceivedInstallationJournal,
   assertReceivedInstallationJournal,
+  readOriginalManagedParent,
+  assertOriginalManagedParent,
 } from "../installation-lock.mjs";
 import { ReleaseJournal } from "../journal.mjs";
 import { observeManagedProcess } from "../managed-host-kernel-io.mjs";
@@ -32,13 +35,19 @@ try {
   const mutator = await delegated;
   const journal = new ReleaseJournal(received.offer.root);
   await received.custody.confirmDelegation(journal, mutator);
+  await assert.rejects(readOriginalManagedParent(received.custody, journal), /original claimed/);
   journal.bindOriginalMutator(received.custody, { epoch: mutator.epoch });
   const claimed = takeReceivedInstallationJournal(received.custody);
   assertReceivedInstallationJournal(received.custody, claimed);
+  const parent = await readOriginalManagedParent(received.custody, claimed);
+  assert.deepEqual(parent, received.offer.source);
+  assert.equal(Object.isFrozen(parent), true);
+  assert.throws(() => assertOriginalManagedParent(received.custody, claimed, { ...parent }), /original/);
+  assertOriginalManagedParent(received.custody, claimed, parent);
   await claimed.withTransaction((state) => {
     state.domains["actual-managed-C"] = { epoch: mutator.epoch };
   });
-  await send({ type: "fixture-confirmed", epoch: mutator.epoch });
+  await send({ type: "fixture-confirmed", epoch: mutator.epoch, parent });
   process.on("message", async (message) => {
     if (message?.type !== "fixture-inspect") return;
     try {

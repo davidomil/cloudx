@@ -10,6 +10,7 @@ import { processIdentity, isProcessIdentity } from "./process-identity.mjs";
 
 const originals = new WeakMap();
 const receipts = new WeakMap();
+const managedParents = new WeakMap();
 let receptionUsed = false;
 const same = (a, b) => canonicalJson(a) === canonicalJson(b);
 const id = (value) =>
@@ -105,6 +106,8 @@ export class OriginalInstallationLock {
     let rejectDelivery;
     const startedAt = performance.now();
     const parentPid = process.ppid;
+    const parentChannel = process.channel;
+    const parentSend = process.send;
     const fail = (reason) => {
       if (record) failCustody(record, reason);
       rejectDelivery?.(reason);
@@ -150,6 +153,8 @@ export class OriginalInstallationLock {
           transferred: true,
           parent: process,
           parentPid,
+          parentChannel,
+          parentSend,
           requireParent: true,
           offer,
           signal,
@@ -693,6 +698,66 @@ export function assertReceivedInstallationJournal(custody, journal) {
     "The original claimed received-host journal is required.",
   );
   custody.assertHeld();
+}
+
+function managedParentCheckpoint(record, journal) {
+  const row = journal.readExisting(state => state.handoffs["original-bootstrap"]);
+  assert(row?.schema === 1 && row.kind === "original-bootstrap" &&
+    ["helper-custody", "selection-committed", "ownership-committed"].includes(row.stage) &&
+    same(transferReference(row), record.offer.transfer) && same(row.helper?.identity, record.identity) &&
+    same(row.helper.manager, record.offer.service) && row.bootstrap?.topology === "managed-service-child" &&
+    row.bootstrap.bootTargetDigest === record.offer.bootTargetDigest && same(row.bootstrap.service, {
+      unit: record.offer.service.unit, invocationId: record.offer.service.invocationId, controlGroup: record.offer.service.controlGroup,
+    }) && row.mutator?.epoch === record.reservation.mutator.epoch + 1 &&
+    row.mutator.transferId === record.offer.transfer.transferId && same(row.mutator.identity, record.identity),
+  "Original managed preparation checkpoint, source and exact delegated epoch are required.");
+  return canonicalJson(row);
+}
+
+function assertManagedParentChannel(record) {
+  if (record.parentPreparationFailure) throw record.parentPreparationFailure.reason;
+  remainingManaged(record);
+  assert(record.parent === process && record.parentChannel && record.parentChannel === process.channel &&
+    record.parentSend === process.send && typeof process.send === "function" && process.connected &&
+    process.ppid === record.parentPid && record.parentPid === record.offer.source.pid,
+  "The original managed parent channel and process must still be current for preparation.");
+}
+
+export function assertOriginalManagedParent(custody, journal, parent) {
+  assert(arguments.length === 3, "Original managed parent assertions cannot accept caller authority.");
+  assertReceivedInstallationJournal(custody, journal);
+  const original = managedParents.get(parent);
+  const record = originals.get(custody);
+  assert(original && original.custody === custody && original.journal === journal && original.record === record && isManaged(record),
+    "The exact original managed parent observation is required; copies and acquired custody cannot authorize preparation.");
+  try {
+    assertManagedParentChannel(record);
+    assert(same(parent, record.offer.source) && managedParentCheckpoint(record, journal) === original.checkpoint,
+      "The original managed parent or preparation checkpoint changed.");
+    custody.assertHeld();
+  } catch (error) { record.parentPreparationFailure ??= { reason: error }; throw record.parentPreparationFailure.reason; }
+}
+
+export async function readOriginalManagedParent(custody, journal) {
+  assert(arguments.length === 2, "Read only the original managed parent; caller process facts are forbidden.");
+  assertReceivedInstallationJournal(custody, journal);
+  const record = originals.get(custody);
+  assert(isManaged(record) && record.managedParent, "Original received managed custody is required for parent preparation.");
+  try {
+    assertManagedParentChannel(record);
+    const checkpoint = managedParentCheckpoint(record, journal);
+    const { observeManagedProcess } = await import("./managed-host-kernel-io.mjs");
+    await custody.assertCurrent();
+    assert(same(await observeManagedProcess(record.parentPid), record.managedParent),
+      "The original managed parent birth, namespaces, executable or service placement changed.");
+    await custody.assertCurrent();
+    assert(same(await observeManagedProcess(record.parentPid), record.managedParent),
+      "The original managed parent changed during preparation observation.");
+    const parent = Object.freeze({ ...record.offer.source });
+    managedParents.set(parent, { custody, journal, record, checkpoint });
+    assertOriginalManagedParent(custody, journal, parent);
+    return parent;
+  } catch (error) { record.parentPreparationFailure ??= { reason: error }; throw record.parentPreparationFailure.reason; }
 }
 
 function cryptoNonce() {
