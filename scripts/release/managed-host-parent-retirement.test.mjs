@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import vm from "node:vm";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { afterAll, expect, it, vi } from "vitest";
 
 const modeled = vi.hoisted(() => ({ native: undefined }));
@@ -11,6 +14,7 @@ vi.mock("node:module", async original => ({
 }));
 const operations = ["observeSelf", "observeService", "claimMain", "restrictNotifications",
   "waitParentRetirement", "ready", "runtimeDependencies", "placeSelfScope", "observeSelfScope", "observeRoleScope"];
+const compile = promisify(execFile);
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "cloudx-parent-retirement-"));
 afterAll(() => fs.rm(temporary, { recursive: true, force: true }));
 const bytes = Buffer.from([127, 69, 76, 70, 0]);
@@ -28,6 +32,12 @@ async function fixture() {
     digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
     verifyHostABI: async () => abi }) };
 }
+
+it("compiles the original parent helper under the actual optimized warning policy without linking or executing it", async () => {
+  await compile("/usr/bin/cc", ["-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-S",
+    fileURLToPath(new URL("./native/managed-host-parent.c", import.meta.url)), "-o", "/dev/null"],
+  { timeout: 15000, maxBuffer: 65536 });
+});
 
 it("returns the actual asynchronous native retirement observation without supplying authority arguments", async () => {
   const { bridge, native } = await fixture();

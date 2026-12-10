@@ -12,14 +12,13 @@
 
 static int monotonic(uint64_t *output) {
     struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -errno;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -1;
     *output = (uint64_t) now.tv_sec * 1000000 + (uint64_t) now.tv_nsec / 1000;
     return 0;
 }
 
 int managed_host_parent_deadline(uint64_t *deadline) {
-    int result = monotonic(deadline);
-    if (result < 0) return result;
+    if (monotonic(deadline) < 0) return -errno;
     if (*deadline > UINT64_MAX - 60000000) return -EOVERFLOW;
     *deadline += 60000000;
     return 0;
@@ -27,8 +26,7 @@ int managed_host_parent_deadline(uint64_t *deadline) {
 
 int managed_host_parent_remaining(uint64_t deadline, uint64_t *remaining) {
     uint64_t now;
-    int result = monotonic(&now);
-    if (result < 0) return result;
+    if (monotonic(&now) < 0) return -errno;
     if (!deadline || now >= deadline) return -ETIMEDOUT;
     *remaining = deadline - now;
     return 0;
