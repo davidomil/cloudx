@@ -6,6 +6,7 @@ import { hashFile, sameFileIdentity } from "./artifact-file.mjs";
 import { assert, canonicalJson, digestPattern, resolveComponentClosure, runtimeInventoryLimits } from "./manifest.mjs";
 import { readHostAbi, readManagedRuntime, readPythonRuntime, verifyRuntimeInventory } from "./runtime-inventory.mjs";
 import { ManagedHostNativeBridge } from "./managed-host-bridge.mjs";
+import { sourceForCatalog } from "./managed-distribution-trust.mjs";
 
 const construction = Symbol("managed release source");
 const nativeDependencies = ["libsystemd.so.0", "libc.so.6"];
@@ -43,6 +44,7 @@ export class ManagedReleaseSelection {
   #original;
   #catalog;
   #trust;
+  #rootTrust;
   #selection;
   #approval;
   #identity;
@@ -58,13 +60,18 @@ export class ManagedReleaseSelection {
     const selected = new ManagedReleaseSelection(construction);
     selected.#original = catalog;
     selected.#trust = canonicalJson(catalogTrust(catalog));
-    selected.#catalog = new ApprovedReleaseCatalog({ directory: catalog.directory, platform: catalog.platform,
-      trustedKeys: JSON.parse(selected.#trust) });
+    selected.#rootTrust = sourceForCatalog(catalog);
+    selected.#catalog = selected.#rootTrust ? selected.#rootTrust.catalogAt(catalog.directory) :
+      new ApprovedReleaseCatalog({ directory: catalog.directory, platform: catalog.platform, trustedKeys: JSON.parse(selected.#trust) });
     selected.#selection = Object.freeze({ digest: selection.digest });
-    selected.#approval = path.join(selected.#catalog.directory, selection.digest.slice(7) + ".json");
+    selected.#approval = path.join(selected.#catalog.directory, selected.#selection.digest.slice(7) + ".json");
+    await selected.#assertTrust();
     selected.#identity = await fs.lstat(selected.#approval, { bigint: true });
+    await selected.#assertTrust();
     await hashFile(selected.#approval, undefined, { maxBytes: 8 * 1024 * 1024 });
+    await selected.#assertTrust();
     const resolved = await selected.#catalog.resolve(selected.#selection);
+    await selected.#assertTrust();
     selected.#manifest = resolved.manifest;
     await selected.assertCurrent();
     return Object.freeze(selected);
@@ -75,18 +82,39 @@ export class ManagedReleaseSelection {
   get approvalFile() { return this.#approval; }
 
   catalogAt(directory) {
+    this.#assertCatalog();
+    if (this.#rootTrust) return this.#rootTrust.catalogAt(directory);
     return new ApprovedReleaseCatalog({ directory, platform: this.#catalog.platform, trustedKeys: JSON.parse(this.#trust) });
   }
 
-  async assertCurrent() {
+  #assertCatalog() {
     assert(this.#original.directory === this.#catalog.directory && this.#original.platform === this.#catalog.platform &&
       canonicalJson(catalogTrust(this.#original)) === this.#trust &&
-      sameFileIdentity(this.#identity, await fs.lstat(this.#approval, { bigint: true })),
-    "The original catalog, distribution trust or approval file identity changed.");
+      canonicalJson(catalogTrust(this.#catalog)) === this.#trust && sourceForCatalog(this.#original) === this.#rootTrust,
+    "The original catalog or distribution trust changed.");
+  }
+
+  async #assertTrust() {
+    this.#assertCatalog();
+    if (this.#rootTrust) {
+      await this.#rootTrust.assertCurrent();
+      this.#assertCatalog();
+    }
+  }
+
+  async assertCurrent() {
+    await this.#assertTrust();
+    const before = await fs.lstat(this.#approval, { bigint: true });
+    await this.#assertTrust();
+    assert(sameFileIdentity(this.#identity, before), "The original approval file identity changed.");
     await hashFile(this.#approval, undefined, { maxBytes: 8 * 1024 * 1024 });
+    await this.#assertTrust();
     const current = await this.#catalog.resolve(this.#selection);
+    await this.#assertTrust();
+    const after = await fs.lstat(this.#approval, { bigint: true });
+    await this.#assertTrust();
     assert(current.approvedDigest === this.approvedDigest && canonicalJson(current.manifest) === canonicalJson(this.#manifest) &&
-      sameFileIdentity(this.#identity, await fs.lstat(this.#approval, { bigint: true })),
+      sameFileIdentity(this.#identity, after),
     "The retained signed release selection changed.");
   }
 }
