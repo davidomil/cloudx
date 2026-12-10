@@ -43,6 +43,31 @@ it("retains real manager UID validation with documented augmentation and require
   expect(credentials).toContain("result = -EPERM");
 });
 
+it("identifies each original manager proc operation and retains its first errno before closing", async () => {
+  const source = await fs.readFile(new URL("./native/managed-host-bridge.c", import.meta.url), "utf8");
+  const observer = source.slice(source.indexOf("static int observe_manager_process"), source.indexOf("static int open_private_bus_until"));
+  for (const phase of ["manager-ns-pid", "manager-ns-mnt", "manager-ns-net", "manager-executable", "manager-stat-open", "manager-stat-read"])
+    expect(observer).toContain(`"${phase}"`);
+  expect(observer).toMatch(/readlink\(file, value, sizeof\(value\)\);\s+int failure = errno;\s+if \(length < 0\) return -failure/);
+  expect(observer).toMatch(/read\(descriptor, status, sizeof\(status\)\);\s+(?:int )?failure = errno;\s+close\(descriptor\);\s+if \(length < 0\) return -failure/);
+  expect(observer).toContain("return -EXDEV");
+  expect(observer).not.toMatch(/sleep\(|retry|sd_bus_|napi_|setns\(|ptrace\(/);
+});
+
+it("adds only authenticated bus-owner context to the original observation exception before freeing it", async () => {
+  const source = await fs.readFile(new URL("./native/managed-host-bridge.c", import.meta.url), "utf8");
+  const observe = source.slice(source.indexOf("static int observe_service_until"), source.indexOf("static int observe_service("));
+  expect(observe.indexOf("observed->bus_owner_authenticated = 1")).toBeGreaterThan(observe.indexOf("observed->manager_uid != observed->self.uid"));
+  const error = source.slice(source.indexOf("static napi_value observation_error"), source.indexOf("static napi_value self_object"));
+  expect(error).toContain("napi_create_error");
+  for (const key of ["phase", "errno", "busOwner", "pid", "uid", "uniqueName"]) expect(error).toContain(`"${key}"`);
+  expect(error).toContain("observed->bus_owner_authenticated");
+  expect(error).not.toContain('"manager"');
+  const operation = source.slice(source.indexOf("static napi_value operation("), source.indexOf("struct self_scope_record"));
+  expect(operation.indexOf("observation_error(environment")).toBeLessThan(operation.indexOf("dispose_observation(&before)"));
+  expect(operation).toContain("napi_throw(environment, failure)");
+});
+
 async function fixture() {
   const { ManagedHostNativeBridge } = await import("./managed-host-bridge.mjs");
   modeled.native = { contract: "cloudx-managed-host-bridge-v2" };
@@ -53,6 +78,16 @@ async function fixture() {
     digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
     verifyHostABI: async () => abi }) };
 }
+
+it("preserves the original structured manager access error through the facade without another observation", async () => {
+  const { bridge, native } = await fixture();
+  const failure = Object.assign(Error("Original manager proc denied."), { phase: "manager-ns-pid", errno: 13,
+    busOwner: { pid: 42, uid: 1002, uniqueName: ":1.2" } });
+  native.observeService.mockImplementation(() => { throw failure; });
+  await expect(bridge.observeService()).rejects.toBe(failure);
+  expect(native.observeService).toHaveBeenCalledTimes(1);
+  expect(failure.busOwner).toEqual({ pid: 42, uid: 1002, uniqueName: ":1.2" });
+});
 
 it("compiles the original parent helper under the actual optimized warning policy without linking or executing it", async () => {
   await compile("/usr/bin/cc", ["-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-S",

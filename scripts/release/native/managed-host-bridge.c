@@ -29,6 +29,7 @@ struct service_observation {
     pid_t manager_pid;
     uid_t manager_uid;
     char *manager_name;
+    int bus_owner_authenticated;
     char manager_start[32];
     char manager_executable[4096];
     char *version;
@@ -89,30 +90,38 @@ static int string_property(sd_bus *bus, struct service_observation *observed,
 }
 
 static int observe_manager_process(struct service_observation *observed) {
-    const struct { const char *name; const char *expected; } namespaces[] = {
-        { "pid", observed->self.pid_namespace }, { "mnt", observed->self.mount_namespace },
-        { "net", observed->self.network_namespace },
+    const struct { const char *name; const char *expected; const char *phase; } namespaces[] = {
+        { "pid", observed->self.pid_namespace, "manager-ns-pid" },
+        { "mnt", observed->self.mount_namespace, "manager-ns-mnt" },
+        { "net", observed->self.network_namespace, "manager-ns-net" },
     };
     char file[96], value[4096];
     for (size_t index = 0; index < sizeof(namespaces) / sizeof(namespaces[0]); index++) {
         snprintf(file, sizeof(file), "/proc/%ld/ns/%s", (long) observed->manager_pid, namespaces[index].name);
+        observed->phase = namespaces[index].phase;
         ssize_t length = readlink(file, value, sizeof(value));
-        if (length < 0) return -errno;
+        int failure = errno;
+        if (length < 0) return -failure;
         if ((size_t) length >= sizeof(value)) return -EOVERFLOW;
         value[length] = '\0';
         if (strcmp(value, namespaces[index].expected) != 0) return -EXDEV;
     }
     snprintf(file, sizeof(file), "/proc/%ld/exe", (long) observed->manager_pid);
+    observed->phase = "manager-executable";
     ssize_t length = readlink(file, observed->manager_executable, sizeof(observed->manager_executable));
-    if (length < 0) return -errno;
+    int failure = errno;
+    if (length < 0) return -failure;
     if ((size_t) length >= sizeof(observed->manager_executable)) return -EOVERFLOW;
     observed->manager_executable[length] = '\0';
     snprintf(file, sizeof(file), "/proc/%ld/stat", (long) observed->manager_pid);
+    observed->phase = "manager-stat-open";
     int descriptor = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (descriptor < 0) return -errno;
+    failure = errno;
+    if (descriptor < 0) return -failure;
     char status[8192];
+    observed->phase = "manager-stat-read";
     length = read(descriptor, status, sizeof(status));
-    int failure = errno;
+    failure = errno;
     close(descriptor);
     if (length < 0) return -failure;
     if (length == 0 || (size_t) length >= sizeof(status)) return -EOVERFLOW;
@@ -192,6 +201,7 @@ static int observe_service_until(struct service_observation *observed, uint64_t 
     result = manager_credentials(bus, &observed->manager_pid, &observed->manager_uid, &observed->manager_name, &observed->phase);
     if (result < 0) goto finish;
     if (observed->manager_pid <= 1 || observed->manager_uid != observed->self.uid) { result = -EPERM; goto finish; }
+    observed->bus_owner_authenticated = 1;
     observed->phase = "manager-process";
     if ((result = observe_manager_process(observed)) < 0) goto finish;
     if ((result = service_budget(bus, deadline)) < 0) goto finish;
@@ -287,6 +297,25 @@ static int set_number(napi_env environment, napi_value object, const char *name,
     napi_value value;
     if (napi_create_uint32(environment, number, &value) != napi_ok) return -ENOMEM;
     return napi_set_named_property(environment, object, name, value) == napi_ok ? 0 : -ENOMEM;
+}
+
+static napi_value observation_error(napi_env environment, const struct service_observation *observed,
+                                    const char *phase, int failure) {
+    char message[256];
+    snprintf(message, sizeof(message), "Managed host native operation failed closed at %s: %s",
+        phase ? phase : "operation", strerror(-failure));
+    napi_value text, error, bus_owner;
+    if (napi_create_string_utf8(environment, message, NAPI_AUTO_LENGTH, &text) != napi_ok ||
+        napi_create_error(environment, NULL, text, &error) != napi_ok ||
+        set_string(environment, error, "phase", phase ? phase : "operation") < 0 ||
+        set_number(environment, error, "errno", (uint32_t) -failure) < 0) return NULL;
+    if (observed->bus_owner_authenticated &&
+        (napi_create_object(environment, &bus_owner) != napi_ok ||
+        set_number(environment, bus_owner, "pid", (uint32_t) observed->manager_pid) < 0 ||
+        set_number(environment, bus_owner, "uid", (uint32_t) observed->manager_uid) < 0 ||
+        set_string(environment, bus_owner, "uniqueName", observed->manager_name) < 0 ||
+        napi_set_named_property(environment, error, "busOwner", bus_owner) != napi_ok)) return NULL;
+    return error;
 }
 
 static napi_value self_object(napi_env environment, const struct managed_host_self *self) {
@@ -578,7 +607,7 @@ static napi_value operation(napi_env environment, napi_callback_info information
         return dependencies;
     }
     struct service_observation before = {0}, after = {0};
-    napi_value result_object = NULL;
+    napi_value result_object = NULL, failure = NULL;
     uint64_t budget = 0;
     int result = 0;
     if (mode == 2) {
@@ -650,6 +679,10 @@ static napi_value operation(napi_env environment, napi_callback_info information
     }
     if (result >= 0) result = retirement_remaining(&budget);
 finish:
+    if ((result < 0 || !result_object) && mode < 2) {
+        const char *phase = after.phase ? after.phase : before.phase;
+        failure = observation_error(environment, after.phase ? &after : &before, phase, result < 0 ? result : -ENOMEM);
+    }
     dispose_observation(&before);
     dispose_observation(&after);
     if (result < 0 || !result_object) {
@@ -661,11 +694,7 @@ finish:
             if (failure) napi_throw(environment, failure);
             return NULL;
         }
-        char message[256];
-        const char *phase = after.phase ? after.phase : before.phase;
-        snprintf(message, sizeof(message), "Managed host native operation failed closed at %s: %s",
-            phase ? phase : "operation", strerror(result < 0 ? -result : ENOMEM));
-        napi_throw_error(environment, NULL, message);
+        if (failure) napi_throw(environment, failure);
         return NULL;
     }
     return result_object;

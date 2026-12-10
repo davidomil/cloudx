@@ -26,8 +26,8 @@ export function managerServiceArgs({ allocationId, executable, fixture, director
     executable, fixture, "coordinator", directory, allocationId];
 }
 
-export async function command(file, args, timeout = 20000) {
-  const pending = execute(file, args, { encoding: "utf8", timeout, maxBuffer: 256 * 1024, env: { ...process.env, SYSTEMD_PAGER: "cat", SYSTEMD_COLORS: "0" } });
+export async function command(file, args, timeout = 20000, maxBuffer = 256 * 1024) {
+  const pending = execute(file, args, { encoding: "utf8", timeout, maxBuffer, env: { ...process.env, SYSTEMD_PAGER: "cat", SYSTEMD_COLORS: "0" } });
   pending.child.stdin?.end();
   return pending;
 }
@@ -36,6 +36,42 @@ export function managerCommandFailure(error) {
   return { message: String(error.message).slice(0, 4096), code: error.code ?? null, signal: error.signal ?? null,
     killed: error.killed === true, stdout: typeof error.stdout === "string" ? error.stdout.slice(-8192) : null,
     stderr: typeof error.stderr === "string" ? error.stderr.slice(-8192) : null };
+}
+
+export async function collectManagerSupportingDiagnostics(root, asUser, uid, allocationId) {
+  assert(Number.isSafeInteger(uid) && uid > 1000, "The original fresh manager UID is required for supporting reads.");
+  const names = managerFixtureNames(allocationId);
+  const selected = "Id,MainPID,User,Group,SupplementaryGroups,PAMName,FragmentPath,DropInPaths,ProtectProc,ProcSubset,PrivateUsers,PrivateMounts,AppArmorProfile,NoNewPrivileges,CapabilityBoundingSet,AmbientCapabilities";
+  const reads = {}, errors = [];
+  for (const [name, run, file, args] of [
+    ["kernel", root, "/usr/bin/uname", ["-r"]],
+    ["packages", root, "/usr/bin/dpkg-query", ["-W", "-f=${binary:Package}\\t${Version}\\n", "systemd", "libsystemd0", "apparmor"]],
+    ["managerUnit", root, "/usr/bin/systemctl", ["show", `user@${uid}.service`, `--property=${selected}`]],
+    ["serviceUnit", asUser, "/usr/bin/systemctl", ["--user", "show", names.service, `--property=${selected}`]],
+    ["lsm", root, "/usr/bin/cat", ["/sys/kernel/security/lsm"]],
+    ["apparmorAudit", root, "/usr/bin/cat", ["/sys/module/apparmor/parameters/audit"]],
+    ["kernelAudit", root, "/usr/bin/journalctl", ["--kernel", "--no-pager", "--output=short-monotonic", "--since=-2min", "-n", "80", "--grep=apparmor=|avc:|SECCOMP"]],
+  ]) {
+    try { reads[name] = { value: (await run(file, args, 5000, 16384)).stdout }; }
+    catch (error) { reads[name] = { error: managerCommandFailure(error) }; errors.push(error); }
+  }
+  return { kind: "supporting-manager-diagnostics-not-authority", reads, errors };
+}
+
+export async function runManagerHandoff({ root, asUser, uid, allocationId, executable, fixture, directory, report, diagnosticFailures }) {
+  try { await asUser("/usr/bin/systemd-run", managerServiceArgs({ allocationId, executable, fixture, directory, uid }), 60000); }
+  catch (error) {
+    try {
+      const diagnostic = await asUser(executable, [fixture, "read-failure", directory, allocationId], 5000, 65536);
+      report.managerProcessFailure = JSON.parse(diagnostic.stdout);
+    } catch (diagnostic) { diagnosticFailures.push(diagnostic); }
+    try {
+      const supporting = await collectManagerSupportingDiagnostics(root, asUser, uid, allocationId);
+      report.supportingDiagnostics = { ...supporting, errors: supporting.errors.map(managerCommandFailure) };
+      diagnosticFailures.push(...supporting.errors);
+    } catch (diagnostic) { diagnosticFailures.push(diagnostic); }
+    throw error;
+  }
 }
 
 export function managerUserCreationArgs(skeleton) {
@@ -167,14 +203,14 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
   assert(output.isDirectory() && output.uid === process.getuid() && (output.mode & 0o777) === 0o700, "Manager evidence must remain private and owned.");
   await absent(home);
   const report = { kind: "native-managed-manager-smoke", result: "failed", phase: "compile", limitations: ["No installed updater, provider, production HostABI, cold-boot or migration qualification."] };
-  const failures = [];
+  const failures = [], diagnosticFailures = [], cleanupFailures = [];
   const allocationId = randomUUID();
   const names = managerFixtureNames(allocationId);
   let created = false, uid, originalHome, environmentProfile, managerStopped = false;
-  const root = (file, args, timeout) => command("/usr/bin/sudo", ["--non-interactive", file, ...args], timeout);
-  const asUser = (file, args, timeout) => command("/usr/bin/sudo", ["--non-interactive", "--user", username, "/usr/bin/env", "-i",
+  const root = (file, args, timeout, maxBuffer) => command("/usr/bin/sudo", ["--non-interactive", file, ...args], timeout, maxBuffer);
+  const asUser = (file, args, timeout, maxBuffer) => command("/usr/bin/sudo", ["--non-interactive", "--user", username, "/usr/bin/env", "-i",
     `HOME=${home}`, `USER=${username}`, "PATH=/usr/bin:/bin", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
-    `XDG_RUNTIME_DIR=/run/user/${uid}`, `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus`, file, ...args], timeout);
+    `XDG_RUNTIME_DIR=/run/user/${uid}`, `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus`, file, ...args], timeout, maxBuffer);
   try {
     const smokeDirectory = path.join(temporary, "managed-bridge-smoke");
     await fs.mkdir(smokeDirectory, { mode: 0o700 });
@@ -245,7 +281,7 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
     const executable = await fs.realpath(process.execPath);
     const fixture = path.join(fixtureDirectory, "fixture.mjs");
     await asUser("/usr/bin/test", ["-x", executable]);
-    await asUser("/usr/bin/systemd-run", managerServiceArgs({ allocationId, executable, fixture, directory: fixtureDirectory, uid }), 60000);
+    await runManagerHandoff({ root, asUser, uid, allocationId, executable, fixture, directory: fixtureDirectory, report, diagnosticFailures });
     const result = await asUser(executable, [fixture, "read-result", fixtureDirectory, allocationId]);
     report.fixture = JSON.parse(result.stdout);
     const service = properties((await asUser("/usr/bin/systemctl", ["--user", "show", names.service,
@@ -262,7 +298,7 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
   } catch (error) { failures.push(error); }
   if (created && uid) {
     try { report.journal = (await root("/usr/bin/journalctl", ["--no-pager", "--output=short-monotonic", "-n", "80", `_UID=${uid}`])).stdout.slice(-32768); }
-    catch (error) { failures.push(error); }
+    catch (error) { diagnosticFailures.push(error); }
     for (const cleanup of [
       () => asUser("/usr/bin/systemctl", ["--user", "stop", names.scope, names.service]),
       () => root("/usr/bin/loginctl", ["disable-linger", username]),
@@ -295,13 +331,19 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
         await absent(home);
       },
     ]) {
-      try { await cleanup(); } catch (error) { failures.push(error); }
+      try { await cleanup(); } catch (error) { cleanupFailures.push(error); }
     }
   }
-  if (!failures.length) { report.phase = "complete"; report.result = "passed"; }
-  else report.errors = failures.map(managerCommandFailure);
+  const allFailures = [...failures, ...diagnosticFailures, ...cleanupFailures];
+  if (!allFailures.length) { report.phase = "complete"; report.result = "passed"; }
+  else {
+    report.primaryErrors = failures.map(managerCommandFailure);
+    report.diagnosticErrors = diagnosticFailures.map(managerCommandFailure);
+    report.cleanupErrors = cleanupFailures.map(managerCommandFailure);
+    report.errors = allFailures.map(managerCommandFailure);
+  }
   await fs.writeFile(path.join(outputDirectory, "report.json"), JSON.stringify(report, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-  if (failures.length) throw new AggregateError(failures, "Actual manager smoke or exact owned cleanup failed.");
+  if (allFailures.length) throw new AggregateError(allFailures, "Actual manager smoke or exact owned cleanup failed.");
   return report;
 }
 

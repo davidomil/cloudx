@@ -267,3 +267,228 @@ it("adds a separate required disposable manager job without changing the self-on
   expect(jobs["managed-bridge-manager"].steps.some(step => step.run?.includes("node scripts/ci/managed-bridge-manager.mjs"))).toBe(true);
   expect(jobs["managed-bridge-smoke"].steps.some(step => step.run?.includes("node scripts/ci/managed-bridge-smoke.mjs"))).toBe(true);
 });
+
+const diagnosticFixture = () => import("./fixtures/managed-bridge-manager.mjs");
+const nativeFailure = () => Object.assign(Error("Original manager read failed."), {
+  phase: "manager-ns-pid", errno: 13, busOwner: { pid: 42, uid: process.getuid(), uniqueName: ":1.2" },
+});
+
+function inertProc({ denied, closeFailure, oversized = false } = {}) {
+  const calls = [];
+  const status = "Pid:\t123\nUid:\t1002\t1002\t1002\t1002\nGid:\t1002\t1002\t1002\t1002\nCapPrm:\t00000000\nName:\tprivate-command\n";
+  const io = {
+    lstat: vi.fn(async file => {
+      calls.push(["lstat", file]);
+      return { dev: 1n, ino: 2n, uid: process.getuid(), gid: process.getgid(), mode: 0o40555, isSymbolicLink: () => file.endsWith("/pid"), isDirectory: () => !file.endsWith("/pid") };
+    }),
+    open: vi.fn(async file => {
+      calls.push(["open", file]);
+      if (file === denied) throw Object.assign(Error("Read denied."), { code: "EACCES", errno: -13 });
+      const bytes = Buffer.from(oversized ? "x".repeat(20000) : file.endsWith("/status") ? status :
+        file.endsWith("/mountinfo") ? "1 2 0:1 / /private rw - ext4 /dev/root rw\n3 2 0:2 / /proc rw - proc proc rw,hidepid=2\n" : "inert-profile\n");
+      return {
+        read: vi.fn(async (buffer, offset, length) => { calls.push(["read", file, length]); const bytesRead = bytes.copy(buffer, offset, offset, offset + length); return { bytesRead }; }),
+        close: vi.fn(async () => { calls.push(["close", file]); if (file === closeFailure) throw Error("Original proc handle close failed."); }),
+      };
+    }),
+  };
+  return { io, calls };
+}
+
+it("collects only closed manager proc diagnostics under the original caller without another native call", async () => {
+  const { collectManagerProcessFailure } = await diagnosticFixture();
+  const { io, calls } = inertProc();
+  const value = await collectManagerProcessFailure(nativeFailure(), allocationId, io);
+  expect(value).toMatchObject({ schema: 1, kind: "manager-process-diagnostic-not-authority", allocationId,
+    phase: "manager-ns-pid", errno: 13, busOwner: nativeFailure().busOwner, self: { pid: process.pid, uid: process.getuid() } });
+  expect(value.status.self.value.fields.Uid).toBe("1002\t1002\t1002\t1002");
+  expect(value.status.self.value.fields).not.toHaveProperty("Name");
+  expect(value.procMounts.value.text).toContain(" - proc proc ");
+  expect(value.procMounts.value.text).not.toContain("/private");
+  expect(calls.filter(call => call[0] === "open").map(call => call[1])).toEqual([
+    "/proc/self/status", "/proc/42/status", "/proc/self/attr/current", "/proc/42/attr/current", "/proc/self/mountinfo",
+  ]);
+  expect(calls.filter(call => call[0] === "close")).toHaveLength(5);
+  expect(calls.some(call => /environ|mem$|cmdline|\/ns\/.*readlink/.test(call[1]))).toBe(false);
+});
+
+it.each([
+  { phase: "manager-process" }, { errno: 0 }, { busOwner: { pid: 0, uid: process.getuid(), uniqueName: ":1.2" } },
+  { busOwner: { pid: 42, uid: process.getuid() + 1, uniqueName: ":1.2" } },
+  { busOwner: { pid: 42, uid: process.getuid(), uniqueName: "foreign" } },
+])("rejects malformed diagnostic context before reading anything: %j", async change => {
+  const { collectManagerProcessFailure } = await diagnosticFixture();
+  const { io } = inertProc();
+  await expect(collectManagerProcessFailure(Object.assign(nativeFailure(), change), allocationId, io)).rejects.toThrow();
+  expect(io.open).not.toHaveBeenCalled();
+  expect(io.lstat).not.toHaveBeenCalled();
+});
+
+it("records denied manager metadata and close failure as errors, never as empty successful facts", async () => {
+  const { collectManagerProcessFailure } = await diagnosticFixture();
+  const { io } = inertProc({ denied: "/proc/42/status", closeFailure: "/proc/self/attr/current" });
+  const value = await collectManagerProcessFailure(nativeFailure(), allocationId, io);
+  expect(value.status.manager).toMatchObject({ error: { code: "EACCES", errno: -13 } });
+  expect(value.status.manager).not.toHaveProperty("value");
+  expect(value.labels.self).toMatchObject({ error: { message: "Original proc handle close failed." } });
+  expect(value.labels.self).not.toHaveProperty("value");
+  expect(value.error.message).toBe("Original manager read failed.");
+});
+
+it("caps each proc input at 16KiB and marks a full buffer as incomplete", async () => {
+  const { collectManagerProcessFailure } = await diagnosticFixture();
+  const { io, calls } = inertProc({ oversized: true });
+  const value = await collectManagerProcessFailure(nativeFailure(), allocationId, io);
+  expect(value.status.self.value).toMatchObject({ bytesRead: 16384, complete: false });
+  expect(value.labels.manager.value).toMatchObject({ bytesRead: 16384, complete: false });
+  expect(calls.filter(call => call[0] === "read").every(call => call[2] <= 16384)).toBe(true);
+});
+
+it("writes one exclusive owned diagnostic file and reads it once without replacing its original identity", async () => {
+  const { collectManagerProcessFailure, writeManagerProcessFailure, readManagerProcessFailure } = await diagnosticFixture();
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "manager-failure-"));
+  const original = await fs.lstat(directory, { bigint: true });
+  try {
+    const value = await collectManagerProcessFailure(nativeFailure(), allocationId, inertProc().io);
+    await writeManagerProcessFailure(directory, value, original);
+    expect((await fs.lstat(path.join(directory, "failure.json"))).mode & 0o777).toBe(0o600);
+    expect(await readManagerProcessFailure(directory, allocationId)).toEqual(value);
+    await expect(writeManagerProcessFailure(directory, value, original)).rejects.toMatchObject({ code: "EEXIST" });
+    await expect(readManagerProcessFailure(directory, "22345678-1234-4234-8234-123456789abc")).rejects.toThrow(/allocation/);
+    expect(await readManagerProcessFailure(directory, allocationId)).toEqual(value);
+  } finally { await fs.rm(directory, { recursive: true }); }
+});
+
+it("refuses replacement diagnostic directories and oversized files instead of adopting or retrying", async () => {
+  const { writeManagerProcessFailure, readManagerProcessFailure } = await diagnosticFixture();
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "manager-failure-replaced-"));
+  const original = await fs.lstat(directory, { bigint: true });
+  try {
+    await expect(writeManagerProcessFailure(directory, {}, { ...original, ino: original.ino + 1n })).rejects.toThrow(/original/);
+    await fs.writeFile(path.join(directory, "failure.json"), "x".repeat(65537), { mode: 0o600 });
+    await expect(readManagerProcessFailure(directory, allocationId)).rejects.toThrow(/bounded/);
+  } finally { await fs.rm(directory, { recursive: true }); }
+});
+
+it("keeps metadata read and handle close failures independently", async () => {
+  const { collectManagerProcessFailure } = await diagnosticFixture();
+  const { io } = inertProc();
+  io.open.mockResolvedValue({ read: async () => { throw Object.assign(Error("Read failed."), { code: "EIO" }); },
+    close: async () => { throw Error("Close failed."); } });
+  const value = await collectManagerProcessFailure(nativeFailure(), allocationId, io);
+  expect(value.status.self.error.errors).toEqual([expect.objectContaining({ code: "EIO" }), expect.objectContaining({ message: "Close failed." })]);
+});
+
+it("collects only fixed bounded supporting reads and keeps every diagnostic command error", async () => {
+  const { collectManagerSupportingDiagnostics } = await runner();
+  const primary = Error("Original systemd-run failed.");
+  const root = vi.fn(async file => { if (file === "/usr/bin/uname") throw Object.assign(Error("Version read failed."), { code: 9 }); return { stdout: "inert-supporting-data" }; });
+  const asUser = vi.fn(async () => ({ stdout: "inert-user-unit-data" }));
+  const value = await collectManagerSupportingDiagnostics(root, asUser, 1002, allocationId);
+  expect(value.kind).toBe("supporting-manager-diagnostics-not-authority");
+  expect(value.reads.kernel).toMatchObject({ error: { code: 9 } });
+  expect(value.errors).toHaveLength(1);
+  expect(primary.message).toBe("Original systemd-run failed.");
+  for (const call of [...root.mock.calls, ...asUser.mock.calls]) {
+    expect(call[2]).toBe(5000);
+    expect(call[3]).toBe(16384);
+    expect(call[1].join(" ")).not.toMatch(/environ|cmdline|\bmem\b|--set|set-property|daemon-reload|restart|ptrace_scope|PR_SET_|CAP_SYS_PTRACE/);
+  }
+  const journal = root.mock.calls.find(call => call[0] === "/usr/bin/journalctl");
+  expect(journal[1]).toContain("--kernel");
+  expect(journal[1]).not.toContain("_UID=1002");
+});
+
+it("reads the original A failure before cleanup and never substitutes diagnostics for acceptance", async () => {
+  const source = await fs.readFile(new URL("./managed-bridge-manager.mjs", import.meta.url), "utf8");
+  const fixture = await fs.readFile(new URL("./fixtures/managed-bridge-manager.mjs", import.meta.url), "utf8");
+  expect(source.indexOf('"read-failure"')).toBeGreaterThan(source.indexOf('await asUser("/usr/bin/systemd-run"'));
+  expect(source.indexOf('"read-failure"')).toBeLessThan(source.indexOf('"disable-linger"'));
+  expect(source).toContain("report.diagnosticErrors");
+  expect(source).toContain("report.cleanupErrors");
+  expect(source).toContain("report.primaryErrors");
+  expect(source).toContain("throw error");
+  expect(fixture).toContain("await collectManagerProcessFailure(error");
+  expect(fixture.indexOf("await writeManagerProcessFailure")).toBeLessThan(fixture.indexOf("process.exitCode = 1"));
+  expect(fixture).not.toMatch(/native\.observeService\(\).*catch.*native\.observeService/s);
+});
+
+it("retains the exact startup failure when failure-file and supporting reads also fail", async () => {
+  const { runManagerHandoff } = await runner();
+  const primary = Object.assign(Error("Original startup failed."), { code: 1 });
+  const diagnostic = Object.assign(Error("Original failure file is absent."), { code: "ENOENT" });
+  const support = Object.assign(Error("Supporting read denied."), { code: "EACCES" });
+  const asUser = vi.fn(async (_file, args) => {
+    if (args.includes("read-failure")) throw diagnostic;
+    if (args.includes("show")) throw support;
+    throw primary;
+  });
+  const root = vi.fn(async () => { throw support; });
+  const report = {}, diagnosticFailures = [];
+  await expect(runManagerHandoff({ root, asUser, uid: 1002, allocationId, executable: "/sdk/bin/node",
+    fixture: "/home/cloudx-manager-ci/smoke/fixture.mjs", directory: "/home/cloudx-manager-ci/smoke", report, diagnosticFailures })).rejects.toBe(primary);
+  expect(diagnosticFailures[0]).toBe(diagnostic);
+  expect(diagnosticFailures.slice(1)).toEqual(Array(7).fill(support));
+  expect(asUser.mock.calls.filter(call => call[0] === "/usr/bin/systemd-run")).toHaveLength(1);
+  expect(report).not.toHaveProperty("result");
+  expect(report.supportingDiagnostics.kind).toBe("supporting-manager-diagnostics-not-authority");
+});
+
+it("does not collect failure diagnostics or reattempt startup after a successful launch", async () => {
+  const { runManagerHandoff } = await runner();
+  const asUser = vi.fn(async () => ({ stdout: "" })), root = vi.fn();
+  const report = {}, diagnosticFailures = [];
+  await runManagerHandoff({ root, asUser, uid: 1002, allocationId, executable: "/sdk/bin/node",
+    fixture: "/home/cloudx-manager-ci/smoke/fixture.mjs", directory: "/home/cloudx-manager-ci/smoke", report, diagnosticFailures });
+  expect(asUser).toHaveBeenCalledTimes(1);
+  expect(root).not.toHaveBeenCalled();
+  expect(diagnosticFailures).toEqual([]);
+  expect(report).toEqual({});
+});
+
+it("preserves missing failure-file errno rather than treating it as a pending result", async () => {
+  const { readManagerProcessFailure } = await diagnosticFixture();
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "manager-failure-absent-"));
+  try { await expect(readManagerProcessFailure(directory, allocationId)).rejects.toMatchObject({ code: "ENOENT" }); }
+  finally { await fs.rmdir(directory); }
+});
+
+it("retains both failure-metadata write and close errors without deleting or replacing evidence", async () => {
+  const { writeManagerProcessFailure } = await diagnosticFixture();
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "manager-failure-write-"));
+  const original = await fs.lstat(directory, { bigint: true });
+  const write = Error("Original diagnostic write failed."), close = Error("Original diagnostic close failed.");
+  const io = { lstat: fs.lstat.bind(fs), realpath: fs.realpath.bind(fs), open: vi.fn(async () => ({
+    writeFile: async () => { throw write; }, close: async () => { throw close; },
+  })) };
+  try { await expect(writeManagerProcessFailure(directory, {}, original, io)).rejects.toMatchObject({ errors: [write, close], cause: write }); }
+  finally { await fs.rmdir(directory); }
+});
+
+it("enforces supporting command output limits with an inert Node child", async () => {
+  const { command } = await runner();
+  await expect(command(process.execPath, ["-e", 'process.stdout.write("x".repeat(20000));'], 5000, 16384))
+    .rejects.toMatchObject({ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+});
+
+it("retains original bus-owner context when a later diagnostic failure must be printed", async () => {
+  const { managerDiagnosticError } = await diagnosticFixture();
+  const original = nativeFailure();
+  const value = managerDiagnosticError(new AggregateError([original, Error("Failure file write failed.")], "Original and diagnostic failure."));
+  expect(value.errors[0]).toMatchObject({ busOwner: original.busOwner, phase: original.phase, errno: 13 });
+  expect(value.errors[1].message).toBe("Failure file write failed.");
+});
+
+it("does not report an unfinished status field or mount line as a complete fact", async () => {
+  const { collectManagerProcessFailure } = await diagnosticFixture();
+  const { io } = inertProc();
+  io.open.mockImplementation(async file => {
+    const ending = file.endsWith("/status") ? "Uid:\t1002\t10" : file.endsWith("/mountinfo") ? "3 2 0:2 / /proc rw - proc proc rw" : "inert-profile";
+    const bytes = Buffer.from("x".repeat(16384 - ending.length - 1) + "\n" + ending);
+    return { read: async (buffer, offset, length) => ({ bytesRead: bytes.copy(buffer, offset, offset, offset + length) }), close: async () => {} };
+  });
+  const value = await collectManagerProcessFailure(nativeFailure(), allocationId, io);
+  expect(value.status.self.value.complete).toBe(false);
+  expect(value.status.self.value.fields).not.toHaveProperty("Uid");
+  expect(value.procMounts.value).toMatchObject({ complete: false, text: "" });
+});
