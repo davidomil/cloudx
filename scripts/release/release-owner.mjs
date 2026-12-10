@@ -37,9 +37,10 @@ import { assertSelectedRuntimeCompatibility } from "./runtime-compatibility.mjs"
 import { isProcessIdentity, processIdentity } from "./process-identity.mjs";
 import { readApplicationDependencyCommand } from "./application-dependencies.mjs";
 import { credentialMutationKinds } from "./credential-mutations.mjs";
-import { OriginalCredentialProgram, readCredentialEvidence } from "./original-credential-program.mjs";
+import { readCredentialEvidence } from "./original-credential-program.mjs";
 import { OriginalCredentialExecution } from "./original-credential-execution.mjs";
 import { credentialFileEffect } from "./credential-file-effect.mjs";
+import { OriginalPlannerEnrollments } from "./original-planner-enrollments.mjs";
 import {
   admitServiceQuery,
   resolveServiceQueryTarget,
@@ -260,6 +261,7 @@ export class InstallationOwner {
   #installerGrant;
   #roleLaunches;
   #credentialMutations = new Map();
+  #plannerEnrollments;
   #installationHost;
   #accountAuthorities = new Map();
   #bootstrapConfigurationFile;
@@ -316,6 +318,18 @@ export class InstallationOwner {
     );
     this.#roleLaunches = launches;
     launches.bindCredentialMutationOwner(this);
+    this.#plannerEnrollments = new OriginalPlannerEnrollments(this);
+  }
+
+  plannerContext(registry, state, allocation) {
+    assert(registry === this.#plannerEnrollments && registry instanceof OriginalPlannerEnrollments && this.#roleLaunches,
+      "The exact original installation planner registry is required.");
+    return this.#roleLaunches.accountCredentialContext(state, allocation, this);
+  }
+
+  async dispatchPlannerCommand(allocation, command, launches) {
+    assert(launches === this.#roleLaunches && this.#plannerEnrollments, "Only the original role dispatcher can enroll planner work.");
+    return this.#plannerEnrollments.dispatch(allocation, command);
   }
 
   async dispatchAccountCredentialMutation(allocation, value, launches) {
@@ -343,9 +357,8 @@ export class InstallationOwner {
       const prior = state.handoffs[key];
       assert(!prior?.credentialWriter && !prior?.mutation && !state.leases[leaseId] && !state.consumedSettlements[mutation.mutationId],
         "The original account credential writer or mutation remains unresolved; adoption and replay are refused.");
-      const origin = findOperationByDigest(state, allocation.manifestDigest);
       const program = mutation.purpose === "create-api-key"
-        ? await OriginalCredentialProgram.fromSelection(this.store, origin.manifest, allocation.manifestDigest, "claude") : null;
+        ? await this.#plannerEnrollments.programFor(state, allocation, writer) : null;
       const components = [...new Set([...allocation.components, ...(program?.describe().components ?? [])])].sort();
       assert(components.length <= 256, "Credential mutation dependency closure exceeds its budget.");
       await this.journal.withTransaction(current => {
@@ -357,6 +370,7 @@ export class InstallationOwner {
         currentCapacity.allocations.push({ mutationId: mutation.mutationId, accountId: mutation.accountId });
         current.handoffs["account-credential-mutations"] = currentCapacity;
         current.leases[leaseId] = { kind: "account-credential", components, consumer: writer, executions: [] };
+        if (program) this.#plannerEnrollments.commitSourceReservation(current, allocation, writer);
       });
       this.#credentialMutations.set(mutation.mutationId, { writer, program, components, executions: [] });
       const reference = this.#accountAuthorities.get(mutation.accountId);
@@ -429,6 +443,7 @@ export class InstallationOwner {
         same(entry.binding, original.executions[index].binding) && same(entry.proof, original.executions[index].proof)),
       "The complete durable credential child set changed before settlement.");
       current.consumedSettlements[mutation.mutationId] = { purpose: "owned-credential-mutation", writer, checkpoint: command.checkpoint, executions };
+      if (original.program) this.#plannerEnrollments.retainSource(current, allocation, writer, command.checkpoint, documentWriter.pendingAccount, original.components);
       delete current.handoffs[key].credentialWriter;
       delete current.leases[leaseId];
     });

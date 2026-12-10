@@ -22,6 +22,7 @@ import type { DurableTerminalProcessFactory } from "../terminal/DurableTerminalP
 import type { OriginalApplicationDependencyClient } from "../../../../scripts/release/application-dependency-channel.mjs";
 import type { AgentAccountStore } from "../agents/AgentAccountStore.js";
 import { LifecycleAccountCredentialMutations } from "../agents/LifecycleAccountCredentialMutations.js";
+import { LifecyclePlannerExecutions } from "../agents/LifecyclePlannerExecutions.js";
 
 export type LifecycleAdmission = "passive" | "active" | "draining" | "fenced";
 
@@ -32,6 +33,7 @@ export class LifecycleRuntime {
   private fencing?: Promise<void>;
   private readonly domains = new Map<string, LifecycleDomainAdmission>();
   #accountCredentialMutations?: LifecycleAccountCredentialMutations;
+  #plannerExecutions?: LifecyclePlannerExecutions;
 
   constructor(
     private readonly options: RuntimeBinding & {
@@ -58,6 +60,13 @@ export class LifecycleRuntime {
     if (!this.options.applicationDependencies)
       throw new Error("Account credential mutations require the original receiving dependency client.");
     this.#accountCredentialMutations = new LifecycleAccountCredentialMutations(accounts, this, this.options.applicationDependencies);
+  }
+
+  ownPlannerExecutions(accounts: AgentAccountStore): void {
+    this.assertCanOpen();
+    if (this.#plannerExecutions) throw new Error("The original lifecycle planner owner is already composed.");
+    if (!this.options.applicationDependencies) throw new Error("Planner execution requires the original receiving dependency client.");
+    this.#plannerExecutions = new LifecyclePlannerExecutions(accounts, this, this.options.applicationDependencies);
   }
 
   domain(domainId: string): LifecycleDomainAdmission {

@@ -52,6 +52,7 @@ export function retainedRoleActors({
     "application-dependency-channel.mjs",
     "credential-mutations.mjs", "original-credential-program.mjs", "original-credential-execution.mjs",
     "runtime-inventory.mjs", "credential-file-effect.mjs",
+    "planner-executions.mjs", "original-planner-enrollments.mjs",
     "release-owner.mjs", "installation-host.mjs", "candidate-supervisor.mjs",
     "validation.mjs", "completion-proof.mjs", "provider-state.mjs",
     "systemd-candidate-manager.mjs", "artifact-store.mjs", "artifact-file.mjs", "runtime-compatibility.mjs",

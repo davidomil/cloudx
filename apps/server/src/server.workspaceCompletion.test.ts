@@ -112,12 +112,12 @@ async function fixture(memoryJournal = false, withSessions = false, restoreLocal
     const archive = path.join(root, `${id}.tar`);
     await create({ file: archive, cwd: directory, portable: true, noMtime: true }, [file.path]);
     const archiveBytes = await fsp.readFile(archive);
-    const component = { id, digest: `sha256:${createHash("sha256").update(archiveBytes).digest("hex")}`, size: archiveBytes.length,
+    const component = { id, digest: `sha256:${createHash("sha256").update(archiveBytes).digest("hex")}`, size: archiveBytes.length, source: { format: "tar" },
       dependencies: id === "lifecycle" ? ["node", "bootstrap"] : [], files: [file] };
     const installed = store.componentPath(component.digest);
     await fsp.rename(directory, installed);
     await fsp.writeFile(path.join(installed, ".receipt.json"), JSON.stringify({
-      schema: 1, digest: component.digest, size: component.size, files: component.files,
+      schema: 1, format: "tar", digest: component.digest, size: component.size, files: component.files,
     }));
     components.push(component);
   }

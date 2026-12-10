@@ -1,6 +1,13 @@
 import type { RoleAllocation } from "./role-launches.mjs";
 import type { ApplicationDependencyCommand, ApplicationDependencyReservation, ApplicationDependencyResult } from "./application-dependencies.mjs";
 import type { CredentialMutationCommand, CredentialMutationResult } from "./credential-mutations.mjs";
+import type { PlannerCommand, PlannerResult } from "./planner-executions.mjs";
+
+export interface PlannerExecutionChannel {
+  reserveSource(command: Extract<PlannerCommand, { kind: "reserve-planner-source" }>): Promise<Extract<PlannerResult, { stage: "source-reserved" }>>;
+  publishSource(command: Extract<PlannerCommand, { kind: "publish-planner-source" }>): Promise<Extract<PlannerResult, { stage: "source-retained" }>>;
+  beginPreparation(command: Extract<PlannerCommand, { kind: "begin-planner-preparation" }>): Promise<Extract<PlannerResult, { stage: "preparation-begun" }>>;
+}
 
 export interface AccountCredentialMutationChannel {
   begin(command: Extract<CredentialMutationCommand, { kind: "begin-credential-mutation" }>): Promise<Extract<CredentialMutationResult, { stage: "begun" }>>;
@@ -15,6 +22,7 @@ export class OriginalApplicationDependencyClient {
   static receive(allocation: RoleAllocation): OriginalApplicationDependencyClient;
   assertCurrent(): void;
   reserveAccountCredentialMutations(): { claim(): AccountCredentialMutationChannel };
+  reservePlannerExecutions(): { claim(): PlannerExecutionChannel };
   apply(command: Extract<ApplicationDependencyCommand, { kind: "reserve-session" }>): Promise<ApplicationDependencyReservation>;
   apply(command: ApplicationDependencyCommand): Promise<ApplicationDependencyResult>;
 }

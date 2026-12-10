@@ -35,7 +35,7 @@ it("refuses new account composition after lifecycle fencing begins", async () =>
   await expect(fs.stat(context.data)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-it("composes the one actual service account store before publishing account consumers", async () => {
+it.each(["ownAccountCredentialMutations", "ownPlannerExecutions"])("composes %s on the one actual service account store before publishing consumers", async method => {
   const source = ts.createSourceFile("server.ts", await fs.readFile(new URL("../server.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
   const services = source.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "buildServices");
   if (!services || !ts.isFunctionDeclaration(services) || !services.body) throw new Error("The actual buildServices declaration is required.");
@@ -43,7 +43,7 @@ it("composes the one actual service account store before publishing account cons
   const bindings: ts.CallExpression[] = [];
   const visit = (node: ts.Node): void => {
     if (ts.isNewExpression(node) && node.expression.getText(source) === "AgentAccountStore") constructors.push(node);
-    if (ts.isCallExpression(node) && node.expression.getText(source) === "lifecycle?.ownAccountCredentialMutations") bindings.push(node);
+    if (ts.isCallExpression(node) && node.expression.getText(source) === `lifecycle?.${method}`) bindings.push(node);
     ts.forEachChild(node, visit);
   };
   visit(services.body);

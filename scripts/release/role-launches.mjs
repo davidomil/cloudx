@@ -18,6 +18,7 @@ import { SystemdOriginalPlacement } from "./systemd-original-placement.mjs";
 import { ApplicationDependencies, readApplicationDependencyCommand } from "./application-dependencies.mjs";
 import { InstallationOwner } from "./release-owner.mjs";
 import { credentialMutationKinds } from "./credential-mutations.mjs";
+import { plannerCommandKinds } from "./planner-executions.mjs";
 
 const roles = ["web", "lifecycle", "broker", "host"];
 const processEnvironment = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -673,6 +674,8 @@ export class OriginalRoleLaunches {
           await this.#current(allocation);
           const result = credentialMutationKinds.includes(command.kind)
             ? await this.#credentialMutationOwner.dispatchAccountCredentialMutation(allocation, command, this)
+            : plannerCommandKinds.includes(command.kind)
+              ? await this.#credentialMutationOwner.dispatchPlannerCommand(allocation, command, this)
             : await writer.apply(command);
           await this.#current(allocation);
           this.journal.readExisting(assertWriter);

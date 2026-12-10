@@ -1,5 +1,5 @@
 import fs, { constants } from "node:fs/promises";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import childProcess from "node:child_process";
@@ -24,6 +24,7 @@ let childClosed;
 let childOutput = "";
 const commands = [];
 let owner;
+let sourceReservedBeforeData = false;
 const originalSpawn = childProcess.spawn;
 childProcess.spawn = (...args) => {
   if (!args[2]?.stdio?.includes("ipc")) return originalSpawn(...args);
@@ -33,6 +34,9 @@ childProcess.spawn = (...args) => {
   for (const stream of [child.stdout, child.stderr]) stream.on("data", bytes => { childOutput = (childOutput + bytes).slice(-65536); });
   const send = child.send.bind(child);
   child.send = (message, done) => {
+    if (message.type === "cloudx-application-dependency-result" && message.result?.stage === "source-reserved")
+      sourceReservedBeforeData = !existsSync(path.join(root, "data"));
+    if (message.type === "cloudx-application-dependency-result" && mode === "create-planner-dropped" && message.result?.stage === "source-retained") { done(null); return true; }
     if (message.type === "cloudx-application-dependency-result" && ["dropped-reply", "create-dropped-reply"].includes(mode) && message.result?.stage === "settled") { done(null); return true; }
     if (message.type === "cloudx-application-dependency-result" && mode.startsWith("create-") && message.result?.stage === "begun") {
       void (async () => {
@@ -154,6 +158,8 @@ try {
   await request(endpoint, "/fixture-stop");
   await childClosed;
   const report = { type: "result", result, commands, handoff: state.handoffs[`account-authority:${result.accountId}`],
+    sourceReservedBeforeData,
+    plannerLedger: state.handoffs["planner-enrollments"],
     leases: Object.keys(state.leases), consumed: mode === "capacity" ? [] : Object.values(state.consumedSettlements),
     consumedCount: Object.keys(state.consumedSettlements).length, parentPid: process.pid };
   await new Promise((resolve, reject) => process.send(report, error => error ? reject(error) : resolve()));

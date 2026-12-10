@@ -104,7 +104,7 @@ export async function packReceivedHostFixture({
   );
   const entry = { componentId: component.id, path: "role-bootstrap.mjs" };
   const manifest = {
-    schema: 2,
+    schema: 3,
     release: "packaged-native-host-observation-source-fixture",
     platform: `${process.platform}-${process.arch}`,
     components: [component, alternate],

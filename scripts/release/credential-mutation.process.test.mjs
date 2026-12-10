@@ -44,13 +44,16 @@ it("settles fresh Claude key creation through the actual runtime, verified progr
   expect(report.result.secretInPolicy).toBe(false);
   expect(report.result.checkpointSucceeded).toBe(true);
   expect(report.commands.map(command => command.kind)).toEqual([
+    "reserve-planner-source",
     "begin-credential-mutation", "reserve-credential-execution", "complete-credential-execution",
-    "reserve-credential-execution", "complete-credential-execution", "settle-credential-mutation",
+    "reserve-credential-execution", "complete-credential-execution", "settle-credential-mutation", "publish-planner-source",
   ]);
   expect(report.consumed).toHaveLength(1);
   expect(report.consumed[0].writer.mutation.purpose).toBe("create-api-key");
   expect(report.consumed[0].executions).toHaveLength(2);
   expect(report.leases.some(lease => lease.startsWith("account-credential:"))).toBe(false);
+  expect(report.leases).toContain(`planner-source:${report.consumed[0].writer.mutation.mutationId}`);
+  expect(report.plannerLedger.allocations[0].stage).toBe("source-retained");
 }, 65000);
 
 it.each(["create-tampered-program", "create-checkpoint", "create-dropped-reply", "create-foreign-receipt", "create-effect-checkpoint", "create-policy-conflict",
@@ -65,7 +68,7 @@ it.each(["create-tampered-program", "create-checkpoint", "create-dropped-reply",
   if (mode === "create-dropped-reply") expect(report.consumed).toHaveLength(1);
   if (mode === "create-tampered-program") expect(report.leases.some(lease => lease.startsWith("account-credential:"))).toBe(true);
   if (["create-checkpoint", "create-tampered-program", "create-policy-conflict", "create-foreign-receipt", "create-foreign-program-reply", "create-foreign-document-owner"].includes(mode)) expect(report.result.homeExists).toBe(false);
-  if (mode === "create-foreign-program-reply") expect(report.commands.map(command => command.kind)).toEqual(["begin-credential-mutation"]);
+  if (mode === "create-foreign-program-reply") expect(report.commands.map(command => command.kind)).toEqual(["reserve-planner-source", "begin-credential-mutation"]);
   if (mode === "create-foreign-settlement-owner") {
     expect(report.leases.some(lease => lease.startsWith("account-credential:"))).toBe(true);
     expect(report.consumed).toEqual([]);

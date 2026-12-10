@@ -36,6 +36,7 @@ import { AccountCredentialWriter } from "./AccountCredentialWriter.js";
 import { LifecycleAccountCredentialMutations } from "./LifecycleAccountCredentialMutations.js";
 import { OwnedAccountDeletion } from "./OwnedAccountDeletion.js";
 import { OwnedApiKeyCredential } from "./OwnedApiKeyCredential.js";
+import { LifecyclePlannerExecutions, type PlannerPreparation } from "./LifecyclePlannerExecutions.js";
 import type { CredentialMutation, CredentialStep } from "../../../../scripts/release/credential-mutations.mjs";
 
 import { InstallationOwner, type ConversationContextAccountBinding, type ConversationContextAuthorityReference } from "../../../../scripts/release/release-owner.mjs";
@@ -235,6 +236,7 @@ export class AgentAccountStore {
   #ownedCredentialMutations = new WeakMap<object, OwnedCredentialMutationRecord>();
   #pendingCredentialAccounts = new Set<string>();
   #retainedCredentialEffects = new Map<string, OwnedApiKeyCredential>();
+  #plannerExecutions?: LifecyclePlannerExecutions;
 
   constructor(
     readonly dataDir: string,
@@ -280,10 +282,56 @@ export class AgentAccountStore {
     return structuredClone({ mutation: record.mutation, before: record.before, ...(record.checkpoint ? { checkpoint: record.checkpoint } : {}) });
   }
 
+  bindPlannerExecutions(owner: LifecyclePlannerExecutions): void {
+    if (!(owner instanceof LifecyclePlannerExecutions) || Object.getPrototypeOf(owner) !== LifecyclePlannerExecutions.prototype || this.#plannerExecutions)
+      throw new PluginSessionOwnershipError("Bind the actual original planner owner exactly once.");
+    owner.assertStore(this);
+    if (this.#plannerRequests) owner.bindRequests(this.#plannerRequests);
+    this.#plannerExecutions = owner;
+  }
+
+  readOwnedPlannerCreation(token: object, planner: LifecyclePlannerExecutions, credentials: LifecycleAccountCredentialMutations) {
+    const record = this.#ownedCredentialMutations.get(token);
+    if (planner !== this.#plannerExecutions || !record) throw new PluginSessionOwnershipError("The original private planner creation is required.");
+    this.readOwnedAccountMutation(token, credentials);
+    const effect = this.#retainedCredentialEffects.get(record.writer.id);
+    if (!effect || !record.checkpoint || !record.writer.pendingAccount)
+      throw new PluginSessionOwnershipError("The original planner credential effect and document checkpoint are required.");
+    return { mutation: structuredClone(record.mutation), checkpoint: structuredClone(record.checkpoint), effect, account: publicAccount(record.writer.pendingAccount) };
+  }
+
+  readOwnedPlannerReservation(token: object, planner: LifecyclePlannerExecutions, credentials: LifecycleAccountCredentialMutations) {
+    const record = this.#ownedCredentialMutations.get(token);
+    if (planner !== this.#plannerExecutions || credentials !== this.#credentialMutations || !record ||
+      this.contextGates.get(record.mutation.accountId) !== record.gate || record.gate.failed ||
+      !this.#pendingCredentialAccounts.has(record.mutation.accountId) || this.#activeCredentialWriters.has(record.writer.id))
+      throw new PluginSessionOwnershipError("The exact original pre-effect fresh creation is required.");
+    credentials.assertCurrent();
+    return structuredClone({ mutation: record.mutation, before: record.before });
+  }
+
+  async assertPlannerSourceCurrent(owner: LifecyclePlannerExecutions, expected: AgentAccount): Promise<void> {
+    if (owner !== this.#plannerExecutions) throw new PluginSessionOwnershipError("The exact original planner source owner is required.");
+    await this.serialized(async () => {
+      const stored = await this.readContextAccounts();
+      this.requireCredentialWritersJoined(stored, expected.id);
+      const account = stored.accounts.find(account => account.id === expected.id);
+      if (!account || this.contextGates.has(expected.id) || !isDeepStrictEqual(publicAccount(account), expected))
+        throw new PluginSessionOwnershipError("The original planner account source changed.");
+    });
+  }
+
+  preparePlannerExecution(request: PlannerRequest, operation: PlannerOperation): Promise<PlannerPreparation> {
+    if (!this.#plannerExecutions) throw new PluginSessionOwnershipError("Planning requires its original lifecycle planner owner.");
+    return this.#plannerExecutions.prepare(request, operation);
+  }
+
   createOwnedApiKeyAccount(account: AgentAccount, apiKey: string, owner: LifecycleAccountCredentialMutations, signal?: AbortSignal): Promise<AgentAccount> {
     return this.withAccountPersistence(async () => {
       if (owner !== this.#credentialMutations || account.providerId !== "claude" || account.kind !== "api-key")
         throw new PluginSessionOwnershipError("The exact original Claude API-key creation owner is required.");
+      const planners = this.#plannerExecutions;
+      if (!planners) throw new PluginSessionOwnershipError("Fresh key source custody requires the original lifecycle planner owner.");
       signal?.throwIfAborted();
       owner.assertCurrent();
       const gate: ConversationContextGate = { invalidated: true, credentialMutation: "api-key" };
@@ -299,6 +347,13 @@ export class AgentAccountStore {
       this.#pendingCredentialAccounts.add(account.id);
       this.#ownedCredentialMutations.set(token, record);
       try {
+        await this.serialized(async () => {
+          const stored = await this.readContextAccounts();
+          this.requireCredentialWritersJoined(stored, account.id);
+          if (this.accountCapacity(stored) + this.#pendingAccountCreates >= MAX_ACCOUNTS || stored.credentialWriters!.length >= 1024 || stored.accounts.some(current => current.id === account.id))
+            throw new PluginSessionOwnershipError("Original account or credential-writer pending capacity is exhausted.");
+        });
+        await planners.reserveSource(token, owner);
         await this.serialized(async () => {
           const stored = await this.readContextAccounts();
           this.requireCredentialWritersJoined(stored, account.id);
@@ -369,7 +424,7 @@ export class AgentAccountStore {
           await owner.settle(token);
           await this.checkpointOwnedDeletionDocument(stored, original);
           await effect.checkpoint();
-          await effect.close();
+          await planners.publishSource(token, owner);
           this.#retainedCredentialEffects.delete(writerRecord.id);
           assertCurrent();
           stored.accounts.push(published);
@@ -605,6 +660,7 @@ export class AgentAccountStore {
 
   bindPlannerRequests(owner: { assertPlannerRequest(request: unknown, execution: ServiceExecutionInput["execution"]): void }): void {
     if (this.#plannerRequests) throw new Error("The original planner request owner is already bound.");
+    this.#plannerExecutions?.bindRequests(owner);
     this.#plannerRequests = owner;
   }
 
@@ -630,6 +686,10 @@ export class AgentAccountStore {
   }
 
   async runPlannerExecution<T>(request: PlannerRequest, operation: PlannerOperation, run: (prepared: PreparedPlannerExecution) => Promise<T>): Promise<T> {
+    if (this.#plannerExecutions) {
+      await this.preparePlannerExecution(request, operation);
+      throw new PluginSessionOwnershipError("Original native policy qualification and final planner settlement are unavailable; no final plan was admitted.");
+    }
     operation = Object.freeze(structuredClone(operation));
     this.assertPlannerRequest(request, request.execution);
     for (const work of this.#plannerWork.get(request.selection.plannerAccountId) ?? [])
@@ -1352,6 +1412,8 @@ export class AgentAccountStore {
     await this.queue;
     if (this.#accountPersistenceFailure)
       throw this.#accountPersistenceFailure.error;
+    if (this.#pendingCredentialAccounts.size)
+      throw new PluginSessionOwnershipError("The original pending credential sources require exact settlement before checkpoint.");
     if ([...this.contextGates.values()].some(gate => gate.login))
       throw new PluginSessionOwnershipError("The original login credential writer settlement remains unresolved.");
     signal?.throwIfAborted();

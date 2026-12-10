@@ -105,6 +105,12 @@ export interface BootstrapReservation extends BootstrapReference {
   deadlineMs: number;
 }
 export class InstallationOwner {
+  plannerContext(registry: import("./original-planner-enrollments.mjs").OriginalPlannerEnrollments,
+    state: import("./journal.mjs").InstallationState, allocation: import("./role-launches.mjs").RoleAllocation):
+    { instanceId: string; dataDir: string; execution: SettlementExecution & { pid: number; identity: string } };
+  dispatchPlannerCommand(allocation: import("./role-launches.mjs").RoleAllocation,
+    command: import("./planner-executions.mjs").PlannerCommand,
+    launches: import("./role-launches.mjs").OriginalRoleLaunches): Promise<import("./planner-executions.mjs").PlannerResult>;
   dispatchAccountCredentialMutation(
     allocation: import("./role-launches.mjs").RoleAllocation,
     command: import("./credential-mutations.mjs").CredentialMutationCommand,

@@ -6,6 +6,7 @@ import { ReleaseJournal } from "./journal.mjs";
 import { assertRoleOwnership, assertRoleSelection } from "./role-launches.mjs";
 import { readApplicationDependencyCommand } from "./application-dependencies.mjs";
 import { credentialMutationKinds, readCredentialMutationResult } from "./credential-mutations.mjs";
+import { plannerCommandKinds, readPlannerResult } from "./planner-executions.mjs";
 
 const original = Symbol("original application dependency channel");
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -46,6 +47,8 @@ export class OriginalApplicationDependencyClient {
   #listeners;
   #credentialChannel;
   #credentialReserved = false;
+  #plannerChannel;
+  #plannerReserved = false;
 
   constructor(token, allocation) {
     assert(token === original, "Only the original native application dependency channel can construct this client.");
@@ -110,6 +113,7 @@ export class OriginalApplicationDependencyClient {
   async apply(value) {
     const command = readApplicationDependencyCommand(value);
     assert(!credentialMutationKinds.includes(command.kind), "Use the original one-use account credential channel, not generic command data.");
+    assert(!plannerCommandKinds.includes(command.kind), "Use the original private planner channel, not generic command data.");
     return this.#apply(command);
   }
 
@@ -117,6 +121,26 @@ export class OriginalApplicationDependencyClient {
     assert(!this.#credentialReserved, "The original account credential owner is already bound.");
     this.#credentialReserved = true;
     return Object.freeze({ claim: () => this.#claimAccountCredentialMutations() });
+  }
+
+  reservePlannerExecutions() {
+    assert(!this.#plannerReserved, "The original planner execution owner is already bound.");
+    this.#plannerReserved = true;
+    return Object.freeze({ claim: () => {
+      this.assertCurrent();
+      assert(!this.#plannerChannel, "The original planner execution channel is already claimed.");
+      const apply = (kind, value) => {
+        const command = readApplicationDependencyCommand(value);
+        assert(command.kind === kind, "Use the exact original planner command stage.");
+        return this.#apply(command);
+      };
+      this.#plannerChannel = Object.freeze({
+        reserveSource: command => apply("reserve-planner-source", command),
+        publishSource: command => apply("publish-planner-source", command),
+        beginPreparation: command => apply("begin-planner-preparation", command),
+      });
+      return this.#plannerChannel;
+    } });
   }
 
   #claimAccountCredentialMutations() {
@@ -192,6 +216,11 @@ export class OriginalApplicationDependencyClient {
           const result = readCredentialMutationResult(message.result, pending.message.command);
           assert(result.stage !== "begun" || result.program === null || result.program.manifestDigest === this.#allocation.manifestDigest,
             "The original credential program must belong to this exact received allocation manifest.");
+        }
+        else if (plannerCommandKinds.includes(pending.message.command.kind)) {
+          const result = readPlannerResult(message.result, pending.message.command);
+          assert(result.stage === "source-reserved" || result.source.manifestDigest === this.#allocation.manifestDigest && result.source.lifecycleGeneration === String(this.#allocation.generation),
+            "The original planner source must belong to this exact selected lifecycle allocation.");
         }
         else assert(message.result === null, "Original socket dependency result must encode undefined as null.");
       } else {
