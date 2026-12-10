@@ -11,6 +11,7 @@ import {
   validateManifest,
 } from "./manifest.mjs";
 import { RuntimeCompatibilityProducer } from "./runtime-compatibility-producer.mjs";
+import { OriginalCredentialProgram } from "./original-credential-program.mjs";
 
 async function archiveIdentity(file, component) {
   const info = await fs.lstat(file, { bigint: true });
@@ -100,6 +101,14 @@ export async function verifyReleaseArtifacts({ manifest, artifactDirectory }) {
         directory: store.componentPath(component.digest),
       }).verify({ role, entrypoint: entry.path });
     }
+    for (const provider of ["claude", "codex"])
+      if (approved.entrypoints?.[`credential-${provider}`])
+        await OriginalCredentialProgram.fromSelection(
+          store,
+          approved,
+          manifestDigest(approved),
+          provider,
+        );
     for (const { file, component, identity } of archives)
       assert(
         (await archiveIdentity(file, component)) === identity,
