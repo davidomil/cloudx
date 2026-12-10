@@ -52,8 +52,8 @@ export function syncDirectory(directory: string): Promise<void>;
 export function writeDurableJson(file: string, value: unknown): Promise<void>;
 export class ReleaseJournal {
   constructor(root: string);
-  root: string;
-  file: string;
+  readonly root: string;
+  readonly file: string;
   read(): Promise<InstallationState>;
   readExisting<T>(read: (state: InstallationState) => T): T;
   assertOriginalMutator(state: InstallationState): void;

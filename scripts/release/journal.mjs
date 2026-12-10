@@ -250,8 +250,11 @@ export class ReleaseJournal {
   #delegation;
   #managedEpochUsed = false;
   constructor(root) {
-    this.root = path.resolve(root);
-    this.file = path.join(this.root, "registry.sqlite");
+    root = path.resolve(root);
+    Object.defineProperties(this, {
+      root: { value: root, enumerable: true },
+      file: { value: path.join(root, "registry.sqlite"), enumerable: true },
+    });
     this.metrics = { reads: {}, writes: {}, enumerations: {} };
   }
   bindOriginalMutator(custody, { epoch }) {
