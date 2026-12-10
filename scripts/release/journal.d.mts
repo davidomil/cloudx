@@ -56,6 +56,7 @@ export class ReleaseJournal {
   file: string;
   read(): Promise<InstallationState>;
   readExisting<T>(read: (state: InstallationState) => T): T;
+  assertOriginalMutator(state: InstallationState): void;
   readManagedEpochSnapshot<T>(
     read: (state: InstallationState, storageDigest: string) => T,
   ): T;

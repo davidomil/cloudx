@@ -252,6 +252,44 @@ it("fences reconstructed journal writers once the original durable custody ancho
   expect((await f.journal.read()).bindings.foreign).toBeUndefined();
 });
 
+it("asserts the private original mutator epoch without changing the registry", async () => {
+  const context = await installation();
+  const before = await context.journal.read();
+  const writes = structuredClone(context.journal.metrics.writes);
+  expect(context.journal.readExisting(state => context.journal.assertOriginalMutator(state))).toBeUndefined();
+  expect(await context.journal.read()).toEqual(before);
+  expect(context.journal.metrics.writes).toEqual(writes);
+});
+
+it.each(["unbound journal", "wrong epoch", "foreign identity", "missing bootstrap", "missing mutator", "caller override"])(
+  "refuses %s in the read-only original epoch assertion", async condition => {
+    const context = await installation();
+    const before = await context.journal.read();
+    const state = { handoffs: { "original-bootstrap": structuredClone(before.handoffs["original-bootstrap"]) } };
+    const journal = condition === "unbound journal" ? new ReleaseJournal(context.root) : context.journal;
+    if (condition === "wrong epoch") state.handoffs["original-bootstrap"].mutator.epoch++;
+    if (condition === "foreign identity") state.handoffs["original-bootstrap"].mutator.identity.hostInstanceId = "foreign";
+    if (condition === "missing bootstrap") delete state.handoffs["original-bootstrap"];
+    if (condition === "missing mutator") delete state.handoffs["original-bootstrap"].mutator;
+    expect(() => condition === "caller override" ? journal.assertOriginalMutator(state, { epoch: 0 })
+      : journal.assertOriginalMutator(state)).toThrow(/original|mutator|custody|epoch/);
+    expect(await context.journal.read()).toEqual(before);
+  },
+);
+
+it("cannot use the read-only epoch assertion during delegation or after revoked custody", async () => {
+  const context = await installation();
+  const before = await context.journal.read();
+  const next = { epoch: 1, transferId: "next-transfer", identity: { ...context.custody.identity, hostInstanceId: "successor" } };
+  const failure = Error("Controlled delegation remains unresolved.");
+  await expect(context.journal.delegateOriginalMutator(next, state => {
+    expect(() => context.journal.assertOriginalMutator(state)).toThrow(/delegation|mutator/);
+    throw failure;
+  })).rejects.toBe(failure);
+  expect(() => context.journal.assertOriginalMutator(before)).toThrow(/revoked|custody/);
+  expect(await context.journal.read()).toEqual(before);
+});
+
 it.each(["epoch", "transferId", "identity"])(
   "prevents ordinary callbacks from changing sole-mutator %s",
   async (field) => {

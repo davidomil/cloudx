@@ -7,6 +7,11 @@ import { assert, canonicalJson, digestPattern, resolveComponentClosure, runtimeI
 import { readHostAbi, readManagedRuntime, readPythonRuntime, verifyRuntimeInventory } from "./runtime-inventory.mjs";
 import { ManagedHostNativeBridge } from "./managed-host-bridge.mjs";
 import { sourceForCatalog } from "./managed-distribution-trust.mjs";
+import { ReleaseJournal } from "./journal.mjs";
+import { OriginalInstallationLock, assertReceivedInstallationJournal, readOriginalManagedParent, assertOriginalManagedParent } from "./installation-lock.mjs";
+import { readManagedCandidateProfile } from "./managed-candidate-profile.mjs";
+import { observeManagedCandidateStorage } from "./managed-candidate-storage.mjs";
+import { validateExecutionIdentity } from "./completion-proof.mjs";
 
 const construction = Symbol("managed release source");
 const nativeDependencies = ["libsystemd.so.0", "libc.so.6"];
@@ -272,5 +277,78 @@ export class ManagedHostRuntime {
 
   #sameIdentity(file, before, after) {
     return file === this.#root ? after.isDirectory() && ["dev", "ino", "uid", "gid", "mode"].every(name => before[name] === after[name]) : sameFileIdentity(before, after);
+  }
+
+  #receivedProfileCheckpoint(custody, journal) {
+    assertReceivedInstallationJournal(custody, journal);
+    return journal.readExisting(state => {
+      ReleaseJournal.prototype.assertOriginalMutator.call(journal, state);
+      const transfer = state.handoffs["original-bootstrap"];
+      const operation = state.operations[transfer?.operationId];
+      assert(journal.root === custody.root && this.#root === path.join(custody.root, "artifacts") &&
+        transfer?.schema === 1 && transfer.kind === "original-bootstrap" &&
+        ["helper-custody", "selection-committed", "ownership-committed"].includes(transfer.stage) &&
+        transfer.bootstrap?.topology === "managed-service-child" && transfer.bootstrap.manifestDigest === this.#selection.approvedDigest &&
+        operation?.attempt === transfer.attempt && operation.manifestDigest === this.#selection.approvedDigest &&
+        canonicalJson(operation.manifest) === canonicalJson(this.#manifest) &&
+        canonicalJson(transfer.helper?.identity) === canonicalJson(custody.identity) &&
+        canonicalJson(transfer.mutator?.identity) === canonicalJson(custody.identity),
+      "Received host storage requires its original delegated startup and complete installed signed manifest.");
+      const leaseId = `bootstrap:${transfer.transferId}`;
+      const lease = state.leases[leaseId];
+      const closure = managedBootstrapComponents(this.#manifest).map(component => component.digest);
+      assert(Array.isArray(transfer.selected?.components) && Array.isArray(transfer.bootstrap.components) &&
+        transfer.selected.components.every(component => digestPattern.test(component)) &&
+        (transfer.previous === null || Array.isArray(transfer.previous?.components)),
+      "Received host storage requires its complete reserved component roots.");
+      const required = [...new Set([...(transfer.previous?.components ?? []), ...transfer.selected.components, ...closure])].sort();
+      validateExecutionIdentity(transfer.bootstrap.execution);
+      const execution = transfer.bootstrap.execution;
+      assert(lease?.id === leaseId && lease.kind === "pending" && Array.isArray(lease.components) &&
+        canonicalJson([...lease.components].sort()) === canonicalJson(required) &&
+        canonicalJson([...transfer.bootstrap.components].sort()) === canonicalJson([...closure].sort()) &&
+        canonicalJson(lease.consumer) === canonicalJson({ type: "bootstrap-transfer", operationId: transfer.operationId,
+          attempt: transfer.attempt, transferId: transfer.transferId }) &&
+        canonicalJson(lease.execution) === canonicalJson(execution) && execution.owner.kind === "installation" &&
+        execution.owner.hostInstanceId === transfer.ownerHostInstanceId && execution.owner.operationId === transfer.operationId &&
+        execution.owner.attemptId === transfer.attempt && execution.bootId === custody.identity.processIdentity.split(":")[0] &&
+        execution.pidNamespace === custody.identity.pidNamespace,
+      "Received host storage requires its exact complete pending bootstrap dependency lease.");
+      return canonicalJson({ transfer, manifest: operation.manifest, lease });
+    });
+  }
+
+  async executionProfileForHost(input) {
+    assert(arguments.length === 1 && input && Object.getPrototypeOf(input) === Object.prototype &&
+      Reflect.ownKeys(input).length === 2 && ["custody", "journal"].every(name =>
+        Object.hasOwn(input, name) && Object.hasOwn(Object.getOwnPropertyDescriptor(input, name), "value")),
+    "Received host profile requires only the closed original custody and journal source.");
+    const { custody, journal } = input;
+    const checkpoint = this.#receivedProfileCheckpoint(custody, journal);
+    const parent = await readOriginalManagedParent(custody, journal);
+    const current = () => {
+      assertOriginalManagedParent(custody, journal, parent);
+      assert(this.#receivedProfileCheckpoint(custody, journal) === checkpoint,
+        "The original received host profile checkpoint changed during storage observation.");
+    };
+    current();
+    await OriginalInstallationLock.prototype.assertCurrent.call(custody);
+    current();
+    await this.assertCurrent();
+    current();
+    const component = this.#manifest.components.find(entry => entry.id === "managed-startup-policy");
+    const declaration = component.files.find(file => file.path === "candidate-profile.json");
+    assert(declaration?.mode === 0o444 && declaration.size <= 65536, "A bounded immutable installed signed candidate policy is required.");
+    const { bytes } = await hashFile(this.#resolve({ componentId: component.id, path: declaration.path }), declaration,
+      { capture: true, immutable: true });
+    current();
+    const template = readManagedCandidateProfile(bytes, this.#manifest);
+    const profile = await observeManagedCandidateStorage(custody.root, template);
+    current();
+    await OriginalInstallationLock.prototype.assertCurrent.call(custody);
+    current();
+    await this.assertCurrent();
+    current();
+    return profile;
   }
 }

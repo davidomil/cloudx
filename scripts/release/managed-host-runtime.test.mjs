@@ -7,6 +7,8 @@ import { ManagedHostNativeBridge } from "./managed-host-bridge.mjs";
 import { ArtifactStore } from "./artifact-store.mjs";
 import { ManagedStartupSeed } from "./managed-startup-seed.mjs";
 import { manifestDigest, validateManifest } from "./manifest.mjs";
+import { OriginalInstallationLock } from "./installation-lock.mjs";
+import { ReleaseJournal } from "./journal.mjs";
 import { managedSeedFixture, removeManagedSeedFixture } from "./fixtures/managed-startup-seed.mjs";
 
 const roots = [];
@@ -32,6 +34,26 @@ it("composes the real bridge with private ABI authority without compiling, loadi
   expect(runtime.bridge()).toBe(runtime.bridge());
   await runtime.assertCurrent();
   expect(() => new ManagedHostRuntime()).toThrow();
+});
+
+it("requires received C journal custody rather than treating an acquired A lock as a host profile grant", async () => {
+  const { source, seed } = await fixture();
+  const runtime = await ManagedHostRuntime.fromCatalog(seed.catalog, seed.store, source.selection);
+  expect(runtime.executionProfileForHost).toBeTypeOf("function");
+  const root = path.join(roots.at(-1), "installation");
+  await fs.mkdir(root, { mode: 0o700 });
+  const custody = await OriginalInstallationLock.acquire({ root, hostInstanceId: "profile-coordinator-not-C" });
+  try {
+    const journal = new ReleaseJournal(root);
+    journal.bindOriginalMutator(custody, { epoch: 0 });
+    await expect(runtime.executionProfileForHost({ custody, journal })).rejects.toThrow(/claimed|received/);
+    await expect(runtime.executionProfileForHost({ custody, journal, approved: true })).rejects.toThrow(/closed|original/);
+    await expect(runtime.executionProfileForHost({ custody: { ...custody }, journal })).rejects.toThrow(/claimed|received/);
+    custody.assertHeld();
+  } finally {
+    custody.revokeAfterDelegation();
+    await custody.closeDelegatedCopy();
+  }
 });
 
 it("binds admission to the original store object and exact closed approved digest", async () => {

@@ -22,4 +22,8 @@ export class ManagedHostRuntime {
   bridge(): ManagedHostNativeBridge;
   assertSelection(store: ArtifactStore, selection: { digest: string }): Promise<void>;
   assertCurrent(): Promise<void>;
+  executionProfileForHost(input: {
+    custody: import("./installation-lock.mjs").OriginalInstallationLock;
+    journal: import("./journal.mjs").ReleaseJournal;
+  }): Promise<import("./validation.mjs").CandidateExecutionProfile>;
 }

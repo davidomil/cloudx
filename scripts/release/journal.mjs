@@ -270,6 +270,12 @@ export class ReleaseJournal {
     original.assertHeld();
     this.#mutator = { ...original, epoch, custody };
   }
+  assertOriginalMutator(state) {
+    assert(arguments.length === 1 && this.#mutator && !this.#delegation &&
+      state?.handoffs?.["original-bootstrap"]?.mutator,
+    "One original privately bound mutator checkpoint outside delegation is required.");
+    this.#assertMutator(state);
+  }
   async delegateOriginalMutator(next, change) {
     assert(
       this.#mutator &&

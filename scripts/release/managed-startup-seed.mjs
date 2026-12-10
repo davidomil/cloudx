@@ -10,8 +10,7 @@ import { syncDirectory } from "./journal.mjs";
 import { ManagedHostRuntime, ManagedReleaseSelection, assertOriginalArtifactStore, managedBootstrapComponents } from "./managed-host-runtime.mjs";
 import { OriginalInstallationLock } from "./installation-lock.mjs";
 import { assertManagedInstallerCustody } from "./managed-host-installer.mjs";
-import { validateExecutionProfile } from "./validation.mjs";
-import { readManagedMountInfo } from "./managed-storage-observation.mjs";
+import { observeManagedCandidateStorage } from "./managed-candidate-storage.mjs";
 import { readManagedCandidateProfile } from "./managed-candidate-profile.mjs";
 
 const construction = Symbol("managed startup seed");
@@ -56,12 +55,6 @@ async function seal(directory) {
   }
   await fs.chmod(directory, 0o555);
   await syncDirectory(directory);
-}
-
-function deviceId(value) {
-  const major = ((value & 0xfff00n) >> 8n) | ((value & 0xfffff00000000000n) >> 32n);
-  const minor = (value & 0xffn) | ((value & 0xffffff00000n) >> 12n);
-  return `${major}:${minor}`;
 }
 
 export class ManagedStartupSeed {
@@ -225,22 +218,8 @@ export class ManagedStartupSeed {
     await this.assertCurrent();
     const root = grant.root;
     assert(!inside(root, this.#directory) && !inside(this.#directory, root), "The immutable seed must stay outside the original installation root.");
-    const before = await fs.lstat(root, { bigint: true });
-    const mountBytes = await readManagedMountInfo();
-    const mount = mountBytes.toString("utf8").trim().split("\n").map(line => {
-      const [source, filesystem] = line.split(" - ");
-      const fields = source.split(" ");
-      return { id: fields[2], directory: fields[4], type: filesystem?.split(" ")[0] };
-    }).filter(entry => inside(root, entry.directory)).sort((left, right) => right.directory.length - left.directory.length)[0];
-    assert(mount && ["ext4", "xfs"].includes(mount.type) && mount.id === deviceId(before.dev),
-      "Managed candidate storage requires a directly accounted ext4/xfs block filesystem.");
-    const device = await fs.realpath(`/dev/block/${mount.id}`);
-    const info = await fs.lstat(device, { bigint: true });
-    assert(device.startsWith("/dev/") && info.isBlockDevice() && info.uid === 0n && deviceId(info.rdev) === mount.id,
-      "The observed candidate block device is not an exact root-owned device.");
     const template = await this.profileTemplate();
-    const profile = validateExecutionProfile({ ...template.profile, ioDevices: [{ path: device, id: mount.id }] });
-    assert(sameFileIdentity(before, await fs.lstat(root, { bigint: true })), "Original storage changed during candidate profile admission.");
+    const profile = await observeManagedCandidateStorage(root, template);
     await assertManagedInstallerCustody(grant, { root, custody });
     await this.assertCurrent();
     return profile;
