@@ -39,6 +39,8 @@ jobs:
       - run: npm audit --audit-level=high
   typescript:
     name: TypeScript (build, type-check, test)
+    needs:
+      - managed-bridge-smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -66,6 +68,34 @@ jobs:
           name: terminal-diagnostics-${{ github.sha }}
           path: test-results/
           if-no-files-found: warn
+          retention-days: 14
+  managed-bridge-smoke:
+    name: Native bridge build/load/self smoke (Ubuntu 26.04)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Initialize native bridge smoke evidence
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/managed-bridge-smoke"
+          printf '{"kind":"managed-bridge-self-smoke","result":"setup-started"}\n' > "$RUNNER_TEMP/managed-bridge-smoke/setup.json"
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: 22.23.1
+      - name: Install explicit native bridge build prerequisite
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libsystemd-dev
+      - name: Compile, load and observe only the native bridge self
+        run: node scripts/ci/managed-bridge-smoke.mjs "$RUNNER_TEMP/managed-bridge-smoke"
+      - name: Retain native bridge smoke observations, not approval
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: managed-bridge-self-smoke-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/managed-bridge-smoke/*.json
+          if-no-files-found: error
           retention-days: 14
   release-assembly:
     name: Unqualified release assembly
