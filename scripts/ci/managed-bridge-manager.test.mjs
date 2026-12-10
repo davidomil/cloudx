@@ -17,6 +17,16 @@ it("derives only the two exact disposable fixture unit names", async () => {
   });
 });
 
+it("retains the bounded original command exit, signal and output instead of hiding setup failures", async () => {
+  const { managerCommandFailure } = await runner();
+  const failure = Object.assign(Error("bounded failure"), { code: 7, signal: "SIGTERM", killed: true,
+    stdout: "o".repeat(9000), stderr: "e".repeat(9000) });
+  expect(managerCommandFailure(failure)).toEqual({ message: "bounded failure", code: 7, signal: "SIGTERM", killed: true,
+    stdout: "o".repeat(8192), stderr: "e".repeat(8192) });
+  expect(managerCommandFailure(Error("No command facts."))).toEqual({ message: "No command facts.", code: null,
+    signal: null, killed: false, stdout: null, stderr: null });
+});
+
 it.each(["", "../other", "a.scope", "0", allocationId + "\n"])("refuses caller unit or malformed allocation %j", async value => {
   const { managerFixtureNames } = await runner();
   expect(() => managerFixtureNames(value)).toThrow(/allocation/);

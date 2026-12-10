@@ -30,6 +30,12 @@ async function command(file, args, timeout = 20000) {
   return execute(file, args, { encoding: "utf8", timeout, maxBuffer: 256 * 1024, env: { ...process.env, SYSTEMD_PAGER: "cat", SYSTEMD_COLORS: "0" } });
 }
 
+export function managerCommandFailure(error) {
+  return { message: String(error.message).slice(0, 4096), code: error.code ?? null, signal: error.signal ?? null,
+    killed: error.killed === true, stdout: typeof error.stdout === "string" ? error.stdout.slice(-8192) : null,
+    stderr: typeof error.stderr === "string" ? error.stderr.slice(-8192) : null };
+}
+
 async function absent(file) {
   try { await fs.lstat(file); }
   catch (error) { if (error.code === "ENOENT") return; throw error; }
@@ -183,7 +189,7 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
     }
   }
   if (!failures.length) { report.phase = "complete"; report.result = "passed"; }
-  else report.errors = failures.map(error => String(error.message).slice(0, 4096));
+  else report.errors = failures.map(managerCommandFailure);
   await fs.writeFile(path.join(outputDirectory, "report.json"), JSON.stringify(report, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   if (failures.length) throw new AggregateError(failures, "Actual manager smoke or exact owned cleanup failed.");
   return report;
