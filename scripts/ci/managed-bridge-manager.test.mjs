@@ -40,11 +40,35 @@ it("preserves the original spawn failure when there is no child input handle", a
     .rejects.toMatchObject({ code: "ENOENT" });
 });
 
-it("restricts temporary CI setup tracing to the original command without decoding read buffers", async () => {
+it("selects only the explicit empty test skeleton rather than copying ambient hosted tools", async () => {
   const { managerUserCreationArgs } = await runner();
-  expect(managerUserCreationArgs()).toEqual(["--kill-on-exit", "--interruptible=1", "--follow-forks", "-tt", "-y", "-s", "80",
-    "-e", "trace=%process,flock,fcntl,futex,poll,ppoll,connect,read", "-e", "raw=read",
-    "/usr/sbin/useradd", "--create-home", "--shell", "/bin/bash", "cloudx-manager-ci"]);
+  expect(managerUserCreationArgs("/private/manager-evidence/empty-skeleton")).toEqual([
+    "--create-home", "--skel", "/private/manager-evidence/empty-skeleton", "--shell", "/bin/bash", "cloudx-manager-ci"]);
+  expect(() => managerUserCreationArgs("/etc/skel")).toThrow();
+});
+
+it("creates its original empty skeleton exclusively without copying any adjacent state", async () => {
+  const { createEmptyManagerSkeleton } = await runner();
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "manager-empty-skeleton-"));
+  try {
+    const skeleton = await createEmptyManagerSkeleton(directory);
+    expect(skeleton).toBe(path.join(directory, "empty-skeleton"));
+    expect(await fs.readdir(skeleton)).toEqual([]);
+    expect((await fs.lstat(skeleton)).mode & 0o777).toBe(0o700);
+    await expect(createEmptyManagerSkeleton(directory)).rejects.toMatchObject({ code: "EEXIST" });
+  } finally { await fs.rm(directory, { recursive: true }); }
+});
+
+it("refuses a preexisting skeleton containing unowned test input instead of adopting it", async () => {
+  const { createEmptyManagerSkeleton } = await runner();
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "manager-existing-skeleton-"));
+  const skeleton = path.join(directory, "empty-skeleton");
+  await fs.mkdir(skeleton);
+  await fs.writeFile(path.join(skeleton, "retained.txt"), "keep");
+  try {
+    await expect(createEmptyManagerSkeleton(directory)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await fs.readFile(path.join(skeleton, "retained.txt"), "utf8")).toBe("keep");
+  } finally { await fs.rm(directory, { recursive: true }); }
 });
 
 it.each(["", "../other", "a.scope", "0", allocationId + "\n"])("refuses caller unit or malformed allocation %j", async value => {

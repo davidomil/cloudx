@@ -38,10 +38,21 @@ export function managerCommandFailure(error) {
     stderr: typeof error.stderr === "string" ? error.stderr.slice(-8192) : null };
 }
 
-export function managerUserCreationArgs() {
-  return ["--kill-on-exit", "--interruptible=1", "--follow-forks", "-tt", "-y", "-s", "80",
-    "-e", "trace=%process,flock,fcntl,futex,poll,ppoll,connect,read", "-e", "raw=read",
-    "/usr/sbin/useradd", "--create-home", "--shell", "/bin/bash", username];
+export function managerUserCreationArgs(skeleton) {
+  assert(absolute(skeleton) && path.basename(skeleton) === "empty-skeleton",
+    "The original explicit empty test skeleton is required; ambient home files are not inputs.");
+  return ["--create-home", "--skel", skeleton, "--shell", "/bin/bash", username];
+}
+
+export async function createEmptyManagerSkeleton(directory) {
+  assert(absolute(directory) && await fs.realpath(directory) === directory,
+    "The original skeleton parent must be an exact private directory.");
+  const parent = await fs.lstat(directory);
+  assert(parent.isDirectory() && parent.uid === process.getuid() && (parent.mode & 0o777) === 0o700,
+    "The skeleton parent must remain private and owned.");
+  const skeleton = path.join(directory, "empty-skeleton");
+  await fs.mkdir(skeleton, { mode: 0o700 });
+  return skeleton;
 }
 
 async function absent(file) {
@@ -136,13 +147,23 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
     await fs.mkdir(smokeDirectory, { mode: 0o700 });
     report.selfSmoke = await runManagedBridgeSmoke(smokeDirectory);
     report.phase = "fresh-user";
-    await root("/usr/bin/strace", managerUserCreationArgs());
+    const skeleton = await createEmptyManagerSkeleton(outputDirectory);
+    const skeletonIdentity = await fs.lstat(skeleton, { bigint: true });
+    assert((await fs.readdir(skeleton)).length === 0, "The original test skeleton must remain empty.");
+    await root("/usr/sbin/useradd", managerUserCreationArgs(skeleton));
     created = true;
+    const currentSkeleton = await fs.lstat(skeleton, { bigint: true });
+    assert(currentSkeleton.dev === skeletonIdentity.dev && currentSkeleton.ino === skeletonIdentity.ino &&
+      currentSkeleton.uid === skeletonIdentity.uid && currentSkeleton.mode === skeletonIdentity.mode &&
+      (await fs.readdir(skeleton)).length === 0, "The original empty test skeleton changed during account creation.");
+    await fs.rmdir(skeleton);
     const entry = (await command("/usr/bin/getent", ["passwd", username])).stdout.trim().split(":");
     uid = Number(entry[2]);
     assert(entry[0] === username && entry[5] === home && Number.isSafeInteger(uid) && uid > 1000, "The exact newly created non-root CI user is required.");
     originalHome = await fs.lstat(home, { bigint: true });
     assert(originalHome.isDirectory() && originalHome.uid === BigInt(uid), "The original CI home is not owned by the new user.");
+    assert((await asUser("/usr/bin/ls", ["-A", "--", home])).stdout === "",
+      "The fresh fixture home must be empty; ambient hosted tools must not be copied.");
     await asUser("/usr/bin/mkdir", ["--mode=700", fixtureDirectory]);
     await root("/usr/bin/install", ["--owner", username, "--group", username, "--mode=444",
       fileURLToPath(new URL("./fixtures/managed-bridge-manager.mjs", import.meta.url)), path.join(fixtureDirectory, "fixture.mjs")]);

@@ -112,7 +112,7 @@ jobs:
         with:
           node-version: 22.23.1
       - name: Install explicit native bridge build prerequisite
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libsystemd-dev strace
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libsystemd-dev
       - name: Require actual disposable user-manager handoff and role self scope
         run: node scripts/ci/managed-bridge-manager.mjs "$RUNNER_TEMP/managed-bridge-manager"
       - name: Retain manager observations, not production approval
