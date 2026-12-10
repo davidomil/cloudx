@@ -122,6 +122,7 @@ it("starts exactly the qualified notify/main service with bounded resources and 
   const args = managerServiceArgs({ allocationId, executable: "/sdk/bin/node", fixture: "/home/cloudx-manager-ci/smoke/fixture.mjs", directory: "/home/cloudx-manager-ci/smoke", uid: 1002 });
   expect(args).toEqual([
     "--user", `--unit=cloudx-native-handoff-${allocationId}.service`, "--expand-environment=no",
+    "--property=Requires=dbus.service", "--property=After=dbus.service",
     "--property=Type=notify", "--property=ExitType=main", "--property=NotifyAccess=all",
     "--property=Restart=no", "--property=KillMode=control-group", "--property=SendSIGKILL=yes",
     "--property=TimeoutStartSec=45", "--property=TimeoutStopSec=10", "--property=RuntimeMaxSec=90",
@@ -131,6 +132,14 @@ it("starts exactly the qualified notify/main service with bounded resources and 
     "/sdk/bin/node", "/home/cloudx-manager-ci/smoke/fixture.mjs", "coordinator", "/home/cloudx-manager-ci/smoke", allocationId,
   ]);
   expect(args.some(value => /--scope|PIDs=|MAINPID=|--no-block|--wait/.test(value))).toBe(false);
+});
+
+it("requires one actual non-activating manager-bus version response before native admission", async () => {
+  const { assertManagerBusVersion } = await runner();
+  expect(assertManagerBusVersion('s "259"\n')).toBeUndefined();
+  expect(assertManagerBusVersion('s "259.4-1ubuntu1"\n')).toBeUndefined();
+  for (const value of ['s "258"\n', 's "not-a-version"\n', 'u 259\n', 's "259"\nforeign', undefined])
+    expect(() => assertManagerBusVersion(value)).toThrow(/manager.*bus|bus.*manager/);
 });
 
 it.each([

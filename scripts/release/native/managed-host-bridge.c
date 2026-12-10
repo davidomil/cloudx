@@ -65,11 +65,14 @@ static void dispose_observation(struct service_observation *observed) {
 static int manager_credentials(sd_bus *bus, pid_t *pid, uid_t *uid, char **name, const char **phase) {
     sd_bus_creds *credentials = NULL;
     const char *unique = NULL;
+    uid_t effective;
     *phase = "manager-credentials";
     int result = sd_bus_get_name_creds(bus, "org.freedesktop.systemd1",
-        SD_BUS_CREDS_PID | SD_BUS_CREDS_UID | SD_BUS_CREDS_UNIQUE_NAME, &credentials);
+        SD_BUS_CREDS_PID | SD_BUS_CREDS_UID | SD_BUS_CREDS_EUID | SD_BUS_CREDS_UNIQUE_NAME | SD_BUS_CREDS_AUGMENT, &credentials);
     if (result >= 0) { *phase = "manager-pid"; result = sd_bus_creds_get_pid(credentials, pid); }
     if (result >= 0) { *phase = "manager-uid"; result = sd_bus_creds_get_uid(credentials, uid); }
+    if (result >= 0) { *phase = "manager-effective-uid"; result = sd_bus_creds_get_euid(credentials, &effective); }
+    if (result >= 0 && *uid != effective) result = -EPERM;
     if (result >= 0) { *phase = "manager-unique-name"; result = sd_bus_creds_get_unique_name(credentials, &unique); }
     if (result >= 0) {
         *name = strdup(unique);

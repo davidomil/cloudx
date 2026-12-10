@@ -83,6 +83,14 @@ positive sender PID, a bounded barrier, and before/after manager observations.
 READY additionally observes an active service afterwards. These checks do not
 substitute for the original IPC custody or expected parent-retirement receipt.
 
+The user D-Bus service must already expose the actual manager name. Order the
+managed service after its required `dbus.service`; a bound socket alone is not
+manager-name readiness. Observation does not retry or activate a missing owner.
+Manager credentials request real UID through documented local augmentation and
+require the bus effective UID to agree. Neither an unavailable real UID nor an
+effective-UID-only result satisfies that check. Failures retain their exact
+service-observation phase alongside the original errno.
+
 The bridge does not launch, signal, adopt or supervise a provider tree.
 It does not accept a caller PID, raw fd, notification string, manager address,
 unit name or authorization boolean. Only a role process can place itself.

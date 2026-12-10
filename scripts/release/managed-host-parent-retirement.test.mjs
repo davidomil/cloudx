@@ -33,6 +33,16 @@ it("retains the failed original service-observation phase instead of reporting o
     expect(call[1].split(",")).toHaveLength(5);
 });
 
+it("retains real manager UID validation with documented augmentation and requires its bus effective UID to agree", async () => {
+  const source = await fs.readFile(new URL("./native/managed-host-bridge.c", import.meta.url), "utf8");
+  const credentials = source.slice(source.indexOf("static int manager_credentials"), source.indexOf("static int string_property"));
+  expect(credentials).toContain("SD_BUS_CREDS_UID | SD_BUS_CREDS_EUID | SD_BUS_CREDS_UNIQUE_NAME | SD_BUS_CREDS_AUGMENT");
+  expect(credentials).toContain("sd_bus_creds_get_uid(credentials, uid)");
+  expect(credentials).toContain("sd_bus_creds_get_euid(credentials, &effective)");
+  expect(credentials).toContain("*uid != effective");
+  expect(credentials).toContain("result = -EPERM");
+});
+
 async function fixture() {
   const { ManagedHostNativeBridge } = await import("./managed-host-bridge.mjs");
   modeled.native = { contract: "cloudx-managed-host-bridge-v2" };

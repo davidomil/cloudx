@@ -19,7 +19,7 @@ export function managerServiceArgs({ allocationId, executable, fixture, director
   const names = managerFixtureNames(allocationId);
   assert([executable, fixture, directory].every(absolute) && Number.isSafeInteger(uid) && uid > 0, "The exact non-root fixture interpreter, paths and UID are required.");
   return ["--user", `--unit=${names.service}`, "--expand-environment=no",
-    ...["Type=notify", "ExitType=main", "NotifyAccess=all", "Restart=no", "KillMode=control-group", "SendSIGKILL=yes",
+    ...["Requires=dbus.service", "After=dbus.service", "Type=notify", "ExitType=main", "NotifyAccess=all", "Restart=no", "KillMode=control-group", "SendSIGKILL=yes",
       "TimeoutStartSec=45", "TimeoutStopSec=10", "RuntimeMaxSec=90", "MemoryMax=256M", "TasksMax=32", "CPUQuota=100%"].map(value => `--property=${value}`),
     "--setenv=GITHUB_ACTIONS=true", "--setenv=RUNNER_ENVIRONMENT=github-hosted",
     `--setenv=XDG_RUNTIME_DIR=/run/user/${uid}`, `--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus`,
@@ -74,6 +74,11 @@ export function assertManagerEnvironment(observed, uid) {
   const expected = managerEnvironmentProfile(uid).environment;
   for (const key of ["HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"])
     assert(observed[key] === expected[key], "The actual fresh manager inherited a foreign identity environment.");
+}
+
+export function assertManagerBusVersion(value) {
+  const version = typeof value === "string" && /^s "([0-9]+)[^"\\\r\n]*"\n?$/.exec(value);
+  assert(version && Number(version[1]) >= 259, "The actual manager bus must already expose supported systemd259 or newer.");
 }
 
 export function assertOriginalManagerProfilePath(current, original, directory) {
@@ -231,6 +236,11 @@ export async function runManagedBridgeManagerSmoke(outputDirectory) {
     report.managerEnvironment = Object.fromEntries(["HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
       .map(key => [key, observedEnvironment[key]]));
     assertManagerEnvironment(report.managerEnvironment, uid);
+    report.phase = "manager-bus";
+    await asUser("/usr/bin/systemctl", ["--user", "start", "dbus.service"]);
+    report.managerBusVersion = (await asUser("/usr/bin/busctl", ["--user", "--auto-start=no", "--timeout=5s", "get-property",
+      "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Version"])).stdout;
+    assertManagerBusVersion(report.managerBusVersion);
     report.phase = "actual-manager-handoff";
     const executable = await fs.realpath(process.execPath);
     const fixture = path.join(fixtureDirectory, "fixture.mjs");
