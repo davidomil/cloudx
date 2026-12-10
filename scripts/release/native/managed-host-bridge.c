@@ -807,7 +807,7 @@ static int same_self_birth(const struct managed_host_self *before, const struct 
 
 static int scope_origin_current(sd_bus *bus, const struct managed_host_self *self) {
     struct service_observation current = { .self = *self }, parent = { .self = *self, .manager_pid = self->parent_pid };
-    int result = manager_credentials(bus, &current.manager_pid, &current.manager_uid, &current.manager_name);
+    int result = manager_credentials(bus, &current.manager_pid, &current.manager_uid, &current.manager_name, &current.phase);
     if (result < 0) goto finish;
     if (current.manager_pid <= 1 || current.manager_uid != self->uid || self->parent_pid <= 1) {
         result = -EPERM; goto finish;

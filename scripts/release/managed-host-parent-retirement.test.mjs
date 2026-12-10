@@ -29,6 +29,8 @@ it("retains the failed original service-observation phase instead of reporting o
     expect(source).toContain(`"${phase}"`);
   expect(source).toContain("Managed host native operation failed closed at %s: %s");
   expect(source).toContain("after.phase ? after.phase : before.phase");
+  for (const call of source.matchAll(/manager_credentials\(([^()]*)\)/g))
+    expect(call[1].split(",")).toHaveLength(5);
 });
 
 async function fixture() {
